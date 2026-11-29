@@ -24,25 +24,41 @@ branch (the project's dev server or preview), never production.
 
 ## You must write into the ticket
 
-- Each criterion: `pass` or `fail`, on that exact head, **with what you did and saw** (`c1=pass:what you did and
-  saw`, at least a short sentence). ccd refuses a pass where any criterion has none.
-- Proof of the running change (`--proof`, repeatable): screenshots, a captured output file or a link. ccd refuses a
-  pass without one, and refuses test results as proof. A UI ticket needs at least two screenshots: desktop (1280
-  wide) and phone (375 wide) for every screen the change touches.
+Two different things, and ccd keeps them apart:
+
+- **Observations**, one per criterion: `pass` or `fail` on that exact head, with what you did and what happened
+  (`c1=pass:what you did and saw`, a real sentence, not the same words for every criterion). ccd refuses a pass
+  where any criterion has none. An observation is your word; it is never proof.
+- **Proof**: files that show the running change, saved in the evidence folder for **this ticket and this head**,
+  then named with `--proof` (repeatable). ccd opens each file itself and records its size, sha256 and, for a
+  screenshot, its width and height. It refuses a pass with no proof, a missing, empty or linked file, a file in
+  another head's or ticket's folder, a name with a path in it, a link (`https://…`), and the same file twice.
+
+      <evidence_root>/<project>/<KEY>/<40-char head>/<file>      # evidence_root: ccd config, ~/command-center/evidence
+
+  Screenshots (PNG or JPEG) and captured output (a text file of what the command or route printed) both count.
+  Test results do not: they are the code reviewer's. Made-up data only; never a secret, token or customer record.
+- **A UI ticket** (and any design-reviewer check) needs `--proof desktop=FILE` 1280 CSS pixels wide and
+  `--proof phone=FILE` 375 wide (at device scale 1, 2 or 3: 2560 / 750 pixels at scale 2). ccd reads the width
+  from the file. Add more screenshots for every other screen the change touches.
 - A note: what you did, including the workflows next to the change you also tried.
 
 ## Commands
 
     python -m ccd.pipeline_cli work SV-082
-    python -m ccd.pipeline_cli evidence SV-082 --role user-reviewer --kind screenshot --ref after-offers-375.png  # (flow PR)
-    python -m ccd.pipeline_cli user-check SV-082 pass --role user-reviewer --head <40-char sha> --session <yours> \
+    H=$(gh pr view 182 --json headRefOid -q .headRefOid)
+    mkdir -p ~/command-center/evidence/samvision/SV-082/$H          # save screenshots / output here
+    python -m ccd.pipeline_cli user-check SV-082 pass --role user-reviewer --head $H --session <yours> \
         --criterion "c1=pass:Clicked Export on Offers with 3 offers; got offers.csv with 3 rows" \
         --criterion "c2=pass:Opened offers.csv in Excel; same 7 columns as the table" \
-        --proof after-offers-1280.png --proof after-offers-375.png \
+        --proof desktop=offers-1280.png --proof phone=offers-375.png --proof offers.csv \
         --note "Exported 3 offers; opened in Excel; table unchanged; filters still work"
-    python -m ccd.pipeline_cli user-check SV-082 fail --role user-reviewer --head <sha> --session <yours> \
+    python -m ccd.pipeline_cli user-check SV-082 fail --role user-reviewer --head $H --session <yours> \
         --criterion "c2=fail:Dates show as 45231 in Excel" --proof dates-excel.png \
         --note "Dates export as numbers in Excel"                                          # back to Build
+
+A pass recorded before proof was required no longer counts: if `work` shows the ticket in the user check with old
+criteria marked pass, check it again under these rules.
 
 ## Fail it when
 

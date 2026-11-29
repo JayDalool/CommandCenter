@@ -1,6 +1,7 @@
 """Tickets over HTTP/WS, GitHub automation, dispatch by ticket, workspaces, and the served UI."""
 import json
 import os
+import shutil
 import tempfile
 
 from .helpers import wait_sync, pr
@@ -575,9 +576,20 @@ class PipelineApi(Automation):
         self.assertEqual(self.status(), "IN_REVIEW")
         r = self.step("review", {"verdict": "APPROVE", "head": head, "session": "cr-1"}, "agent:reviewer")
         self.assertEqual(r.status_code, 409, r.text)                               # the user check comes first
+        # The proof is a file ccd opens in this head's evidence folder (ccd/evidence.py), not a name it trusts.
+        root = tempfile.mkdtemp(prefix="evidence-")
+        self.addCleanup(shutil.rmtree, root, True)
+        self.daemon.pipeline.evidence_root = root
         r = self.step("user-check", {"result": "pass", "head": head, "note": "tried it", "session": "ur-1",
                                      "criteria": ["c1=pass:opened comps, five showed"],
-                                     "proof": ["after-comps.png"]}, "agent:user-reviewer")
+                                     "proof": ["comps-output.txt"]}, "agent:user-reviewer")
+        self.assertEqual(r.status_code, 409, r.text)
+        os.makedirs(os.path.join(root, "samvision", "SV-056", head))
+        with open(os.path.join(root, "samvision", "SV-056", head, "comps-output.txt"), "w") as f:
+            f.write("five comps listed\n")
+        r = self.step("user-check", {"result": "pass", "head": head, "note": "tried it", "session": "ur-1",
+                                     "criteria": ["c1=pass:opened comps, five showed"],
+                                     "proof": ["comps-output.txt"]}, "agent:user-reviewer")
         self.assertEqual(r.json()["flow"]["stage"], "codeReview", r.text)
         flow = self.get("/api/flow").json()["projects"]
         sv = next(p for p in flow if p["key"] == "samvision")

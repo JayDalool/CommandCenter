@@ -24,6 +24,7 @@ technical review, no user check. Sizing it (intake, or the `criteria` op) puts i
     risky     all nine; Jay approves the plan after techReview and approves the release
 """
 import json
+import re
 import time
 
 STAGES = ("intake", "investigate", "techReview", "build", "userCheck", "codeReview", "merge", "release", "done")
@@ -83,9 +84,35 @@ def route(size, pol):
     return STAGES
 
 
-def user_check_passed(f):
+# What a docs- or tests-only change may touch (policy().noBehaviour). Anything else is something a person can use,
+# so it needs a user check whatever the ticket's labels say.
+NO_BEHAVIOUR_PATHS = re.compile(
+    r"^(docs/.*|plans/.*|[^/]*\.md|.*/[^/]*\.md|.*\.txt|.*\.rst|LICENSE[^/]*"
+    r"|server/tests/.*|tests?/.*|.*/tests?/.*|.*/e2e/.*|.*\.(test|spec)\.[jt]sx?|.*_test\.(py|go)|test_[^/]*\.py)$")
+
+
+def behaviour_files(pr, head):
+    """Why a docs/tests-only label does not hold for this PR at `head`, or "" when its files are all docs or tests.
+    Unknown files count as a behaviour change (fail closed)."""
+    pr = pr or {}
+    files = pr.get("files")
+    if pr.get("head") != head or not isinstance(files, list) or not files:
+        return "ccd could not read the PR's changed files at this head"
+    if pr.get("filesComplete") is False:
+        return "the PR changes more files than ccd can read"
+    other = [p for p in files if not (isinstance(p, str) and NO_BEHAVIOUR_PATHS.match(p))]
+    if other:
+        return f"it changes {other[0]}" + (f" and {len(other) - 1} more" if len(other) > 1 else "")
+    return ""
+
+
+def user_check_passed(f, head=None):
+    """A pass that ccd can stand behind: recorded with proof it opened (PR #154). A pass recorded before proof was
+    required no longer counts, so a ticket not yet approved by code review is checked again under the new rules."""
     uc = (f or {}).get("userCheck") or {}
-    return uc.get("result") == "pass"
+    proof = uc.get("proof")
+    ok = uc.get("result") == "pass" and isinstance(proof, list) and proof and all(isinstance(p, dict) for p in proof)
+    return bool(ok) and (head is None or uc.get("head") == head)
 
 
 def current(t, w, f, rt):

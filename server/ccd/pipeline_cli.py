@@ -34,7 +34,7 @@ The delivery flow (docs/flow/FLOW.md). Each line runs as the seat named in brack
                                            [--test "…"] [--size risky]                                       [tech-reviewer]
     python -m ccd.pipeline_cli user-check  SV-056 pass|fail --head <sha> --session <fresh> --note "…" \
                                            --criterion "c1=pass:what you did and saw" [--criterion c2=fail …] \
-                                           --proof after-1280.png [--proof after-375.png …]                    [user-reviewer]
+                                           --proof desktop=a-1280.png --proof phone=a-375.png [--proof out.txt …] [user-reviewer]
     python -m ccd.pipeline_cli close       SV-056 --note "what was done, what to know next time"             [lead]
 
 `criteria` replaces the whole list: repeat every criterion you keep (as its text; an unchanged text keeps its state).
@@ -177,7 +177,8 @@ def build(argv):
     p.add_argument("--criterion", action="append",
                    help="intake/criteria: a criterion's text; user-check: ID=pass|fail[:what you did and saw]")
     p.add_argument("--proof", action="append",
-                   help="user-check: a screenshot, captured output file or link of the running change (repeatable)")
+                   help="user-check: a file in <evidence_root>/<project>/<KEY>/<head>/ showing the running change; "
+                        "desktop=FILE / phone=FILE for UI screenshots (repeatable)")
     p.add_argument("--requirement", action="append")
     p.add_argument("--parent")
     p.add_argument("--blast", action="append")

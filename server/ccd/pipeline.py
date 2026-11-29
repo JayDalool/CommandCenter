@@ -27,6 +27,7 @@ import time
 import unicodedata
 import zoneinfo
 
+from . import evidence as evidence_mod
 from . import flow as flow_mod
 from . import registry
 from .security import redact
@@ -845,11 +846,18 @@ class Pipeline:
                 if not session:
                     raise TaskError(400, "say which fresh reviewer session approves (--session)")
                 f = self._flow(tid)
-                if "userCheck" in flow_mod.route(f["size"], policy(t)):
-                    uc = f["userCheck"] or {}
-                    if uc.get("result") != "pass" or uc.get("head") != head:
+                pol = policy(t)
+                if "userCheck" in flow_mod.route(f["size"], pol):
+                    if not flow_mod.user_check_passed(f, head):
                         raise TaskError(409, f"{t['key']} has not passed its user check at {head[:7]}; "
                                              f"the code review approves after it")
+                elif f["size"] in flow_mod.SIZES and pol.get("noBehaviour"):
+                    # A docs/tests/chore label only claims nothing usable changed; the PR's files at this head
+                    # must show it (Jay, PR #154 review: labels alone must not exempt behaviour changes).
+                    why = flow_mod.behaviour_files(pr, head)
+                    if why:
+                        raise TaskError(409, f"{t['key']} is labelled docs/tests only but {why}; remove the label "
+                                             f"so the user check runs, then approve after it")
             roles = self._role(w, "reviewer", model, session, at)
             for f in rows:
                 self.db.execute("INSERT INTO ticket_findings(ticket_id, at, source, scope, category, summary, head) "
@@ -900,6 +908,11 @@ class Pipeline:
         if rv.get("pr") and pr.get("ref") != rv["pr"]:
             return {}, {}, []   # another PR on this ticket says nothing about the reviewed one
         if pr.get("head") != rv["head"] or not pr.get("ciGreen") or pr.get("draft"):
+            return {}, {}, []
+        # An approval recorded before the user check was required (PR #154: small tickets, proof) waits for a user
+        # check with proof at the same head, so a ticket in flight at the upgrade cannot skip it.
+        f = self._flow(self.ts._id_of(t["key"]))
+        if "userCheck" in flow_mod.route(f["size"], policy(t)) and not flow_mod.user_check_passed(f, rv["head"]):
             return {}, {}, []
         # "–" (no checks configured) counts as ready, but the record must not call it green.
         none = bool(pr.get("ciNone"))
@@ -1856,34 +1869,12 @@ class Pipeline:
         return out
 
     # A user check passes only on what the reviewer saw happen, not on what the code or its tests say should happen
-    # (Jay, 2026-11-25: merged PRs were "working because theoretically it should work"). So a pass needs proof of
-    # the running change, and test results or bare notes do not count as that proof.
-    USER_PROOF_KINDS = ("screenshot", "image", "file", "link")
+    # (Jay, 2026-11-25: merged PRs were "working because theoretically it should work"). Two different things are
+    # recorded, and only one of them is proof (Jay, PR #154 review):
+    #   observation  the reviewer's own sentence per criterion (`seen`): what it did and what happened
+    #   proof        a file ccd opened itself in the reviewed head's evidence folder (ccd/evidence.py)
     SEEN_MIN = 15          # long enough to say what was done and what happened, e.g. "Clicked Export; 3 rows"
-    IMAGE_RE = re.compile(r"\.(png|jpe?g|webp|gif)$", re.IGNORECASE)
-
-    def _proof(self, raw):
-        """[(kind, ref)] from a list of refs or {kind, ref}: a screenshot, a captured output file or a link."""
-        if raw is None:
-            return []
-        if isinstance(raw, (str, dict)):
-            raw = [raw]
-        if not isinstance(raw, list) or len(raw) > 20:
-            raise TaskError(400, "proof must be a list of at most 20 refs")
-        out = []
-        for x in raw:
-            kind, ref = (x.get("kind"), x.get("ref")) if isinstance(x, dict) else (None, x)
-            ref = _text(ref, 500, "proof", multiline=False)
-            if not ref:
-                continue
-            if kind is None:
-                kind = ("screenshot" if self.IMAGE_RE.search(ref) else
-                        "link" if ref.lower().startswith(("http://", "https://")) else "file")
-            if kind not in self.USER_PROOF_KINDS:
-                raise TaskError(400, f"user check proof is a {', '.join(self.USER_PROOF_KINDS)}; "
-                                     f"test results are the code reviewer's, not proof the change works")
-            out.append((kind, ref))
-        return out
+    evidence_root = None   # config evidence_root, set by the daemon; tests point it at a temp folder
 
     def user_check(self, key, result, head, actor, note, marks=None, pr=None, open_prs=(), model=None, session=None,
                    proof=None):
@@ -1903,7 +1894,7 @@ class Pipeline:
             raise TaskError(400, "say which session ran the user check (--session)")
         _meta(session, "session")
         marks = self._marks(marks)
-        proof = self._proof(proof)
+        proof = evidence_mod.parse(proof)
         prs = [{"ref": str(p.get("ref")), "head": str(p.get("head") or "")} for p in open_prs or ()
                if isinstance(p, dict) and p.get("ref")]
 
@@ -1939,19 +1930,36 @@ class Pipeline:
                 if unseen:
                     raise TaskError(409, f"pass needs what you did and saw for each criterion "
                                          f"(ID=pass:what you did and saw): {', '.join(unseen[:10])} has none")
+                if len(crit) > 1 and len({c["seen"].casefold() for c in crit}) == 1:
+                    raise TaskError(409, "every criterion has the same observation; say what you did and saw "
+                                         "for each one")
                 if not proof:
-                    raise TaskError(409, "pass needs proof of the running change at this head (--proof: a "
-                                         "screenshot, a captured output file or a link); tests do not count")
-                shots = sum(1 for k, _ in proof if k in ("screenshot", "image"))
-                if (policy(t).get("ui") or actor == "agent:design-reviewer") and shots < 2:
-                    raise TaskError(409, "a UI ticket's pass needs at least two screenshots at this head "
-                                         "(desktop 1280 and phone 375 wide)")
-            for kind, ref in proof:
+                    raise TaskError(409, f"pass needs proof of the running change: save screenshots or output "
+                                         f"in {t['key']}'s evidence folder for {head[:7]} and name them with "
+                                         f"--proof; an observation or a test result is not proof")
+            # ccd opens every named file itself, for this ticket and head; a fail's proof is checked the same way.
+            items = [evidence_mod.inspect(self.evidence_root, t["project"], t["key"], head, view, ref)
+                     for view, ref in proof]
+            seen_sha = {}
+            for i in items:
+                if i["sha256"] in seen_sha:
+                    raise TaskError(409, f"proof {i['ref']} is the same file as {seen_sha[i['sha256']]}")
+                seen_sha[i["sha256"]] = i["ref"]
+            if result == "pass" and (policy(t).get("ui") or actor == "agent:design-reviewer"):
+                views = {i["view"]: i for i in items if i["view"]}
+                if set(views) != set(evidence_mod.VIEWS):
+                    raise TaskError(409, "a UI ticket's pass needs a desktop and a phone screenshot at this head "
+                                         "(--proof desktop=FILE --proof phone=FILE)")
+            for i in items:
+                dims = f"; {i['width']}x{i['height']}" if "width" in i else ""
                 self.db.execute("INSERT INTO ticket_evidence(ticket_id, at, actor, stage, kind, ref, note) "
-                                "VALUES (?,?,?,?,?,?,?)", (tid, at, actor, stage_of(t["status"]), kind, ref,
-                                                           f"user check at {head[:7]}"))
+                                "VALUES (?,?,?,?,?,?,?)",
+                                (tid, at, actor, stage_of(t["status"]), i["kind"], f"{head}/{i['ref']}",
+                                 f"user check proof at {head[:7]}{' (' + i['view'] + ')' if i['view'] else ''}; "
+                                 f"sha256 {i['sha256']}; {i['bytes']} bytes{dims}"))
             check = {"result": result, "head": head, "pr": pr.get("ref"), "by": actor, "session": session, "at": at,
-                     "note": note, "proof": [ref for _, ref in proof]}
+                     "note": note, "proof": items,
+                     "observations": {c["id"]: c["seen"] for c in crit if c.get("head") == head and c.get("seen")}}
             seat = "design-reviewer" if actor == "agent:design-reviewer" else "user-reviewer"
             work = {"roles": self._role(w, seat, model, session, at)}
             if result == "pass":

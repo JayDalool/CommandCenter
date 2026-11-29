@@ -2,7 +2,11 @@
 check, the closing note, WIP limits, children before parents, stale tickets, and the flow / handoffs read shapes."""
 import datetime
 import json
+import os
+import struct
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from ccd import flow, pipeline, pipeline_cli
@@ -17,10 +21,26 @@ HEAD2 = "1234567890abcdef1234567890abcdef12345678"
 WT = "/srv/server/worktrees/sv/"
 
 
+def png(width, height):
+    """The smallest PNG header ccd.evidence reads dimensions from; a unique tail keeps each file's sha256 apart."""
+    return (b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + struct.pack(">II", width, height)
+            + b"\x08\x02\x00\x00\x00" + os.urandom(16))
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.ts = TaskStore(":memory:", PROJECTS)
         self.pl = Pipeline(self.ts)
+        self._ev = tempfile.TemporaryDirectory()
+        self.addCleanup(self._ev.cleanup)
+        self.pl.evidence_root = self._ev.name
+
+    def save(self, k, head, name, data=None):
+        """Put a proof file where the user reviewer would: <root>/<project>/<KEY>/<head>/<name>."""
+        d = Path(self._ev.name) / self.ts.get(k)["project"] / k / head
+        d.mkdir(parents=True, exist_ok=True)
+        (d / name).write_bytes(data if data is not None else b"output of the running change\n" + os.urandom(8))
+        return name
 
     def ticket(self, project="samvision", description="Comps table is empty for sold homes", **fields):
         return self.ts.create(project, "Valuation comparison", description=description, **fields)[0]["key"]
@@ -51,9 +71,12 @@ class Base(unittest.TestCase):
 
     def passed(self, k, head=HEAD):
         ids = [c["id"] for c in self.pl.work(k)["criteria"]]
+        self.save(k, head, "desktop.png", png(1280, 900))
+        self.save(k, head, "phone.png", png(750, 1600))
         return self.pl.user_check(k, "pass", head, "agent:user-reviewer", "tried both",
-                                  [f"{i}=pass:opened the page and saw it work" for i in ids],
-                                  pr=self.pr(head), session="ur-1", proof=["after-1280.png", "after-375.png"])
+                                  [f"{i}=pass:opened the page and saw {i} work" for i in ids],
+                                  pr=self.pr(head), session="ur-1",
+                                  proof=["desktop=desktop.png", "phone=phone.png"])
 
     def status(self, k):
         return self.ts.get(k)["status"]
@@ -392,63 +415,8 @@ class UserCheck(Base):
         self.assertEqual((t["status"], self.pl.work(k)["gate"]), ("BLOCKED", "failure"))
         self.assertEqual(self.pl.work(k)["flow"]["stage"], "userCheck")
 
-    def test_a_pass_needs_what_was_seen_for_every_criterion(self):
-        # Jay, 2026-11-25: a pass must come from using the change, not from reading code that should work.
-        k = self.approved()
-        self.in_review(k)
-        msg = self.refused(409, self.pl.user_check, k, "pass", HEAD, "agent:user-reviewer", "ok",
-                           ["c1=pass:clicked Export and got 3 rows", "c2=pass"], pr=self.pr(), session="ur-1",
-                           proof=["after.png"])
-        self.assertIn("c2", msg)
-        self.assertNotIn("c1", msg)
-        self.refused(409, self.pl.user_check, k, "pass", HEAD, "agent:user-reviewer", "ok",
-                     ["c1=pass:clicked Export and got 3 rows", "c2=pass:looks fine"], pr=self.pr(), session="ur-1",
-                     proof=["after.png"])                                     # too short to say what was done
-        self.passed(k)
-        crit = self.pl.work(k)["criteria"]
-        self.assertEqual({c["seen"] for c in crit}, {"opened the page and saw it work"})
-
-    def test_a_pass_needs_proof_of_the_running_change_and_tests_are_not_proof(self):
-        k = self.approved()
-        self.in_review(k)
-        marks = ["c1=pass:clicked Export and got 3 rows", "c2=pass:opened the CSV, columns match"]
-        self.assertIn("proof", self.refused(409, self.pl.user_check, k, "pass", HEAD, "agent:user-reviewer", "ok",
-                                            marks, pr=self.pr(), session="ur-1"))
-        self.assertIn("test results", self.refused(400, self.pl.user_check, k, "pass", HEAD, "agent:user-reviewer",
-                                                   "ok", marks, pr=self.pr(), session="ur-1",
-                                                   proof=[{"kind": "test", "ref": "test_export"}]))
-        self.pl.user_check(k, "pass", HEAD, "agent:user-reviewer", "ok", marks, pr=self.pr(), session="ur-1",
-                           proof=["export-output.txt"])
-        w = self.pl.work(k)
-        self.assertEqual(w["userCheck"]["proof"], ["export-output.txt"])
-        ev = [(e["actor"], e["kind"], e["ref"], e["note"]) for e in w["evidence"]]
-        self.assertIn(("agent:user-reviewer", "file", "export-output.txt", f"user check at {HEAD[:7]}"), ev)
-
-    def test_a_ui_ticket_pass_needs_desktop_and_phone_screenshots(self):
-        k = self.approved(labels=["ui"])
-        self.in_review(k)
-        marks = ["c1=pass:clicked Export and got 3 rows", "c2=pass:opened the CSV, columns match"]
-        self.assertIn("two screenshots", self.refused(409, self.pl.user_check, k, "pass", HEAD,
-                                                      "agent:user-reviewer", "ok", marks, pr=self.pr(),
-                                                      session="ur-1", proof=["after-1280.png", "notes.txt"]))
-        self.pl.user_check(k, "pass", HEAD, "agent:user-reviewer", "ok", marks, pr=self.pr(), session="ur-1",
-                           proof=["after-1280.png", "after-375.png"])
-        self.assertEqual(self.pl.work(k)["flow"]["stage"], "codeReview")
-
-    def test_a_new_mark_at_a_new_head_drops_the_old_observation(self):
-        k = self.approved()
-        self.in_review(k)
-        self.pl.user_check(k, "fail", HEAD, "agent:user-reviewer", "c2 broken",
-                           ["c1=pass:clicked Export and got 3 rows", "c2=fail:the CSV has no header row"],
-                           pr=self.pr(), open_prs=[self.pr()], session="ur-1")
-        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="new head")
-        msg = self.refused(409, self.pl.user_check, k, "pass", HEAD2, "agent:user-reviewer", "ok",
-                           ["c1=pass", "c2=pass:opened the CSV, header row is there"], pr=self.pr(HEAD2),
-                           session="ur-1", proof=["after.png"])
-        self.assertIn("c1", msg)
-
-    def test_a_small_ticket_has_a_user_check_unless_it_is_docs_or_tests_only(self):
-        # Jay, 2026-11-25: small backend work is run too; only docs/tests-only tickets skip the user check.
+    def test_a_small_ticket_has_a_user_check(self):
+        # Jay, 2026-11-25: small backend work is run too (docs/tests-only exemption: test_user_check_proof).
         k = self.sized("small")
         self.in_review(k)
         self.assertEqual(self.pl.work(k)["flow"]["stage"], "userCheck")
@@ -457,22 +425,6 @@ class UserCheck(Base):
         self.passed(k)
         self.assertEqual(self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1",
                                         pr=self.pr())[0]["status"], "READY_TO_MERGE")
-
-    def test_a_docs_only_small_ticket_has_no_user_check(self):
-        k = self.sized("small", labels=["docs"])
-        self.in_review(k)
-        self.assertEqual(self.pl.work(k)["flow"]["stage"], "codeReview")
-        self.refused(409, self.pl.user_check, k, "pass", HEAD, "agent:user-reviewer", "ok", pr=self.pr(), session="u")
-        self.assertEqual(self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1",
-                                        pr=self.pr())[0]["status"], "READY_TO_MERGE")
-
-    def test_a_docs_label_on_a_ui_or_standard_ticket_keeps_the_user_check(self):
-        k = self.sized("small", labels=["docs", "ui"])
-        self.in_review(k)
-        self.assertEqual(self.pl.work(k)["flow"]["stage"], "userCheck")
-        k2 = self.approved(labels=["docs"])
-        self.in_review(k2)
-        self.assertEqual(self.pl.work(k2)["flow"]["stage"], "userCheck")
 
 
 class Closing(Base):

@@ -328,6 +328,8 @@ class Daemon(LeadChat, HqDaemon):
         self.releases = release_mod.Release(cfg.get("release_path") or STATE_DIR / "release.json")
         if self.pipeline is not None:
             self.pipeline.releases = self.releases
+            # User-check proof files live here, one folder per ticket and PR head (ccd/evidence.py).
+            self.pipeline.evidence_root = cfg.get("evidence_root") or None
         # Work mode: per project, Jay's switch for reminding an idle lead of tickets it can move (ccd/workmode.py).
         self.work = workmode_mod.WorkMode(cfg.get("work_mode_path") or STATE_DIR / "work-mode.json")
         # Auto-merge (CC-025): the config switch is read once, here. `gh_cli(args) -> (code, stdout, stderr)` is the
@@ -1626,7 +1628,9 @@ class Daemon(LeadChat, HqDaemon):
             if ref in refs:
                 ci = model.ci_mark(pr.get("statusCheckRollup"))
                 out.append({"ref": ref, "head": pr.get("headRefOid") or "", "ciGreen": ci in ("✓", "–"),
-                            "ciNone": ci == "–", "draft": bool(pr.get("isDraft"))})
+                            "ciNone": ci == "–", "draft": bool(pr.get("isDraft")),
+                            **({"files": pr["files"], "filesComplete": pr.get("filesComplete") is True}
+                               if isinstance(pr.get("files"), list) else {})})
         return out
 
     def _pr_state(self, ticket):

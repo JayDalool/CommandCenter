@@ -346,7 +346,8 @@ verifier = `verifier`. An agent takes a seat with `role KEY --role <role> --sess
 until the ticket leaves the stage.
 
 Routes: `small` = intake, build, userCheck, codeReview, merge, release, done (userCheck dropped when
-`policy.noBehaviour`, i.e. a `docs`/`documentation`/`tests`/`chore` label and no `ui` label); `standard` = all
+`policy.noBehaviour`, i.e. a `docs`/`documentation`/`tests`/`chore` label and no `ui` label; the code review then
+checks the PR's files, see `review`); `standard` = all
 nine; `risky` = all nine, Jay approves the plan after the technical review (the plan gate) and the release (the deploy
 gate). A ticket whose labels/flags/type open the plan gate (`PLAN_GATE_LABELS`, needs:jay, SECURITY, LEGAL) is risky
 whatever was typed. **A ticket nobody has sized** (`size: null`, "Not sized") keeps the steps it had before the flow:
@@ -361,8 +362,8 @@ order and state, 403 for the wrong seat, 400 for a bad body):
 | `criteria` | `agent:coordinator` (intake / investigate only; `priority` and `due` at any stage while open), `jay` (any time) | `{criteria?: [text \| {id, text}], requirements?: [text], size?, priority?, due?}` | replaces the list: an item with its `id` keeps its state unless its text changed (then `open`); one without an id is new; one left out is removed. A size goes up freely; only Jay lowers `risky` (or any size after investigation). `priority` and `due` as for `intake`; they change no scope, so the lead sets them on older tickets too |
 | `plan` | `agent:planner` | as before, + `plan.reproduced: yes\|no\|na`, `plan.findings: [text]` | on a sized standard/risky ticket the plan waits in `techReview` (RESEARCHING); it is not accepted by being recorded. Refused on a small ticket |
 | `plan-review` | `agent:tech-reviewer` | `{verdict: APPROVE\|SEND_BACK, note, blast?, tests?: [text], size?, session, model?}` | `session` must not be the planner's. SEND_BACK → investigate, round +1; the 2nd → BLOCKED (gate `failure`). APPROVE → READY_TO_IMPLEMENT, or on a risky ticket the plan gate for Jay. `size` only raises |
-| `user-check` | `agent:user-reviewer`, `agent:design-reviewer` | `{result: pass\|fail, head, note, criteria?: {id: pass\|fail\|{state, seen}} \| ["c1=pass:what was seen"], proof?: [ref \| {kind, ref}], session, model?}` | IN_REVIEW on a route with a user check; `head` must be the linked PR's current head; never the developer's session. `pass` needs every criterion passed at that head, each with `seen` (what the reviewer did and saw, 15+ characters), and at least one `proof` ref (screenshot, image, file or link; kind inferred from the ref; `test` and `note` refused); a UI ticket or a design reviewer needs two screenshots. Each proof ref is stored as ticket evidence with note `user check at <head>`. `fail` → IN_PROGRESS (a rework); the 2nd fail → BLOCKED. A new head after a pass clears it (`pipeline.user_check_stale`) |
-| `review` | `agent:reviewer` | as before | `APPROVE` is refused until the user check passed on the same head, when the route has one |
+| `user-check` | `agent:user-reviewer`, `agent:design-reviewer` | `{result: pass\|fail, head, note, criteria?: {id: pass\|fail\|{state, seen}} \| ["c1=pass:what was seen"], proof?: ["FILE" \| "desktop=FILE" \| "phone=FILE" \| {view?, ref}], session, model?}` | IN_REVIEW on a route with a user check; `head` must be the linked PR's current head; never the developer's session. Observations and proof are separate: `pass` needs every criterion passed at that head with its own `seen` (15+ characters; not one text for all), and at least one `proof` file that ccd opens itself in `<evidence_root>/<project>/<KEY>/<head>/` (config `evidence_root`; plain file names only; links, paths, symlinks, empty files, files over 20 MB and duplicates refused, also on `fail`). A UI ticket or a design reviewer needs `desktop=` (1280 px wide, ×1/2/3) and `phone=` (375 wide, ×1/2/3) PNG/JPEG screenshots, widths read from the file. Each proof is stored as ticket evidence (`ref` `<head>/<file>`, note with sha256, bytes, dimensions). `userCheck` gains `observations: {id: seen}` and `proof: [{ref, kind, bytes, sha256, view, width?, height?}]`; a pass without proof (recorded before this) does not count. `fail` → IN_PROGRESS (a rework); the 2nd fail → BLOCKED. A new head after a pass clears it (`pipeline.user_check_stale`) |
+| `review` | `agent:reviewer` | as before | `APPROVE` is refused until the user check passed (with proof) on the same head, when the route has one. On a small ticket whose `docs`/`tests`/`chore` label skips the user check, `APPROVE` is refused unless the PR's changed files at that head (read by ccd's GitHub poll, ≤ 100) are all docs or tests; otherwise remove the label so the user check runs. An approval recorded before the route gained a user check does not move the ticket to READY_TO_MERGE until the user check passes at that head |
 | `close` | `agent:coordinator`, `jay` | `{note}` (≤4000) | the closing note. On standard/risky, `verify pass` waits in VERIFYING (`flow.waitingOn: "lead"`) until it; then DONE. Also allowed on a DONE ticket |
 
 Limits (409, one line): there is no cap on how many tickets are in investigate or build at once (Jay, 2026-11-26);
@@ -383,7 +384,8 @@ A sized ticket is in the pipeline from the moment it is sized (even in INBOX): l
     planReview: {verdict, by, session, at, note, blast, tests} | null,   // the latest review; null once a new plan is recorded
     planReviews: [{verdict, by, session, at, note, blast, tests}],        // every review, oldest first (CC-066); reviews
                                                                           // from before CC-066 have note/blast/tests null
-    userCheck: {result, head, pr, by, session, at, note, proof: [ref]} | null,
+    userCheck: {result, head, pr, by, session, at, note, observations: {id: seen},
+                proof: [{ref, kind, bytes, sha256, view, width?, height?}]} | null,
     closing: {note, by, at} | null,
     flow: {size, stage, route: string[], openChildren: number,
            stages: [{stage, state: done|active|todo|skipped|blocked, seat, by, session, at}]   // always nine, in order
