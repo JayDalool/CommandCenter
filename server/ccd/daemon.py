@@ -1557,12 +1557,16 @@ class Daemon(LeadChat, HqDaemon):
             if extra:
                 ctx["brief"] += "\n\n" + "\n".join(extra)
             ctx["session"] = self.task_session(t["key"])
-            # So the Task Room's Claude pane can attach (coordid.task_session matches the herdr name only).
-            ctx["brief"] += (f"\n\nTask session: work {t['key']} in its own Claude session whose herdr pane is named "
-                             f"{t['key'].lower()} (e.g. herdr pane rename to {t['key'].lower()}); Command Center's Task "
-                             f"Room attaches to that name. Ask Jay questions with python -m ccd.pipeline_cli ask "
-                             f"{t['key']} --role coordinator --question \"…\" — his answers come back into that session. For a "
-                                 f"decision, give 2 or 3 --option values and recommend one: --recommend N --why \"…\".")
+            # So the Task Room's Claude pane can attach (coordid.task_session matches the herdr name or pane label).
+            # CC-103: the old example named no target and could be read as the reader's own pane.
+            ctx["brief"] += (f"\n\nTask session: work {t['key']} in its own Claude session. Start Claude in a new herdr "
+                             f"pane, then name that new agent {t['key'].lower()} (herdr agent rename <new pane> "
+                             f"{t['key'].lower()}); Command Center's Task Room attaches to that name. The project lead "
+                             f"(canonical name {coordid.canonical_name(t['project'])}) never renames its own agent or "
+                             f"pane: Command Center finds it by its recorded session, then by that name. Ask Jay "
+                             f"questions with python -m ccd.pipeline_cli ask {t['key']} --role coordinator "
+                             f"--question \"…\" — his answers come back into that session. For a decision, give 2 or 3 "
+                             f"--option values and recommend one: --recommend N --why \"…\".")
             held = self.pipeline.held(t["key"])
             if held:
                 ctx["brief"] += (f"\n\nWaits for Jay: open question(s) or decision(s) on "
