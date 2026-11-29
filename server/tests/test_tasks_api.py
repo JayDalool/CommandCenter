@@ -856,7 +856,7 @@ class PipelineApi(Automation):
                           "https://github.com/JayDalool/SamVisionAI/pull/94", "t", "jay")
         self.gh.data["samvision"]["prs"] = [dict(pr(94, "SV-056: x"), headRefOid="a" * 40)]
         self.poll()
-        self.step("review", {"verdict": "REQUEST_CHANGES", "head": "a" * 40}, "agent:reviewer")
+        self.step("review", {"verdict": "REQUEST_CHANGES", "head": "a" * 40, "session": "review-1"}, "agent:reviewer")
         for body in ({"status": "READY_TO_MERGE"}, {"status": "DONE"}):
             self.assertEqual(self.patch(body).status_code, 409, body)
         self.assertEqual(self.tickets.get("SV-056")["status"], "IN_REVIEW")

@@ -828,6 +828,11 @@ class Pipeline:
             raise TaskError(400, "verdict must be APPROVE or REQUEST_CHANGES")
         if not isinstance(head, str) or not SHA_RE.match(head):
             raise TaskError(400, "head must be the PR head commit SHA")
+        # CC-072: both verdicts name their reviewer session, refused before anything is written. Without it a
+        # REQUEST_CHANGES skipped the own-work check below and could write a verdict and a cycle anonymously.
+        session = session.strip() if isinstance(session, str) else None
+        if not session:
+            raise TaskError(400, "say which fresh reviewer session reviews (--session)")
         rows = [self._finding(f) for f in (findings or [])]
 
         def fn(tid, t, w, at):
@@ -836,11 +841,9 @@ class Pipeline:
             # CC-072: the refusal covers REQUEST_CHANGES too, so an implementer cannot write a review verdict
             # (and a cycle count) on its own ticket; only a fresh reviewer session may.
             own = {x for x in (impl.get("session"), t["key"].lower(), t["key"]) if x}
-            if actor == "agent:implementer" or (session and session in own):
+            if actor == "agent:implementer" or session in own:
                 raise TaskError(409, "the implementer cannot review its own work; a fresh reviewer must")
             if verdict == "APPROVE":
-                if not session:
-                    raise TaskError(400, "say which fresh reviewer session approves (--session)")
                 f = self._flow(tid)
                 if "userCheck" in flow_mod.route(f["size"], policy(t)):
                     uc = f["userCheck"] or {}

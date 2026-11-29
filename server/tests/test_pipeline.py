@@ -202,6 +202,39 @@ class Review(Base):
         after = self.pl.work(k)
         self.assertEqual((after["review"], after["roles"], after["findings"]), (before["review"], before["roles"], before["findings"]))
 
+    def test_a_review_without_a_reviewer_session_is_refused_and_writes_nothing(self):
+        # CC-072: REQUEST_CHANGES used to skip the own-work check when no session was given, so a sessionless
+        # verdict (and a cycle) could be written by anyone claiming agent:reviewer.
+        k = self.ticket()
+        self.to_review(k)
+        snap = lambda: (self.pl.work(k), self.ts.get(k)["status"],
+                        self.pl.db.execute("SELECT COUNT(*) FROM ticket_events").fetchone()[0],
+                        self.pl.db.execute("SELECT COUNT(*) FROM ticket_findings").fetchone()[0])
+        before = snap()
+        for verdict in ("APPROVE", "REQUEST_CHANGES"):
+            for session in (None, "", "   "):
+                with self.subTest(verdict=verdict, session=session):
+                    with self.assertRaises(TaskError) as e:
+                        self.pl.review(k, verdict, HEAD, "agent:reviewer", findings=[{"summary": "x"}], session=session)
+                    self.assertEqual(e.exception.status, 400)
+                    self.assertEqual(snap(), before)
+
+    def test_the_implementers_own_session_is_refused_on_both_verdicts_in_either_key_case(self):
+        k = self.ticket()
+        self.to_review(k)
+        self.pl.role(k, "implementer", "agent:implementer", model="sonnet", session="Impl-Session")
+        before = self.pl.work(k)
+        for verdict in ("APPROVE", "REQUEST_CHANGES"):
+            for session in ("Impl-Session", k.lower(), k.upper()):
+                with self.subTest(verdict=verdict, session=session):
+                    with self.assertRaises(TaskError) as e:
+                        self.pl.review(k, verdict, HEAD, "agent:reviewer", session=session)
+                    self.assertEqual(e.exception.status, 409)
+            with self.assertRaises(TaskError) as e:                                  # the implementer actor, any session
+                self.pl.review(k, verdict, HEAD, "agent:implementer", session="review-1")
+            self.assertEqual(e.exception.status, 409)
+        self.assertEqual(self.pl.work(k)["review"], before["review"])
+
     def test_review_keeps_the_model_of_the_same_session_only(self):
         # CC-067: writing the verdict used to reset the model; a new session must not inherit the old one either.
         k = self.ticket()
@@ -221,9 +254,9 @@ class Review(Base):
         self.to_review(k)
         f = [{"scope": "in", "category": "correctness", "summary": "off by one"},
              {"scope": "out", "category": "perf", "summary": "slow query elsewhere"}]
-        t, _, _ = self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", findings=f)
+        t, _, _ = self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", findings=f, session="review-1")
         self.assertEqual(t["status"], "IN_REVIEW")
-        t, _, _ = self.pl.review(k, "REQUEST_CHANGES", "1234567" + "0" * 33, "agent:reviewer")
+        t, _, _ = self.pl.review(k, "REQUEST_CHANGES", "1234567" + "0" * 33, "agent:reviewer", session="review-1")
         self.assertEqual(t["status"], "BLOCKED")
         w = self.pl.work(k)
         self.assertEqual((w["gate"], w["review"]["cycles"], w["blocked"]["stage"]), ("failure", MAX_REVIEW_CYCLES, "REVIEW"))
@@ -241,7 +274,7 @@ class Review(Base):
     def test_changes_requested_after_ready_closes_the_merge_gate(self):
         k = self.ticket()
         self.ready_and_authorised(k)
-        t, _, _ = self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", pr=self.pr())
+        t, _, _ = self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", session="review-1", pr=self.pr())
         w = self.pl.work(k)
         self.assertEqual((t["status"], w["gate"]), ("IN_REVIEW", None))
         self.assertEqual(self.pl.needs(), [])
