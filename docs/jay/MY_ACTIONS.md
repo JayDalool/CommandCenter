@@ -2,7 +2,7 @@
 
 Steps only Jay can do. Newest first. Delete a line when it's done.
 
-- [ ] CC-089 · Install CTO deny rules in /home/jay/cto · https://github.com/JayDalool/CommandCenter/blob/CC-089-cto-deny-rules/docs/runbooks/cto-deny-rules.md
+- [ ] CC-089 · Install CTO deny rules in /home/jay/cto · docs/runbooks/cto-deny-rules.md
 - [ ] CC-096 · Install weekly build-cache prune cron line after Jay's yes · docs/runbooks/build-cache-prune.md
 - [ ] CC-078 · Create mail.env (0600) for release email · docs/runbooks/slack-and-ntfy.md
 - [ ] CC-054 · Check PC clock and browser read Winnipeg -05 · docs/MANITOBA-TIMEZONE-AUDIT-2026.md

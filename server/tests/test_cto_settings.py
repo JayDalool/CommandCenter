@@ -1,9 +1,10 @@
 """CC-089: the CTO deny-rule template must keep every rule the security review and Jay's question 217 require.
 
-The glob match below approximates Claude Code's Bash(...) matcher (which does not strip sudo); the real proof is
+The match below supports only `*` (the one wildcard Claude Code documents for Bash rules; a `?` or `[...]` in a
+rule would pass an fnmatch test yet never match for real); it does not strip sudo. The real proof is
 Jay's drill (runbook). Each group below has its own fixtures, so deleting a group of rules fails a test.
 """
-import fnmatch
+import itertools
 import json
 import re
 import unittest
@@ -20,12 +21,29 @@ def _rules():
     return json.loads(TEMPLATE.read_text())["permissions"]["deny"]
 
 
-def _denied(cmd: str) -> bool:
-    for rule in _rules():
+def _glob(pattern: str, cmd: str) -> bool:
+    regex = ".*".join(re.escape(part) for part in pattern.split("*"))
+    return re.fullmatch(regex, cmd, re.DOTALL) is not None
+
+
+def _denied(cmd: str, rules=None) -> bool:
+    for rule in _rules() if rules is None else rules:
         m = re.fullmatch(r"Bash\((.*)\)", rule)
-        if m and fnmatch.fnmatchcase(cmd, m.group(1)):
+        if m and _glob(m.group(1), cmd):
             return True
     return False
+
+
+def rm_flag_fixtures():
+    """Every ordering of up to four of these letters that includes r or R, as one short-flag group (CC-089)."""
+    out = []
+    for n in range(1, 5):
+        for combo in itertools.permutations("fvidIrR", n):
+            group = "-" + "".join(combo)
+            if "r" in combo or "R" in combo:
+                for pre in ("", "sudo "):
+                    out += [f"{pre}rm {group} /tmp/x", f"{pre}rm /tmp/x {group}"]
+    return out
 
 
 class Fixtures(unittest.TestCase):
@@ -73,6 +91,14 @@ class CtoSettingsTemplate(Fixtures):
                     "rm --recursive --force /tmp/x", "rm --force --recursive /tmp/x", "rm -r --force /tmp/x",
                     "rm --recursive -f /tmp/x", "rm -f --recursive /tmp/x", "rm /tmp/x -rf", "sudo rm -rf /tmp/x",
                     "rm -vrf /tmp/x", "rm -r /tmp/x"])
+
+    def test_rm_every_combined_recursive_flag_group(self):
+        cmds = rm_flag_fixtures()
+        self.assertGreater(len(cmds), 3000)
+        self.assertEqual([c for c in cmds if not _denied(c)], [])
+
+    def test_rules_use_only_star_wildcard(self):
+        self.assertEqual([r for r in _rules() if "?" in r or "[" in r], [])
 
     def test_find_delete(self):
         self.check(["find /tmp -delete", "find /tmp -name x -delete", "sudo find /tmp -exec rm {} ;",
