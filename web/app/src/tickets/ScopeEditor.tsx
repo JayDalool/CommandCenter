@@ -7,7 +7,7 @@ import { app } from "../store/app";
 import { ApiError } from "../api/client";
 import { developer } from "../api/developer";
 import { devOr, useDevActive } from "../components/DevMode";
-import { useWork } from "./useWork";
+import { useWork, works } from "./useWork";
 import type { Criterion, TicketDetail, TicketSize } from "../api/types";
 
 const MAX_CRITERIA = 20;      // ccd's flow.MAX_CRITERIA and MAX_REQUIREMENTS
@@ -20,8 +20,14 @@ interface Row { k: number; id: string | null; text: string }
 let seq = 0;
 const rowOf = (id: string | null, text: string): Row => ({ k: ++seq, id, text });
 
-const localDay = (at: number | null | undefined) => (at ? new Date(at * 1000).toLocaleDateString("en-CA") : "");
-const today = () => new Date().toLocaleDateString("en-CA");
+// ccd reads and writes due dates as days in America/Winnipeg (pipeline.DUE_TZ), so "today" and the shown date are too:
+// the browser's own zone would call a due date past or not at the wrong hour (CC-100).
+const TZ = "America/Winnipeg";
+const dayOf = (d: Date) => d.toLocaleDateString("en-CA", { timeZone: TZ });
+const localDay = (at: number | null | undefined) => (at ? dayOf(new Date(at * 1000)) : "");
+const today = () => dayOf(new Date());
+/** What a criteria list says, for comparing two copies of it. */
+const sig = (c: { id: string | null; text: string }[]) => JSON.stringify(c.map((x) => [x.id, x.text]));
 const same = (a: unknown[], b: unknown[]) => a.length === b.length && a.every((x, i) => x === b[i]);
 
 /** ccd's rule for "past investigation" (pipeline.define: not INBOX/PROPOSED, not a plan still in investigation). */
@@ -44,6 +50,15 @@ export function ScopeEditor({ t }: { t: TicketDetail }) {
   // CC-100: the ticket the draft was made for. The pane reuses this component when Jay moves to another ticket, and a
   // draft once went to the wrong ticket; the mount is keyed by ticket and every send names this key and re-checks it.
   const draftKey = useRef(t.key);
+  // The values the draft was opened on: changes are measured against these, never against the live copy, which a
+  // refresh can replace while Jay types (an untouched field would then count as his change and overwrite the other
+  // update). A save that finds the live copy different from this for a field he changed refuses instead.
+  const base = useRef<{ crit: Criterion[]; reqs: string[]; size: string; due: string } | null>(null);
+  // One number per draft; an Unlock callback only runs for the draft and the attempt that queued it. DevMode keeps
+  // every queued callback and runs them all, so older attempts, a closed draft or another ticket become no-ops.
+  const draftId = useRef(0);
+  const queued = useRef<object | null>(null);
+  const sending = useRef(false);
   const editBtn = useRef<HTMLButtonElement>(null);
   const focusRow = useRef<number | null>(null);
   const refocus = useRef(false);
@@ -52,6 +67,7 @@ export function ScopeEditor({ t }: { t: TicketDetail }) {
   useEffect(() => {
     if (focusRow.current != null) { inputs.current.get(focusRow.current)?.focus(); focusRow.current = null; }
   });
+  useEffect(() => () => { draftId.current++; queued.current = null; }, []);
   useEffect(() => { if (!editing && refocus.current) { refocus.current = false; editBtn.current?.focus(); } }, [editing]);
 
   if (!work || CLOSED.includes(work.status)) return null;
@@ -67,9 +83,12 @@ export function ScopeEditor({ t }: { t: TicketDetail }) {
     setDue(dueNow);
     setNote(null);
     draftKey.current = t.key;
+    base.current = { crit: crit.map((c) => ({ ...c })), reqs: [...wReqs], size: work.size ?? "", due: dueNow };
+    draftId.current++;
+    queued.current = null;
     setEditing(true);
   };
-  const close = () => { refocus.current = true; setEditing(false); setNote(null); };
+  const close = () => { refocus.current = true; draftId.current++; queued.current = null; setEditing(false); setNote(null); };
 
   // Small only exists before investigation (ccd 409s past intake); a ticket already small keeps its own option.
   const sizes = SIZES.filter((s) => s !== "small" || work.status === "INBOX" || work.status === "PROPOSED" || work.size === "small");
@@ -81,35 +100,60 @@ export function ScopeEditor({ t }: { t: TicketDetail }) {
     focusRow.current = r.k;
   };
 
-  const save = () => {
+  /** The changed fields in this draft, against the values it was opened on. */
+  const diff = () => {
+    const b = base.current!;
     const kept = rows.map((r) => ({ ...r, text: r.text.trim() })).filter((r) => r.text);
     const newReqs = reqs.map((r) => r.text.trim()).filter(Boolean);
-    if (!kept.length && work.size) { setNote("A ticket keeps at least one acceptance criterion."); return; }
-    if (due && due < today()) { setNote("The due date cannot be in the past."); return; }
     const body: Record<string, unknown> = {};
-    const criteriaChanged = kept.length !== crit.length || kept.some((r, i) => r.id !== crit[i].id || r.text !== crit[i].text);
-    if (criteriaChanged) body.criteria = kept.map((r) => (r.id ? { id: r.id, text: r.text } : r.text));
-    if (!same(newReqs, wReqs)) body.requirements = newReqs;
-    const sizeChanged = !!size && size !== work.size;
-    if (sizeChanged) body.size = size;
-    if (due && due !== dueNow) body.due = due;     // no way to clear a due date: ccd takes a date or nothing
-    if (!Object.keys(body).length) { close(); return; }
+    const criteriaChanged = sig(kept) !== sig(b.crit);
+    // A new row is sent as {new:true}: a bare text is read by ccd as "the criterion with these words", which would give
+    // a removed passed criterion its id and Passed state back.
+    if (criteriaChanged) body.criteria = kept.map((r) => (r.id ? { id: r.id, text: r.text } : { new: true, text: r.text }));
+    if (!same(newReqs, b.reqs)) body.requirements = newReqs;
+    if (size && size !== b.size) body.size = size;
+    if (due && due !== b.due) body.due = due;     // an empty date means unchanged: ccd takes a date or nothing
+    return { body, kept, criteriaChanged };
+  };
+  /** The live copy differs from the draft's opening values in a field this draft changes. */
+  const conflicting = (body: Record<string, unknown>) => {
+    const b = base.current!;
+    const live = works.get()[draftKey.current];
+    if (!live || live === "missing") return false;
+    return ("criteria" in body && sig(live.criteria ?? []) !== sig(b.crit))
+      || ("requirements" in body && !same(live.requirements ?? [], b.reqs))
+      || ("size" in body && (live.size ?? "") !== b.size);
+  };
 
+  const save = () => {
+    const { body, kept, criteriaChanged } = diff();
+    if (!kept.length && work.size) { setNote("A ticket keeps at least one acceptance criterion."); return; }
+    // Only a date Jay changed is checked: an overdue ticket keeps its date, and saving criteria must not need it fixed.
+    if ("due" in body && String(body.due) < today()) { setNote("The due date cannot be in the past."); return; }
+    if (!Object.keys(body).length) { close(); return; }
+    if (conflicting(body)) { setNote("This ticket changed while you were editing. Nothing was saved. Cancel, then edit it again."); return; }
+
+    const sizeChanged = "size" in body;
     const touchesScope = criteriaChanged || "requirements" in body || sizeChanged;
     const lowersRisky = sizeChanged && work.size === "risky" && size !== "risky";
     const needsUnlock = (touchesScope && !isEarly) || lowersRisky;
     // Nothing is sent without Unlock; once Jay unlocks, the same save runs again, once.
     if (needsUnlock && !developer.get().active) {
       setNote(lowersRisky && isEarly ? LOWER_LINE : PAST_LINE);
-      devOr(() => void send(body));
+      const token = {}, id = draftId.current;
+      queued.current = token;       // a newer attempt replaces this one; the older callback then does nothing
+      devOr(() => { if (queued.current !== token || draftId.current !== id) return; queued.current = null; void send(body, id); });
       return;
     }
-    void send(body);
+    void send(body, draftId.current);
   };
 
-  const send = async (body: Record<string, unknown>) => {
+  const send = async (body: Record<string, unknown>, id: number) => {
     const key = draftKey.current;
+    if (id !== draftId.current || sending.current) return;
     if (key !== t.key) { setNote("This draft was made for another ticket and was not sent."); return; }
+    if (conflicting(body)) { setNote("This ticket changed while you were editing. Nothing was saved. Cancel, then edit it again."); return; }
+    sending.current = true;
     setBusy(true);
     try {
       const next = await app.api.workOp(key, "criteria", body);
@@ -120,7 +164,7 @@ export function ScopeEditor({ t }: { t: TicketDetail }) {
       // ccd writes nothing on a refusal, and Jay's edits stay in the form so he can retry or copy them.
       const m = e instanceof Error ? e.message : String(e);
       setNote(e instanceof ApiError && e.status === 403 && m.startsWith("Developer Unlock") ? PAST_LINE : `${m}. Nothing was saved.`);
-    } finally { setBusy(false); }
+    } finally { sending.current = false; setBusy(false); }
   };
 
   if (!editing) {

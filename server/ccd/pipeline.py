@@ -252,7 +252,9 @@ def _meta(v, field):
 def clean_criteria(raw, old=(), at=None, by=None, floor=0):
     """The acceptance checklist after an edit. `raw` is a list of texts or {id, text}: an item with a known id keeps
     its state unless its text changed (then it is open again); an item without an id is new. Items left out are
-    removed. State is never set here: only the user check sets it. `floor` is the highest id number ever used on the
+    removed. A dict {"new": true, "text": ...} is always a new criterion, even when its text equals an existing one
+    (CC-100: remove a passed row and add the same words in one save must not bring its id and Passed state back; a bare
+    text keeps matching an existing criterion for older callers). State is never set here: only the user check sets it. `floor` is the highest id number ever used on the
     ticket: without it, removing the top criterion and adding another later reuses its id, and the history (which
     names criteria by id, CC-100) would then use one id for two criteria."""
     if raw is None:
@@ -266,6 +268,7 @@ def clean_criteria(raw, old=(), at=None, by=None, floor=0):
     nxt = max(max(used, default=0), floor) + 1
     out, seen = [], set()
     for item in raw:
+        fresh = isinstance(item, dict) and item.get("new") is True and item.get("id") is None
         cid, text = (None, item) if isinstance(item, str) else \
             ((item.get("id"), item.get("text")) if isinstance(item, dict) else (None, None))
         if text is None:
@@ -273,7 +276,7 @@ def clean_criteria(raw, old=(), at=None, by=None, floor=0):
         text = _text(text, 300, "criterion", multiline=False)
         if not text:
             raise TaskError(400, "a criterion needs text (1-300 characters)")
-        if cid is None:     # a bare text that is already on the list keeps that criterion (its id and state)
+        if cid is None and not fresh:     # a bare text that is already on the list keeps that criterion (its id and state)
             cid = next((c["id"] for c in old if c["text"] == _text(text, 300, "criterion", multiline=False)
                         and c["id"] not in seen), None)
         if cid is not None:
@@ -1671,18 +1674,23 @@ class Pipeline:
                       "dueAt": due_at}
             if parent:
                 fields["parent"] = parent
+            # CC-100: criteria can be edited before intake. Number from what is already there and from every id an
+            # earlier edit retired, and record the ids this intake drops, so no id ever means two criteria.
+            old = self._flow(tid)["criteria"]
+            crit = clean_criteria(criteria, old, floor=self._highest_removed(tid))
+            dropped = [c["id"] for c in old if c["id"] not in {n["id"] for n in crit}]
             self._flow_set(tid, at, size=eff, criteria=crit, requirements=reqs, review_due=None)
             said = f"intake: {eff}" + (" (the policy makes it risky)" if eff != size else "")
             return fields, {}, [("pipeline.intake", said, {"size": eff, "asked": size, "to": to,
                                                            "criteria": len(crit), "priority": prio,
-                                                           "due": due_at})]
+                                                           "due": due_at, **({"removed": dropped} if dropped else {})})]
         return self._tx(key, actor, fn)
 
     def _highest_removed(self, tid):
         """The highest criterion number any earlier edit removed (its event data names the removed ids): the floor for
         new ids, so an id is never reused (CC-100). No schema change: the events already carry it."""
         top = 0
-        for (data,) in self.db.execute("SELECT data FROM ticket_events WHERE ticket_id=? AND kind='pipeline.criteria' "
+        for (data,) in self.db.execute("SELECT data FROM ticket_events WHERE ticket_id=? AND kind IN ('pipeline.criteria', 'pipeline.intake') "
                                        "AND data LIKE '%\"removed\"%'", (tid,)):
             try:
                 for cid in json.loads(data or "{}").get("removed") or []:

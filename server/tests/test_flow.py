@@ -221,6 +221,32 @@ class Criteria(Base):
         self.pl.define(k, "jay", criteria=[{"id": "c1", "text": crit[0]["text"]}, "Another"], developer=True)
         self.assertEqual([c["id"] for c in self.pl.work(k)["criteria"]], ["c1", "c5"])
 
+    def test_a_new_row_with_the_words_of_a_removed_passed_criterion_is_a_new_criterion(self):      # CC-100
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        _, _, events = self.pl.define(k, "jay", criteria=["Five comps show", {"new": True, "text": "Sold dates are used"}],
+                                      developer=True)
+        crit = self.pl.work(k)["criteria"]
+        self.assertEqual([(c["id"], c["state"]) for c in crit], [("c1", "pass"), ("c3", "open")])
+        self.assertEqual(events[0][2]["removed"], ["c2"])
+        # a bare text keeps matching, for older callers
+        self.pl.define(k, "jay", criteria=["Five comps show", "Sold dates are used"], developer=True)
+        self.assertEqual([c["id"] for c in self.pl.work(k)["criteria"]], ["c1", "c3"])
+
+    def test_intake_after_an_early_edit_never_reuses_a_retired_id(self):                         # CC-100
+        k = self.ticket()
+        self.pl.define(k, "agent:coordinator", criteria=["A", "B", "C"])             # c1 c2 c3, still in the inbox
+        self.pl.define(k, "agent:coordinator", criteria=[{"id": "c2", "text": "B"}])          # c1 and c3 retired
+        _, _, events = self.pl.intake(k, "standard", ["B", "Z"], "agent:coordinator", priority="MEDIUM")
+        self.assertEqual([(c["id"], c["text"]) for c in self.pl.work(k)["criteria"]], [("c2", "B"), ("c4", "Z")])
+        self.assertEqual(events[0][2].get("removed"), None)                                 # nothing dropped by intake itself
+        k = self.ticket()
+        self.pl.define(k, "agent:coordinator", criteria=["A", "B"])
+        _, _, events = self.pl.intake(k, "standard", ["X"], "agent:coordinator", priority="MEDIUM")   # drops c1 and c2
+        self.assertEqual(events[0][2]["removed"], ["c1", "c2"])
+        self.assertEqual([c["id"] for c in self.pl.work(k)["criteria"]], ["c3"])
+
     def test_a_save_that_changes_no_criterion_keeps_the_count_text(self):
         k = self.sized()
         _, _, events = self.pl.define(k, "agent:coordinator", criteria=["Five comps show", "Sold dates are used"])

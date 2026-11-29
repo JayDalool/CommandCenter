@@ -667,11 +667,29 @@ class ControlRoomApi(PipelineApi):
         self.assertEqual([c["text"] for c in w["criteria"]], ["First", "Second"])
         self.assertEqual((w["requirements"], w["size"]), (["keep the URL"], "risky"))
         self.assertIsNotNone(self.get("/api/tasks/SV-056").json()["dueAt"])
-        # Keep c1 (state and id), edit c2, add one: c1 survives, the edited one is open, the new id is c3.
-        r = self.step("criteria", {"criteria": [{"id": "c1", "text": "First"}, {"id": "c2", "text": "Second, edited"},
-                                                "Third"]}, "jay", self.dev())
-        self.assertEqual([(c["id"], c["text"]) for c in r.json()["criteria"]],
-                         [("c1", "First"), ("c2", "Second, edited"), ("c3", "Third")])
+        # Seed checked criteria (only the user check sets them), then edit through the authenticated route.
+        self.step("criteria", {"criteria": ["First", "Second", "Third", "Fourth"]}, "jay", self.dev())
+        pl = self.daemon.pipeline
+
+        def check(tid, t, w, at):
+            pl._flow_set(tid, at, criteria=[dict(c, state="pass", by="agent:user-reviewer", at=at, head="a" * 40)
+                                            for c in pl._flow(tid)["criteria"]])
+            return {}, {}, []
+        pl._tx("SV-056", "agent:user-reviewer", check)
+        before = crit()
+        self.assertEqual([c["state"] for c in before], ["pass"] * 4)
+        r = self.client.post("/api/tasks/SV-056/work/criteria", content=json.dumps({"criteria": ["Other"]}), headers=JSON)
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(crit(), before)                                       # the refusal wrote nothing
+        # Remove c2, keep c1 as is, edit c3, keep c4, and add a row with the SAME words as the removed passed c2.
+        r = self.step("criteria", {"criteria": [{"id": "c1", "text": "First"}, {"id": "c3", "text": "Third, edited"},
+                                                {"id": "c4", "text": "Fourth"}, {"new": True, "text": "Second"}]},
+                      "jay", self.dev())
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual([(c["id"], c["text"], c["state"]) for c in r.json()["criteria"]],
+                         [("c1", "First", "pass"), ("c3", "Third, edited", "open"), ("c4", "Fourth", "pass"),
+                          ("c5", "Second", "open")])                           # c2 is gone for good, c5 starts open
+        self.assertEqual(crit(), r.json()["criteria"])
 
     def test_a_writer_handover_sends_one_fixed_sentence_never_the_checkpoint_text(self):
         self.ticket("IN_PROGRESS")

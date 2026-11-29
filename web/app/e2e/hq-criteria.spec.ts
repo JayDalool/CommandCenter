@@ -20,9 +20,9 @@ async function serve(page: Page) {
     criteria, flow: { size: "standard", stage: "investigate", stages: [], route: [] } });
   await page.route("**/api/tasks/SV-056/work", (r) => r.fulfill({ json: work() }));
   await page.route("**/api/tasks/SV-056/work/criteria", (r) => {
-    const body = r.request().postDataJSON() as { criteria: ({ id: string; text: string } | string)[] };
+    const body = r.request().postDataJSON() as { criteria: ({ id: string; text: string } | { new: true; text: string })[] };
     posts.push(body);
-    criteria = body.criteria.map((c, i) => (typeof c === "string" ? crit(`c${i + 5}`, c) : crit(c.id, c.text)));
+    criteria = body.criteria.map((c, i) => ("new" in c ? crit(`c${i + 5}`, c.text) : crit(c.id, c.text)));
     return r.fulfill({ json: work() });
   });
   return posts;
@@ -59,7 +59,7 @@ for (const theme of ["dark", "light"] as const) {
         await page.keyboard.press("Control+Enter");             // save from the keyboard
 
         await expect.poll(() => posts.length).toBe(1);
-        expect(posts[0]).toEqual({ criteria: [{ id: "c1", text: "Five comps show today" }, "Brand new"] });
+        expect(posts[0]).toEqual({ criteria: [{ id: "c1", text: "Five comps show today" }, { new: true, text: "Brand new" }] });
         await expect(section.getByText("Brand new")).toBeVisible();
         await expect(section.getByRole("button", { name: "Edit" })).toBeFocused();   // focus returns where it came from
         expect(await page.evaluate(wide)).toBe(true);

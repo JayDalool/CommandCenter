@@ -1,13 +1,14 @@
 /** CC-100: the criteria editor. Save sends only what changed, asks for Developer Unlock past investigation (and to
  *  lower a risky size), explains a refusal without losing the edits, and shows the saved criteria at once. */
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import React from "react";
 import { vi } from "vitest";
 import { app, initial } from "../src/store/app";
 import { ApiError } from "../src/api/client";
 import { developer } from "../src/api/developer";
 import { works } from "../src/tickets/useWork";
 import { ScopeEditor } from "../src/tickets/ScopeEditor";
-import { unlockDialogGone } from "../src/components/DevMode";
+import { UnlockDialog, unlockDialogGone } from "../src/components/DevMode";
 import { state, tasks } from "./helpers";
 import type { TicketDetail, TicketWork } from "../src/api/types";
 
@@ -68,7 +69,7 @@ it("Save sends kept criteria as {id,text}, new ones as text, and only the fields
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(op).toHaveBeenCalledTimes(1));
   expect(op).toHaveBeenCalledWith("SV-056", "criteria", {
-    criteria: [{ id: "c1", text: "First, reworded" }, { id: "c3", text: "Third" }, "Fourth"],
+    criteria: [{ id: "c1", text: "First, reworded" }, { id: "c3", text: "Third" }, { new: true, text: "Fourth" }],
     requirements: ["keep the URL", "no new route"], size: "risky" });
 });
 
@@ -164,7 +165,7 @@ it("a past or cleared due date is not sent", () => {
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
   expect(screen.getByRole("status")).toHaveTextContent("cannot be in the past");
   fireEvent.change(screen.getByLabelText("Due date"), { target: { value: "" } });
-  fireEvent.click(screen.getByRole("button", { name: "Save" }));      // cleared: nothing to send
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));      // cleared: nothing to send, and it says so
   expect(op).not.toHaveBeenCalled();
 });
 
@@ -198,4 +199,116 @@ it("a draft made for one ticket is never sent for another (CC-100 user check)", 
   // Keyed (as the pane mounts it): the draft is dropped and the editor is closed.
   view.rerender(<ScopeEditor key="CC-032" t={other} />);
   expect(screen.queryByRole("textbox", { name: "Criterion c1" })).toBeNull();
+});
+
+const winnipegToday = () => new Date().toLocaleDateString("en-CA", { timeZone: "America/Winnipeg" });
+
+it("an overdue due date Jay did not change does not block a save; the minimum is today in Winnipeg", async () => {
+  const op = vi.spyOn(app.api, "workOp").mockResolvedValue(work());
+  works.set({ "SV-056": work({ status: "INBOX", flow: { size: "standard", stage: "intake" } } as never) });
+  vi.spyOn(app.api, "taskWork").mockResolvedValue(works.get()["SV-056"] as TicketWork);
+  render(<ScopeEditor t={{ ...T, dueAt: 1_000_000_000 } as TicketDetail} />);      // 2001: long overdue
+  edit();
+  expect(screen.getByLabelText("Due date")).toHaveAttribute("min", winnipegToday());
+  type("Criterion c1", "Reworded");
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(op).toHaveBeenCalledTimes(1));
+  expect(op.mock.calls[0][2]).not.toHaveProperty("due");
+});
+
+it("a new row with the words of a removed row is sent as a new row, never as plain text", async () => {
+  const op = vi.spyOn(app.api, "workOp").mockResolvedValue(work());
+  mount(work());
+  edit();
+  fireEvent.click(screen.getByRole("button", { name: "Remove Criterion c2" }));
+  fireEvent.click(screen.getByRole("button", { name: "Add criterion" }));
+  type("New criterion 3", "Second");
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(op).toHaveBeenCalledTimes(1));
+  expect(op.mock.calls[0][2]).toEqual({ criteria: [{ id: "c1", text: "First" }, { id: "c3", text: "Third" }, { new: true, text: "Second" }] });
+});
+
+it("a refresh while editing does not turn an untouched field into a change, and a changed field that moved underneath is refused", async () => {
+  const op = vi.spyOn(app.api, "workOp").mockResolvedValue(work());
+  mount(work());
+  edit();
+  // Someone else changes the criteria and the size while this draft is open.
+  act(() => works.set({ "SV-056": work({ size: "risky", criteria: [crit("c1", "First, by someone else"), crit("c2", "Second"), crit("c3", "Third")] } as never) }));
+  fireEvent.click(screen.getByRole("button", { name: "Add requirement" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "Requirement 2" }), { target: { value: "mine" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(op).toHaveBeenCalledTimes(1));
+  expect(op.mock.calls[0][2]).toEqual({ requirements: ["keep the URL", "mine"] });      // only what Jay touched
+  cleanup();
+  op.mockClear();
+  mount(work());
+  edit();
+  act(() => works.set({ "SV-056": work({ criteria: [crit("c1", "First, by someone else"), crit("c2", "Second"), crit("c3", "Third")] } as never) }));
+  type("Criterion c2", "Mine");
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(screen.getByRole("status")).toHaveTextContent("changed while you were editing");
+  expect(op).not.toHaveBeenCalled();
+});
+
+describe("a save waiting for Unlock", () => {
+  function Host() {
+    const [open, setOpen] = React.useState(false);
+    React.useEffect(() => {
+      const on = () => setOpen(true);
+      window.addEventListener("cc:dev-unlock", on);
+      return () => window.removeEventListener("cc:dev-unlock", on);
+    }, []);
+    return open ? <UnlockDialog onClose={() => setOpen(false)} /> : null;
+  }
+  const unlockWith = async () => {
+    vi.spyOn(app.api, "developerStatus").mockResolvedValue({ active: false, expiresIn: null, tokenFile: null } as never);
+    vi.spyOn(app.api, "unlock").mockResolvedValue({ ok: true, session: "s".repeat(43), expiresIn: 3600 } as never);
+    await screen.findByLabelText("Developer token");
+    fireEvent.change(screen.getByLabelText("Developer token"), { target: { value: "k".repeat(43) } });
+    fireEvent.click(screen.getByRole("button", { name: "Unlock and continue" }));
+  };
+  const queue = () => {
+    developer.set({ active: false } as never);
+    const view = render(<><Host /><ScopeEditor key="SV-056" t={T} /></>);
+    edit();
+    type("Criterion c2", "Reworded");
+    return view;
+  };
+
+  it("pressing Save twice then unlocking sends the draft once", async () => {
+    const op = vi.spyOn(app.api, "workOp").mockResolvedValue(work());
+    mount(work()); cleanup();
+    works.set({ "SV-056": work() });
+    queue();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await act(async () => {});
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await unlockWith();
+    await waitFor(() => expect(op).toHaveBeenCalledTimes(1));
+    await act(async () => {});
+    expect(op).toHaveBeenCalledTimes(1);
+  });
+
+  it("a discarded draft is not saved when Jay unlocks afterwards", async () => {
+    const op = vi.spyOn(app.api, "workOp").mockResolvedValue(work());
+    works.set({ "SV-056": work() });
+    queue();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    fireEvent.click(within(screen.getByRole("region", { name: "Acceptance criteria" })).getByRole("button", { name: "Cancel" }));
+    await unlockWith();
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    expect(op).not.toHaveBeenCalled();
+  });
+
+  it("a draft whose ticket was left is not saved when Jay unlocks afterwards", async () => {
+    const op = vi.spyOn(app.api, "workOp").mockResolvedValue(work());
+    works.set({ "SV-056": work(), "CC-032": { ...work(), key: "CC-032" } as TicketWork });
+    vi.spyOn(app.api, "taskWork").mockResolvedValue(work());
+    const view = queue();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    view.rerender(<><Host /><ScopeEditor key="CC-032" t={{ ...T, key: "CC-032" } as TicketDetail} /></>);
+    await unlockWith();
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    expect(op).not.toHaveBeenCalled();
+  });
 });
