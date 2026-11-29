@@ -94,6 +94,16 @@ class Resolve(unittest.TestCase):
         cc = [agent("wC:p1", S5, CC, "command-center")]
         self.assertEqual(coordid.resolve("commandcenter", CC, cc)["paneId"], "wC:p1")
 
+    def test_a_task_session_in_a_new_pane_leaves_the_lead_reachable(self):
+        # The task brief's rule (2026-11-24: SamVision's lead renamed itself to sv-064 and dropped out of Messages):
+        # the ticket's Claude gets its own pane and name, and the lead keeps its name.
+        lead, task = agent("wC:p1", S5, CC, name="command-center"), agent("wC:p2", S1, CC + "/wt/CC-001", name="cc-001")
+        r = coordid.resolve("commandcenter", CC, [lead, task])
+        self.assertEqual((r["state"], r["paneId"], r["how"]), ("ready", "wC:p1", "label"))
+        self.assertEqual(coordid.task_session("CC-001", [lead, task], exclude={"wC:p1"})["paneId"], "wC:p2")
+        # A lead that took the ticket's name is no longer ready: Messages and Slack cannot reach it.
+        self.assertNotEqual(coordid.resolve("commandcenter", CC, [dict(lead, name="cc-001")])["state"], "ready")
+
     def test_non_claude_and_malformed_rows_are_ignored(self):
         junk = [agent("wE:p2", S1, SV, "samvision", kind="codex"), agent("wE:p2;id", S1, SV, "samvision"),
                 agent("wE:p3", "", SV, "samvision"), agent("wE:p4", "a b", SV, "samvision"),

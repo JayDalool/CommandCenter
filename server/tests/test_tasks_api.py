@@ -77,8 +77,10 @@ class TaskApi(ApiBase):
         self.assertIn("CC-001 · Ship the thing", ctx["brief"])
         self.assertIn("Not authorized", ctx["brief"])
         # A lead must not take the task's name for its own pane (it would drop out of Messages and Slack).
-        self.assertIn("in a new herdr pane named cc-001", ctx["brief"])
-        self.assertIn("A project lead never renames its own pane", ctx["brief"])
+        self.assertIn("Start Claude in a new herdr pane, then name that new agent cc-001", ctx["brief"])
+        self.assertIn("(herdr agent rename <new pane> cc-001)", ctx["brief"])
+        self.assertNotIn("pane rename", ctx["brief"])      # the old example a lead could apply to itself
+        self.assertIn("The project lead, herdr agent command-center, never renames its own agent", ctx["brief"])
         self.assertFalse(ctx["dispatchable"])
 
     def test_import_preview_writes_nothing(self):
