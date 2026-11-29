@@ -235,6 +235,24 @@ class Review(Base):
             self.assertEqual(e.exception.status, 409)
         self.assertEqual(self.pl.work(k)["review"], before["review"])
 
+    def test_a_stored_implementer_session_with_whitespace_still_matches_itself(self):
+        # CC-072: only the incoming session was trimmed, so "dev-1 " stored earlier no longer matched "dev-1 ".
+        k = self.ticket()
+        self.to_review(k)
+        self.pl.role(k, "implementer", "agent:implementer", model="sonnet", session="dev-1")
+        self.pl.db.execute("UPDATE ticket_work SET roles=REPLACE(roles, '\"dev-1\"', '\"dev-1 \"')")
+        self.assertEqual(self.pl.work(k)["roles"]["implementer"]["session"], "dev-1 ")
+        snap = lambda: (self.pl.work(k)["review"], self.pl.db.execute("SELECT COUNT(*) FROM ticket_events").fetchone()[0])
+        before = snap()
+        for verdict in ("APPROVE", "REQUEST_CHANGES"):
+            for session in ("dev-1", "dev-1 ", " dev-1"):
+                with self.subTest(verdict=verdict, session=session):
+                    with self.assertRaises(TaskError) as e:
+                        self.pl.review(k, verdict, HEAD, "agent:reviewer", session=session)
+                    self.assertEqual(e.exception.status, 409)
+                    self.assertEqual(snap(), before)
+        self.assertEqual(self.pl.work(k)["roles"]["implementer"]["session"], "dev-1 ")   # stored record untouched
+
     def test_review_keeps_the_model_of_the_same_session_only(self):
         # CC-067: writing the verdict used to reset the model; a new session must not inherit the old one either.
         k = self.ticket()

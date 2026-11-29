@@ -213,7 +213,8 @@ def _seed_control_room(ts):
     pl.plan(k, {"summary": "Carousel for comp photos"}, "agent:planner", model="opus")
     pl.start(k, f"{k}-carousel", f"/srv/server/worktrees/samvisionai/{k}", "agent:coordinator", model="sonnet")
     ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="PR #118 is open")
-    pl.review(k, "REQUEST_CHANGES", head, "agent:reviewer", findings=[{"summary": "Swipe does not work on iOS Safari"}], model="opus")
+    pl.review(k, "REQUEST_CHANGES", head, "agent:reviewer", findings=[{"summary": "Swipe does not work on iOS Safari"}], model="opus",
+              session="review-0")   # CC-072: every review names a reviewer session; distinct from the later review-1
     pl.rework(k, "swipe on iOS Safari", "agent:coordinator")
     ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="PR #118 updated")
     k = mk("samvision", 79, "Mortgage calculator rounding", type="BUG")

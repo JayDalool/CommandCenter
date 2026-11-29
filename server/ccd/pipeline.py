@@ -840,7 +840,9 @@ class Pipeline:
             impl = (w["roles"].get("implementer") or {})
             # CC-072: the refusal covers REQUEST_CHANGES too, so an implementer cannot write a review verdict
             # (and a cycle count) on its own ticket; only a fresh reviewer session may.
-            own = {x for x in (impl.get("session"), t["key"].lower(), t["key"]) if x}
+            # Both sides trimmed the same way: an implementer session stored before the trim (with a trailing
+            # space) must still match its own spelling. Stored records are compared, never rewritten.
+            own = {x.strip() for x in (impl.get("session"), t["key"].lower(), t["key"]) if isinstance(x, str) and x.strip()}
             if actor == "agent:implementer" or session in own:
                 raise TaskError(409, "the implementer cannot review its own work; a fresh reviewer must")
             if verdict == "APPROVE":

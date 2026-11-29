@@ -75,7 +75,7 @@ class Routing(Base):
         self.to_review(k)
         self.pl.role(k, "implementer", "agent:implementer", model="sonnet", session="sv-x")
         with self.assertRaises(TaskError):
-            self.pl.review(k, "APPROVE", HEAD, "agent:implementer")
+            self.pl.review(k, "APPROVE", HEAD, "agent:implementer", session="sv-review")
         with self.assertRaises(TaskError):
             self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="sv-x")
         self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="sv-review", pr=self.pr())
