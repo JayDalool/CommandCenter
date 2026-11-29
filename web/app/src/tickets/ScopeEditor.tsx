@@ -122,7 +122,9 @@ export function ScopeEditor({ t }: { t: TicketDetail }) {
     if (!live || live === "missing") return false;
     return ("criteria" in body && sig(live.criteria ?? []) !== sig(b.crit))
       || ("requirements" in body && !same(live.requirements ?? [], b.reqs))
-      || ("size" in body && (live.size ?? "") !== b.size);
+      || ("size" in body && (live.size ?? "") !== b.size)
+      // The due date is on the ticket, not the work record: compare the latest ticket's day (Winnipeg) with the opening one.
+      || ("due" in body && localDay(app.store.get().details[draftKey.current]?.dueAt) !== b.due);
   };
 
   const save = () => {

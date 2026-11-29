@@ -312,3 +312,17 @@ describe("a save waiting for Unlock", () => {
     expect(op).not.toHaveBeenCalled();
   });
 });
+
+it("a due date changed elsewhere while the draft is open is not overwritten, also after Unlock", async () => {
+  const op = vi.spyOn(app.api, "workOp").mockResolvedValue(work());
+  const withDue = (dueAt: number) => app.store.patch({ details: { ...app.store.get().details, "SV-056": { ...T, dueAt } as TicketDetail } });
+  withDue(1_900_000_000);
+  works.set({ "SV-056": work({ status: "INBOX", flow: { size: "standard", stage: "intake" } } as never) });
+  render(<ScopeEditor t={{ ...T, dueAt: 1_900_000_000 } as TicketDetail} />);
+  edit();
+  fireEvent.change(screen.getByLabelText("Due date"), { target: { value: "2999-01-01" } });
+  withDue(1_950_000_000);                                  // the CLI moved it meanwhile
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(screen.getByRole("status")).toHaveTextContent("changed while you were editing");
+  expect(op).not.toHaveBeenCalled();
+});
