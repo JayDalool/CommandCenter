@@ -140,22 +140,24 @@ Slack is recorded with `via: "slack"`.
 ## What Last error means (CC-106)
 
 Settings shows `Last error` as `<what>: <line>`, and the same line is in each `notify.failed` event and the ccd log. ccd
-writes only a class and a fixed number, never the error's own text, so the line says which kind of failure it was and
-nothing more. Read it like this:
+writes only a name from a fixed list of failure classes (network, HTTP, TLS, JSON, WebSocket) and a fixed number, never
+the error's own text, so the line says which kind of failure it was and nothing more. Read it like this:
 
 | Line | Meaning | What to do |
 |---|---|---|
 | `slack socket: InvalidStatus 403` (or another status) | Slack refused the socket upgrade | check the app-level token (`xapp-`) and that Socket Mode is on |
-| `slack socket: ConnectionRefusedError 111`, `TimeoutError`, `OSError <errno>`, `ConnectionClosedError 1011` | the network or Slack dropped the connection | usually passes; ccd reconnects with backoff |
-| `slack socket: InvalidURI`, `InvalidProxy`, `SecurityError` | Slack gave a socket address ccd will not use | try again; if it repeats, tell the technical reviewer |
+| `slack socket: ConnectionRefusedError 111`, `TimeoutError`, `gaierror` (the name did not resolve: check the server's DNS), `OSError <errno>`, `ConnectionClosedError 1011` | the network or Slack dropped the connection | usually passes; ccd reconnects with backoff |
+| `slack socket: InvalidURI`, `InvalidProxy`, `SecurityError` | Slack gave a socket address ccd will not use (a redirect to an address that is not a WebSocket one also shows as `InvalidURI`) | try again; if it repeats, tell the technical reviewer |
 | `slack dm: chat.postMessage: invalid_auth` (or `not_authed`, `token_revoked`) | Slack refused the bot token | put a new bot token (`xoxb-`) in slack.env |
 | `slack <where>: <method>: missing_scope` or `not_allowed_token_type` | the token lacks a scope (files need `files:write`) | add the scope and reinstall the app |
 | `slack <where>: <method>: not_in_channel` or `channel_not_found` | the bot is not in that channel | `/invite @CommandCenter` there |
+| `slack <where>: <method>: ratelimited` (or `rate_limited`) | Slack is slowing ccd down | usually passes; ccd waits at most 30 s and retries twice |
+| `<what>: unexpected error` | a failure of a kind ccd does not list (a bug in ccd, or something new), so ccd writes no more | tell the technical reviewer when it repeats |
 | `slack <where>: <method>: unknown error` | Slack sent a code ccd does not list | look the failure up in Slack's status page; ccd shows no more |
 | `slack <where>: <method>: HTTP 500` or `<method>: TimeoutError` / `BadStatusLine` | Slack or the network failed | usually passes |
 | `slack <where>: <method>: unreadable answer` or `unexpected answer` | Slack's answer had another shape | try again |
 | `slack file: file upload: HTTP 4xx` or a class name, `files.getUploadURLExternal: no Slack upload URL` | the file did not upload; its name and size were listed instead | see the scope row above |
-| `notify tick: <class>` or `notify event: <class>` | a bug in ccd's own notifier | tell the technical reviewer with the class; the log has no traceback by design |
+| `notify tick: unexpected error` or `notify event: unexpected error` | a bug in ccd's own notifier | tell the technical reviewer; the log has no traceback by design |
 
 ccd's log has no traceback for these failures, by design: a traceback would carry the text.
 

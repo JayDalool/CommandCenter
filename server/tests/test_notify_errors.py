@@ -7,6 +7,7 @@ import ast
 import asyncio
 import contextlib
 import email.message
+import gc
 import http.client
 import io
 import json
@@ -21,6 +22,7 @@ import traceback
 import types
 import unittest
 import urllib.error
+import warnings
 from unittest import mock
 
 from ccd import notify, security
@@ -88,6 +90,8 @@ class Logs:
 
     def __init__(self):
         self.lines, self.records = [], []
+        self.err = io.StringIO()
+        self._stderr = contextlib.redirect_stderr(self.err)
         fmt = logging.Formatter()
         outer = self
 
@@ -98,6 +102,12 @@ class Logs:
         self.handler = H(level=logging.DEBUG)
 
     def __enter__(self):
+        self._stderr.__enter__()
+        # A fake HTTPError of an earlier test is closed by the garbage collector and Python then WARNS about it on
+        # stderr with its text; that is the test's own artefact, not something ccd wrote.
+        self._warn = warnings.catch_warnings()
+        self._warn.__enter__()
+        warnings.simplefilter("ignore", ResourceWarning)
         self.saved = {}
         for name in self.NAMES:
             lg = logging.getLogger(name)
@@ -111,9 +121,12 @@ class Logs:
             lg = logging.getLogger(name)
             lg.removeHandler(self.handler)
             lg.setLevel(self.saved[name])
+        self._warn.__exit__(*a)
+        self._stderr.__exit__(*a)
 
     def text(self):
-        return "\n".join(self.lines)
+        """Every record with its traceback, and whatever reached stderr (the standard library's last-resort handler)."""
+        return "\n".join(self.lines + [self.err.getvalue()])
 
 
 def real_store(n, d):
@@ -327,13 +340,14 @@ class Site7Call(unittest.TestCase):
                 w, _ = web(**{"chat.postMessage": err})
                 with self.assertRaises(notify.SlackError) as c:
                     w.post("CCC", "hi")
-                self.assertEqual(str(c.exception), f"chat.postMessage: {type(err).__name__}")
+                shown = {"RuntimeError": "unexpected error"}.get(type(err).__name__, type(err).__name__)
+                self.assertEqual(str(c.exception), f"chat.postMessage: {shown}")
                 self.assertClosed(c)
                 w, _ = web(**{"files.getUploadURLExternal": {"ok": True, "upload_url": "https://files.slack.com/u",
                                                              "file_id": "F1"}, "u": err})
                 with self.assertRaises(notify.SlackError) as c:
                     w.upload("CCC", "9.0", "a.md", b"x")
-                self.assertEqual(str(c.exception), f"file upload: {type(err).__name__}")
+                self.assertEqual(str(c.exception), f"file upload: {shown}")
                 self.assertClosed(c)
 
     def test_an_answer_that_is_not_an_object_is_a_slack_error(self):
@@ -460,6 +474,68 @@ class Site9AgentReply(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(m, logs.text())
 
 
+def run_watched(coro):
+    """Run `coro` as a task and return everything that escaped: the task's own exception and anything asyncio's
+    exception handler was given (what would have been 'Task exception was never retrieved')."""
+    escaped = []
+
+    async def main():
+        asyncio.get_running_loop().set_exception_handler(lambda loop, ctx: escaped.append(ctx))
+        t = asyncio.create_task(coro)
+        await asyncio.wait([t])
+        if not t.cancelled() and t.exception() is not None:
+            escaped.append({"exception": t.exception()})
+        del t
+        gc.collect()
+    asyncio.run(main())
+    return escaped
+
+
+def chain_text(escaped):
+    out = []
+    for ctx in escaped:
+        exc = ctx.get("exception")
+        out.append("".join(traceback.format_exception(exc)) if exc else str(ctx.get("message")))
+    return "\n".join(out)
+
+
+class Controls(unittest.TestCase):
+    """Each capture is shown able to see a leak, on its own, so a clean result elsewhere means something."""
+
+    def test_the_asyncio_capture_sees_a_task_error_nobody_retrieved(self):
+        async def boom():
+            raise RuntimeError(WORDS)
+        with Logs() as logs:
+            escaped = run_watched(boom())
+            self.assertEqual(len(escaped), 1)
+            self.assertIn(MARK, chain_text(escaped))
+            # and the asyncio logger itself: a task nobody awaits, dropped
+            async def main():
+                t = asyncio.create_task(boom())
+                await asyncio.sleep(0.01)
+                del t
+                gc.collect()
+            asyncio.run(main())
+        self.assertIn("never retrieved", logs.text())
+        self.assertIn(MARK, logs.text())
+
+    def test_the_stderr_capture_sees_what_the_last_resort_handler_prints(self):
+        bare = logging.getLogger("cc106.control.bare")          # no handler anywhere on its way up
+        bare.propagate = False
+        with Logs() as logs:
+            bare.error(WORDS)
+        self.assertIn(MARK, logs.err.getvalue())
+        self.assertIn(MARK, logs.text())
+
+    def test_the_log_capture_sees_a_record_with_a_traceback(self):
+        with Logs() as logs:
+            try:
+                raise RuntimeError(WORDS)
+            except RuntimeError:
+                logging.getLogger("ccd.notify").exception("x")
+        self.assertIn(MARK, logs.text())
+
+
 class Site10EventWrite(Base):
     """_fail runs inside an except block and writes SQLite: a failing write (disk full) chained the original error
     out of the loop, and the task died with its text in asyncio's log."""
@@ -476,14 +552,15 @@ class Site10EventWrite(Base):
         self.assertTrue(any("event not stored" in x and '"OSError"' in x for x in logs.lines), logs.text())
         self.assertClean(logs)
 
-    def test_each_loop_goes_on_with_the_line_set_and_no_text_anywhere(self):
+    def test_each_loop_goes_on_with_the_line_set_and_no_text_anywhere_or_in_any_escaped_chain(self):
         from websockets.exceptions import InvalidURI
         err = InvalidURI(URL, WORDS)
         with Logs() as logs:
             async def boom():
                 raise err
             self.n.check_needs = boom
-            run(self.n.tick())                                              # nothing raised
+            escaped = run_watched(self.n.tick())
+            self.assertEqual(escaped, [])
             self.assertGoesOn(logs, "notify tick: InvalidURI")
 
             async def bad_event(ev):
@@ -493,8 +570,9 @@ class Site10EventWrite(Base):
             q.put_nowait({})
             self.d.subscribe, self.d.unsubscribe = (lambda: q), (lambda q: None)
             self.n.on_event = bad_event
-            run(self.n.event_loop())
+            escaped = run_watched(self.n.event_loop())
             self.d._stopping = False
+            self.assertEqual(escaped, [])
             self.assertGoesOn(logs, "notify event: InvalidURI")
 
             calls = []
@@ -508,21 +586,32 @@ class Site10EventWrite(Base):
             async def fake_sleep(s):
                 return None
             with mock.patch.object(notify.asyncio, "sleep", fake_sleep):
-                run(self.n.socket_loop(connect=connect))
+                escaped = run_watched(self.n.socket_loop(connect=connect))
             self.d._stopping = False
+            self.assertEqual(escaped, [])                                   # the task did not die with the chain
+            self.assertNotIn(MARK, chain_text(escaped))
             self.assertEqual(len(calls), 2)                                 # the loop survived the failed write
             self.assertGoesOn(logs, "slack socket: InvalidURI")
 
-    def test_the_failed_write_does_not_chain_the_error(self):
+    def test_the_failed_write_escapes_nothing_and_a_dead_task_would_have_shown_the_marker(self):
+        orig = ValueError(WORDS)
+        escaped = None
+        try:
+            raise orig
+        except ValueError as e:
+            try:
+                self.n._fail("x", e)
+            except BaseException as ex:  # noqa: BLE001
+                escaped = ex
+        self.assertIsNone(escaped)
+        # control: the unguarded shape (what _fail did before) does chain the original into the new error
         try:
             try:
-                raise ValueError(WORDS)
-            except ValueError as e:
-                self.n._fail("x", e)
-                raise
-        except ValueError as e:
-            self.assertIsNone(e.__context__)
-            self.assertNotIn("No space", "".join(traceback.format_exception(e)))
+                raise orig
+            except ValueError:
+                self.d._event()
+        except OSError as ex:
+            self.assertIn(MARK, "".join(traceback.format_exception(ex)))
 
 
 class Site11SocketLogger(unittest.TestCase):
@@ -607,6 +696,30 @@ class Wire2Shapes(Base):
             ("post", lambda w: w.post("CCC", "x"), {"chat.postMessage": Resp(b"[1]")},
              "chat.postMessage: unreadable answer"),
         ]
+        for i, ts in enumerate((5, "abc", "1.0\n" + MARK, "", None, ["1.0"], "1" * 30 + ".0")):
+            cases.append((f"ts{i}", lambda w: w.post("CCC", "x"), {"chat.postMessage": {"ok": True, "ts": ts}},
+                          "chat.postMessage: unexpected answer"))
+        for i, cid in enumerate((5, "bad id", "", None, "C" * 40, ["C1"])):
+            cases.append((f"dmid{i}", lambda w: w.dm(JAY), {"conversations.open": {"ok": True, "channel": {"id": cid}}},
+                          "conversations.open: unexpected answer"))
+        for i, (name, cid, cursor) in enumerate((("ok-name", 5, None), (5, "C1", None), ("Bad Name", "C1", None),
+                                                  ("a" * 90, "C1", None), ("ok-name", "C 1", None),
+                                                  ("ok-name", "C1", 5), ("ok-name", "C1", "x" * 600))):
+            meta = {} if cursor is None else {"next_cursor": cursor}
+            # a second, good page follows, so a bad first page that is accepted shows as a success
+            cases.append((f"chan{i}", lambda w: w.channels(),
+                          {"conversations.list": [{"ok": True, "channels": [{"name": name, "id": cid}],
+                                                   "response_metadata": meta},
+                                                  {"ok": True, "channels": [{"name": "later", "id": "C9"}]}]},
+                          "conversations.list: unexpected answer"))
+        cases.append(("meta", lambda w: w.channels(), {"conversations.list": {"ok": True, "channels": [],
+                                                                                "response_metadata": [1]}},
+                      "conversations.list: unexpected answer"))
+        for i, fid in enumerate((5, "", "bad id", None, ["F1"])):
+            cases.append((f"fid{i}", lambda w: w.upload("CCC", "9.0", "a.md", b"x"),
+                          {"files.getUploadURLExternal": {"ok": True, "upload_url": "https://files.slack.com/u",
+                                                          "file_id": fid}},
+                          "files.getUploadURLExternal: unexpected answer"))
         for name, fn, answers, line in cases:
             with self.subTest(name):
                 w, _ = web(**answers)
@@ -615,6 +728,39 @@ class Wire2Shapes(Base):
                 self.assertEqual(str(c.exception), line)
                 self.assertIsNone(c.exception.__cause__)
                 self.assertTrue(c.exception.__context__ is None or c.exception.__suppress_context__)
+
+    def test_a_malformed_timestamp_in_a_valid_answer_is_not_a_success_on_the_test_route(self):
+        from starlette.testclient import TestClient
+        from ccd.api import create_app
+        store = Store(os.path.join(tempfile.mkdtemp(), "ccd.db"))
+        self.addCleanup(store.close)
+        d = Daemon(cfg(meter={"enabled": False}), store, None, tasks=None)
+        d.dev_gate = security.DeveloperGate("d" * 43)
+        w, _ = web(**{"conversations.open": {"ok": True, "channel": {"id": "DJAY"}},
+                      "chat.postMessage": {"ok": True, "ts": 1.5}})
+        d.notifier = notify.Notifier(d, {"notify": {"slack": {"jay_member_id": JAY}}}, slack=w)
+        d.notifier.update_settings({"slack": True})
+        guarded, _ = create_app(d, "t" * 43, 7799)
+        c = TestClient(guarded, base_url="http://127.0.0.1:7799")
+        h = {"x-ccd-token": "t" * 43, "content-type": "application/json"}
+        sid = c.post("/api/developer/unlock", content=json.dumps({"token": "d" * 43}), headers=h).json()["session"]
+        r = c.post("/api/notify/test", content="{}", headers=dict(h, **{"x-ccd-developer": sid}))
+        self.assertEqual((r.status_code, r.json()["slack"]), (200, False))
+        self.assertEqual(r.json()["status"]["lastError"], "slack dm: chat.postMessage: unexpected answer")
+
+    def test_a_channel_list_that_names_a_next_page_for_ever_ends(self):
+        calls = []
+
+        def forever(req):
+            calls.append(1)
+            if len(calls) > 500:                       # a bound of the test's own: never loop for ever
+                raise AssertionError("no page bound")
+            return {"ok": True, "channels": [], "response_metadata": {"next_cursor": "more"}}
+        w, _ = web(**{"conversations.list": forever})
+        with self.assertRaises(notify.SlackError) as c:
+            w.channels()
+        self.assertEqual(str(c.exception), "conversations.list: unexpected answer")
+        self.assertEqual(len(calls), notify.CHANNEL_PAGES_MAX)
 
     def test_a_bad_upload_url_is_a_clean_slack_error_and_sends_nothing_to_it(self):
         for url in (5, None, ["x"], "https://[" + MARK, "https://files.example.com/" + MARK, "http://files.slack.com/u",
@@ -663,7 +809,7 @@ class ErrorLine(unittest.TestCase):
             e = OSError()
             e.errno = value
             self.assertEqual(notify.error_line(e), "OSError", value)
-        self.assertEqual(notify.error_line(Raises()), "Raises")
+        self.assertEqual(notify.error_line(Raises()), "OSError")
         self.assertEqual(notify.error_line(OSError(111, "refused")), "ConnectionRefusedError 111")
         for value in ("403", True, None, 99, 600):
             e = InvalidStatus(Response(403, "x", Headers()))
@@ -677,10 +823,10 @@ class ErrorLine(unittest.TestCase):
                 raise RuntimeError(WORDS)
 
             __repr__ = __str__
-        self.assertEqual(notify.error_line(Hostile(WORDS)), "Hostile")
+        self.assertEqual(notify.error_line(Hostile(WORDS)), "unexpected error")
         n, d, _, _ = make(settings={"slack": True})
         n._fail("notify tick", Hostile(WORDS))
-        self.assertEqual(n.status["lastError"], "notify tick: Hostile")
+        self.assertEqual(n.status["lastError"], "notify tick: unexpected error")
 
     def test_a_slack_error_keeps_its_own_words_and_each_class_its_line(self):
         n, d, _, _ = make(settings={"slack": True})
@@ -708,18 +854,136 @@ class FixedLines(unittest.TestCase):
         self.assertNotIn("xoxb-", n.status["lastError"])
 
 
+def synthetic(base):
+    """An exception class whose own name carries message words, as one built from remote text could."""
+    return type(f"Leak_{MARK}_words", (base,), {})
+
+
+class ClassNames(Base):
+    """A class name is code, but only a name from the closed table is ever written (CC-106)."""
+
+    def test_a_class_that_is_not_in_the_table_is_one_fixed_line_at_every_place(self):
+        odd = synthetic(RuntimeError)
+        self.assertEqual(notify.class_name(odd(WORDS)), "unexpected error")
+        self.assertEqual(notify.class_name(synthetic(OSError)(WORDS)), "OSError")     # matched by isinstance
+        self.assertEqual(notify.class_name(synthetic(ConnectionRefusedError)()), "ConnectionRefusedError")
+        with Logs() as logs:
+            # the transport catch (call and upload)
+            w, _ = web(**{"chat.postMessage": odd(WORDS)})
+            with self.assertRaises(notify.SlackError) as c:
+                w.post("CCC", "hi")
+            self.assertEqual(str(c.exception), "chat.postMessage: unexpected error")
+            w, _ = web(**{"files.getUploadURLExternal": {"ok": True, "upload_url": "https://files.slack.com/u",
+                                                         "file_id": "F1"}, "u": odd(WORDS)})
+            with self.assertRaises(notify.SlackError) as c:
+                w.upload("CCC", "9.0", "a.md", b"x")
+            self.assertEqual(str(c.exception), "file upload: unexpected error")
+            # the loops' formatter, and the guarded event-write log
+            self.n._fail("slack socket", odd(WORDS))
+            self.assertEqual(self.n.status["lastError"], "slack socket: unexpected error")
+            self.d._event = lambda *a, **k: (_ for _ in ()).throw(odd(WORDS))
+            self.n._fail("notify tick", odd(WORDS))
+            self.assertTrue(any("event not stored" in x and "unexpected error" in x for x in logs.lines))
+            self.assertClean(logs)
+
+    def test_the_agent_reply_log_writes_the_fixed_line(self):
+        async def go():
+            store = Store(os.path.join(tempfile.mkdtemp(), "ccd.db"))
+            self.addCleanup(store.close)
+            d = Daemon(cfg(meter={"enabled": False}), store, None, tasks=None)
+            d.task_work_op = lambda *a, **k: {"key": "CC-1"}
+            d.tasks = types.SimpleNamespace(get=lambda k: {"project": "commandcenter"})
+
+            async def boom(*a):
+                raise synthetic(RuntimeError)(WORDS)
+            d.notifier = types.SimpleNamespace(agent_reply=boom)
+            return await d.task_work_op_async("CC-1", "reply", {"text": "hi"})
+        with Logs() as logs:
+            out = asyncio.run(go())
+        self.assertFalse(out["posted"])
+        self.assertIn("notify: agent reply failed: unexpected error", logs.lines)
+        for m in MARKS + ("Leak_",):
+            self.assertNotIn(m, logs.text())
+
+
+class Loopback(Base):
+    """A real socket on 127.0.0.1 (a free port, never 7777): Slack's redirect and close reason both carry the marker."""
+
+    def _run(self, serve_fn, expected, **flags):
+        from websockets.asyncio.client import connect as real_connect
+        seen = {}
+
+        async def main():
+            server, port = await serve_fn()
+            calls = []
+
+            def connect(url, **kw):
+                calls.append(kw)
+                self.d._stopping = True
+                return real_connect(f"ws://127.0.0.1:{port}/link", open_timeout=5, **kw)
+
+            async def fake_sleep(s):
+                return None
+            try:
+                with mock.patch.object(notify.asyncio, "sleep", fake_sleep):
+                    await self.n.socket_loop(connect=connect)
+            finally:
+                server.close()
+                await server.wait_closed()
+            seen["kw"] = calls[0]
+        with Logs() as logs:
+            asyncio.run(main())
+            gc.collect()
+        self.d._stopping = False
+        self.assertIs(seen["kw"]["logger"], notify.QUIET_SOCKET_LOG)
+        # `expected` is every line a websockets version may give; the one that happened must be one of them
+        got = self.n.status["lastError"]
+        self.assertIn(got, expected)
+        self.assertRecorded(logs, got)
+        self.assertClean(logs)
+
+    def test_a_redirect_to_another_address_records_only_the_class(self):
+        async def serve():
+            async def handle(reader, writer):
+                await reader.readuntil(b"\r\n\r\n")
+                writer.write(f"HTTP/1.1 302 Found\r\nLocation: http://redirect.invalid/?ticket={MARK}-{MARK}\r\n"
+                             f"Content-Length: 0\r\nConnection: close\r\n\r\n".encode())
+                await writer.drain()
+                writer.close()
+            server = await asyncio.start_server(handle, "127.0.0.1", 0)
+            return server, server.sockets[0].getsockname()[1]
+        # websockets 17.1 (asyncio/client.py process_redirect) runs parse_uri() on the Location first, and an http://
+        # address is not a WebSocket one, so it is InvalidURI; another version may say SecurityError or the status.
+        self._run(serve, ("slack socket: InvalidURI", "slack socket: SecurityError", "slack socket: InvalidStatus 302"))
+
+    def test_a_close_reason_with_the_text_records_only_the_class_and_the_code(self):
+        async def serve():
+            from websockets.asyncio.server import serve as ws_serve
+
+            async def handler(ws):
+                await ws.close(1011, f"{MARK} {URL}"[:100])
+            server = await ws_serve(handler, "127.0.0.1", 0)
+            return server, server.sockets[0].getsockname()[1]
+        self._run(serve, ("slack socket: ConnectionClosedError 1011",))
+
+
 class Runbook(unittest.TestCase):
     def test_the_runbook_names_each_line_this_file_expects(self):
         text = (pathlib.Path(__file__).resolve().parents[2] / "docs" / "runbooks" / "slack-and-ntfy.md").read_text()
         for line in ("slack socket: InvalidStatus 403", "ConnectionRefusedError 111", "slack dm: chat.postMessage: invalid_auth",
                      "missing_scope", "not_allowed_token_type", "not_in_channel", "unknown error", "unreadable answer",
-                     "no Slack upload URL", "slack file:", "notify tick:", "notify event:", "InvalidURI"):
+                     "no Slack upload URL", "slack file:", "notify tick:", "notify event:", "InvalidURI", "ratelimited",
+                     "unexpected error"):
             self.assertIn(line, text)
 
 
-# ---- the guards: _fail and SlackError may only be given words ccd chose ---------------------------------------
+# ---- the guards: _fail, SlackError and the log may only be given words ccd chose ------------------------------
+# They check BINDINGS, not spelling: an alias of _fail, SlackError or log, a rebinding of the caught name or of a
+# name a SlackError message interpolates, and any exception (or value derived from it) given to a log call are all
+# rejected, except at the listed call sites.
 
-# Second arguments of _fail that are not the caught exception: ccd's own fixed lines (release mail, ntfy's class).
+# Second arguments of _fail that are not the caught exception: ccd's own fixed lines (release mail) and the ntfy line,
+# whose wording is out of scope for CC-106 and unchanged.
 FAIL_LINES = {
     ("notify.py", "type(e).__name__"),
     ("releasemail.py", "f'{p}: may not have been sent (ccd stopped during the send)'"),
@@ -729,32 +993,40 @@ FAIL_LINES = {
     ("releasemail.py", "error"),
     ("releasemail.py", "e.what"),
 }
-# What a SlackError message may interpolate: a method name, an HTTP code made an int, a class name, a file or a channel.
-SLACK_ERROR_PARTS = {"method", "_small_int(e.code, 100, 599) or 0", "type(e).__name__", "p.name", "name",
-                     "slack_code(out.get('error'))"}
+# What a SlackError message may interpolate: a method, an int HTTP code, a table class name, a file or a channel name.
+SLACK_ERROR_PARTS = {"method", "http_code(e)", "class_name(e)", "p.name", "name", "slack_code(out.get('error'))"}
 SLACK_ERROR_NAMES = {"SECRET_FILE"}
+INTERP_NAMES = {"method", "name", "p", "out"}
+SAFE_SINKS = {"error_line", "class_name", "http_code", "retry_wait"}
+LOG_METHODS = {"warning", "info", "debug", "error"}
+FORBIDDEN_BUILTINS = {"globals", "locals", "vars", "eval", "exec", "__import__", "setattr", "delattr"}
 
 
-def _handlers(tree):
-    """Each node with the name bound by the nearest except clause around it (None when there is none)."""
+def _parents(tree):
     out = {}
-
-    def walk(node, bound):
-        out[node] = bound
+    for node in ast.walk(tree):
         for child in ast.iter_child_nodes(node):
-            walk(child, node.name if isinstance(node, ast.ExceptHandler) else bound)
-    walk(tree, None)
+            out[child] = node
     return out
+
+
+def _bound_name(node, parents):
+    """The name bound by the nearest except clause around `node`, or None."""
+    while node in parents:
+        node = parents[node]
+        if isinstance(node, ast.ExceptHandler):
+            return node.name
+    return None
 
 
 def fail_violations(src, filename="notify.py"):
     tree = ast.parse(src)
-    bound = _handlers(tree)
+    parents = _parents(tree)
     bad = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "_fail":
             arg = node.args[1] if len(node.args) > 1 else None
-            ok = arg is not None and ((isinstance(arg, ast.Name) and arg.id == bound.get(node))
+            ok = arg is not None and ((isinstance(arg, ast.Name) and arg.id == _bound_name(node, parents))
                                       or (filename, ast.unparse(arg)) in FAIL_LINES)
             if not ok:
                 bad.append((node.lineno, ast.unparse(node)))
@@ -778,17 +1050,122 @@ def slack_error_violations(src):
     return bad
 
 
+# The six replies in Jay's own Slack thread that quote an exception (not the status, API, events or log): left out of
+# CC-106 on purpose, own ticket. Listed by exact text, and counted below so a seventh is noticed.
+THREAD_REPLY = "esc(getattr(e, 'message', None) or e)"
+
+
+def _in_thread_reply(node, parents, filename):
+    while node in parents:
+        node = parents[node]
+        if isinstance(node, ast.Call) and filename == "notify.py" and ast.unparse(node) == THREAD_REPLY:
+            return True
+    return False
+
+
+def _is_slack_error_type(t):
+    return (isinstance(t, ast.Name) and t.id == "SlackError") or (isinstance(t, ast.Attribute) and t.attr == "SlackError")
+
+
+def _listed_site(node, parents, filename):
+    """True when `node` sits inside the second argument of a _fail call that FAIL_LINES lists."""
+    while node in parents:
+        child, node = node, parents[node]
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "_fail"
+                and len(node.args) > 1 and node.args[1] is child):
+            return (filename, ast.unparse(child)) in FAIL_LINES
+    return False
+
+
+def binding_violations(src, filename="notify.py", funcs=None):
+    """Aliases, rebindings and exception text in log calls, in the whole file or only in the named functions."""
+    tree = ast.parse(src)
+    parents = _parents(tree)
+    roots = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in funcs] \
+        if funcs else [tree]
+    bad = []
+
+    def flag(node, why):
+        bad.append((getattr(node, "lineno", 0), why, ast.unparse(node)[:80]))
+
+    for root in roots:
+        for node in ast.walk(root):
+            par = parents.get(node)
+            # 1. aliases: _fail, SlackError and log only as a callee (or an except type), never as a value
+            if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(getattr(node, "ctx", None), ast.Load):
+                ident = node.id if isinstance(node, ast.Name) else node.attr
+                if ident == "_fail" and not (isinstance(par, ast.Call) and par.func is node):
+                    flag(node, "alias of _fail")
+                if ident == "SlackError":
+                    ok = ((isinstance(par, ast.Call) and par.func is node)
+                          or (isinstance(par, ast.ExceptHandler) and par.type is node)
+                          or (isinstance(par, ast.Tuple) and isinstance(parents.get(par), ast.ExceptHandler))
+                          or (isinstance(par, ast.Call) and isinstance(par.func, ast.Name) and par.func.id == "isinstance"))
+                    if not ok:
+                        flag(node, "alias of SlackError")
+                if isinstance(node, ast.Name) and ident == "log" and not (
+                        isinstance(par, ast.Attribute) and isinstance(parents.get(par), ast.Call)
+                        and parents[par].func is par):
+                    flag(node, "alias of log")
+                if isinstance(node, ast.Name) and ident in FORBIDDEN_BUILTINS:
+                    flag(node, "dynamic access")
+            if isinstance(node, ast.Constant) and node.value in ("_fail", "SlackError", "log"):
+                flag(node, "name given as a string")
+            # 2. log calls: no traceback, no extras, a fixed method set
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                    and isinstance(node.func.value, ast.Name) and node.func.value.id == "log":
+                if node.func.attr not in LOG_METHODS:
+                    flag(node, "log method that writes a traceback")
+                if any(k.arg in (None, "exc_info", "stack_info", "extra") for k in node.keywords):
+                    flag(node, "log keyword")
+            # 3. the caught name: bound once, used only by safe sinks
+            if isinstance(node, ast.ExceptHandler) and node.name and not _is_slack_error_type(node.type):
+                n = node.name
+                for sub in (x for stmt in node.body for x in ast.walk(stmt)):
+                    if isinstance(sub, ast.ExceptHandler) and sub.name == n:
+                        flag(sub, "caught name rebound")
+                    if isinstance(sub, ast.Name) and sub.id == n:
+                        if not isinstance(sub.ctx, ast.Load):
+                            flag(sub, "caught name rebound")
+                            continue
+                        p = parents[sub]
+                        ok = ((isinstance(p, ast.Call) and sub in p.args and isinstance(p.func, ast.Name)
+                               and (p.func.id in SAFE_SINKS or (p.func.id == "isinstance" and p.args[0] is sub)))
+                              or (isinstance(p, ast.Call) and isinstance(p.func, ast.Attribute)
+                                  and p.func.attr == "_fail" and len(p.args) > 1 and p.args[1] is sub)
+                              or (isinstance(p, ast.Attribute) and p.attr == "errno"
+                                  and isinstance(parents.get(p), ast.Compare))      # `e.errno == errno.ELOOP`
+                              or _in_thread_reply(sub, parents, filename)
+                              or _listed_site(sub, parents, filename))
+                        if not ok:
+                            flag(sub, "exception given to something other than a safe sink")
+            # 4. names a SlackError message interpolates
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)) and node.id in INTERP_NAMES:
+                fn = node
+                while fn in parents and not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    fn = parents[fn]
+                params = {a.arg for a in fn.args.args + fn.args.kwonlyargs} if isinstance(fn, ast.FunctionDef) else set()
+                if node.id in params or _bound_name(node, parents):
+                    flag(node, "interpolated name rebound")
+    return bad
+
+
 class Guards(unittest.TestCase):
     CCD = pathlib.Path(__file__).resolve().parent.parent / "ccd"
 
     def test_no_fail_call_in_ccd_gets_anything_but_the_caught_exception_or_a_listed_line(self):
         for path in sorted(self.CCD.glob("*.py")):
             self.assertEqual(fail_violations(path.read_text(), path.name), [], path.name)
-        # The list is not stale: every entry is still used.
         used = {(p.name, ast.unparse(n.args[1])) for p in self.CCD.glob("*.py")
                 for n in ast.walk(ast.parse(p.read_text()))
                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "_fail"}
-        self.assertTrue(FAIL_LINES <= used, FAIL_LINES - used)
+        self.assertTrue(FAIL_LINES <= used, FAIL_LINES - used)          # the list is not stale
+
+    def test_the_notifier_and_the_agent_reply_handler_have_no_alias_rebinding_or_text_in_a_log(self):
+        self.assertEqual(binding_violations((self.CCD / "notify.py").read_text(), "notify.py"), [])
+        self.assertEqual((self.CCD / "notify.py").read_text().count(THREAD_REPLY), 6)
+        self.assertEqual(binding_violations((self.CCD / "daemon.py").read_text(), "daemon.py",
+                                            funcs={"task_work_op_async"}), [])
 
     def test_the_guard_rejects_each_way_to_put_error_text_in(self):
         wrap = "def f(self):\n    try:\n        pass\n    except Exception as e:\n        {}\n"
@@ -800,20 +1177,49 @@ class Guards(unittest.TestCase):
             with self.subTest(line):
                 self.assertTrue(fail_violations(wrap.format(line), "other.py"), line)
         self.assertEqual(fail_violations(wrap.format('self._fail("x", e)')), [])
-        # a name that an OUTER handler bound is not the caught exception of an inner one
-        nested = wrap.format('self._fail("x", err)').replace("Exception as e", "Exception as err")
-        self.assertEqual(fail_violations(nested), [])
         self.assertTrue(fail_violations("def f(self, e):\n    self._fail('x', e)\n"))
+
+    def test_the_binding_guard_rejects_each_probe(self):
+        wrap = "def f(self, method):\n    try:\n        pass\n    except Exception as e:\n        {}\n"
+        probes = [
+            # aliases of the callee
+            'f = self._fail\n        f("x", repr(e))', 'getattr(self, "_fail")("x", repr(e))', 'run(self._fail, "x", e)',
+            'E = SlackError\n        raise E(str(e))', 'make = (SlackError)\n        raise make(f"{e}")',
+            'w = log.warning\n        w("%s", e)', 'lg = log\n        lg.warning("x", e)', 'globals()["log"]("x")',
+            # rebinding the caught name, then using it
+            'e = other\n        self._fail("x", e)', 'for e in items:\n            self._fail("x", e)',
+            '(e := other)\n        self._fail("x", e)', 'with a as e:\n            self._fail("x", e)',
+            'try:\n            pass\n        except KeyError as e:\n            self._fail("x", e)',
+            # rebinding a name a SlackError message interpolates
+            'method = repr(e)\n        raise SlackError(f"{method}: x")', 'name = str(e)\n        raise SlackError(f"{name}")',
+            # exception text straight into the log
+            'log.warning("%s", e)', 'log.warning(e)', 'log.warning("x %s", e.args)', 'log.warning("x", exc_info=True)',
+            'log.exception("x")', 'msg = str(e)\n        log.warning(msg)', 'log.warning("%s", type(e).__name__)',
+            'log.warning("%s", f"{e}")', 'log.error("x", stack_info=True)']
+        for line in probes:
+            with self.subTest(line):
+                self.assertTrue(binding_violations(wrap.format(line), "other.py"), line)
+        # a parameter rebound outside any handler, and a SlackError handler's text, are judged separately
+        self.assertTrue(binding_violations("def f(self, method):\n    method = 'x'\n    return SlackError(f'{method}')\n"))
+        good = ['self._fail("x", e)', 'self._fail("x", error_line(e))', 'log.warning("x %s", class_name(e))',
+                'raise SlackError(f"{method}: {class_name(e)}") from None', 'self.status["a"] = error_line(e)',
+                'if isinstance(e, KeyError):\n            pass']
+        for line in good:
+            with self.subTest(line):
+                self.assertEqual(binding_violations(wrap.format(line), "other.py"), [], line)
+        slack_handler = "def f(self):\n    try:\n        pass\n    except SlackError as e:\n        x = str(e)\n"
+        self.assertEqual(binding_violations(slack_handler, "other.py"), [])
 
     def test_slack_error_messages_interpolate_only_what_ccd_chose(self):
         for path in sorted(self.CCD.glob("*.py")):
             self.assertEqual(slack_error_violations(path.read_text()), [], path.name)
         for src in ('raise SlackError(str(e))', 'raise SlackError(f"x {e}")', 'raise SlackError(f"x {out}")',
                     'raise SlackError("x %s" % y)', 'raise SlackError(out.get("error"))', 'raise SlackError(f"{e!r}")',
-                    'raise SlackError(f"{method:>{e}}")', 'raise SlackError("x".format(e))', 'raise SlackError(e.args[0])'):
+                    'raise SlackError(f"{method:>{e}}")', 'raise SlackError("x".format(e))', 'raise SlackError(e.args[0])',
+                    'raise SlackError(f"{type(e).__name__}")'):
             with self.subTest(src):
                 self.assertTrue(slack_error_violations(src), src)
-        self.assertEqual(slack_error_violations('raise SlackError(f"{method}: {type(e).__name__}")'), [])
+        self.assertEqual(slack_error_violations('raise SlackError(f"{method}: {class_name(e)}")'), [])
 
 
 if __name__ == "__main__":

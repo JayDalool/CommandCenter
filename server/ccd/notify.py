@@ -198,6 +198,12 @@ SLACK_CODES = frozenset("""
     method_deprecated deprecated_endpoint team_added_to_org
 """.split())
 UNKNOWN_CODE = "unknown error"
+# Shapes of the fields ccd uses from an otherwise valid answer; anything else is the same SlackError as a wrong-shape
+# answer, so a malformed value is never stored as a thread key, a channel id or an upload target (CC-106, condition C).
+TS_RE = re.compile(r"\d{1,16}\.\d{1,9}")
+ID_RE = re.compile(r"[A-Za-z0-9]{1,32}")
+CHANNEL_PAGES_MAX = 50
+CHANNEL_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}")
 RETRY_AFTER_MAX = 30
 
 
@@ -209,11 +215,12 @@ def slack_code(value):
     return value if isinstance(value, str) and value in SLACK_CODES else UNKNOWN_CODE
 
 
-def retry_wait(headers):
+def retry_wait(err):
     """Seconds to wait on a 429: Retry-After when it is a whole number, held to 0..30; 1 when missing or not a number
-    (CC-106: a bad header used to raise out of the except block with Slack's text in it)."""
+    (CC-106: a bad header used to raise out of the except block with Slack's text in it). Takes the HTTPError itself,
+    so no caller handles the header's text."""
     try:
-        return max(0, min(RETRY_AFTER_MAX, int(str(headers.get("Retry-After")).strip())))
+        return max(0, min(RETRY_AFTER_MAX, int(str((getattr(err, "headers", None) or {}).get("Retry-After")).strip())))
     except Exception:  # noqa: BLE001 — any odd header is just "1 second"
         return 1
 
@@ -222,16 +229,78 @@ def _small_int(value, low, high):
     return value if type(value) is int and low <= value <= high else None
 
 
+def http_code(err):
+    """An HTTPError's status as an int in range, else 0."""
+    try:
+        return _small_int(err.code, 100, 599) or 0
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+UNEXPECTED = "unexpected error"
+_KNOWN = []
+
+
+def _known_classes():
+    """The exception classes this notifier can meet from Slack, websockets, urllib/http, ssl, sockets and json, each
+    with the name ccd itself writes for it. Built on first use (websockets is imported late, as elsewhere)."""
+    if not _KNOWN:
+        import http.client as hc
+        import socket
+        import ssl
+        pairs = [
+            (urllib.error.HTTPError, "HTTPError"), (urllib.error.ContentTooShortError, "ContentTooShortError"),
+            (urllib.error.URLError, "URLError"),
+            (hc.BadStatusLine, "BadStatusLine"), (hc.IncompleteRead, "IncompleteRead"), (hc.InvalidURL, "InvalidURL"),
+            (hc.RemoteDisconnected, "RemoteDisconnected"), (hc.LineTooLong, "LineTooLong"),
+            (hc.ResponseNotReady, "ResponseNotReady"), (hc.CannotSendRequest, "CannotSendRequest"),
+            (hc.HTTPException, "HTTPException"),
+            (ssl.SSLCertVerificationError, "SSLCertVerificationError"), (ssl.SSLError, "SSLError"),
+            (socket.gaierror, "gaierror"), (socket.herror, "herror"),
+            (ConnectionRefusedError, "ConnectionRefusedError"), (ConnectionResetError, "ConnectionResetError"),
+            (ConnectionAbortedError, "ConnectionAbortedError"), (BrokenPipeError, "BrokenPipeError"),
+            (ConnectionError, "ConnectionError"), (TimeoutError, "TimeoutError"),
+            (FileNotFoundError, "FileNotFoundError"), (PermissionError, "PermissionError"), (OSError, "OSError"),
+            (json.JSONDecodeError, "JSONDecodeError"), (UnicodeEncodeError, "UnicodeEncodeError"),
+            (UnicodeDecodeError, "UnicodeDecodeError"), (ValueError, "ValueError"), (EOFError, "EOFError"),
+        ]
+        try:
+            from websockets import exceptions as w
+            pairs += [(w.InvalidURI, "InvalidURI"), (w.InvalidProxy, "InvalidProxy"), (w.InvalidStatus, "InvalidStatus"),
+                      (w.SecurityError, "SecurityError"), (w.InvalidHandshake, "InvalidHandshake"),
+                      (w.ConnectionClosedOK, "ConnectionClosedOK"), (w.ConnectionClosedError, "ConnectionClosedError"),
+                      (w.ConnectionClosed, "ConnectionClosed"), (w.PayloadTooBig, "PayloadTooBig"),
+                      (w.ProtocolError, "ProtocolError"), (w.WebSocketException, "WebSocketException")]
+        except ImportError:      # pragma: no cover — websockets is pinned in requirements.txt
+            pass
+        _KNOWN.extend(pairs)
+    return _KNOWN
+
+
+def class_name(e):
+    """The fixed name for an exception: the most specific class of _known_classes() it is an instance of, else
+    'unexpected error'. Never the exception's own class name (CC-106): a class name is code, but code can be a library
+    that builds one from remote text, so the written name comes from this table only."""
+    try:
+        best = None
+        for cls, name in _known_classes():
+            if isinstance(e, cls) and (best is None or len(cls.__mro__) > len(best[0].__mro__)):
+                best = (cls, name)
+        return best[1] if best else UNEXPECTED
+    except Exception:  # noqa: BLE001
+        return UNEXPECTED
+
+
 def error_line(e):
     """What may be recorded for an exception (CC-106): a SlackError's own line, which only ccd words; for anything
-    else its class name and, when there is one, a number from a fixed place: the HTTP status of a refused
-    WebSocket upgrade, the close code, or errno. Never str(), repr() or args: a connection error can carry Slack's
-    one-time ticket URL, a file path or message words. A class name that is not a plain identifier is just 'Error'."""
+    else a name from a closed table (class_name) and, when there is one, a number from a fixed place: the HTTP status
+    of a refused WebSocket upgrade, the close code, or errno. Never str(), repr() or args: a connection error can carry
+    Slack's one-time ticket URL, a file path or message words."""
     if isinstance(e, SlackError):
         return str(e)
-    name = type(e).__name__
-    if not re.fullmatch(r"[A-Za-z0-9_]{1,60}", name):
-        name = "Error"
+    name = class_name(e)
+    if name == UNEXPECTED:
+        return name
     number = None
     try:
         if isinstance(e, OSError):
@@ -382,7 +451,7 @@ class SlackWeb:
             req = urllib.request.Request(SLACK_API + method, data=data, method="POST", headers={
                 "Authorization": f"Bearer {token or self.bot}", "Content-Type": kind})
         except Exception as e:  # noqa: BLE001 — an unencodable value carries the text itself (CC-106)
-            raise SlackError(f"{method}: {type(e).__name__}") from None
+            raise SlackError(f"{method}: {class_name(e)}") from None
         for attempt in range(retries + 1):
             try:
                 with self.open(req, timeout=15) as r:
@@ -391,12 +460,12 @@ class SlackWeb:
                     if granted is not None and (token or self.bot) == self.bot:
                         self.scopes = {x.strip() for x in granted.split(",") if x.strip()}
             except urllib.error.HTTPError as e:
-                if e.code == 429 and attempt < retries:
-                    time.sleep(retry_wait(getattr(e, "headers", None) or {}))
+                if http_code(e) == 429 and attempt < retries:
+                    time.sleep(retry_wait(e))
                     continue
-                raise SlackError(f"{method}: HTTP {_small_int(e.code, 100, 599) or 0}") from None
+                raise SlackError(f"{method}: HTTP {http_code(e)}") from None
             except Exception as e:  # noqa: BLE001 — http.client's and the JSON reader's errors carry remote text
-                raise SlackError(f"{method}: {type(e).__name__}") from None
+                raise SlackError(f"{method}: {class_name(e)}") from None
             if not isinstance(out, dict):
                 raise SlackError(f"{method}: unreadable answer")
             if not out.get("ok"):
@@ -414,16 +483,22 @@ class SlackWeb:
                 body["reply_broadcast"] = True
         if as_:
             body["username"], body["icon_emoji"] = as_
-        return self.call("chat.postMessage", body)
+        r = self.call("chat.postMessage", body)
+        ts = r.get("ts")
+        if not (isinstance(ts, str) and TS_RE.fullmatch(ts)):
+            raise SlackError("chat.postMessage: unexpected answer")
+        return r
 
     def upload(self, channel, thread_ts, name, data):
         """Upload one file into a thread (needs files:write): Slack's external upload, the only one it still
         offers. Ask for an upload URL, send the bytes there (no token: the URL is signed), then share the file."""
         r = self.call("files.getUploadURLExternal", {"filename": name, "length": len(data)}, form=True)
         url, fid = r.get("upload_url"), r.get("file_id")
+        if not (isinstance(fid, str) and ID_RE.fullmatch(fid)):
+            raise SlackError("files.getUploadURLExternal: unexpected answer")
         try:
             parts = urllib.parse.urlsplit(url)
-            valid = (isinstance(url, str) and isinstance(fid, str) and bool(fid) and parts.scheme == "https"
+            valid = (isinstance(url, str) and parts.scheme == "https"
                      and (parts.hostname or "").endswith(".slack.com"))
         except Exception:  # noqa: BLE001 — urlsplit's error quotes the URL (CC-106)
             valid = False
@@ -435,9 +510,9 @@ class SlackWeb:
             with self.open(req, timeout=120) as resp:
                 resp.read()
         except urllib.error.HTTPError as e:
-            raise SlackError(f"file upload: HTTP {_small_int(e.code, 100, 599) or 0}") from None
+            raise SlackError(f"file upload: HTTP {http_code(e)}") from None
         except Exception as e:  # noqa: BLE001 — http.client errors and a bad URL quote the signed path (CC-106)
-            raise SlackError(f"file upload: {type(e).__name__}") from None
+            raise SlackError(f"file upload: {class_name(e)}") from None
         body = {"files": json.dumps([{"id": fid, "title": name}]), "channel_id": channel}
         if thread_ts:
             body["thread_ts"] = thread_ts
@@ -445,30 +520,38 @@ class SlackWeb:
 
     def channels(self):
         out, cursor = {}, None
-        while True:
+        for _page in range(CHANNEL_PAGES_MAX):      # an answer that names a next page for ever must end (CC-106)
             body = {"types": "private_channel,public_channel", "exclude_archived": True, "limit": 200}
             if cursor:
                 body["cursor"] = cursor
             r = self.call("conversations.list", body, form=True)     # as JSON, Slack lists public channels only
             try:
                 for c in r.get("channels") or []:
+                    if not (CHANNEL_NAME_RE.fullmatch(c["name"]) and ID_RE.fullmatch(c["id"])):
+                        raise ValueError
                     out[c["name"]] = c["id"]
                 cursor = (r.get("response_metadata") or {}).get("next_cursor")
+                if cursor is not None and not (isinstance(cursor, str) and len(cursor) <= 512):
+                    raise ValueError
             except Exception:  # noqa: BLE001 — an answer of another shape is a SlackError, not a route 500 (CC-106)
                 raise SlackError("conversations.list: unexpected answer") from None
             if not cursor:
                 return out
+        raise SlackError("conversations.list: unexpected answer")
 
     def dm(self, user):
         r = self.call("conversations.open", {"users": user})
         try:
-            return r["channel"]["id"]
+            cid = r["channel"]["id"]
+            if not ID_RE.fullmatch(cid):
+                raise ValueError
+            return cid
         except Exception:  # noqa: BLE001
             raise SlackError("conversations.open: unexpected answer") from None
 
     def socket_url(self):
         url = self.call("apps.connections.open", token=self.app).get("url")
-        if not isinstance(url, str):
+        if not (isinstance(url, str) and 0 < len(url) <= 2048):
             raise SlackError("apps.connections.open: unexpected answer")
         return url
 
@@ -793,7 +876,7 @@ class Notifier:
             self.d._event("notify", "notify.failed", f"{what} failed", severity="warn",
                           data={"kind": what, "error": msg})
         except Exception as ex:  # noqa: BLE001 — a failed write (disk full) must not end a loop or chain the text
-            log.warning(json.dumps({"msg": "notify failed: event not stored", "error": type(ex).__name__}))
+            log.warning(json.dumps({"msg": "notify failed: event not stored", "error": class_name(ex)}))
 
     def _as(self, who):
         """How a post shows who wrote it, `who` being (name, icon emoji): under that name and icon once Slack has
