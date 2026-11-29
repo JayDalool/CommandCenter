@@ -3,6 +3,8 @@ import json
 import os
 import tempfile
 
+from ccd import registry
+
 from .helpers import wait_sync, pr
 from .test_api import AUTH, HOST, JSON, PORT, TOKEN, ApiBase
 
@@ -76,7 +78,24 @@ class TaskApi(ApiBase):
         ctx = self.get("/api/tasks/CC-001/context").json()
         self.assertIn("CC-001 · Ship the thing", ctx["brief"])
         self.assertIn("Not authorized", ctx["brief"])
+        # One assertion on the whole ordered instruction: reordering or splitting it must fail.
+        self.assertIn("Start Claude in a new herdr pane, then name that new agent cc-001 "
+                      "(herdr agent rename <new pane> cc-001)", ctx["brief"])
+        self.assertIn("never renames its own agent or pane", ctx["brief"])
+        self.assertNotIn("pane rename", ctx["brief"])      # main's wording, which named no target
         self.assertFalse(ctx["dispatchable"])
+
+    def test_context_names_each_projects_lead_from_a_literal_table(self):
+        # A literal table, not coordid.canonical_name: calling it here would hide a brief that hardcodes a
+        # name or uses the project key (CC-103). The bare name is not enough, the brief already prints the project.
+        leads = {"samvision": "samvision", "gauzemate": "gauzemate", "mfe": "mfe",
+                 "commandcenter": "command-center", "gyst": "gyst"}
+        self.assertEqual(set(leads), set(registry.PROJECTS))
+        for project, lead in leads.items():
+            with self.subTest(project=project):
+                key = self.create(project=project)["key"]
+                brief = self.get(f"/api/tasks/{key}/context").json()["brief"]
+                self.assertIn(f"The project lead (canonical name {lead}) never renames its own agent or pane", brief)
 
     def test_import_preview_writes_nothing(self):
         r = self.get("/api/tasks/import-preview")
@@ -585,7 +604,7 @@ class PipelineApi(Automation):
         self.assertEqual([(t["key"], t["stage"], t["waitingOn"]) for t in sv["inFlight"]],
                          [("SV-056", "codeReview", "reviewer")])
         self.assertEqual(len(sv["inFlight"][0]["route"]), 9)
-        self.assertEqual(sv["limits"], {"investigate": {"used": 0, "max": 2}, "build": {"used": 0, "max": 2}})
+        self.assertEqual(sv["limits"], {"investigate": {"used": 0, "max": None}, "build": {"used": 0, "max": None}})
         r = self.step("review", {"verdict": "APPROVE", "head": head, "session": "cr-1"}, "agent:reviewer")
         self.assertEqual(r.json()["status"], "READY_TO_MERGE", r.text)
         self.gh.data["samvision"]["prs"] = []
