@@ -278,6 +278,7 @@ describe("a save waiting for Unlock", () => {
   it("pressing Save twice then unlocking sends the draft once", async () => {
     const op = vi.spyOn(app.api, "workOp").mockResolvedValue(work());
     mount(work()); cleanup();
+    vi.spyOn(app.api, "task").mockResolvedValue(T);          // the re-read after Unlock sees nothing new
     works.set({ "SV-056": work() });
     queue();
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
@@ -309,6 +310,20 @@ describe("a save waiting for Unlock", () => {
     view.rerender(<><Host /><ScopeEditor key="CC-032" t={{ ...T, key: "CC-032" } as TicketDetail} /></>);
     await unlockWith();
     await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    expect(op).not.toHaveBeenCalled();
+  });
+
+  it("after Unlock the save re-reads the ticket: a due date changed meanwhile is not overwritten", async () => {
+    const op = vi.spyOn(app.api, "workOp").mockResolvedValue(work());
+    works.set({ "SV-056": work() });
+    const fresh = vi.spyOn(app.api, "task").mockResolvedValue({ ...T, dueAt: 1_950_000_000 } as TicketDetail);   // the CLI moved it
+    vi.spyOn(app.api, "taskWork").mockResolvedValue(work());
+    queue();
+    fireEvent.change(screen.getByLabelText("Due date"), { target: { value: "2999-01-01" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));       // the page's cache still shows the old date
+    await unlockWith();
+    await waitFor(() => expect(fresh).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("changed while you were editing"));
     expect(op).not.toHaveBeenCalled();
   });
 });

@@ -8,7 +8,7 @@ import { ApiError } from "../api/client";
 import { developer } from "../api/developer";
 import { devOr, useDevActive } from "../components/DevMode";
 import { useWork, works } from "./useWork";
-import type { Criterion, TicketDetail, TicketSize } from "../api/types";
+import type { Criterion, TicketDetail, TicketSize, TicketWork } from "../api/types";
 
 const MAX_CRITERIA = 20;      // ccd's flow.MAX_CRITERIA and MAX_REQUIREMENTS
 const MAX_REQUIREMENTS = 20;
@@ -116,15 +116,15 @@ export function ScopeEditor({ t }: { t: TicketDetail }) {
     return { body, kept, criteriaChanged };
   };
   /** The live copy differs from the draft's opening values in a field this draft changes. */
-  const conflicting = (body: Record<string, unknown>) => {
+  const conflicting = (body: Record<string, unknown>, fresh?: { work: TicketWork; dueAt: number | null }) => {
     const b = base.current!;
-    const live = works.get()[draftKey.current];
+    const live = fresh ? fresh.work : works.get()[draftKey.current];
     if (!live || live === "missing") return false;
     return ("criteria" in body && sig(live.criteria ?? []) !== sig(b.crit))
       || ("requirements" in body && !same(live.requirements ?? [], b.reqs))
       || ("size" in body && (live.size ?? "") !== b.size)
       // The due date is on the ticket, not the work record: compare the latest ticket's day (Winnipeg) with the opening one.
-      || ("due" in body && localDay(app.store.get().details[draftKey.current]?.dueAt) !== b.due);
+      || ("due" in body && localDay(fresh ? fresh.dueAt : app.store.get().details[draftKey.current]?.dueAt) !== b.due);
   };
 
   const save = () => {
@@ -144,20 +144,31 @@ export function ScopeEditor({ t }: { t: TicketDetail }) {
       setNote(lowersRisky && isEarly ? LOWER_LINE : PAST_LINE);
       const token = {}, id = draftId.current;
       queued.current = token;       // a newer attempt replaces this one; the older callback then does nothing
-      devOr(() => { if (queued.current !== token || draftId.current !== id) return; queued.current = null; void send(body, id); });
+      devOr(() => { if (queued.current !== token || draftId.current !== id) return; queued.current = null; void send(body, id, true); });
       return;
     }
     void send(body, draftId.current);
   };
 
-  const send = async (body: Record<string, unknown>, id: number) => {
+  const send = async (body: Record<string, unknown>, id: number, recheck = false) => {
     const key = draftKey.current;
     if (id !== draftId.current || sending.current) return;
     if (key !== t.key) { setNote("This draft was made for another ticket and was not sent."); return; }
-    if (conflicting(body)) { setNote("This ticket changed while you were editing. Nothing was saved. Cancel, then edit it again."); return; }
+    const changed = "This ticket changed while you were editing. Nothing was saved. Cancel, then edit it again.";
     sending.current = true;
     setBusy(true);
     try {
+      // After Unlock the page's copy can be minutes old (the CLI may have changed the ticket meanwhile), so the check
+      // runs on a fresh read of the ticket and its work record, never on the cache.
+      let fresh: { work: TicketWork; dueAt: number | null } | undefined;
+      if (recheck) {
+        try {
+          const [tk, wk] = await Promise.all([app.api.task(key), app.api.taskWork(key)]);
+          fresh = { work: wk, dueAt: tk.dueAt };
+        } catch { setNote("Could not re-check the ticket before saving. Nothing was saved."); return; }
+        if (id !== draftId.current) return;
+      }
+      if (conflicting(body, fresh)) { setNote(changed); return; }
       const next = await app.api.workOp(key, "criteria", body);
       setWork(next);
       app.toast(`${key}: scope saved`);
