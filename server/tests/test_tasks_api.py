@@ -10,6 +10,9 @@ from .test_api import AUTH, HOST, JSON, PORT, TOKEN, ApiBase
 
 
 class TaskApi(ApiBase):
+    # zaylolabs is registered but not one of the polled test projects; serving it lets the lead table cover it.
+    CFG = {"task_projects": [{"key": "commandcenter"}, {"key": "zaylolabs"}]}
+
     def create(self, **body):
         r = self.post("/api/tasks", dict({"project": "commandcenter", "title": "a ticket"}, **body))
         self.assertEqual(r.status_code, 201, r.text)
@@ -89,7 +92,7 @@ class TaskApi(ApiBase):
         # A literal table, not coordid.canonical_name: calling it here would hide a brief that hardcodes a
         # name or uses the project key (CC-103). The bare name is not enough, the brief already prints the project.
         leads = {"samvision": "samvision", "gauzemate": "gauzemate", "mfe": "mfe",
-                 "commandcenter": "command-center", "gyst": "gyst"}
+                 "commandcenter": "command-center", "gyst": "gyst", "zaylolabs": "zaylolabs"}
         self.assertEqual(set(leads), set(registry.PROJECTS))
         for project, lead in leads.items():
             with self.subTest(project=project):

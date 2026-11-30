@@ -170,11 +170,13 @@ class NoLiveData:
 
 
 class ApiBase(unittest.TestCase):
+    CFG = {}    # a subclass's config overrides, e.g. extra task_projects
+
     def setUp(self):
         self.fake = FakeHerdr().start_in_thread()
         self.gh = FakeGitHub()
         self.store = Store(new_db())
-        self.cfg = cfg()
+        self.cfg = cfg(**self.CFG)
         self.tickets = TaskStore(new_db().replace("ccd.db", "tasks.db"), task_projects(self.cfg))
         self.daemon = Daemon(self.cfg, self.store, Herdr(self.fake.path, timeout=2.0), github_fn=self.gh,
                              host_fn=fake_host, git_fn=fake_git, oom_fn=lambda: 0, tasks=self.tickets)
