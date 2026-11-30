@@ -2884,7 +2884,7 @@ class Daemon(LeadChat, HqDaemon):
         return out
 
     def budget_settings_set(self, body, actor="jay", developer=False):
-        """POST /api/budgets/settings {weekUsd, weekTokens?, shares, week?}: Jay with Developer Unlock saves the
+        """POST /api/budgets/week {weekUsd, weekTokens?, shares, week?}: Jay with Developer Unlock saves the
         weekly estimated-dollar budget and each app's share (whole percent, summing to 100). Appends a
         budget_changes row; changes no work and holds nothing."""
         if actor != "jay" or not developer:

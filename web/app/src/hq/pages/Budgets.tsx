@@ -164,7 +164,7 @@ function WeekLine({ l, stale }: { l: BudgetWeekLine; stale: boolean }) {
     <span className="hq-bud-name"><b className="hq-ellip" title={l.name}>{l.name}</b>
       <small>{l.scope === "account" ? "Whole budget" : `${l.share ?? 0}% share`}</small></span>
     {none ? <span className="hq-bud-bar is-none" aria-hidden /> : <Bar pct={l.pct ?? 0} tone={LEVEL_TONE[l.level]} marks={[50, 80, 95]} />}
-    <span className="hq-bud-fig">{none ? "no budget (0% share)" : `${usd(l.spentUsd)} of ${usd(l.limitUsd)} · ${Math.round(l.pct ?? 0)}%`}</span>
+    <span className="hq-bud-fig">{none ? "no budget (0% share)" : `Estimate ${usd(l.spentUsd)} of ${usd(l.limitUsd)} · ${Math.round(l.pct ?? 0)}%`}</span>
     <Pill tone={stale ? "idle" : LEVEL_TONE[l.level]}>{none ? "No budget" : stale ? "Meter not read" : l.level >= 100 ? "Reached 100%" : l.level ? `Alert ${l.level}%` : "Within budget"}</Pill>
   </li>;
 }
@@ -229,7 +229,7 @@ function WeeklyBudget({ week, onSaved }: { week: BudgetWeek; onSaved: (w: Budget
             <label htmlFor={`bud-share-${a.key}`}>{a.name}</label>
             <input id={`bud-share-${a.key}`} type="range" min={0} max={100} step={1} value={pct}
               aria-valuetext={`${pct} percent`} onChange={(e) => edit({ shares: rebalance(form.shares, a.key, Number(e.target.value)) })} />
-            <output htmlFor={`bud-share-${a.key}`}>{pct}%{cents != null ? ` · about ${usd(shareCents(cents, pct) / 100)}` : ""}</output>
+            <output htmlFor={`bud-share-${a.key}`}>{pct}%{cents != null ? ` · about ${usd(shareCents(cents, pct) / 100)} (estimate)` : ""}</output>
           </div>;
         })}
         <p className={cx("hq-bud-total", total !== 100 && "t-bad")} role="status">Shares add up to {total}%.</p>

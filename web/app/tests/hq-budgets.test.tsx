@@ -108,6 +108,8 @@ describe("Budgets: the weekly budget", () => {
     expect(p).toHaveTextContent("Estimate · not your bill");
     const rows = [...p.querySelectorAll<HTMLElement>(".hq-bud-line")].map((r) => r.textContent!.replace(/\s+/g, " "));
     expect(rows[0]).toContain("All apps");
+    // c1 (CC-064): each dollar figure carries the word Estimate itself, not only the panel heading.
+    for (const r of rows.slice(0, 3)) expect(r).toContain("Estimate");
     expect(rows[0]).toContain("$55.00 of $100");
     expect(rows[0]).toContain("55%");
     expect(rows[0]).toContain("Alert 50%");
@@ -135,7 +137,7 @@ describe("Budgets: the weekly budget", () => {
     fireEvent.change(a, { target: { value: "60" } });                              // what ArrowRight x10 amounts to
     expect(values(c)).toEqual([60, 24, 16]);
     expect(values(c).reduce((n, x) => n + x, 0)).toBe(100);
-    expect(panel(c)).toHaveTextContent("60% · about $60.00");                        // 60% of the saved 100.00
+    expect(panel(c)).toHaveTextContent("60% · about $60.00 (estimate)");             // 60% of the saved 100.00; c1 wording
     expect(panel(c)).toHaveTextContent("Shares add up to 100%");
     fireEvent.change(slider(c, "GYST"), { target: { value: "100" } });
     expect(values(c)).toEqual([0, 100, 0]);
