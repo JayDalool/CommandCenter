@@ -123,8 +123,8 @@ goes first (first come, first served); priority and due date are shown but do no
 started can move, oldest first, and is never dropped or moved aside. Take the tickets in that order, within the
 limits above. A ticket that needs Jay: ask or block it (with its next step and owner), then take the next one. A
 ticket in intake flagged needs-Jay is not named. A blocked ticket with no next step or owner gets its own line,
-"triage today", beyond the three named (up to 10; the next reminder names first the ones not yet named that
-day). The same mark shows in `pipeline_cli tasks`, work mode or not.
+"triage today", beyond the three named: once a day each, up to 10 per reminder, the rest in the next one. The
+same mark shows in `pipeline_cli tasks`, work mode or not.
 The reminder grants nothing; every gate still waits for Jay. It stays quiet while the project is paused,
 the night shift runs or a budget is on hold, rests 2 hours after 3 reminders with no ticket change, and stops for
 the day after 36 (per Winnipeg day, even if the switch goes off and on).

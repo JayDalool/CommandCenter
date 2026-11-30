@@ -1203,7 +1203,7 @@ class Daemon(LeadChat, HqDaemon):
                 await self.herdr.prompt(agent["pane_id"], workmode_mod.reminder_text(key, nxt, now, tri))
                 self.work.nudged(key, now)                          # counted only once it was delivered
                 # Finding 3: only a delivered reminder marks its blocked tickets as named today.
-                self.work.triage_named(key, [t["key"] for t in tri[:workmode_mod.TRIAGE_SHOW]], [t["key"] for t in tri], now)
+                self.work.triage_named(key, [t["key"] for t in tri[:workmode_mod.TRIAGE_SHOW]], now)
                 self._event("action", "action.work_mode", f"work mode reminder → {coordinators.canonical(proj)}",
                             project=key, agent_id=agent["pane_id"],
                             data={"kind": "work_mode_nudge", "tickets": [t["key"] for t in nxt[:workmode_mod.SHOW]],
@@ -1221,7 +1221,8 @@ class Daemon(LeadChat, HqDaemon):
             row = self.work.public(key, now)
             rows = self.work_rows(key)
             row["next"] = [t["key"] for t in self.work_next(key, rows)[:workmode_mod.SHOW]]
-            row["triage"] = [t["key"] for t in workmode_mod.triage(rows)]
+            # Finding 3: what the reminder still has to name today; [] once each was named.
+            row["triage"] = [t["key"] for t in self.work.triage_order(key, workmode_mod.triage(rows), now)]
             row["paused"] = bool(registry.paused(key))
             out[key] = row
         return {"projects": out, "limits": {"idleS": workmode_mod.IDLE_GRACE, "gapS": workmode_mod.NUDGE_GAP,
