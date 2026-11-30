@@ -313,6 +313,72 @@ class TechReview(Base):
         w = self.pl.work(k)
         self.assertEqual((self.status(k), w["flow"]["stage"]), ("RESEARCHING", "investigate"))
 
+    def _blocked_in_plan(self, size):
+        k = self.sized(size)
+        self.pl.block(k, "stuck", "agent:coordinator")
+        self.assertEqual((self.status(k), self.pl.work(k)["gate"]), ("BLOCKED", "failure"))
+        self.pl.confirm(k, "failure", "jay")
+        return k
+
+    def test_small_unblocked_in_plan_returns_to_ready_and_can_start(self):
+        # CC-099: it used to come back RESEARCHING, which a small ticket can neither plan nor start from.
+        k = self._blocked_in_plan("small")
+        self.assertEqual(self.status(k), "READY_TO_IMPLEMENT")
+        self.assertEqual(self.pl.start(k, f"{k}-x", WT + k, "agent:coordinator")[0]["status"], "IN_PROGRESS")
+
+    def test_small_blocked_before_intake_is_not_sent_to_build(self):
+        # CC-099 review: a small-sized ticket still in INBOX/PROPOSED must not skip intake on unblock. It goes back
+        # to where RESUME_STATUS puts a PLAN block, and can go on from there (plan, not start).
+        for status in ("INBOX", "PROPOSED"):
+            k = self.ticket()
+            self.pl.define(k, "agent:coordinator", size="small")
+            self.ts.update(k, {"status": status}, "system:automation", trigger="test")
+            self.pl.block(k, "stuck", "agent:coordinator")
+            self.pl.confirm(k, "failure", "jay")
+            self.assertEqual(self.status(k), "RESEARCHING", status)
+            self.refused(409, self.pl.start, k, f"{k}-x", WT + k, "agent:coordinator")
+
+    def test_small_with_a_pending_plan_is_not_sent_to_build(self):
+        # CC-099 review: a proposed plan awaiting review must stay on the plan route after unblock. The plan is
+        # still there, so the review can go on from RESEARCHING.
+        k = self.planned("standard")
+        self.pl.block(k, "stuck", "agent:coordinator")
+        with mock.patch.object(flow, "effective_size", return_value="small"):
+            self.pl.confirm(k, "failure", "jay")
+        self.assertEqual(self.status(k), "RESEARCHING")
+        self.assertEqual(self.pl.work(k)["planState"], "proposed")
+        self.pl.plan_review(k, "APPROVE", "agent:tech-reviewer", "ok", session="tr-1")
+        self.assertEqual(self.status(k), "READY_TO_IMPLEMENT")
+
+    def test_block_without_a_recorded_status_returns_to_researching(self):
+        # CC-099: blocks written before fromStatus existed carry no status. We do not guess from size (that is
+        # what skipped intake and pending plan review); they keep today's RESEARCHING. This is the boundary:
+        # tickets already stranded that way need a recovery step Jay decides on, not this guard.
+        k = self.sized("small")
+        self.pl.block(k, "stuck", "agent:coordinator")
+        tid = self.ts._id_of(k)
+        rec = json.loads(self.ts.db.execute("SELECT blocked FROM ticket_work WHERE ticket_id=?", (tid,)).fetchone()[0])
+        self.assertEqual(rec["fromStatus"], "READY_TO_IMPLEMENT")
+        del rec["fromStatus"]
+        self.ts.db.execute("UPDATE ticket_work SET blocked=? WHERE ticket_id=?", (json.dumps(rec), tid))
+        self.pl.confirm(k, "failure", "jay")
+        self.assertEqual(self.status(k), "RESEARCHING")
+
+    def test_small_promoted_to_risky_by_policy_is_not_sent_to_build(self):
+        # CC-099: ready and small when blocked, then a label makes policy risky. The risky route needs its plan
+        # review, so it must not come back ready to implement.
+        k = self.sized("small")
+        self.pl.block(k, "stuck", "agent:coordinator")
+        self.ts.update(k, {"labels": ["security"]}, "agent:coordinator", trigger="test")
+        self.pl.confirm(k, "failure", "jay")
+        self.assertEqual(self.status(k), "RESEARCHING")
+
+    def test_standard_unblocked_in_plan_returns_to_researching(self):
+        self.assertEqual(self.status(self._blocked_in_plan("standard")), "RESEARCHING")
+
+    def test_risky_unblocked_in_plan_returns_to_researching(self):
+        self.assertEqual(self.status(self._blocked_in_plan("risky")), "RESEARCHING")
+
     def test_a_risky_plan_goes_to_jay_after_the_review(self):
         k = self.planned(size="risky")
         self.pl.plan_review(k, "APPROVE", "agent:tech-reviewer", "ok", session="tr-1")
