@@ -433,6 +433,29 @@ class ReviewPrompts(WorkModeApi):
         self.push("d" * 40, ci="FAILURE")
         self.assertEqual(len(self.ready_events()), 1)                            # no event for a draft or red checks
 
+    def test_a_pinned_ticket_gets_one_prompt_for_its_pin_and_none_for_a_key_led_pr(self):
+        # CC-076 meets CC-071: the prompt follows _ticket_prs, so it names the pinned PR, and a green key-led PR
+        # of the same key (ignored on a pinned ticket) types nothing.
+        from .helpers import pr
+        self.lead_ready()
+        self.tickets.create("samvision", "feature", number=56, status="INBOX")
+        self.step("plan", {"plan": {"summary": "x", "tests": ["u"]}}, "agent:planner")
+        self.assertEqual(self.step("link", {"pr": "JayDalool/SamVisionAI#249"}, "agent:coordinator").status_code, 200)
+        r = self.step("start", {"branch": "SV-118-native", "worktree": "/srv/server/worktrees/sv/SV-056"},
+                      "agent:coordinator")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.gh.data["samvision"]["prs"] = [dict(pr(94, "SV-056: x"), headRefName="SV-056-x", headRefOid="b" * 40)]
+        self.poll()
+        self.assertEqual((self.prompts(), self.ready_events()), ([], []))
+        self.gh.data["samvision"]["prs"].append(dict(pr(249, "native"), headRefName="SV-118-native",
+                                                     headRefOid=self.HEAD))
+        self.poll()
+        self.poll()
+        [p] = self.prompts()
+        self.assertIn("SV-056", p["text"])
+        self.assertIn("JayDalool/SamVisionAI#249", p["text"])
+        self.assertEqual(len(self.ready_events()), 1)
+
     def test_no_ci_checks_is_said_as_such(self):
         self.lead_ready()
         self.to_review(ci=None)
