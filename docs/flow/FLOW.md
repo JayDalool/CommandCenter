@@ -25,7 +25,7 @@ Read your seat's page, not all of them: [seats/](seats/).
 | 4 | Build | [developer](seats/developer.md) | a PR with the change, its tests, and why-comments; handoff written |
 | 5 | User check | [user-reviewer](seats/user-reviewer.md) (+ [design-reviewer](seats/design-reviewer.md) when a screen changes) | every criterion pass/fail on the PR's exact head, "after" screenshots |
 | 6 | Code review | [code-reviewer](seats/code-reviewer.md) | APPROVE or REQUEST_CHANGES on the exact head, findings |
-| 7 | Merge | Jay says "merge it" for the PR and head; the lead merges that head; ccd only records who allowed it (and for CommandCenter low-risk docs/tests, flag off today, merges itself) | merged to main |
+| 7 | Merge | Jay says "merge it" for the PR and head; the lead merges that head; ccd only records who allowed it (ccd itself merges only small CommandCenter docs/tests tickets with ci/backend and ci/web green, CC-080; flag off) | merged to main |
 | 8 | Release | [verifier](seats/verifier.md) | deployed (or release-ready) and checked, with evidence |
 | 9 | Done | [lead](seats/lead.md) | closing note: what changed, why, how it was checked, docs updated |
 
@@ -100,7 +100,7 @@ Never put secrets, tokens, customer data, licensed data or pasted terminal outpu
 
 ## Limits that stop half-finished work
 
-- Per project: at most 2 tickets in Investigate and 2 in Build.
+- No cap on how many tickets are in Investigate or Build at once (Jay, 2026-11-26): every task can run.
 - Finishing first: no `start` and no first `plan` while another ticket in the same project has waited more than
   4 hours in Technical review, User check or Code review with nobody in that seat. Fill that seat instead.
 - Stale: 48 hours with no recorded step in stages 2 to 6 marks the ticket stale. The lead moves it, sends it back

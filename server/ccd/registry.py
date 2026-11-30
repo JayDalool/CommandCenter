@@ -58,6 +58,8 @@ PROJECTS = {
                       "pipeline": {"merge": "owner"}},   # Jay accepts every MFE merge (2026-10-09)
     "commandcenter": {"name": "Command Center",   "prefix": "CC",   "legacy": (),
                       "root": "/srv/server/repos/CommandCenter",    "github": "JayDalool/CommandCenter",
+                      # CC-071: a CC ticket may be linked (by the lead or Jay) to a PR in these other repos.
+                      "link_repos": ("JayDalool/jay-dev",),
                       # The only project that may auto-merge, and only its tests and docs (merge_policy.ALLOW).
                       "pipeline": {"merge": "low-risk"}},
     "gyst":          {"name": "GYST / LifeOps",   "prefix": "GYST", "legacy": (),
@@ -74,8 +76,7 @@ PROJECTS = {
 # jay_first: a ticket does not start (pipeline `start`) while it — or an open ticket it is blocked by — has an
 # open question for Jay, a plan waiting on his approval or a blocker only he can clear (Pipeline.held). Every
 # other ticket goes ahead. Lawyer tasks (needs:legal, type LEGAL) and sign-offs on finished work do not hold.
-# Implementation lanes: at most 2 tickets IN_PROGRESS with a worktree per project (pipeline.MAX_LANES); a
-# project may set "max_lanes" in its pipeline dict.
+# Implementation lanes and investigations: no limit per project (Jay, 2026-11-26: every task can run at once).
 # A project overrides with a "pipeline" dict in PROJECTS above.
 PIPELINE_DEFAULTS = {"merge": "owner", "ui_review": False, "jay_first": True}
 
@@ -224,6 +225,15 @@ def class_of(key):
 def github_of(key):
     """`owner/repo` of a registered project, or None."""
     return (PROJECTS.get(key) or {}).get("github")
+
+
+def link_repos(key):
+    """Repositories (`owner/repo`) a lead may explicitly link a ticket's PR from: the project's own repo plus the
+    extras its registry row names (CC-071). The ONLY allow list ccd reads for explicit PR links; a repo not here is
+    refused, so a typo or another project's repo can never be read from GitHub."""
+    p = PROJECTS.get(key) or {}
+    own = p.get("github")
+    return tuple(([own] if own else []) + list(p.get("link_repos") or ()))
 
 
 def rows():

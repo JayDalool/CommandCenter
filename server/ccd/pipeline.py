@@ -28,9 +28,10 @@ import unicodedata
 import zoneinfo
 
 from . import flow as flow_mod
+from . import github
 from . import registry
 from .security import redact
-from .tasks import CLOSED, TaskError, _printable
+from .tasks import CLOSED, PR_REF_RE, TaskError, _printable
 
 STAGES = ("PLAN", "BUILD", "REVIEW", "MERGE", "VERIFY", "DONE")
 STAGE_OF = {"INBOX": "PLAN", "PROPOSED": "PLAN", "RESEARCHING": "PLAN", "READY_TO_IMPLEMENT": "PLAN",
@@ -48,10 +49,30 @@ OWNER_GATES = ("plan", "ui", "deploy", "failure", "merge")
 ROLE_NAMES = ("coordinator", "planner", "implementer", "reviewer", "verifier",
               "tech-reviewer", "user-reviewer", "design-reviewer")       # the flow's seats (flow.ROLE_OF)
 LEADS = ("jay", "agent:coordinator")          # who runs intake, edits criteria and writes the closing note
+# CC-071: a branch that is not KEY-<slug> (a repo-native name such as SamVision's SV-118-*) may start a ticket only
+# when the lead pinned the ticket to a PR. The name still has to be safe to hand to git, a worktree and `git log`.
+NATIVE_BRANCH_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,99}){0,2}")
+PIN_STATUSES = ("READY_TO_IMPLEMENT", "IN_PROGRESS")
+
+
+def native_branch_problem(branch, base=None):
+    """Why a repo-native branch name is refused, or None. Refs and base branches would let `start` name the wrong
+    thing (HEAD, origin/x, refs/heads/x are not task branches); .lock and .. are git-invalid or traversal."""
+    if not isinstance(branch, str) or not NATIVE_BRANCH_RE.fullmatch(branch):
+        return "the branch name has characters or a shape ccd will not accept"
+    segs = branch.split("/")
+    if segs[0].lower() in ("refs", "heads", "remotes", "origin"):
+        return "the branch name starts like a git ref, not a task branch"
+    if ".." in branch or any(x.endswith(".lock") or x.endswith(".") for x in segs):
+        return "the branch name is not valid for git"
+    if branch.lower() in ("head", "main", "master") or (base and branch.lower() == str(base).lower()):
+        return "that is the base branch, not a task branch"
+    return None
+
+
 USER_REVIEWERS = ("agent:user-reviewer", "agent:design-reviewer")
 SECURITY_REVIEWERS = ("agent:security-engineer",)     # CC-057: who may record a security sign-off at a head
 CRITERION_ID_RE = re.compile(r"^c[0-9]{1,3}$")
-MAX_LANES = 2
 MAX_REVIEW_CYCLES = 2
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")   # the full PR head commit: no prefix can match another head
 SLUG_RE = r"[a-z0-9][a-z0-9-]{0,60}"
@@ -293,10 +314,9 @@ def clean_criteria(raw, old=(), at=None, by=None):
 class Pipeline:
     """Ops over one TaskStore. Methods return (ticket, changes, events)."""
 
-    def __init__(self, store, max_lanes=MAX_LANES):
+    def __init__(self, store):
         self.ts = store
         self.db = store.db
-        self.max_lanes = max_lanes
         # Whether ccd's auto-merge is switched on (config.json `auto_merge`, set by the daemon). While it is off,
         # a "low-risk" project behaves like "owner": a ready PR opens a merge gate for Jay.
         self.auto_merge = False
@@ -640,6 +660,40 @@ class Pipeline:
         prs = json.loads(r[0] or "{}").get("prs") or []
         return {(p.get("ref"), p.get("head")) for p in prs if isinstance(p, dict)}
 
+    def _pin_of(self, tid):
+        r = self.db.execute("SELECT data FROM ticket_events WHERE ticket_id=? AND kind='pipeline.linked' "
+                            "ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
+        return (json.loads(r[0] or "{}").get("pr") or None) if r else None
+
+    def pin_of(self, key):
+        """The one PR (`owner/repo#N`) the lead pinned the ticket to, or None (CC-071). A pin is the ticket's latest
+        pipeline.linked event, written only by `link`: the plain links route and ccd's own key-led linking never
+        pin. There is no unpin; a re-pin replaces it."""
+        r = self.db.execute("SELECT id FROM tickets WHERE key=?", (str(key).upper(),)).fetchone()
+        return self._pin_of(r[0]) if r else None
+
+    def pins(self):
+        """lowercase PR ref -> key of the open ticket that owns it: the newest pin among tickets that are neither
+        closed nor archived. A ticket that holds a pin it does not own (a reopen after another ticket took the PR)
+        is inert for it. One query, no per-ticket reads."""
+        out = {}
+        marks = ",".join("?" * len(CLOSED))
+        for key, data in self.db.execute(
+                "SELECT t.key, e.data FROM ticket_events e JOIN tickets t ON t.id=e.ticket_id "
+                "WHERE e.kind='pipeline.linked' AND t.archived=0 AND t.status NOT IN (" + marks + ") "
+                "AND e.id=(SELECT MAX(x.id) FROM ticket_events x WHERE x.ticket_id=e.ticket_id AND "
+                "x.kind='pipeline.linked') ORDER BY e.id", CLOSED):
+            ref = json.loads(data or "{}").get("pr")
+            if ref:
+                out[ref.lower()] = key
+        return out
+
+    def pinned_keys(self):
+        """Keys of every ticket that holds a pin, owner or not: a pinned ticket ignores every other PR."""
+        return {r[0] for r in self.db.execute(
+            "SELECT DISTINCT t.key FROM ticket_events e JOIN tickets t ON t.id=e.ticket_id "
+            "WHERE e.kind='pipeline.linked' AND t.archived=0")}
+
     def new_head(self, key, pr):
         """True when this (PR, head) is one the pipeline has not already dealt with: not the reviewed head, and
         not an open PR recorded when the ticket was last sent back to implementation. Only such a head or
@@ -658,18 +712,9 @@ class Pipeline:
             "SELECT COUNT(*) FROM tickets t JOIN ticket_work w ON w.ticket_id=t.id "
             "WHERE t.status='IN_PROGRESS' AND w.worktree IS NOT NULL AND t.project=?", (project,)).fetchone()[0]
 
-    def lane_limit(self, project):
-        """At most this many implementation lanes per project (registry pipeline `max_lanes`, else the default)."""
-        return int(registry.pipeline_of(project).get("max_lanes") or self.max_lanes)
-
-    def _lane_free(self, t, what="wait for one to finish"):
-        limit = self.lane_limit(t["project"])
-        if self.lanes(t["project"]) >= limit:
-            raise TaskError(409, f"{limit} implementation lanes are already running in {t['project']}; {what}")
-
-    def investigate_limit(self, project):
-        """At most this many tickets in investigate with an investigator per project (registry `max_investigate`)."""
-        return int(registry.pipeline_of(project).get("max_investigate") or flow_mod.MAX_INVESTIGATE)
+    # No per-project cap on implementation lanes or investigations (Jay, 2026-11-26: "working at all the tasks all
+    # the time"). The 2-lane / 2-investigation limits made start, rework, "Fix and continue" and clearing a blocker
+    # fail with 409; lanes() and investigating() still count, for the flow view.
 
     def in_flight(self, project):
         """[(ticket, work, flow, handoffs)] for the project's open tickets past intake (not INBOX / PROPOSED)."""
@@ -689,13 +734,6 @@ class Pipeline:
                 if t["key"] != exclude and fl["size"] is not None and fl["stage"] == "investigate"
                 and t["status"] == "RESEARCHING" and fl["waitingOn"] != "jay"
                 and fl["holder"] and fl["holder"]["seat"] == "investigator"]
-
-    def _investigate_free(self, t):
-        limit = self.investigate_limit(t["project"])
-        busy = self.investigating(t["project"], exclude=t["key"])
-        if len(busy) >= limit:
-            raise TaskError(409, f"{limit} tickets are already being investigated in {t['project']} "
-                                 f"({', '.join(busy[:4])}); finish one first")
 
     def unseated(self, project, exclude=None, now=None):
         """Finishing first: the project's sized tickets that have waited more than 4 hours in technical review,
@@ -810,9 +848,6 @@ class Pipeline:
             raise TaskError(409, f"{t['key']} is {t['status']}; its plan was already reviewed (re-plan to change it)")
         if t["status"] != "RESEARCHING":
             raise TaskError(409, f"{t['key']} is {t['status']}; run intake first")
-        fl, _h = flow_mod.view(t, w, f, self._events(tid), pol)
-        if fl["stage"] == "investigate" and not fl["holder"] and fl["waitingOn"] != "jay":   # a seat is taken now
-            self._investigate_free(t)
         work = {"plan": plan, "roles": self._role(w, "planner", model, session, at),
                 "confirmed": [g for g in w["confirmed"] if g != "plan"], "plan_state": "proposed"}
         if w["gate"] == "plan":     # a risky plan waiting for Jay was replaced: it goes back through review
@@ -820,7 +855,45 @@ class Pipeline:
         self._flow_set(tid, at, review_due=at, plan_review=None)
         return {}, work, [("pipeline.plan", "plan recorded for technical review", {"owner": False, "review": True})]
 
-    def start(self, key, branch, worktree, actor, model=None, session=None):
+    def link(self, key, ref, actor):
+        """CC-071: the lead (or Jay) pins the ticket to the one PR (`owner/repo#N`) that may move it, be reviewed,
+        be user-checked and count as its merge. Needed when the PR's branch does not lead with the key (SamVision's
+        SV-118-*) or lives in another allow-listed repository (jay-dev). Only this step pins; the plain links route
+        never does. The actor is self-asserted (X-CCD-Actor), the same strength as intake."""
+        self._lead(actor, "link")
+
+        def fn(tid, t, w, at):
+            project = t["project"]
+            if registry.paused(project):
+                raise TaskError(409, f"{project} is paused; nothing is pinned there, not even by Jay")
+            self._need(t, PIN_STATUSES, "link")
+            if not self.participating(t["key"]):
+                raise TaskError(409, f"{t['key']} is not in the pipeline yet (it needs an accepted plan)")
+            if not isinstance(ref, str) or not PR_REF_RE.fullmatch(ref):
+                raise TaskError(400, "pr must be owner/repo#N (N without a leading zero)")
+            allowed = {a.lower(): a for a in registry.link_repos(project)}
+            slug, _, num = ref.rpartition("#")
+            if slug.lower() not in allowed:
+                raise TaskError(400, f"{slug} is not on {project}'s list of repositories a ticket may be pinned to "
+                                     f"({', '.join(sorted(allowed.values())) or 'none'})")
+            canon = f"{allowed[slug.lower()]}#{num}"
+            owner = self.pins().get(canon.lower())
+            if owner and owner != t["key"]:
+                raise TaskError(409, f"{canon} is pinned to {owner}; one PR belongs to one open ticket")
+            previous = self._pin_of(tid)
+            if previous and previous.lower() == canon.lower():
+                return {}, {}, []
+            # A display row only: the pin is the event. Never updated or promoted, and not added when a row with
+            # another spelling of the same PR is there (links are unique by exact spelling).
+            if not self.db.execute("SELECT 1 FROM ticket_links WHERE ticket_id=? AND provider='github' AND kind='pr' "
+                                   "AND lower(ref)=lower(?)", (tid, canon)).fetchone():
+                self.db.execute("INSERT INTO ticket_links(ticket_id, provider, kind, ref, url, title, created_at, "
+                                "created_by) VALUES (?,?,?,?,?,?,?,?)",
+                                (tid, "github", "pr", canon, github.pr_ref_url(canon), "", at, actor))
+            return {}, {}, [("pipeline.linked", f"pinned to {canon}", {"pr": canon, "previous": previous})]
+        return self._tx(key, actor, fn)
+
+    def start(self, key, branch, worktree, actor, model=None, session=None, base=None):
         def fn(tid, t, w, at):
             self._need(t, ("READY_TO_IMPLEMENT",), "start")
             f = self._flow(tid)
@@ -828,11 +901,17 @@ class Pipeline:
             if w["planState"] != "accepted" and not small:
                 raise TaskError(409, f"{t['key']} has no accepted plan")
             if not isinstance(branch, str) or not re.match(rf"^{re.escape(t['key'])}-{SLUG_RE}$", branch):
-                raise TaskError(400, f"branch must be {t['key']}-<short-slug> (lowercase, digits, hyphens)")
+                # CC-071: a repo-native branch starts a ticket only when the lead pinned it to its PR first.
+                if not self._pin_of(tid):
+                    raise TaskError(400, f"branch must be {t['key']}-<short-slug> (lowercase, digits, hyphens); for a "
+                                         f"repo-native branch the lead pins the PR first "
+                                         f"(pipeline_cli link {t['key']} --pr owner/repo#N)")
+                problem = native_branch_problem(branch, base)
+                if problem:
+                    raise TaskError(400, f"branch must be {t['key']}-<short-slug> or a safe repo-native name: {problem}")
             if not isinstance(worktree, str) or not worktree.startswith("/") or len(worktree) > 300 \
                     or not re.match(r"^/[A-Za-z0-9._/-]+$", worktree) or "/../" in worktree + "/":
                 raise TaskError(400, "worktree must be an absolute path")
-            self._lane_free(t)
             self._finish_first(t, "starting new work")
             held = self.held(t["key"])
             if held:
@@ -846,6 +925,21 @@ class Pipeline:
                     [("pipeline.started", f"implementation started on {branch}", {"branch": branch})])
         return self._tx(key, actor, fn)
 
+    def _one_pr(self, tid, t, pr, head):
+        """CC-071: on a pinned ticket the pin is the only PR a review or user check can be about: it must be the
+        ticket's own pin (not inert after a re-pin or another ticket's claim), ccd must have seen it open in this
+        process, and the head submitted must be the head seen. Unpinned tickets pass untouched."""
+        pin = self._pin_of(tid)
+        if not pin:
+            return None
+        if self.pins().get(pin.lower()) != t["key"]:
+            raise TaskError(409, f"{t['key']}'s pin {pin} belongs to another ticket now; the lead pins it again")
+        if not pr or str(pr.get("ref") or "").lower() != pin.lower() or not pr.get("head"):
+            raise TaskError(409, f"{t['key']} is pinned to {pin} and ccd has not seen that PR open; one PR per ticket")
+        if pr["head"] != head:
+            raise TaskError(409, f"{head[:7]} is not the head of {pin} ({pr['head'][:7]})")
+        return pin
+
     def review(self, key, verdict, head, actor, findings=(), model=None, session=None, pr=None):
         if verdict not in ("APPROVE", "REQUEST_CHANGES"):
             raise TaskError(400, "verdict must be APPROVE or REQUEST_CHANGES")
@@ -855,6 +949,7 @@ class Pipeline:
 
         def fn(tid, t, w, at):
             self._need(t, ("IN_REVIEW", "READY_TO_MERGE"), "a review")
+            pin = self._one_pr(tid, t, pr, head)
             impl = (w["roles"].get("implementer") or {})
             if verdict == "APPROVE":
                 own = {x for x in (impl.get("session"), t["key"].lower(), t["key"]) if x}
@@ -868,6 +963,8 @@ class Pipeline:
                     if uc.get("result") != "pass" or uc.get("head") != head:
                         raise TaskError(409, f"{t['key']} has not passed its user check at {head[:7]}; "
                                              f"the code review approves after it")
+                    if pin and str(uc.get("pr") or "").lower() != pin.lower():
+                        raise TaskError(409, f"the user check of {t['key']} was not on {pin}; it is checked again there")
             roles = self._role(w, "reviewer", model, session, at)
             for f in rows:
                 self.db.execute("INSERT INTO ticket_findings(ticket_id, at, source, scope, category, summary, head) "
@@ -1072,6 +1169,43 @@ class Pipeline:
                 return "ccd:low-risk", False
         return "nobody", True
 
+    def pin_merged(self, key, ref, head, sha=None):
+        """CC-071: the PR a ticket is pinned to merged. The ticket moves to VERIFYING only when that PR is its pin,
+        the recorded review approved this very PR at the head that merged, and this merge is not already recorded.
+        One transaction. A merge nobody approved leaves the status alone and writes one note per PR (the lead
+        moves it by hand); a merge replayed after a reopen, or seen without its head (data stored before this
+        field was fetched), is ignored."""
+        if not isinstance(head, str) or not SHA_RE.match(head):
+            return self.ts.get(key), [], []
+
+        def fn(tid, t, w, at):
+            pin = self._pin_of(tid)
+            if not pin or pin.lower() != str(ref).lower() or self.pins().get(pin.lower()) != t["key"] \
+                    or t["status"] not in ("IN_PROGRESS", "IN_REVIEW", "READY_TO_MERGE") or (w["merge"] or {}).get("pr") == pin:
+                return {}, {}, []
+            rv = w["review"]
+            # CC-071: a PR first seen already merged while the ticket is still IN_PROGRESS must never advance it,
+            # but the lead still gets the unreviewed-merge note.
+            if t["status"] == "IN_PROGRESS" or rv["verdict"] != "APPROVE" or str(rv.get("pr") or "").lower() != pin.lower() or rv["head"] != head:
+                if any(json.loads(r[0] or "{}").get("pr") == pin for r in self.db.execute(
+                        "SELECT data FROM ticket_events WHERE ticket_id=? AND kind='pipeline.unreviewed_merge'", (tid,))):
+                    return {}, {}, []
+                return {}, {}, [("pipeline.unreviewed_merge",
+                                 f"{pin} merged at {head[:7]} without an approval of that PR at that head; "
+                                 f"the lead moves {t['key']} by hand", {"pr": pin, "head": head})]
+            # CC-057 c4: a pinned PR's merge is recorded with who allowed it too, same rule as merged().
+            allowed, flag = self._merge_allowed_by(tid, w, head)
+            work = {"merge": {"pr": pin, "sha": sha, "at": at, "head": head, "allowedBy": allowed}}
+            if w["gate"] == "merge":
+                work.update(gate=None, gate_reason=None)
+            events = [("pipeline.merged", f"{pin} merged", {"pr": pin, "sha": sha, "head": head, "allowedBy": allowed})]
+            if flag:
+                events.append(("pipeline.merged_without_approval",
+                               f"{pin} merged at {head[:7]} with no matching 'merge it' for that head",
+                               {"pr": pin, "head": head}))
+            return {"status": "VERIFYING"}, work, events
+        return self._tx(key, "system:automation", fn)
+
     def verify(self, key, result, evidence, actor, model=None, session=None):
         if result not in ("pass", "fail"):
             raise TaskError(400, "result must be pass or fail")
@@ -1198,14 +1332,20 @@ class Pipeline:
                 return {"status": "READY_TO_IMPLEMENT"}, work, events
             if gate == "failure":
                 stage = (w["blocked"] or {}).get("stage") or "PLAN"
-                if stage == "BUILD":
-                    self._lane_free(t, "resume this one later")
                 work.update(blocked=None, review_cycles=0 if stage == "REVIEW" else w["review"]["cycles"])
                 fs = (w["blocked"] or {}).get("flowStage")
                 if fs in ("techReview", "userCheck"):
                     rounds = dict(self._flow(tid)["rounds"], **{fs: 0})
                     self._flow_set(tid, at, rounds=rounds)
-                return {"status": RESUME_STATUS.get(stage, "RESEARCHING")}, work, events
+                back = RESUME_STATUS.get(stage, "RESEARCHING")
+                # CC-099: a small ticket's route has no investigation, so RESEARCHING is a dead end (plan
+                # refuses it, start needs READY_TO_IMPLEMENT). Only a ticket that WAS ready to implement when
+                # block recorded it goes back there: size alone would skip intake (blocked in INBOX/PROPOSED)
+                # or a pending plan review. No recorded status (older block): today's behaviour.
+                if stage == "PLAN" and (w["blocked"] or {}).get("fromStatus") == "READY_TO_IMPLEMENT" \
+                        and flow_mod.effective_size(self._flow(tid)["size"], policy(t)) == "small":
+                    back = "READY_TO_IMPLEMENT"
+                return {"status": back}, work, events
             if gate == "deploy" and not (w["deploy"] or {}).get("requestedAt") and not policy(t)["deploy"]:
                 # A risky ticket's release approval (the flow): Jay approves the release; nothing is deployed and
                 # no live deploy is requested by it. The ticket goes on as after any owner check.
@@ -1259,7 +1399,8 @@ class Pipeline:
             if not stage or stage == "DONE":
                 raise TaskError(409, f"{t['key']} is {t['status']}; nothing to block")
             return {"status": "BLOCKED"}, {"gate": "failure", "gate_reason": reason,
-                                           "blocked": dict(more, stage=stage, reason=reason, at=at)}, \
+                                           "blocked": dict(more, stage=stage, reason=reason, at=at,
+                                                           fromStatus=t["status"])}, \
                 [("pipeline.blocked", reason, {"stage": stage})]
         return self._tx(key, actor, fn)
 
@@ -1268,11 +1409,6 @@ class Pipeline:
             raise TaskError(400, f"role must be one of {', '.join(ROLE_NAMES)}")
 
         def fn(tid, t, w, at):
-            f = self._flow(tid)
-            if role == "planner" and t["status"] == "RESEARCHING" and f["size"] in flow_mod.SIZES:
-                fl, _h = flow_mod.view(t, w, f, self._events(tid), policy(t))
-                if fl["stage"] == "investigate" and not fl["holder"] and not w["gate"]:
-                    self._investigate_free(t)
             return {}, {"roles": self._role(w, role, model, session, at)}, \
                 [("pipeline.role", f"{role} reported", {"role": role})]
         return self._tx(key, actor, fn)
@@ -1465,7 +1601,6 @@ class Pipeline:
             self._need(t, ("IN_REVIEW", "READY_TO_MERGE", "VERIFYING", "BLOCKED"), "rework")
             if w["planState"] != "accepted" and self._flow(tid)["size"] != "small":
                 raise TaskError(409, f"{t['key']} has no accepted plan; re-plan instead")
-            self._lane_free(t)
             # The change is being rewritten: an approval, a verification, a UI acceptance or a live-deploy
             # approval was for the old one, and an open UI / deploy / merge / failure gate no longer applies.
             work = {"review_verdict": None, "confirmed": [g for g in _no_merge(w["confirmed"]) if g not in ("ui", "deploy")],
@@ -1967,6 +2102,7 @@ class Pipeline:
 
         def fn(tid, t, w, at):
             self._need(t, ("IN_REVIEW",), "a user check")
+            self._one_pr(tid, t, pr, head)
             f = self._flow(tid)
             if "userCheck" not in flow_mod.route(f["size"], policy(t)):
                 raise TaskError(409, f"{t['key']}'s route has no user check")
@@ -2015,7 +2151,6 @@ class Pipeline:
                 work.update(gate="failure", gate_reason=reason,
                             blocked={"stage": "BUILD", "flowStage": "userCheck", "reason": reason, "at": at})
                 return {"status": "BLOCKED"}, work, events + [("pipeline.blocked", reason, {"stage": "BUILD"})]
-            self._lane_free(t)
             # The PRs this rework is about (rework_prs / new_head): only a new head returns it to review.
             return {"status": "IN_PROGRESS"}, work, events + [
                 ("pipeline.rework", "back to implementation: the user check failed",
