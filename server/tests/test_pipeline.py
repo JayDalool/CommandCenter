@@ -253,6 +253,61 @@ class Review(Base):
                     self.assertEqual(snap(), before)
         self.assertEqual(self.pl.work(k)["roles"]["implementer"]["session"], "dev-1 ")   # stored record untouched
 
+    def test_a_padded_reviewer_session_keeps_its_model_either_way_round(self):
+        # CC-072: the role step stored "rev-1 " while the review trimmed to "rev-1", so the model was lost.
+        model = lambda k: self.pl.work(k)["roles"]["reviewer"]["model"]
+        for registered, reviewing in (("rev-1 ", "rev-1"), ("rev-1\t", "rev-1"), ("rev-1", "rev-1 "),
+                                      ("rev-1", "\nrev-1\t"), (" rev-1\n", "rev-1")):
+            with self.subTest(registered=registered, reviewing=reviewing):
+                k = self.ticket()
+                self.to_review(k)
+                try:
+                    self.pl.role(k, "reviewer", "agent:reviewer", model="opus", session=registered)
+                except TaskError:        # a leading space is refused by the name rule; that is not this test's subject
+                    continue
+                self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", session=reviewing)
+                self.assertEqual(model(k), "opus")
+                self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", session="rev-2")   # another session: no inheritance
+                self.assertIsNone(model(k))
+
+    def test_a_stored_padded_reviewer_session_from_before_the_trim_keeps_its_model(self):
+        k = self.ticket()
+        self.to_review(k)
+        self.pl.role(k, "reviewer", "agent:reviewer", model="opus", session="rev-1")
+        self.pl.db.execute("UPDATE ticket_work SET roles=REPLACE(roles, '\"rev-1\"', '\"rev-1 \"')")
+        self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", session="rev-1")
+        self.assertEqual(self.pl.work(k)["roles"]["reviewer"]["model"], "opus")
+
+    def test_a_whitespace_only_session_is_still_refused_and_changes_nothing(self):
+        k = self.ticket()
+        self.to_review(k)
+        self.pl.role(k, "reviewer", "agent:reviewer", model="opus", session="rev-1")
+        snap = lambda: (self.pl.work(k), self.ts.get(k)["status"],
+                        self.pl.db.execute("SELECT COUNT(*) FROM ticket_findings").fetchone()[0])
+        before = snap()
+        for verdict in ("APPROVE", "REQUEST_CHANGES"):
+            for session in (" ", "\t\n ", "\u00a0"):
+                with self.subTest(verdict=verdict, session=session):
+                    with self.assertRaises(TaskError):
+                        self.pl.review(k, verdict, HEAD, "agent:reviewer", findings=[{"summary": "x"}], session=session)
+                    self.assertEqual(snap(), before)
+        self.assertEqual(before[0]["review"]["cycles"], 0)
+
+    def test_the_role_step_keeps_the_model_across_padded_spellings(self):
+        # Same comparison as review's, reached through the role step itself (incoming not pre-trimmed).
+        k = self.ticket()
+        self.pl.role(k, "reviewer", "agent:reviewer", model="opus", session="rev-1")
+        self.pl.role(k, "reviewer", "agent:reviewer", session="rev-1  ")
+        self.assertEqual(self.pl.work(k)["roles"]["reviewer"]["model"], "opus")
+        self.pl.role(k, "reviewer", "agent:reviewer", session="rev-2")
+        self.assertIsNone(self.pl.work(k)["roles"]["reviewer"]["model"])
+
+    def test_the_role_step_keeps_a_session_as_given(self):
+        # CC-072: only the keep-the-model comparison trims; the stored name is unchanged, so no other check moves.
+        k = self.ticket()
+        self.pl.role(k, "implementer", "agent:implementer", model="sonnet", session="dev-1 ")
+        self.assertEqual(self.pl.work(k)["roles"]["implementer"]["session"], "dev-1 ")
+
     def test_review_keeps_the_model_of_the_same_session_only(self):
         # CC-067: writing the verdict used to reset the model; a new session must not inherit the old one either.
         k = self.ticket()

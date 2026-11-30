@@ -263,6 +263,11 @@ def _no_merge(confirmed):
     return [g for g in confirmed if g != "merge" and not g.startswith("merge:")]
 
 
+def _trim(v):
+    """A session name as compared: surrounding whitespace never makes a session a different one (CC-072)."""
+    return v.strip() if isinstance(v, str) else v
+
+
 def _meta(v, field):
     if v in (None, ""):
         return None
@@ -802,8 +807,11 @@ class Pipeline:
         roles = dict(w["roles"])
         # CC-067: the same session writing again (role --model, then review) keeps its model; a different
         # session taking the seat must not inherit the previous session's model.
+        # CC-072: review trims its session, so a reviewer registered as "rev-1 " by the role step must still count as
+        # the same session or it loses its model. Compared trimmed on both sides, only to keep the model: the stored
+        # name stays as given, so no other comparison of roles[...]["session"] changes.
         old = roles.get(role) or {}
-        if model is None and session and old.get("session") == session:
+        if model is None and _trim(session) and _trim(old.get("session")) == _trim(session):
             model = old.get("model")
         roles[role] = {"model": _meta(model, "model"), "session": _meta(session, "session"), "at": at}
         return roles
@@ -959,7 +967,7 @@ class Pipeline:
             # (and a cycle count) on its own ticket; only a fresh reviewer session may.
             # Both sides trimmed the same way: an implementer session stored before the trim (with a trailing
             # space) must still match its own spelling. Stored records are compared, never rewritten.
-            own = {x.strip() for x in (impl.get("session"), t["key"].lower(), t["key"]) if isinstance(x, str) and x.strip()}
+            own = {_trim(x) for x in (impl.get("session"), t["key"].lower(), t["key"]) if _trim(x)}
             if actor == "agent:implementer" or session in own:
                 raise TaskError(409, "the implementer cannot review its own work; a fresh reviewer must")
             if verdict == "APPROVE":
