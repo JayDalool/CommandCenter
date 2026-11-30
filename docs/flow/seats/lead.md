@@ -76,6 +76,13 @@ meant when it is there. You cannot record his answer, so do not list questions f
 him to reply with the question's number and his pick, anywhere in Slack (`305 1`, `305 recommended`, one per line
 for several), or to say `questions` in the ticket's thread to see them. ccd records those itself.
 
+When you `ask`, the recommended option must be one that you or ccd can carry out once Jay picks it from Slack (Jay,
+2026-11-30). A step only Jay can do at jay-server is never the recommended option: starting a session in a herdr pane
+by hand, typing a command, or allowing a command the auto-mode classifier refused. Put such a step in another option,
+with why it needs his desk. A user check or verifier that needs a fresh pane is yours to staff; if you cannot, say so
+and recommend what moves without it (block or hold the ticket so the others can start). Never ask Jay to approve a
+command the classifier refused so that an agent can run it.
+
 ## Sizing
 
 Small only when a single person could check it in a minute and it touches one file plus its test. A bundle of small
