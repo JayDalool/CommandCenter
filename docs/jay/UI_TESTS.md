@@ -2,6 +2,7 @@
 
 Screens Jay must check. Newest first. Delete a line when it's done.
 
+- [ ] CC-088 · Go Live box: pulled item under warnings, not approved · http://127.0.0.1:7777/#/dashboard
 - [ ] CC-103 · After deploy: message each lead in Messages and Slack; each answers · http://127.0.0.1:7777/#/messages
 - [ ] CC-078 · Settings > Notifications: Release email row, off; test email after mail.env · http://127.0.0.1:7777/#/settings?tab=notifications
 - [ ] CC-034 · Deploy gate: approve; Claude prepares, waits for pane · http://127.0.0.1:7777/#/dashboard
