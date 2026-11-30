@@ -263,6 +263,11 @@ def _no_merge(confirmed):
     return [g for g in confirmed if g != "merge" and not g.startswith("merge:")]
 
 
+def _trim(v):
+    """A session name as compared: surrounding whitespace never makes a session a different one (CC-072)."""
+    return v.strip() if isinstance(v, str) else v
+
+
 def _meta(v, field):
     if v in (None, ""):
         return None
@@ -802,8 +807,11 @@ class Pipeline:
         roles = dict(w["roles"])
         # CC-067: the same session writing again (role --model, then review) keeps its model; a different
         # session taking the seat must not inherit the previous session's model.
+        # CC-072: review trims its session, so a reviewer registered as "rev-1 " by the role step must still count as
+        # the same session or it loses its model. Compared trimmed on both sides, only to keep the model: the stored
+        # name stays as given, so no other comparison of roles[...]["session"] changes.
         old = roles.get(role) or {}
-        if model is None and session and old.get("session") == session:
+        if model is None and _trim(session) and _trim(old.get("session")) == _trim(session):
             model = old.get("model")
         roles[role] = {"model": _meta(model, "model"), "session": _meta(session, "session"), "at": at}
         return roles
@@ -944,18 +952,25 @@ class Pipeline:
             raise TaskError(400, "verdict must be APPROVE or REQUEST_CHANGES")
         if not isinstance(head, str) or not SHA_RE.match(head):
             raise TaskError(400, "head must be the PR head commit SHA")
+        # CC-072: both verdicts name their reviewer session, refused before anything is written. Without it a
+        # REQUEST_CHANGES skipped the own-work check below and could write a verdict and a cycle anonymously.
+        session = session.strip() if isinstance(session, str) else None
+        if not session:
+            raise TaskError(400, "say which fresh reviewer session reviews (--session)")
         rows = [self._finding(f) for f in (findings or [])]
 
         def fn(tid, t, w, at):
             self._need(t, ("IN_REVIEW", "READY_TO_MERGE"), "a review")
             pin = self._one_pr(tid, t, pr, head)
             impl = (w["roles"].get("implementer") or {})
+            # CC-072: the refusal covers REQUEST_CHANGES too, so an implementer cannot write a review verdict
+            # (and a cycle count) on its own ticket; only a fresh reviewer session may.
+            # Both sides trimmed the same way: an implementer session stored before the trim (with a trailing
+            # space) must still match its own spelling. Stored records are compared, never rewritten.
+            own = {_trim(x) for x in (impl.get("session"), t["key"].lower(), t["key"]) if _trim(x)}
+            if actor == "agent:implementer" or session in own:
+                raise TaskError(409, "the implementer cannot review its own work; a fresh reviewer must")
             if verdict == "APPROVE":
-                own = {x for x in (impl.get("session"), t["key"].lower(), t["key"]) if x}
-                if actor == "agent:implementer" or (session and session in own):
-                    raise TaskError(409, "the implementer cannot approve its own work; a fresh reviewer must")
-                if not session:
-                    raise TaskError(400, "say which fresh reviewer session approves (--session)")
                 f = self._flow(tid)
                 if "userCheck" in flow_mod.route(f["size"], policy(t)):
                     uc = f["userCheck"] or {}
