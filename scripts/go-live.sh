@@ -241,7 +241,8 @@ echo "== restart ccd"
 # A failing restart no longer aborts: the release check below sees an inactive unit and reports it with the steps.
 # The failure is kept: a later healthy-looking sample must not turn it into exit 0 (Codex r3).
 RESTART_FAILED=0
-systemctl --user restart ccd || { RESTART_FAILED=1; echo "go-live: systemctl restart ccd failed; the release check still runs" >&2; }
+RESTART_ARG=()
+systemctl --user restart ccd || { RESTART_FAILED=1; RESTART_ARG=(--restart-failed); echo "go-live: systemctl restart ccd failed; the release check still runs" >&2; }
 
 # The release check watches ~3 minutes and changes nothing (CC-063). Run go-live under the 10-minute Bash limit.
 STEP="release check"
@@ -256,7 +257,7 @@ else
     --log-file "$HOME/command-center/deploys/commandcenter/releases.jsonl" \
     --token-file "${CCD_TOKEN_FILE:-$HOME/.config/command-center/ccd.token}" \
     --from "$PREV_SHA" --to "$(git rev-parse HEAD)" --web "$(basename "$NEW_LINK")" --prev-web "$PREV_WEB_NAME" \
-    --old-pid "$OLD_PID" --herdr-ok "$OLD_HERDR" || check_rc=$?
+    --old-pid "$OLD_PID" --herdr-ok "$OLD_HERDR" "${RESTART_ARG[@]}" || check_rc=$?
   # 0, 3, 4 and 5 are the checker's own verdicts. Anything else (no python3, a missing or broken file, a crash) means
   # no verdict at all: say so and point at the runbook instead of passing a stray 1 or 127 through.
   case "$check_rc" in

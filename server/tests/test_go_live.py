@@ -426,6 +426,7 @@ sys.exit(int(os.environ.get("STUB_EXIT", "0")))
         _, r = self.go()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("--from  --to", self.check_args())
+        self.assertNotIn("--restart-failed", self.check_args())
 
     def test_a_failing_restart_still_runs_the_check(self):
         (self.tmp / "restart_rc").write_text("1\n")
@@ -439,6 +440,7 @@ sys.exit(int(os.environ.get("STUB_EXIT", "0")))
         (self.tmp / "restart_rc").write_text("1\n")
         _, r = self.go()
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("--restart-failed", self.check_args())   # so the release log says failed, not healthy
         self.assertIn("do not record deployed as pass", r.stderr)
         self.assertIn("docs/runbooks/tasks-db-v10-rollback.md", r.stderr)
         self.assertNotIn("Live is on", r.stdout)

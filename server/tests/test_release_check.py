@@ -41,6 +41,7 @@ class World:
         self.api = (200, json.dumps({"pid": 500, "herdr": {"ok": True}}).encode())
         self.index = (200, INDEX)
         self.assets = {"/assets/app.js": 200, "/assets/app.css": 200}
+        self.asset_body = b""
         self.state = {"active": "active", "pid": 500, "restarts": 0}
         self.calls = []
         self.hang = False
@@ -56,7 +57,7 @@ class World:
             return self.api
         if path == "/":
             return self.index
-        return self.assets.get(path, 404), b""
+        return self.assets.get(path, 404), self.asset_body
 
     def unit(self, timeout=rc.REQ_BUDGET_S):
         self.calls.append(("systemctl", "show", timeout))
@@ -144,6 +145,25 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(result, "inconclusive")
         self.assertIn("changed during the check", bad["daemon"])
         self.assertIsNotNone(orig_api)
+
+    def test_c1_missing_or_invalid_nrestarts_is_not_healthy(self):
+        # An unreadable counter must not pass as "no crash"; healthy needs it proven to be 0.
+        for bad_value in (None, -1):
+            with self.subTest(bad_value):
+                self.setUp()
+                result, bad = self.failing(lambda w: w.state.update(restarts=bad_value))
+                self.assertEqual(result, "failed")
+                self.assertIn("NRestarts", bad["daemon"])
+
+    def test_c1_spa_fallback_for_a_missing_asset_is_not_healthy(self):
+        # The SPA fallback answers a missing /assets file with index.html and 200.
+        for body in (INDEX, b"  <!DOCTYPE html><html></html>", b"<html>x</html>"):
+            with self.subTest(body):
+                self.setUp()
+                self.w.asset_body = body
+                result, bad = self.w.check(old_pid=400, herdr_ok=True).run()
+                self.assertEqual(result, "failed")
+                self.assertIn("HTML page", bad["ui"])
 
     def test_c6_crash_names_every_failure_of_that_sample(self):
         # Codex r3: the crash branch dropped the api and ui failures found in the same sample
@@ -450,6 +470,15 @@ class CliTest(unittest.TestCase):
         entry = json.loads(lines[0])
         self.assertEqual((entry["result"], entry["notified"], entry["to"]), ("healthy", False, "b" * 40))
         self.assertEqual(self.posts, [])
+
+    def test_c6_failed_restart_is_logged_and_alerted_not_healthy(self):
+        # go-live exits 1 for a failed restart, so the log and Messages must not say healthy for it.
+        srv = self.fake_ccd()
+        r = self.run_cli(srv, ["--old-pid", "400", "--restart-failed"])
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(len(self.posts), 1)
+        entry = json.loads(self.log.read_text())
+        self.assertEqual((entry["result"], entry["check"]), ("failed", "daemon"))
 
     def test_c7_failed_check_posts_one_message_as_the_lead_with_steps(self):
         srv = self.fake_ccd(health_ok=False)

@@ -167,6 +167,10 @@ class Check:
             return "systemctl could not report the ccd unit"
         if state["active"] != "active":
             return f"the ccd unit is {state['active'] or 'unknown'}, not active"
+        # A missing or unparsable NRestarts must not read as "no crash": healthy needs the counter proven to be 0
+        # (CC-063 c1, c6).
+        if not isinstance(state["restarts"], int) or state["restarts"] < 0:
+            return "systemctl reports no valid NRestarts for the ccd unit"
         pid = state["pid"]
         # None == None must never pass: a unit with no MainPID and a health document with no pid is not a verified
         # process (Codex r3).
@@ -201,9 +205,14 @@ class Check:
         if body != want:
             return "GET / is not the new release's index.html"
         for asset in sorted(set(re.findall(rb"""(?:src|href)=["'](/assets/[^"'?#]+)""", want))):
-            status, _ = self.get(asset.decode("ascii", "replace"))
+            name = asset.decode("ascii", "replace")
+            status, abody = self.get(name)
             if status != 200:
-                return f"{asset.decode('ascii', 'replace')} gave " + ("no answer" if status is None else f"HTTP {status}")
+                return f"{name} gave " + ("no answer" if status is None else f"HTTP {status}")
+            # An SPA fallback answers a missing JS or CSS file with index.html and 200; status alone would pass it
+            # (CC-063 c1).
+            if abody == want or abody.lstrip()[:9].lower() == b"<!doctype" or abody.lstrip()[:5].lower() == b"<html":
+                return f"{name} returned an HTML page, not the file"
         return ""
 
     def sample(self):
@@ -348,6 +357,8 @@ def main(argv=None):
     p.add_argument("--web", default="")
     p.add_argument("--prev-web", default="")
     p.add_argument("--old-pid", type=int, default=0)
+    p.add_argument("--restart-failed", action="store_true",
+                   help="go-live's systemctl restart failed: healthy samples are then logged and alerted as failed")
     p.add_argument("--herdr-ok", choices=("true", "false", "unknown"), default="unknown")
     # Test-only timings; go-live never passes them.
     for name, default in (("grace", GRACE_S), ("window", WINDOW_S), ("interval", INTERVAL_S), ("slack", SLACK_S)):
@@ -364,6 +375,9 @@ def main(argv=None):
                 herdr_ok={"true": True, "false": False}.get(a.herdr_ok),
                 grace=a.grace, window=a.window, interval=a.interval, slack=a.slack)
     result, bad = chk.run()
+    if a.restart_failed and result == "healthy":
+        # go-live exits 1 for a failed restart; the log and Messages must not say healthy for the same release (CC-063).
+        result, bad = "failed", {"daemon": "systemctl restart ccd failed during go-live"}
     notified = False
     text = ""
     if result != "healthy":
