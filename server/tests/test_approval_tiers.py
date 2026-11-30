@@ -5,7 +5,7 @@ import json
 import unittest
 
 from ccd import flow, pipeline, pipeline_cli, registry
-from ccd.pipeline import Pipeline, tier2_hit
+from ccd.pipeline import Pipeline, plain_path, tier2_hit
 from ccd.tasks import TaskError, TaskStore
 
 from .test_flow import PLAN, WT
@@ -152,6 +152,58 @@ class TierTwo(Base):
                                                   session="tr-2", tier=1, tier_reason="small now"))
 
 
+class TierTwoRoute(Base):
+    """Every Tier 2 trigger opens only Jay's plan gate and leaves the size as it was; small counts as Tier 1 (q250)."""
+    TRIGGERS = {
+        "new feature": ("commandcenter", {"type": "FEATURE"}, None),
+        "new screen": ("commandcenter", {"type": "DESIGN"}, None),
+        "migration (gyst path)": ("gyst", {}, ["db/migrations/007_x.sql"]),
+        "reaches customers": ("commandcenter", {"labels": ["customer-facing"]}, None),
+        "D-007 rail file": ("commandcenter", {}, ["server/ccd/profiles.py"]),
+        "odd path entry": ("commandcenter", {}, ["server/ccd/pipeline.py (new)"]),
+        "label floor (auth)": ("gyst", {"labels": ["auth"]}, ["internal/x.go"]),
+        "type floor (design)": ("gyst", {"type": "DESIGN"}, ["internal/x.go"]),
+    }
+
+    def test_each_trigger_opens_the_plan_gate_and_leaves_the_size(self):
+        for name, (project, fields, affected) in self.TRIGGERS.items():
+            with self.subTest(name):
+                k = self.planned(project, affected, **fields)
+                before = self.pl.work(k)["size"]
+                self.refused(409, self.review, k, 1, "a fix")                  # the floor or the path bars Tier 1
+                self.assertIsNone(self.pl.work(k)["gate"])
+                self.review(k, 2, name)
+                w = self.pl.work(k)
+                self.assertEqual((self.status(k), w["gate"], w["size"]), ("RESEARCHING", "plan", before))
+                self.assertEqual(w["planReview"]["tier"], 2)
+                self.pl.confirm(k, "plan", "jay")
+                self.assertEqual((self.status(k), self.pl.work(k)["size"]), ("READY_TO_IMPLEMENT", before))
+
+    def test_an_unclear_tier_opens_the_gate_and_leaves_the_size(self):
+        for tier in (None, "unsure"):
+            k = self.planned()
+            before = self.pl.work(k)["size"]
+            self.review(k, tier)
+            w = self.pl.work(k)
+            self.assertEqual((w["gate"], w["size"], w["planReview"]["tier"]), ("plan", before, 2))
+
+    def test_the_floor_binds_at_review_so_a_reviewer_can_raise_but_not_lower(self):
+        for project, fields in (("commandcenter", {"type": "FEATURE"}), ("commandcenter", {"type": "DESIGN"}),
+                                ("gyst", {"labels": ["privacy"]}), ("commandcenter", {"labels": ["migration"]})):
+            k = self.planned(project, ["docs/x.md"] if project == "commandcenter" else ["web/src/Card.tsx"], **fields)
+            self.assertIn("Tier 2", self.refused(409, self.review, k, 1, "a fix"))
+            self.review(k, 2, "raised")                                         # raising is always allowed
+            self.assertEqual(self.pl.work(k)["gate"], "plan")
+
+    def test_small_counts_as_tier_one_and_skips_the_plan_gate(self):
+        for project in ("commandcenter", "gyst"):
+            k = self.ts.create(project, "Small", description="A typo")[0]["key"]
+            self.pl.intake(k, "small", ["works"], "agent:coordinator", priority="MEDIUM")
+            w = self.pl.work(k)
+            self.assertEqual((self.status(k), w["gate"], w["size"]), ("READY_TO_IMPLEMENT", None, "small"))
+            self.assertIsNone(w["planReview"])                                  # no tier is recorded; none is needed
+
+
 class RailMatching(unittest.TestCase):
     """The match fails closed (tech review amendments 1 and 2)."""
     CC = registry.pipeline_of("commandcenter")["tier2_paths"]
@@ -172,6 +224,17 @@ class RailMatching(unittest.TestCase):
                   "docs/a.md (moved from .github/workflows/ci.yml)"):
             self.assertIsNotNone(tier2_hit(e, self.CC), e)
 
+    def test_only_a_plain_path_is_ever_read_as_a_path(self):                               # q250
+        for e in ("server/ccd/pipeline.py:99", "server/ccd/{a,b}.py", "web/{x.ts => y.ts}", '"a b.py"', "'x.py'",
+                  "a.py, b.py", "a.py -> b.py", "x.py (new)", "x.py new", "server/*.py", "/abs/x.py", "a/../b.py",
+                  "a\\b.py", "./x.py", "dir/", "", "a/./b.py", "x.py\n", "ünï.py"):
+            self.assertFalse(plain_path(e), repr(e))
+            self.assertIsNotNone(tier2_hit(e, self.CC), repr(e))
+        for e in ("server/ccd/pipeline.py", "web/app/src/x.tsx", "docs/a-b_c.v2.md", "scripts/y.sh"):
+            self.assertTrue(plain_path(e), e)
+        # a harmless-looking entry is never repaired: the odd form alone makes the plan Tier 2
+        self.assertIn("not a plain path", tier2_hit("web/app/src/x.tsx (new)", self.CC))
+
     def test_a_broad_folder_entry_on_gyst_is_ambiguous_so_tier_two(self):
         g = registry.pipeline_of("gyst")["tier2_paths"]
         for e in ("internal", "internal/handlers", "app", "db"):
@@ -184,7 +247,7 @@ class RailMatching(unittest.TestCase):
         self.assertNotIn("agent", tier2_hit(".github/workflows/ci.yml", self.CC))
 
     def test_ordinary_paths_do_not(self):
-        for e in ("server/ccd/pipeline.py:1805", "web/app/src/x.tsx", "scripts/y.sh", "server/tests/test_x.py",
+        for e in ("server/ccd/pipeline.py", "web/app/src/x.tsx", "scripts/y.sh", "server/tests/test_x.py",
                   "docs/FLOW.md", "server/ccd/tasks.py"):
             self.assertIsNone(tier2_hit(e, self.CC), e)
 

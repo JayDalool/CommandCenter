@@ -62,7 +62,10 @@ On GYST and Command Center the technical reviewer records a tier with its reason
   permissions: `.claude/**`, every dot-path and agent files such as `AGENTS.md` and `CLAUDE.md`), `.github/**` (CI) and, on
   GYST, the D-005 data, auth and crypto paths (`**/models/**`, `**/schema*`, `**/auth/**`, `**/crypto/**`). The path list is
   `tier2_paths` in `ccd/registry.py` and the profile's `[enforced]`; ccd refuses Tier 1 when the plan's `affected` list
-  touches one, is empty, or the ticket is a FEATURE, and when the plan needed Jay before (a re-plan stays Tier 2).
+  touches one, is empty, or has an entry that is not a plain path (only letters, digits and `. _ - @ +` in `/`-separated
+  parts: no spaces, braces, quotes, commas, arrows, globs, `:line`, notes, leading `/`, `..` or backslash; ccd never repairs
+  one), when the ticket's type or labels already make it Tier 2 (the same floor that bars `small`: a reviewer can raise a
+  tier, never lower it below), and when the plan needed Jay before (a re-plan stays Tier 2).
 - **Tier 1** is a fix, polish, tests or a small change elsewhere, also in the rest of `server/ccd`, `web/app/src` and
   `scripts`. It goes straight to Build. Jay still merges those PRs.
 - **Small tickets are Tier 1.** They skip technical review, so no tier is recorded; the Work panel shows "Tier: 1 · small ticket".

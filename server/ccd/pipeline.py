@@ -155,24 +155,25 @@ AGENT_FILES = ("agents.md", "agents.override.md", "agent.md", "claude.md", "clau
 _TIER_TIERS = {"1": 1, "2": 2, "unsure": None}
 
 
+# CC-082 (Jay's answer, question 250): a plan.affected entry is read as a path only when it is this plain: letters,
+# digits and . _ - @ + inside slash-separated parts, no leading '/', no '..' or '.' part, no trailing '/'. No spaces,
+# braces, quotes, commas, arrows, globs, ':line' or notes in parentheses. Git rename braces, quoted operands and free
+# text cannot be told apart from a protected path by guessing, so anything else is Tier 2; ccd never repairs an entry.
+PLAIN_PATH_RE = re.compile(r"^[A-Za-z0-9._@+-]+(/[A-Za-z0-9._@+-]+)*$")
+
+
+def plain_path(entry):
+    return isinstance(entry, str) and bool(PLAIN_PATH_RE.fullmatch(entry)) and not any(
+        part in (".", "..") or ".." in part for part in entry.split("/"))
+
+
 def tier2_hit(entry, patterns):
-    """The Tier 2 path (or reason) a plan.affected entry hits, else None. Fails closed: an entry that names a folder
-    above a Tier 2 path, holds a glob character, is an odd path, is a dot-path or an agent file counts as a hit.
-    `entry` may carry a ':line' suffix or a note after the path ("server/ccd/profiles.py:99-105", "x.py (new)")."""
+    """The Tier 2 path (or reason) a plan.affected entry hits, else None. Fails closed: an entry that is not a plain
+    path (see PLAIN_PATH_RE), names a folder above a Tier 2 path, is a dot-path or an agent file counts as a hit."""
     from . import merge_policy      # here: merge_policy imports pipeline
-    parts = str(entry or "").split()
-    if not parts:
-        return "an empty entry"
-    # Every token is checked, not only the first: a rename's destination or a symlink target ("a -> b") may be a Tier 2
-    # path, and the text after a path is not trusted to be a harmless note (Codex round 1). A false hit only costs
-    # Jay's plan gate; a missed one skips it.
-    for raw in parts:
-        if raw in ("->", "=>", "→", "to", "->>"):
-            continue
-        hit = _tier2_token(raw, patterns, merge_policy)
-        if hit:
-            return hit
-    return None
+    if not plain_path(entry):
+        return "an entry that is not a plain path" if str(entry or "").strip() else "an empty entry"
+    return _tier2_token(entry, patterns, merge_policy)
 
 
 def _tier2_token(raw, patterns, merge_policy):
@@ -2117,9 +2118,12 @@ class Pipeline:
         for e in affected:
             hit = tier2_hit(e, paths)
             if hit:
-                return f"{str(e).split()[0] if str(e).split() else e} is Tier 2 ({hit})"
-        if t.get("type") == "FEATURE":
-            return "a feature is Tier 2"
+                return f"{str(e)[:80]} is Tier 2 ({hit})"
+        # The same floor that bars "small" at intake applies here: a reviewer may raise a tier, never lower it below
+        # what the ticket's type or labels already make Tier 2 (CC-082, question 250).
+        floor = _small_tier2_trigger(t)
+        if floor:
+            return f"{floor} is Tier 2"
         if "owner:plan" in w["confirmed"]:      # same stickiness as plan(): a plan that needed Jay keeps needing him
             return "this ticket's plan needed Jay before"
         return None
