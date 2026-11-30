@@ -69,6 +69,13 @@ A failed user check or a code review asking for changes in round 1 is not Jay's 
 
 Tell Jay only when the ticket is ready to merge, or blocked after round 2. Not after a round-1 send-back.
 
+## When Jay answers in Slack
+
+A message from Slack shows its ticket in `cc-inbox` (`#457 · … · from Slack · CC-104`): never ask Jay which task he
+meant when it is there. You cannot record his answer, so do not list questions for him to answer back to you. Tell
+him to reply with the question's number and his pick, anywhere in Slack (`305 1`, `305 recommended`, one per line
+for several), or to say `questions` in the ticket's thread to see them. ccd records those itself.
+
 ## Sizing
 
 Small only when a single person could check it in a minute and it touches one file plus its test. A bundle of small
