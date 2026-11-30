@@ -1280,14 +1280,19 @@ class Pipeline:
         return {"items": items, "lastPass": last["pass"], "lastFail": last["fail"]}
 
     @staticmethod
-    def release_dry_run(db, project, key, text, data):
+    def release_dry_run(db, project, key, text, data, guard=None):
         """CC-081: one append-only `release.dry_run` event (actor system:auto-release) on `db`, the dry run's own
         connection, and nothing else: no status, gate, work row or updated_at. The kind is not pipeline.*, so
         idle/stale, Slack, the daily counts and the shadow engine never read it as a step (security review
         condition 3). Written only for a ticket of `project`, and at most once per ticket, window and phase, so a
-        retry after a partial write never duplicates it. True when it wrote."""
+        retry after a partial write never duplicates it. True when it wrote. `guard` is asked once the write lock is held
+        and before anything is written: when it says no (the stop file appeared while the lock was awaited) nothing is
+        written and the result is None."""
         db.execute("BEGIN IMMEDIATE")
         try:
+            if guard is not None and not guard():
+                db.execute("ROLLBACK")
+                return None
             row = db.execute("SELECT id FROM tickets WHERE key=? AND project=?", (key, project)).fetchone()
             done = row is None or db.execute(
                 "SELECT 1 FROM ticket_events WHERE ticket_id=? AND kind='release.dry_run' "

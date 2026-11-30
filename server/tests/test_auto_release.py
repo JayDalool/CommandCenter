@@ -1,6 +1,6 @@
 """Automatic release, slice 1: the dry run (CC-081, ccd/autorelease.py). It records what a release window would ship
 and what happened; it never deploys, restarts, approves, rolls back or changes a gate. Synthetic tickets, shas and
-logs only; git is a fake unless a test builds a throwaway repository, and nothing here opens a socket."""
+logs only, and nothing here opens a socket or runs git."""
 import ast
 import asyncio
 import datetime
@@ -28,6 +28,8 @@ from ccd.release import Release
 from ccd.store import Store
 from ccd.tasks import TaskStore
 
+from .test_api import HOST, ApiBase
+
 WPG = zoneinfo.ZoneInfo("America/Winnipeg")
 PROJECTS = [{"key": k, "name": k, "prefix": p} for k, p in
             (("gyst", "GYST"), ("commandcenter", "CC"), ("samvision", "SV"), ("mfe", "MFE"))]
@@ -41,10 +43,8 @@ W = at(18, 22)          # Wed 2026-11-18 22:00, the default window
 DUE = at(17, 22)        # the digest went out 24 h before
 SENT = DUE + 5          # ... and was delivered here
 MERGED = at(18, 9)      # before the noon cutoff: this window's
-LIVE, PIN = "aaaaaaa", "bbbbbbb"
 GOOD_CAPS = {"health_checks": True, "auto_rollback": True}
 TITLE = "Synthetic title words that must never be stored"
-SUBJECT = "secret subject words"
 
 
 class FakePolicy:
@@ -53,29 +53,6 @@ class FakePolicy:
 
     def profile(self, key):
         return {"capabilities": self.caps[key]}
-
-
-class FakeGit:
-    """reflog answers `self.reflog` [(sha, unix)] newest first; rev-parse echoes the sha it is asked to verify;
-    log answers main's own commits `self.log`, plus `self.carried` without --first-parent."""
-
-    def __init__(self):
-        self.calls = []
-        self.log = []
-        self.carried = []
-        self.reflog = [(PIN, DUE - 3600)]
-        self.fail = set()
-
-    def __call__(self, root, args):
-        self.calls.append(list(args))
-        if args[0] in self.fail:
-            return 1, ""
-        if args[0] == "reflog":
-            return 0, "".join(f"{sha}\x1forigin/main@{{{int(t)}}}\n" for sha, t in self.reflog)
-        if args[0] == "rev-parse":
-            return 0, args[-1].split("^")[0] + "\n"
-        lines = self.log + ([] if "--first-parent" in args else self.carried)
-        return 0, "".join(f"{sha}\x1f{subject}\n" for sha, subject in lines)
 
 
 class Base(unittest.TestCase):
@@ -93,25 +70,15 @@ class Base(unittest.TestCase):
         for p in ("gyst", "commandcenter", "samvision"):
             self.rel.set_live(p, True)
         self.policy = FakePolicy()
-        self.git = FakeGit()
         self.deploys = Path(self.tmp) / "deploys"
-        self.web = Path(self.tmp) / "web"
-        (self.web / "releases").mkdir(parents=True)
-        self.set_live_rev(f"20261111T010203Z-{LIVE}")
         self.stop = Path(self.tmp) / "auto-release.stop"
         self.pulled = set()
         self.ar = self.make()
 
     def make(self, mode=None):
         return AutoRelease(self.store, self.pipe, self.rel, self.policy, mode=mode or self.MODE, stop_file=self.stop,
-                           deploys_dir=self.deploys, web_current=self.web / "current", git=self.git,
+                           deploys_dir=self.deploys,
                            pulls=lambda project, window: set(self.pulled))
-
-    def set_live_rev(self, name):
-        cur = self.web / "current"
-        if cur.is_symlink():
-            cur.unlink()
-        os.symlink(f"releases/{name}", cur)
 
     def log_line(self, project, name, row):
         d = self.deploys / project
@@ -148,13 +115,11 @@ class Base(unittest.TestCase):
             "listed": {"scheduled": list(keys), "verified": [], "held": []}}])
 
     def ready(self, project="commandcenter", n=1):
-        """n tickets that would release: their digest delivered, a rehearsal, a healthy release on record, and
-        main (as pinned) carrying exactly their merges."""
+        """n tickets that would release: their digest delivered, a rehearsal and a healthy release on record."""
         keys = [self.ticket(project) for _ in range(n)]
         self.digest(keys, project)
         self.rehearse(project)
         self.healthy(project)
-        self.git.log = [(f"{i + 1:07x}", f"Merge pull request #{i} from JayDalool/{k}-work") for i, k in enumerate(keys)]
         return keys
 
     def tick(self, when, ar=None):
@@ -249,7 +214,7 @@ class AllowList(Base):
         self.assertEqual(ALLOWED, ("gyst", "commandcenter"))
 
     def test_other_projects_are_never_eligible_whatever_the_facts(self):
-        good = {"capabilities": GOOD_CAPS, "rehearsal": "pass", "health": True, "held": False, "range": None}
+        good = {"capabilities": GOOD_CAPS, "rehearsal": "pass", "health": True, "held": False}
         f = {"K-1": {"status": "VERIFYING", "env": "live", "requested": True, "result": None, "urgent": False,
                      "verified": True, "heldUntil": None}}
         for p in ("samvision", "mfe", "gauzemate"):
@@ -290,27 +255,22 @@ class Manifest(Base):
                 self.assertEqual((d["eligible"], d["items"]), (False, []))
         self.assertEqual(self.events(), [])
 
-    def test_only_digest_items_are_judged_and_an_unlisted_or_keyless_change_blocks(self):
+    def test_only_digest_items_are_judged(self):
         listed = self.ready()[0]
         other = self.ticket()       # merged and waiting, but not on the emailed manifest
-        self.git.log += [("ccccccc", f"Merge pull request #9 from JayDalool/{other}-late"),
-                         ("ddddddd", "Merge pull request #10 from JayDalool/claude/no-ticket")]
         self.through()
         d = self.decision()
         self.assertEqual([i["key"] for i in d["items"]], [listed])
-        self.assertIn(f"unlisted change ccccccc/{other}", d["blockers"])
-        self.assertIn("unlisted change ddddddd/no key", d["blockers"])
-        self.assertFalse(d["eligible"])
         self.assertEqual(self.events(other), [])
 
-    def test_a_pulled_item_is_held_and_its_merge_in_the_range_blocks(self):
+    def test_a_pulled_item_is_held_alone(self):
         keys = self.ready(n=2)
         self.pulled = {keys[1]}
         self.through()
         d = self.decision()
         self.assertEqual([(i["key"], i["reasons"]) for i in d["items"]],
                          [(keys[0], []), (keys[1], ["pulled from the release"])])
-        self.assertIn(f"held change 0000002/{keys[1]}", d["blockers"])
+        self.assertEqual([i["would"] for i in d["items"]], ["release", "hold"])
 
     def test_keys_outside_the_project_are_never_stored_or_written_to(self):
         sv = self.ticket("samvision")
@@ -330,80 +290,6 @@ class Manifest(Base):
         self.addCleanup(db.close)
         self.assertFalse(Pipeline.release_dry_run(db, "commandcenter", sv, "x", {"window": W, "phase": "decision"}))
         self.assertEqual(self.events(sv), [])
-
-
-class Range(Base):
-    def test_the_range_is_live_to_main_as_it_was_when_the_digest_was_delivered(self):
-        self.ready()
-        self.git.reflog = [("eeeeeee", SENT + 30), (PIN, DUE - 3600)]     # a fetch after delivery moved origin/main
-        self.through()
-        d = self.decision()
-        self.assertEqual((d["live"], d["target"], d["eligible"]), (LIVE, PIN, True), d)
-        self.assertIn(["log", "--first-parent", "--format=%h%x1f%s", f"{LIVE}..{PIN}"], self.git.calls)
-
-    def test_no_reflog_entry_at_delivery_holds(self):
-        self.ready()
-        for reflog in ([("eeeeeee", SENT + 30)], []):
-            with self.subTest(reflog):
-                self.store.put("auto_release:commandcenter", {"rows": []})
-                self.git.reflog = reflog
-                self.through()
-                d = self.decision()
-                self.assertIn("no sha pinned at digest time", d["blockers"])
-                self.assertIsNone(d["target"])
-
-    def test_a_held_manifest_ticket_in_the_range_blocks_the_whole_release(self):
-        ready, held = self.ready(n=2)
-        tid = self.ts._id_of(held)
-        self.ts.db.execute("UPDATE ticket_work SET verification=NULL WHERE ticket_id=?", (tid,))
-        self.through()
-        d = self.decision()
-        self.assertFalse(d["eligible"])
-        self.assertIn(f"held change 0000002/{held}", d["blockers"])
-        self.assertEqual([i["would"] for i in d["items"]], ["hold", "hold"])
-
-    def test_what_a_manifest_merge_carries_in_is_checked(self):
-        key = self.ready()[0]
-        other = self.ticket()
-        self.git.carried = [("fffffff", f"{other}: slipped in through the branch"), ("1111111", "Review fixes")]
-        self.through()
-        d = self.decision()
-        self.assertIn(f"unlisted change fffffff/{other}", d["blockers"])
-        self.assertNotIn("unlisted change 1111111/no key", d["blockers"])    # a branch's own keyless commits are its
-        self.assertEqual(d["items"], [{"key": key, "would": "hold", "reasons": []}])
-
-    def test_a_ready_ticket_that_main_as_pinned_does_not_carry_is_held(self):
-        keys = self.ready(n=2)
-        self.git.log = self.git.log[:1]
-        self.through()
-        d = self.decision()
-        self.assertEqual(d["items"][1]["reasons"], ["not in the pinned range"])
-
-    def test_a_real_repository_where_main_moves_after_delivery(self):
-        repo = Path(self.tmp) / "repo"
-        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid", GIT_COMMITTER_NAME="t",
-                   GIT_COMMITTER_EMAIL="t@example.invalid")
-
-        def git(*args, when=None):
-            e = dict(env, **({"GIT_COMMITTER_DATE": f"@{int(when)} +0000"} if when else {}))
-            return subprocess.run(["git", "-C", str(repo), *args], env=e, check=True, capture_output=True,
-                                  text=True).stdout.strip()
-        subprocess.run(["git", "init", "-q", str(repo)], check=True)
-        key = self.ready()[0]
-        late = self.ticket()
-        git("commit", "-q", "--allow-empty", "-m", "base")
-        base = git("rev-parse", "--short=7", "HEAD")
-        git("commit", "-q", "--allow-empty", "-m", f"Merge pull request #1 from JayDalool/{key}-work")
-        first = git("rev-parse", "HEAD")
-        git("update-ref", "-m", "fetch", "refs/remotes/origin/main", first, when=DUE - 600)
-        git("commit", "-q", "--allow-empty", "-m", f"Merge pull request #2 from JayDalool/{late}-late")
-        git("update-ref", "-m", "fetch", "refs/remotes/origin/main", git("rev-parse", "HEAD"), when=SENT + 600)
-        self.set_live_rev(f"20261111T010203Z-{base}")
-        self.ar.git = autorelease.run_git
-        with mock.patch.object(autorelease.registry, "root_of", return_value=str(repo)):
-            self.through()
-        d = self.decision()
-        self.assertEqual((d["target"], d["blockers"], d["eligible"]), (first[:7], [], True), d)
 
 
 class Readiness(Base):
@@ -468,7 +354,6 @@ class SeparateFromMerge(Base):
         self.ready()
         key = self.ticket(verified=False)
         self.digest([key])
-        self.git.log = [("1234567", f"Merge pull request #3 from JayDalool/{key}-x")]
         self.through()
         self.assertEqual(self.decision()["items"],
                          [{"key": key, "would": "hold", "reasons": ["verification has not passed"]}])
@@ -504,6 +389,79 @@ class Outcome(Base):
         self.assertNotIn("agent:coordinator", stored)
         api = self.ar.public(["commandcenter"])["projects"]["commandcenter"]["outcome"]
         self.assertEqual(api["items"], out[0]["items"])
+
+    def test_a_deploy_in_a_later_window_is_not_this_windows_outcome(self):
+        """A restart that skipped a week must not count next week's deploy as the earlier window's pass."""
+        key = self.ready()[0]
+        self.through()
+        self.set_deploy(key, result="pass", deployedAt=W + 7 * 86400 + 600)
+        self.tick(W + 7 * 86400 + 3600)
+        out = [r for r in self.rows(phase="outcome") if r["window"] == W]
+        self.assertEqual(out[0]["items"], [{"key": key, "result": "none", "at": None}])
+
+    def test_a_deploy_just_before_the_next_window_still_counts(self):
+        key = self.ready()[0]
+        self.through()
+        nxt = W + 7 * 86400
+        self.set_deploy(key, result="pass", deployedAt=nxt - 60)
+        self.tick(nxt - 30)
+        self.assertEqual(self.rows(phase="outcome")[0]["items"], [{"key": key, "result": "pass", "at": nxt - 60}])
+
+    def test_a_dry_run_checks_no_commit(self):
+        """Question 255: the pinned sha and range check are slice 2; no row, answer or source claims a commit check."""
+        self.ready()
+        self.through()
+        d = self.decision()
+        self.assertEqual(set(d), {"eligible", "blockers", "items", "phase", "window", "at", "manifest", "local",
+                                  "delivered"})
+        wr = self.ar.public(["commandcenter"])["projects"]["commandcenter"]["wouldRelease"]
+        self.assertEqual(set(wr), {"window", "at", "eligible", "blockers", "items"})
+        src = Path(autorelease.__file__).read_text()
+        for word in ("subprocess", "reflog", "rev-parse", "origin/main"):
+            self.assertNotIn(word, src)
+
+
+class StopUnderLock(Base):
+    """c8 (Codex round 2): the stop file appearing while a write waits for tasks.db or ccd.db's lock must still stop it."""
+
+    def test_a_stop_file_created_while_the_ticket_write_waits_for_its_lock_writes_nothing(self):
+        keys = self.ready()
+        locker = sqlite3.connect(self.ts.path, isolation_level=None)
+        self.addCleanup(locker.close)
+        locker.execute("BEGIN IMMEDIATE")           # another writer holds tasks.db
+        worker = threading.Thread(target=self.tick, args=(W + 60,))
+        with mock.patch.object(autorelease, "DB_TIMEOUT", 5.0):
+            worker.start()
+            for _ in range(200):                    # the decision row is committed, the note is now waiting for the lock
+                if self.rows(phase="decision"):
+                    break
+                time.sleep(0.01)
+            self.assertTrue(self.rows(phase="decision"))
+            time.sleep(0.2)
+            self.stop.write_text("")
+            locker.execute("ROLLBACK")
+            worker.join(10)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(self.events(), [])
+        self.assertFalse(self.decision()["delivered"])
+        self.stop.unlink()                          # once the file is gone the same row is finished, once
+        self.tick(W + 120)
+        self.assertEqual([e[0] for e in self.events()], keys)
+
+    def test_the_ledger_write_checks_the_stop_file_once_it_holds_the_lock(self):
+        self.ready()
+        self.tick(W + 60)
+        before = self.led()
+        self.stop.write_text("")
+        db = sqlite3.connect(self.store.path, isolation_level=None)
+        self.addCleanup(db.close)
+        led = self.ar.ledger("commandcenter")
+        led["rows"] = []
+        self.assertFalse(self.ar._save(db, "commandcenter", led))
+        self.assertEqual(self.led(), before)
+        self.stop.unlink()
+        self.assertTrue(self.ar._save(db, "commandcenter", led))
+        self.assertEqual(self.led()["rows"], [])
 
 
 class Hold(Base):
@@ -589,11 +547,11 @@ class Dedup(Base):
         real = Pipeline.release_dry_run
         calls = []
 
-        def flaky(db, project, key, text, data):
+        def flaky(db, project, key, text, data, guard=None):
             calls.append(key)
             if len(calls) == 2:
                 raise sqlite3.OperationalError("disk I/O error")
-            return real(db, project, key, text, data)
+            return real(db, project, key, text, data, guard)
         with mock.patch.object(Pipeline, "release_dry_run", staticmethod(flaky)), self.assertLogs("ccd", "WARNING"):
             self.through()
         self.assertEqual([e[0] for e in self.events()], keys[:1])
@@ -699,7 +657,7 @@ class Safety(WithDaemon):
         keys = self.ready(n=2)
         d = self.daemon(auto_release="dry_run")
         ar = d.auto_release
-        ar.stop_file, ar.deploys_dir, ar.web_current, ar.git = self.stop, self.deploys, self.web / "current", self.git
+        ar.stop_file, ar.deploys_dir = self.stop, self.deploys
         ar.policy = self.policy
         d.store.put("release_mail:commandcenter", self.store.get("release_mail:commandcenter")[0])
         hits = []
@@ -714,7 +672,7 @@ class Safety(WithDaemon):
         wires = [(herdr.Herdr, "_open"), (herdr.Herdr, "call"), (chat.Chat, "add"), (notify.SlackWeb, "post"),
                  (notify.Notifier, "post"), (notify.Notifier, "push"), (smtplib, "SMTP"), (smtplib, "SMTP_SSL"),
                  (urllib.request, "urlopen"), (http.client.HTTPConnection, "request"),
-                 (socket, "create_connection"), (subprocess, "Popen"), (Daemon, "_event"), (Store, "append"),
+                 (socket, "create_connection"), (subprocess, "Popen"), (subprocess, "run"), (Daemon, "_event"), (Store, "append"),
                  (Pipeline, "_tx"), (Pipeline, "confirm"), (Pipeline, "deploy_request"), (Pipeline, "deployed"),
                  (Pipeline, "deploy_go"), (Pipeline, "deploy_plan"), (Pipeline, "verify"), (TaskStore, "_apply"),
                  (TaskStore, "_touch")]
@@ -752,67 +710,14 @@ class Safety(WithDaemon):
         self.assertEqual((cc["merged"], cc["done"], cc["deploys"], cc["highlights"]), (0, 0, 0, []))
         self.assertFalse(any(m.get("idleSince") for m in self.pipe.compact([self.ts._id_of(k) for k in keys]).values()))
 
-    def test_a_full_eligible_step_runs_only_read_only_git(self):
-        self.ready(n=2)
-        self.ar.git = autorelease.run_git            # the real runner, over a patched subprocess
-        calls = []
-        log = "".join(f"{sha}\x1f{s}\n" for sha, s in self.git.log)
-
-        def fake_run(argv, **kw):
-            calls.append((argv, kw))
-            out = (f"{PIN}\x1forigin/main@{{{int(DUE - 3600)}}}\n" if argv[3] == "reflog"
-                   else PIN + "\n" if argv[3] == "rev-parse" else log)
-            return subprocess.CompletedProcess(argv, 0, out, "")
-        with mock.patch.object(autorelease.subprocess, "run", fake_run):
-            self.through()
-        self.assertTrue(self.decision()["eligible"])
-        for argv, kw in calls:
-            self.assertIsInstance(argv, list)
-            self.assertEqual(argv[0], "git")
-            self.assertNotIn("fetch", argv)
-            self.assertIn(argv[3], ("reflog", "rev-parse", "log"))
-            self.assertNotIn("shell", kw)
-            self.assertEqual(kw.get("timeout"), autorelease.GIT_TIMEOUT)
-
-    def test_a_bad_live_name_never_reaches_git(self):
-        self.ready()
-        for name in (f"20261111T010203Z-{LIVE}-dirty", "20261111T010203Z-xyz1234", "20261111T010203Z--rf",
-                     "20261111T010203Z-", "no-stamp-here"):
-            with self.subTest(name):
-                self.store.put("auto_release:commandcenter", {"rows": []})
-                self.git.calls.clear()
-                self.set_live_rev(name)
-                self.through()
-                self.assertIn("cannot tell live", self.decision()["blockers"])
-                self.assertEqual(self.git.calls, [])
-
-    def test_a_git_failure_or_timeout_is_cannot_read_range(self):
-        self.ready()
-        self.git.fail = {"log"}
-        self.through()
-        self.assertIn("cannot read range", self.decision()["blockers"])
-        self.store.put("auto_release:commandcenter", {"rows": []})
-        self.ar.git = autorelease.run_git
-
-        def slow_log(argv, **kw):
-            if argv[3] == "log":
-                raise subprocess.TimeoutExpired(argv, kw["timeout"])
-            out = f"{PIN}\x1forigin/main@{{{int(DUE - 3600)}}}\n" if argv[3] == "reflog" else PIN + "\n"
-            return subprocess.CompletedProcess(argv, 0, out, "")
-        with mock.patch.object(autorelease.subprocess, "run", slow_log):
-            self.through()
-        self.assertIn("cannot read range", self.decision()["blockers"])
-
-    def test_rows_and_events_hold_no_title_or_commit_subject(self):
+    def test_rows_and_events_hold_no_ticket_title(self):
         self.ready("commandcenter")
-        self.git.log = [(sha, f"{s} {SUBJECT}") for sha, s in self.git.log]
         self.ready("gyst")
         self.through()
         self.tick(W + 3 * 3600)
         stored = json.dumps([self.led("commandcenter"), self.led("gyst")])
         stored += json.dumps([list(e) for e in self.events()])
         self.assertNotIn(TITLE, stored)
-        self.assertNotIn(SUBJECT, stored)
         self.assertNotIn("Synthetic", stored)
 
 
@@ -821,11 +726,11 @@ class Api(WithDaemon):
         d = self.daemon(auto_release="dry_run")
         d.store.put("auto_release:commandcenter", {"rows": [
             {"phase": "decision", "window": W, "at": W + 60, "eligible": False, "blockers": ["no manifest emailed"],
-             "items": [], "live": None, "target": None}], "hold": None})
+             "items": []}], "hold": None})
 
         def boom(*a, **k):
             raise AssertionError("GET /api/release must read the ledger only")
-        with mock.patch.object(autorelease.subprocess, "run", boom), mock.patch("os.readlink", boom), \
+        with mock.patch.object(subprocess, "run", boom), mock.patch("os.readlink", boom), \
                 mock.patch("os.stat", boom), mock.patch("os.open", boom), mock.patch("builtins.open", boom):
             r = d.release_state(now=W)
         a = r["autoRelease"]
@@ -836,6 +741,31 @@ class Api(WithDaemon):
     def test_auto_release_is_off_in_a_daemon_by_default(self):
         d = self.daemon()
         self.assertEqual(d.release_state(now=W)["autoRelease"]["mode"], "off")
+
+
+class HttpGet(ApiBase):
+    """The real authenticated GET /api/release (Codex round 2): the route handler must keep its existing fields and add
+    autoRelease, which a direct Daemon.release_state call cannot show."""
+
+    def test_get_release_returns_the_existing_fields_and_autorelease_and_needs_the_token(self):
+        self.daemon.store.put("auto_release:commandcenter", {"rows": [
+            {"phase": "decision", "window": W, "at": W + 60, "eligible": False, "blockers": ["no manifest emailed"],
+             "items": [{"key": "CC-1", "would": "hold", "reasons": []}], "manifest": False, "local": "x",
+             "delivered": True}], "hold": None})
+        self.assertEqual(self.client.get("/api/release", headers=HOST).status_code, 401)
+        r = self.get("/api/release")
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertEqual(set(body), {"window", "cutoff", "projects", "autoRelease"})
+        self.assertEqual(set(body["window"]), {"weekday", "time", "tz", "next", "hours"})
+        self.assertEqual(body["window"]["weekday"], 3)
+        self.assertTrue(all(set(v) == {"live"} for v in body["projects"].values()))
+        a = body["autoRelease"]
+        self.assertEqual((a["mode"], a["stopped"], sorted(a["projects"])), ("off", None, ["commandcenter", "gyst"]))
+        cc = a["projects"]["commandcenter"]
+        self.assertEqual(cc["wouldRelease"]["blockers"], ["no manifest emailed"])
+        self.assertEqual(set(cc), {"wouldRelease", "outcome", "held"})
+        self.assertIsNone(a["projects"]["gyst"]["wouldRelease"])
 
 
 if __name__ == "__main__":

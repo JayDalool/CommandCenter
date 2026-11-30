@@ -144,16 +144,15 @@ deploys, restarts, approves, rolls back and changes no gate or ticket status, wh
 stays Jay's Go Live press. Switches: `auto_release` in `config.json`, read at start, default `"off"`; only the exact
 string `"dry_run"` turns it on, and `"on"`, `true` or anything else reads as off (logged). While
 `~/command-center/state/auto-release.stop` exists, or a stat of it fails with anything but "no such file", it writes
-nothing. What it may run: `git -C <Command Center checkout>` `reflog show`, `rev-parse --verify` and `log` (list argv,
-5 s timeout, never a fetch), only with revs that match `^[0-9a-f]{7,40}$` (a `-dirty` live build is "cannot tell
-live"). The release target is `origin/main` as the checkout's reflog had it when the digest was delivered, never the
-ref as it is now. What it reads: the CC-078 digest ledger, CC-063's `~/command-center/deploys/<project>/releases.jsonl`
+nothing, and the stop file is checked again once each write lock is held, so a file created while a write waited still
+stops it. It runs no command and no git, and it checks no commit: the release target and the check that the shipped
+range carries only manifest tickets come with slice 2, once the digest carries a sha (question 255). What it reads: the CC-078 digest ledger, CC-063's `~/command-center/deploys/<project>/releases.jsonl`
 and `rehearsals.jsonl` (opened non-blocking, regular files only; no healthy release recorded is a blocker, never
 healthy), the policy profile's `capabilities` and the tickets' deploy records. What it writes: the kv ledger
 `auto_release:<project>` in `ccd.db` and append-only ticket events `release.dry_run` (actor `system:auto-release`,
 at most one per ticket, window and phase, only on that project's tickets) in tasks.db, with no Slack post,
-notification or daemon event. Both hold ticket keys, short shas, fixed reason phrases and timestamps only: commit
-subjects are read to find ticket keys and dropped, ticket titles are never read, who deployed is not copied, and a
+notification or daemon event. Both hold ticket keys, fixed reason phrases and timestamps only: commit
+ticket titles are never read, who deployed is not copied, and a
 manifest key not shaped like the project's own is counted, never stored. All of it runs in a worker thread on its
 own SQLite connections (2 s busy timeout), and the loop waits at most 30 s for it. A failed or inconclusive release
 holds the project in the ledger; deleting or appending to the agent-writable logs does not clear it, and this slice
