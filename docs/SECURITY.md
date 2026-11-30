@@ -76,6 +76,18 @@ it can quote anything the coordinator saw: the page shows it as text, and the in
 licensed data, records or secrets into a report. It leaves ccd only to a client holding the ccd token, like the
 rest of the API, and is never stored in SQLite or the log.
 
+**Release email (CC-078, off until Jay switches it on).** One plain-text digest per live app, a day before its release
+window, goes from ccd to Jay's SMTP provider: project name, window time, and ticket keys (with titles, except for a
+client project, which carries keys only), passed through `redact()`. One recipient: `MAIL_TO` must be exactly one
+address. TLS is verified or nothing is sent: port 465 implicit TLS, or 587 with STARTTLS (refused if the server does not
+offer it); any other port is a config error; the default `ssl` context checks the certificate chain and host name. The
+settings and Jay's address live only in `~/.config/command-center/mail.env` (`MAIL_HOST`, `MAIL_PORT`, `MAIL_USER`,
+`MAIL_PASSWORD`, `MAIL_FROM`, `MAIL_TO`; path overridable by `CCD_MAIL_ENV` for tests), read at send time and refused
+unless it is a plain file, owned by ccd's user, mode 0600 or stricter. They are never copied to the repo, ccd.db,
+events, logs, alerts or `GET /api/notify`; a failure records only the step, the exception class and the SMTP code.
+The mail path reads tickets and changes none: it cannot approve, request or record a deploy. The ledger
+(`ccd.db` kv `release_mail:<project>`) keeps window, state, attempts, message id and the ticket keys each digest listed.
+
 Never: the GitHub token, Claude credentials, the ntfy URL or any other config
 value outside `PUBLIC_PROJECT_FIELDS`, `.env` contents, transcripts, and
 **terminal titles** (Claude titles its terminal after the conversation, which
@@ -107,6 +119,8 @@ close, split, start or move anything even by mistake.
 Command Center PR. It needs all of: `auto_merge: true` in `config.json` (default `false`), registry merge policy
 `low-risk` (only `commandcenter`), and no file `~/command-center/state/auto-merge.stop` (the kill switch, checked
 immediately before every merge; `touch` it to stop at once, delete it to resume). `ccd/merge_policy.py` decides:
+a small ticket (and its user check at the reviewed head when its route has one), a PR based on `main` whose
+`ci/backend` and `ci/web` checks both report SUCCESS at its head (no checks at all is a hold, CC-080), and
 only added or modified `server/tests/**/*.py`, `web/app/tests/**/*.ts(x)`, `docs/**/*.md` and `README.md` files, at most
 10 files and 300 lines, never `server/ccd/**`, `scripts/**`, `launcher/**`, `.github/**`, `web/app/src/**`,
 lockfiles, manifests, `plans/**`, `docs/SECURITY.md`, `docs/adr/**`, any dot-folder or dot-file at any depth (`.claude/`, `.mcp.json`, `.codex/`), `__pycache__`, or `AGENTS.md`, `AGENTS.override.md`, `AGENT.md`, `CLAUDE.md`, `CLAUDE.local.md`, `GEMINI.md`, `SKILL.md` anywhere.
@@ -121,7 +135,7 @@ folder, and their `gh` is logged in as Jay. "Agents never merge" and "Jay switch
 review, not technical blocks; ccd reads `auto_merge` only at start, so a config edit does nothing until ccd is
 restarted. The reviewer's "fresh review" is self-reported: ccd checks the recorded APPROVE, its session name and
 the exact head, not who really read the diff. Details and the missing separation (a second GitHub identity or
-branch protection): ADR 0007.
+branch protection): ADR 0007. CC-080 keeps `auto_merge` off until it also detects a PR retargeted after approval.
 
 
 ## P4B additions
