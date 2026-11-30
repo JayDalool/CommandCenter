@@ -386,8 +386,6 @@ class Daemon(LeadChat, HqDaemon):
         self.broker = broker_mod.Shadow(tasks.db) if has_db else None
         self.onboarding = onboarding_mod.Onboarding(tasks.db, enabled=self.onboarding_on) if has_db else None
         self._auto_seen = {}  # project -> GitHub asOf already run through ticket automation
-        self._review_pending = {}   # ticket key -> (project, head, at, pr ref, no CI): review prompts not yet typed (CC-076)
-        self._lead_locks = {}       # project -> asyncio.Lock: one text at a time into a lead's pane (CC-076)
         self.github_fn = github_fn or sources.github
         self.host_fn = host_fn or host_snapshot
         self.git_fn = git_fn or self._git_collect
@@ -885,7 +883,6 @@ class Daemon(LeadChat, HqDaemon):
         self._decorate(snap)
         self._diff_and_alert(snap)    # synchronous: what it logs IS this snapshot
         self._ticket_automation()
-        await self.send_review_prompts()
         await self._auto_merge()
         self._workers_beat()
         snap["seq"] = self.seq if quiet else snap_seq
@@ -1168,7 +1165,6 @@ class Daemon(LeadChat, HqDaemon):
 
     async def work_tick(self, now=None):
         """Remind each idle lead of a project in work mode that tickets can move without Jay (workmode.decide)."""
-        await self.send_review_prompts(now)
         for proj in self._projects():
             key = proj["key"]
             if not self.work.active(key):
@@ -1194,105 +1190,27 @@ class Daemon(LeadChat, HqDaemon):
                             data={"kind": "work_mode_rest", "until": self.work.get(key).get("restUntil")})
             if action != "nudge":
                 continue
-            last = self.work.get(key).get("lastNudgeAt")
-            sent = await self._lead_send(
-                proj, workmode_mod.reminder_text(key, nxt, now, tri), now, "work-mode reminder",
-                # A review prompt typed meanwhile counts as this minute's reminder: never two texts at once.
-                guard=lambda: self.work.get(key).get("lastNudgeAt") == last,
-                after=lambda: self.work.triage_named(key, [t["key"] for t in tri[:workmode_mod.TRIAGE_SHOW]],
-                                                     [t["key"] for t in tri], now))
-            if sent:
-                self._event("action", "action.work_mode", f"work mode reminder → {coordinators.canonical(proj)}",
-                            project=key, agent_id=sent,
-                            data={"kind": "work_mode_nudge", "tickets": [t["key"] for t in nxt[:workmode_mod.SHOW]],
-                                  "triage": [t["key"] for t in tri[:workmode_mod.TRIAGE_SHOW]]})
-
-    async def _lead_send(self, proj, text, now, why, guard=None, after=None):
-        """Type one fixed text into a project's idle lead pane; the pane id, or None when nothing was sent.
-
-        The one path for work-mode reminders and review prompts (CC-076): a lock per project so two never type at
-        once, the pane's status read fresh, an empty input line (never over a draft), the broker's record, and herdr
-        errors caught. A delivery counts toward the day's limit only once it happened (work.nudged)."""
-        key = proj["key"]
-        async with self._lead_locks.setdefault(key, asyncio.Lock()):
-            if guard is not None and not guard():
-                return None
-            r = coordinators.resolution(proj, self.panes) if self.herdr_state["ok"] else {"state": "none"}
-            if r["state"] != "ready":
-                return None
             try:
                 agent = await self._fresh_agent(r["paneId"])
                 if agent["status"] not in ("idle", "done"):       # busy or blocked now: nothing sent, nothing counted
-                    return None
+                    continue
                 # As the night shift does: send only when the input line is plainly empty, never over a draft.
                 screen = await self.herdr.read_tail(agent["pane_id"], 40)
                 if nightshift_mod.input_is_empty(screen["text"]) is not True:
                     self.work.note(key, "input line not empty or not recognised")
-                    return None
-                # CC-076 round 3: the two herdr reads above are awaits; Work Mode, the PR or the reviewer seat can change
-                # while they are pending, so the guard is asked once more, with nothing awaited before the text is typed.
-                if guard is not None and not guard():
-                    return None
-                self._broker("pane.input", key, f"{why} -> pane {agent['pane_id']}")
-                await self.herdr.prompt(agent["pane_id"], text)
-                self.work.nudged(key, now)
-                if after is not None:
-                    after()         # still under the lock: a waiting sender then finds the item consumed
-                return agent["pane_id"]
+                    continue
+                self._broker("pane.input", key, f"work-mode reminder -> pane {agent['pane_id']}")
+                await self.herdr.prompt(agent["pane_id"], workmode_mod.reminder_text(key, nxt, now, tri))
+                self.work.nudged(key, now)                          # counted only once it was delivered
+                # Finding 3: only a delivered reminder marks its blocked tickets as named today.
+                self.work.triage_named(key, [t["key"] for t in tri[:workmode_mod.TRIAGE_SHOW]], [t["key"] for t in tri], now)
+                self._event("action", "action.work_mode", f"work mode reminder → {coordinators.canonical(proj)}",
+                            project=key, agent_id=agent["pane_id"],
+                            data={"kind": "work_mode_nudge", "tickets": [t["key"] for t in nxt[:workmode_mod.SHOW]],
+                                  "triage": [t["key"] for t in tri[:workmode_mod.TRIAGE_SHOW]]})
             except (ActionError, OSError, herdr_mod.HerdrError, asyncio.TimeoutError) as e:
                 self.work.note(key, "reminder failed")
-                log.warning(json.dumps({"msg": "work mode send failed", "project": key, "why": why,
-                                        "error": str(e)[:160]}))
-                return None
-
-    REVIEW_PROMPT = ("Work mode (Command Center): {key}'s PR {ref} at {sha} has {checks} and no review. Take the "
-                     "code-review seat for it now: start a fresh code reviewer per FLOW.md. Never merge or deploy.")
-
-    async def send_review_prompts(self, now=None):
-        """CC-076 (c19): tell a lead in work mode that a PR's checks passed and nobody reviews it. One text per head
-        (pipeline.review_ready is recorded once per head); retried while the lead is busy, dropped once the ticket,
-        the head or the reviewer changes. Work mode off: the event and Slack post stand, nothing is typed."""
-        for key, item in list(self._review_pending.items()):
-            project, head, at, ref, none = item
-            try:
-                t = self.tasks.get(key)
-                w = self.pipeline.work_row(t["id"])
-                reviewer = ((w.get("roles") or {}).get("reviewer") or {}).get("at") or 0
-                if not (t["status"] == "IN_REVIEW" and w["review"]["head"] != head and reviewer <= at
-                        and any(p["head"] == head for p in self._open_prs(t))):
-                    del self._review_pending[key]
-                    continue
-                proj = self._project(project)
-                if proj is None:
-                    continue
-
-                def ready(key=key, item=item, head=head, project=project, at=at):
-                    # Asked under the lead lock and again right before typing (see _lead_send): the item is still
-                    # pending, Work Mode is on, the day's limit holds, no reviewer has taken the seat, and the PR at
-                    # this head is still green and not a draft. Everything is read fresh, nothing carried over.
-                    if self._review_pending.get(key) != item or self.work.day_full(project, now):
-                        return False
-                    if (not self.work.active(project) or registry.paused(project)
-                            or (self.night is not None and self.night.active(project)) or self.chat_budget_check(project)):
-                        return False
-                    t2 = self.tasks.get(key)
-                    w2 = self.pipeline.work_row(t2["id"])
-                    seat = ((w2.get("roles") or {}).get("reviewer") or {}).get("at") or 0
-                    if not (t2["status"] == "IN_REVIEW" and w2["review"]["head"] != head and seat <= at):
-                        return False
-                    pr_now = next((p for p in self._open_prs(t2) if p["head"] == head), None)
-                    return bool(pr_now and pr_now["ciGreen"] and not pr_now["draft"])
-                if not ready():
-                    continue      # off, red or a draft for now: kept, and typed once it is fine again
-                text = self.REVIEW_PROMPT.format(key=key, ref=ref, sha=head[:7],
-                                                 checks="no CI checks" if none else "green checks")
-                if await self._lead_send(proj, text, now, f"review prompt {key}", guard=ready,
-                                         after=lambda key=key, item=item: self._review_pending.pop(key, None)
-                                         if self._review_pending.get(key) == item else None):
-                    self._event("action", "action.work_mode", f"work mode review prompt for {key}", project=project,
-                                data={"kind": "work_mode_review_prompt", "ticket": key})
-            except Exception as e:  # noqa: BLE001 — a prompt must never fail the poll
-                log.warning(json.dumps({"msg": "review prompt failed", "key": key, "error": repr(e)[:200]}))
+                log.warning(json.dumps({"msg": "work mode reminder failed", "project": key, "error": str(e)[:160]}))
 
     def work_state(self, now=None):
         """GET /api/work-mode: per project, on or off, why nothing was sent, and the tickets that can move next."""
@@ -2435,10 +2353,6 @@ class Daemon(LeadChat, HqDaemon):
         names who recorded it, so Slack can post the step under that seat (notify.SEATS); ccd's own steps have none."""
         self._announce(ticket, changes)
         for kind, text, _data in events:
-            if kind == "pipeline.review_ready":
-                # Typed into a lead's pane later, by send_review_prompts (async, behind work mode).
-                self._review_pending[ticket["key"]] = (ticket["project"], _data["head"], time.time(), _data.get("pr") or "",
-                                                       bool(_data.get("ciNone")))
             self._event("tasks", "task.pipeline", f"{ticket['key']} {text}"[:300], project=ticket["project"],
                         ref=ticket["key"], data={"kind": kind, **({"actor": actor} if actor else {})},
                         severity="action" if kind in ("pipeline.gate_opened", "pipeline.blocked",

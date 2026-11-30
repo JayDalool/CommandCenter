@@ -1046,19 +1046,6 @@ class Pipeline:
         passed on another head of the same PR is cleared: the new commits are checked again."""
         def fn(tid, t, w, at):
             status, work, events = inner(tid, t, w, at)
-            rv = w["review"]
-            # CC-076 (c19): checks are green on a PR that nobody has reviewed at this head: say so once per head.
-            # Whether a lead's pane is told is ccd's call (work mode); the event and the Slack post always happen.
-            if (t["status"] == "IN_REVIEW" and status.get("status", "IN_REVIEW") == "IN_REVIEW" and pr.get("ciGreen")
-                    and not pr.get("draft") and pr.get("head") and rv["head"] != pr["head"]
-                    and not (rv.get("pr") and pr.get("ref") != rv["pr"])
-                    and not any(k == "pipeline.review_ready" and (json.loads(d or "{}")).get("head") == pr["head"]
-                                for _a, _b, k, _f, _fr, _to, d in self._events(tid))):
-                sha = pr["head"][:7]
-                events = events + [("pipeline.review_ready",
-                                    f"{pr.get('ref') or 'PR'} at {sha} has {'no CI checks' if pr.get('ciNone') else 'green checks'}"
-                                    f" and no review",
-                                    {"head": pr["head"], "pr": pr.get("ref"), "ciNone": bool(pr.get("ciNone"))})]
             uc = self._flow(tid)["userCheck"] or {}
             if uc.get("result") == "pass" and pr.get("head") and pr["head"] != uc.get("head") \
                     and (not uc.get("pr") or uc["pr"] == pr.get("ref")):

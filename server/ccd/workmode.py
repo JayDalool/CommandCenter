@@ -211,11 +211,6 @@ class WorkMode:
     def get(self, project):
         return dict(self.state.get(project) or {})
 
-    def day_full(self, project, now=None):
-        """DAY_MAX texts already typed into this lead today (a review prompt counts as one, CC-076)."""
-        s = self.state.get(project) or {}
-        return s.get("day") == _day(_now() if now is None else now) and (s.get("dayCount") or 0) >= DAY_MAX
-
     # ---------- the decision ----------
 
     def decide(self, project, status, activity_at, can_move, now=None):

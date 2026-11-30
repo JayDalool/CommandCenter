@@ -1122,11 +1122,6 @@ class TeamThreads(ReplyBase):
         self.assertIn("user check passed\nChecked: Tried the export on 375px", post["text"])
         self.assertIn("User reviewer", post["text"])                      # the seat label on the post
 
-    def test_review_ready_posts_in_the_ticket_thread(self):
-        self.step("SV-49", "pipeline.review_ready", "PR #9 at abc1234 has green checks and no review")
-        root, ready = self.channel_posts()
-        self.assertEqual((ready["thread"], ready["broadcast"]), (root["ts"], False))
-
     def test_milestones_also_show_in_the_channel_and_small_records_stay_out(self):
         self.step("SV-41", "pipeline.criteria", "criteria updated: 3 criteria", "agent:coordinator")
         self.step("SV-41", "pipeline.evidence", "evidence: screenshot", "agent:user-reviewer")

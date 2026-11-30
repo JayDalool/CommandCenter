@@ -129,11 +129,6 @@ The reminder grants nothing; every gate still waits for Jay. It stays quiet whil
 the night shift runs or a budget is on hold, rests 2 hours after 3 reminders with no ticket change, and stops for
 the day after 36 (per Winnipeg day, even if the switch goes off and on).
 
-When a PR's checks pass (or the project has no CI checks) and nobody has reviewed that head, ccd records
-`pipeline.review_ready` once per head and posts it in the ticket's Slack thread. A lead in work mode with an empty,
-idle input line is also told, once, to start a fresh code reviewer; that text counts toward the day's 36 and is
-tried again while the lead is busy, until a reviewer starts. Work mode off: the record and the Slack post only.
-
 ## Who answers a question
 
 A developer's question goes to the technical reviewer first, then the lead, then Jay. A question for Jay is a

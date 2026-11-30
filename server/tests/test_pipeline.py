@@ -92,32 +92,6 @@ class Triage(Base):
         self.assertEqual(got, [True, False])
 
 
-class ReviewReady(Base):
-    def test_green_unreviewed_head_is_recorded_once_per_head(self):
-        key = self.ticket()
-        self.to_review(key)
-        kinds = lambda ev: [k for k, _t, _d in ev]  # noqa: E731
-        self.assertEqual(kinds(self.pl.sync_pr(key, self.pr())[2]), ["pipeline.review_ready"])
-        self.assertEqual(kinds(self.pl.sync_pr(key, self.pr())[2]), [])           # the same head again
-        new = "1" * 40
-        self.assertEqual(kinds(self.pl.sync_pr(key, self.pr(head=new))[2]), ["pipeline.review_ready"])
-
-    def test_not_for_a_draft_red_checks_or_a_head_already_reviewed(self):
-        key = self.ticket()
-        self.to_review(key)
-        self.assertEqual(self.pl.sync_pr(key, self.pr(draft=True))[2], [])
-        self.assertEqual(self.pl.sync_pr(key, self.pr(green=False))[2], [])
-        self.pl.review(key, "REQUEST_CHANGES", HEAD, "agent:reviewer", [{"summary": "x"}], pr=self.pr())
-        self.assertEqual([e for e in self.pl.sync_pr(key, self.pr())[2] if e[0] == "pipeline.review_ready"], [])
-
-    def test_no_ci_checks_are_said_as_such(self):
-        key = self.ticket()
-        self.to_review(key)
-        _t, _c, events = self.pl.sync_pr(key, dict(self.pr(), ciNone=True))
-        self.assertIn("no CI checks", events[0][1])
-        self.assertTrue(events[0][2]["ciNone"])
-
-
 class CliBuild(unittest.TestCase):
     """CC-076: the CLI maps --next-owner onto the existing work route."""
 
