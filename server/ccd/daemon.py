@@ -1183,7 +1183,7 @@ class Daemon(LeadChat, HqDaemon):
                 self.work.note(key, "budget on hold")
                 continue
             rows = self.work_rows(key)
-            nxt, tri = self.work_next(key, rows), workmode_mod.triage(rows)
+            nxt, tri = self.work_next(key, rows), self.work.triage_order(key, workmode_mod.triage(rows), now)
             # With herdr down there is no status: never a reminder.
             r = coordinators.resolution(proj, self.panes) if self.herdr_state["ok"] else {"state": "none"}
             status = r.get("status") if r["state"] == "ready" else None
@@ -1198,12 +1198,14 @@ class Daemon(LeadChat, HqDaemon):
             sent = await self._lead_send(
                 proj, workmode_mod.reminder_text(key, nxt, now, tri), now, "work-mode reminder",
                 # A review prompt typed meanwhile counts as this minute's reminder: never two texts at once.
-                guard=lambda: self.work.get(key).get("lastNudgeAt") == last)
+                guard=lambda: self.work.get(key).get("lastNudgeAt") == last,
+                after=lambda: self.work.triage_named(key, [t["key"] for t in tri[:workmode_mod.TRIAGE_SHOW]],
+                                                     [t["key"] for t in tri], now))
             if sent:
                 self._event("action", "action.work_mode", f"work mode reminder → {coordinators.canonical(proj)}",
                             project=key, agent_id=sent,
                             data={"kind": "work_mode_nudge", "tickets": [t["key"] for t in nxt[:workmode_mod.SHOW]],
-                                  "triage": [t["key"] for t in tri[:10]]})
+                                  "triage": [t["key"] for t in tri[:workmode_mod.TRIAGE_SHOW]]})
 
     async def _lead_send(self, proj, text, now, why, guard=None, after=None):
         """Type one fixed text into a project's idle lead pane; the pane id, or None when nothing was sent.

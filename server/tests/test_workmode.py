@@ -122,6 +122,25 @@ class Supervisor(unittest.TestCase):
     def tick(self, at, status="idle", activity=None, can_move=1):
         return self.w.decide("commandcenter", status, activity, can_move, now=at)
 
+    def test_blocked_tickets_past_the_cap_are_named_first_in_the_next_reminder_and_the_round_restarts(self):
+        # CC-076 Codex final round, finding 3: blocked[:10] named the same oldest ten all day.
+        blocked = triage([row(f"CC-{n}", status="BLOCKED", waiting="jay", triage_=True, number=n) for n in range(1, 13)])
+        keys = lambda rs: [r["key"] for r in rs]                                 # noqa: E731
+        cap = workmode.TRIAGE_SHOW
+        first = self.w.triage_order("commandcenter", blocked, now=T0)
+        self.assertEqual(keys(first)[:cap], [f"CC-{n}" for n in range(1, 11)])
+        self.w.triage_named("commandcenter", keys(first[:cap]), keys(blocked), now=T0)
+        second = self.w.triage_order("commandcenter", blocked, now=T0 + 600)
+        self.assertEqual(keys(second)[:2], ["CC-11", "CC-12"])                   # not yet named today: first
+        self.assertIn("CC-11, CC-12, CC-1", reminder_text("commandcenter", [], now=T0, blocked=second))
+        self.w.triage_named("commandcenter", keys(second[:cap]), keys(blocked), now=T0 + 600)
+        third = self.w.triage_order("commandcenter", blocked, now=T0 + 1200)     # all reached: a new round
+        self.assertEqual(keys(third)[:4], ["CC-9", "CC-10", "CC-1", "CC-2"])
+        self.assertEqual(keys(self.w.triage_order("commandcenter", blocked, now=T0 + 86400))[:2], ["CC-1", "CC-2"])
+        self.w.set("commandcenter", False, now=T0 + 1300)                        # off: the list is not touched
+        self.w.triage_named("commandcenter", ["CC-1"], keys(blocked), now=T0 + 1300)
+        self.assertEqual(keys(self.w.triage_order("commandcenter", blocked, now=T0 + 1300))[:2], ["CC-9", "CC-10"])
+
     def test_off_projects_are_never_reminded_and_switching_validates(self):
         self.assertIsNone(self.w.decide("samvision", "idle", None, 3, now=T0 + 3600))
         with self.assertRaises(workmode.WorkModeError):
@@ -305,6 +324,22 @@ class WorkModeApi(ApiBase):
         self.tick()
         self.assertEqual(self.prompts(), [])
         self.assertEqual(self.daemon.work.get("samvision")["why"], "budget on hold")
+
+    def test_the_next_reminder_names_the_blocked_tickets_the_last_one_left_out(self):
+        # CC-076 Codex final round, finding 3, through work_tick: the names are recorded only once the text was typed.
+        for n in range(1, 13):
+            self.tickets.create("samvision", f"stuck {n}", number=n, status="BLOCKED")
+        self.put("samvision", True, self.dev())
+        self.fake.tails["wE:p2"] = self.EMPTY_PROMPT
+        self.idle_long_ago()
+        self.tick()
+        [p] = self.prompts()
+        self.assertIn("triage today: SV-001, SV-002", p["text"])
+        self.assertNotIn("SV-011", p["text"])
+        self.daemon.work.state["samvision"].update(idleSince=time.time() - 3600, lastNudgeAt=time.time() - 3600)
+        self.tick()
+        self.assertEqual(len(self.prompts()), 2)
+        self.assertIn("triage today: SV-011, SV-012, SV-001", self.prompts()[1]["text"])
 
     def test_a_lead_that_turns_busy_before_the_send_gets_nothing_and_nothing_is_counted(self):
         self.tickets.create("samvision", "feature", number=56, status="INBOX")

@@ -40,6 +40,7 @@ REST_AFTER = 3          # reminders in a row with no ticket change → rest
 REST_S = 2 * 3600       # how long a rest lasts
 DAY_MAX = 36            # reminders per project per local day, whatever happens in between
 SHOW = 3                # tickets named in one reminder
+TRIAGE_SHOW = 10        # blocked tickets named in one reminder; the rest are named first in the next (triage_order)
 TZ = zoneinfo.ZoneInfo("America/Winnipeg")
 KEY_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 
@@ -142,7 +143,7 @@ def reminder_text(project, rows, now=None, blocked=()):
     now = _now() if now is None else now
     nxt = NEXT_PART.format(tickets="; then ".join(describe(r, now) for r in rows[:SHOW])) if rows else ""
     # The triage line is outside SHOW: three busy rows must not hide a blocked ticket for another day.
-    tri = TRIAGE_PART.format(tickets=", ".join(r["key"] for r in blocked[:10])) if blocked else ""
+    tri = TRIAGE_PART.format(tickets=", ".join(r["key"] for r in blocked[:TRIAGE_SHOW])) if blocked else ""
     return REMINDER.format(project=project, next=nxt, triage=tri)
 
 
@@ -194,6 +195,8 @@ class WorkMode:
         now = _now() if now is None else now
         old = self.state.get(project) or {}
         day = {k: old[k] for k in ("day", "dayCount") if old.get("day") == _day(now) and k in old}
+        if old.get("triagedDay") == _day(now):
+            day.update(triagedDay=old["triagedDay"], triaged=list(old.get("triaged") or []))
         if on:
             if project not in self.on:
                 self.on[project] = {"at": now, "by": by}
@@ -280,6 +283,29 @@ class WorkMode:
         count = (s.get("dayCount") or 0) + 1 if s.get("day") == today else 1
         s.update(quiet=self._quiet(s, s.get("progressAt") or 0), lastNudgeAt=now, idleSince=None, day=today,
                  dayCount=count, why="reminded")
+        self._save()
+
+    def triage_order(self, project, blocked, now=None):
+        """CC-076 Codex final round, finding 3: blocked tickets not yet named in a reminder today come first, so a
+        reminder's cap of TRIAGE_SHOW never keeps the same oldest ones in front all day; by ticket number inside."""
+        now = _now() if now is None else now
+        s = self.state.get(project) or {}
+        named = set(s.get("triaged") or []) if s.get("triagedDay") == _day(now) else set()
+        return sorted(blocked, key=lambda r: (r["key"] in named, r.get("number") or 0))
+
+    def triage_named(self, project, keys, blocked_keys, now=None):
+        """A reminder naming `keys` reached the lead. Once every blocked ticket has been named today the round
+        starts again from the ones not in this reminder."""
+        now = _now() if now is None else now
+        s = self.state.get(project)
+        if s is None or project not in self.on or not keys:
+            return
+        today = _day(now)
+        named = set(s.get("triaged") or []) if s.get("triagedDay") == today else set()
+        named |= set(keys)
+        if set(blocked_keys) <= named:
+            named = set(keys)
+        s.update(triagedDay=today, triaged=sorted(named))
         self._save()
 
     def public(self, project, now=None):
