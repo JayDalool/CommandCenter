@@ -1018,66 +1018,41 @@ class Identity(PullBase):
         self.assertEqual(len(self.thread_replies(post["ts"])), 2)   # Jay's own replies get the why in the thread
         self.assert_nothing_changed(ledger)
 
-    def test_c2_a_human_who_is_not_jay_gets_jay_one_fixed_dm_and_nothing_in_the_thread(self):
+    def test_c2_a_message_that_is_not_jays_is_dropped_with_no_dm_no_event_and_no_trace(self):
+        # CC-088 shrink (question 252): no "not from you" DM, no outbox. Jay alone is told why, and only for his own.
         post = self.listed()
         ledger = json.dumps(self.gyst())
-        n0 = len(self.slack_posts)
+        n0, events0 = len(self.slack_posts), len(self.d.events)
         self.assertIsNone(self.say(self.g12, thread=post["ts"], user="U0OTHER01"))
-        new = self.slack_posts[n0:]
-        self.assertEqual(new, [{"channel": "DJAY", "text": f"A message in the {GN} release thread was not from you; "
-                                                          "nothing changed.", "thread": None, "ts": new[0]["ts"]}])
-        self.say(self.g12, thread=post["ts"], user="U0OTHER02")            # within 10 min: no second DM
-        self.say(self.g12, thread=post["ts"], user=JAY, team="T0OTHER")    # another team is not Jay either
-        self.assertEqual(len(self.slack_posts), n0 + 1)
-        self.t[0] += releasemail.FOREIGN_GAP
-        self.say(self.g12, thread=post["ts"], user="U0OTHER01")
-        self.assertEqual(len(self.slack_posts), n0 + 2)
+        self.assertIsNone(self.say(self.g12, thread=post["ts"], user="U0OTHER02"))
+        self.assertIsNone(self.say(self.g12, thread=post["ts"], user=JAY, team="T0OTHER"))   # another team is not Jay
+        self.assertIsNone(self.say(self.g12, thread=post["ts"], user="U0OTHER01", channel="CGY"))
+        self.t[0] += 3600
+        self.assertEqual(len(self.slack_posts), n0)
         self.assertEqual(self.thread_replies(post["ts"]), [])
+        self.assertEqual(len(self.d.events), events0)
         self.assert_nothing_changed(ledger)
 
-    def test_the_notice_waits_for_quiet_hours_to_end_and_goes_once(self):
-        post = self.listed()
-        n0 = len(self.slack_posts)
-        self.t[0] = at(18, 23)                                      # Wed 23:00: quiet hours
-        self.say(self.g12, thread=post["ts"], user="U0OTHER01")
-        self.say(self.g12, thread=post["ts"], user="U0OTHER02")
-        self.tick(at(18, 23, 30))
-        self.tick(at(19, 6, 59))
-        self.assertEqual(len(self.slack_posts), n0)                 # nothing pings Jay in quiet hours
-        self.tick(at(19, 7))
-        new = self.slack_posts[n0:]
-        self.assertEqual([(p["channel"], p["thread"], p["text"]) for p in new],
-                         [("DJAY", None, f"A message in the {GN} release thread was not from you; nothing changed.")])
-        self.tick(at(19, 7, 1))
-        self.say(self.g12, thread=post["ts"], user="U0OTHER01")    # within 10 min of the notice
-        self.assertEqual(len(self.slack_posts), n0 + 1)
-
-    def test_a5_no_sender_or_text_is_kept_jays_marks_survive_and_another_channel_is_ignored(self):
+    def test_a5_no_sender_or_text_is_kept_and_jays_marks_survive(self):
         post = self.listed()
         self.n.to_lead = mock.AsyncMock(return_value={"did": "to_lead", "project": "cto"})
         self.assertEqual(self.say(self.g13, thread="999.0")["did"], "to_lead")       # Jay's own message: one mark
         mark = self.n.seen_events[-1]
-        secret = "U0OTHERSECRET"
-        text = "GYST-12 hunter2-synthetic"
-        n0 = len(self.slack_posts)
-        self.say(text, thread=post["ts"], user=secret, channel="CGY")          # same ts, another channel
-        self.assertEqual(len(self.slack_posts), n0)
-        events0 = len(self.d.events)
+        secret, text = "U0OTHERSECRET", "GYST-12 hunter2-synthetic"
+        n0, events0 = len(self.slack_posts), len(self.d.events)
         with self.assertLogs("ccd", level="DEBUG") as logs:
             import logging
             logging.getLogger("ccd").debug("marker")
             for i in range(1100):
                 self.say(text, thread=post["ts"], user=secret)
         self.assertIn(mark, self.n.seen_events)
-        self.assertEqual(len(self.slack_posts), n0 + 1)
+        self.assertEqual(len(self.slack_posts), n0)
         dump = json.dumps([e for e in self.d.events[events0:]], default=str) + json.dumps(logs.output)
         dump += json.dumps(self.store.db.execute("SELECT key, value FROM kv").fetchall())
         dump += json.dumps(self.n.mail.alerts()) + json.dumps(self.n.status)
         for needle in (secret, "hunter2"):
             self.assertNotIn(needle, dump)
-        # No length either: the only event is the fixed notice, carrying its kind and nothing else.
-        self.assertEqual([(k, kw["data"]) for k, _, kw in self.d.events[events0:]],
-                         [("release.foreign_reply", {"kind": "release.foreign_reply"})])
+        self.assertEqual(self.d.events[events0:], [])
 
     def test_c2_a_non_jay_message_in_a_ticket_thread_or_a_channel_still_posts_nothing(self):
         self.listed()
@@ -1227,59 +1202,16 @@ class Corrections(PullBase):
 class CodexRound1(PullBase):
     """Codex review round 1 of CC-088."""
 
-    def test_1_jays_own_release_thread_reply_waits_for_quiet_hours_to_end(self):
+    def test_1_jays_own_release_thread_reply_in_quiet_hours_pulls_but_posts_nothing(self):
         post = self.listed()
         self.t[0] = at(18, 23)                                      # Wed 23:00: quiet hours
         self.assertEqual(self.say("GYST-12", thread=post["ts"])["did"], "pulled")     # the pull itself is recorded
         self.assertEqual(self.say("ok", thread=post["ts"])["did"], "pull_refused")
         self.tick(at(19, 6, 59))
-        self.assertEqual(self.thread_replies(post["ts"]), [])       # nothing pings Jay in quiet hours
         self.tick(at(19, 7))
-        replies = self.thread_replies(post["ts"])
-        self.assertEqual(len(replies), 2)
-        self.assertTrue(replies[0].startswith(f"Pulled {self.g12}"))
-        self.assertTrue(replies[1].startswith("Nothing pulled"))
-        self.tick(at(19, 7, 1))
-        self.assertEqual(len(self.thread_replies(post["ts"])), 2)
-
-    def test_2_a_reply_after_quiet_hours_but_before_the_tick_gives_one_dm_per_thread(self):
-        post = self.listed()
-        n0 = len(self.slack_posts)
-        self.t[0] = at(18, 23)
-        self.say(self.g12, thread=post["ts"], user="U0OTHER01")    # held
-        self.t[0] = at(19, 7, 0) + 10                               # quiet hours over, no tick yet
-        self.say(self.g12, thread=post["ts"], user="U0OTHER02")
-        self.tick(at(19, 7, 1))
-        self.tick(at(19, 7, 5))
-        self.assertEqual(len(self.slack_posts), n0 + 1)
-
-    def test_3_a_held_notice_survives_a_restart_and_a_failed_post_and_keeps_no_sender(self):
-        post = self.listed()
-        n0 = len(self.slack_posts)
-        self.t[0] = at(18, 23)
-        self.say("GYST-12 hunter2-synthetic", thread=post["ts"], user="U0OTHERSECRET")
-        box = json.dumps(self.store.get("release_mail:outbox")[0])
-        for needle in ("U0OTHERSECRET", "hunter2", "GYST-12"):
-            self.assertNotIn(needle, box)
-        self.wipe_notifier()                                        # a restart in quiet hours
-        self.n._slack.post = mock.Mock(side_effect=notify.SlackError("ratelimited"))
-        self.tick(at(19, 7))
-        self.assertEqual(len(self.slack_posts), n0)
-        self.assertEqual(len(self.n.mail.outbox()["queue"]), 1)    # Slack refused it: still waiting
-        self.n._slack = FakeSlack(self.slack_posts)
-        self.tick(at(19, 7, 1))
-        self.assertEqual([p["text"] for p in self.slack_posts[n0:]],
-                         [f"A message in the {GN} release thread was not from you; nothing changed."])
-        self.assertEqual(self.n.mail.outbox()["queue"], [])
-
-    def test_3_an_outbox_post_with_an_unknown_outcome_is_not_sent_again(self):
-        post = self.listed()
-        n0 = len(self.slack_posts)
-        self.n._slack.post = mock.Mock(side_effect=notify.SlackError("chat.postMessage: TimeoutError", uncertain=True))
-        self.say("GYST-99", thread=post["ts"])
-        self.n._slack = FakeSlack(self.slack_posts)
-        self.tick(MORNING + 60)
-        self.assertEqual((len(self.slack_posts), self.n.mail.outbox()["queue"]), (n0, []))
+        self.tick(at(19, 8))
+        self.assertEqual(self.thread_replies(post["ts"]), [])       # nothing posts in quiet hours, and nothing is held
+        self.assertEqual(set(self.gyst()["pulls"]), {self.g12})
 
     def test_4_slack_errors_that_may_have_posted_are_uncertain(self):
         import io
@@ -1331,48 +1263,33 @@ class CodexRound1(PullBase):
         keys = [self.ticket_n("gyst", 100 + i, f"Item {i:02d} " + "x" * 90, merge_at=at(17, 9)) for i in range(count)]
         return keys
 
-    def test_5_a_long_list_goes_on_in_the_thread_and_every_listed_key_is_shown(self):
+    def test_5_a_list_that_does_not_fit_one_message_says_use_hq_and_lists_nothing_to_pull(self):
         keys = self.big(60)
         post = self.listed()
-        mine = [post] + self.thread_replies_posts(post["ts"])
-        self.assertGreater(len(mine), 1)
-        for p in mine:
-            self.assertLessEqual(len(p["text"]), releasemail.SLACK_CHUNK)
-            self.assertLess(len(p["text"]), notify.POST_LIMIT)
-        text = "\n".join(p["text"] for p in mine)
-        for k in [self.g12, self.g13] + keys:
-            self.assertIn(k, text)
-        self.assertEqual(self.gyst()["slack"]["shown"], self.gyst()["listed"]["scheduled"])
-        # The boundary: each post is full, so its next line would not have fitted.
-        lines = [p["text"].split("\n") for p in mine]
-        for cur, nxt in zip(lines, lines[1:]):
-            self.assertGreater(len("\n".join(cur)) + 1 + len(nxt[0]), releasemail.SLACK_CHUNK)
-        self.assertEqual(self.say(keys[-1], thread=post["ts"])["did"], "pulled")
-
-    def thread_replies_posts(self, ts):
-        return [p for p in self.slack_posts if p["thread"] == ts]
-
-    def test_5_keys_a_failed_continuation_did_not_show_cannot_be_pulled(self):
-        keys = self.big(60)
-        self.tick(DUE)
-        real = self.n._slack.post
-
-        def root_only(channel, text, thread_ts=None, as_=None, broadcast=False):
-            if thread_ts:
-                raise notify.SlackError("chat.postMessage: msg_too_long")
-            return real(channel, text, thread_ts, as_, broadcast)
-        self.n._slack.post = root_only
-        self.tick(MORNING)
-        self.n._slack.post = real
-        post = next(p for p in self.slack_posts if p["text"].startswith(f"*{GN} release"))
-        shown = self.gyst()["slack"]["shown"]
-        self.assertTrue(0 < len(shown) < len(self.gyst()["listed"]["scheduled"]))
-        self.assertEqual(self.gyst()["slack"]["state"], "posted")
-        hidden = keys[-1]
-        self.assertNotIn(hidden, post["text"])
-        r = self.say(hidden, thread=post["ts"])
+        self.assertEqual([p for p in self.slack_posts if p["thread"]], [])         # one message, no continuation
+        self.assertIn("too many items to list here (62)", post["text"])
+        self.assertIn("Command Center (HQ)", post["text"])
+        self.assertNotIn(self.g12, post["text"])
+        self.assertLess(len(post["text"]), releasemail.SLACK_CHUNK)
+        self.assertEqual(self.gyst()["slack"]["shown"], [])
+        r = self.say(keys[-1], thread=post["ts"])
         self.assertIn("not in this release's list", r["say"])
+        self.assertEqual(self.say(self.g12, thread=post["ts"])["did"], "pull_refused")
         self.assertNotIn("pulls", self.gyst())
+
+    def test_5_the_size_boundary_one_message_fits_and_one_character_more_is_too_many(self):
+        post = self.listed()
+        fits = len(post["text"])
+        self.assertEqual(self.gyst()["slack"]["shown"], [self.g12, self.g13])
+        for chunk, listed in ((fits - 1, False), (fits, True)):
+            self.gyst().pop("slack")
+            self.n.mail._save("gyst")
+            n0 = len(self.slack_posts)
+            with mock.patch.object(releasemail, "SLACK_CHUNK", chunk):
+                self.tick(self.t[0] + 60)
+            [new] = [p for p in self.slack_posts[n0:] if p["text"].startswith(f"*{GN} release")]
+            self.assertEqual(self.g12 in new["text"], listed)
+            self.assertEqual(self.gyst()["slack"]["shown"], [self.g12, self.g13] if listed else [])
 
     def test_7_a_typed_alias_in_another_apps_thread_cannot_pull_the_gyst_ticket(self):
         self.listed()
@@ -1396,7 +1313,6 @@ class GoLivePulls(PullBase):
         from .helpers import cfg
         self.real = Daemon(cfg(meter={"enabled": False}), self.store, None, tasks=self.ts)
         self.real._to_coordinator = mock.AsyncMock(return_value="gyst-lead")
-        self.d.going_live = self.real.going_live        # the notifier's daemon is this one in ccd
         for key in (self.g12, self.g13):
             self.ts.db.execute("UPDATE ticket_work SET gate='deploy', deploy=? WHERE ticket_id=(SELECT id FROM tickets "
                                "WHERE key=?)", (json.dumps({"env": "live", "requestedAt": at(17, 11)}), key))
@@ -1450,6 +1366,7 @@ class GoLivePulls(PullBase):
 
         async def meanwhile(project, what, text, data):
             sent.append(text)
+            test.d.going_live = test.real.going_live        # the notifier's daemon is the real one in ccd
             r = await test.n.on_slack({"team_id": TEAM, "event_id": "EvA4", "event": {
                 "type": "message", "user": JAY, "text": test.g12, "channel": "DJAY", "ts": "500.0",
                 "thread_ts": post["ts"], "team": TEAM}})
@@ -1462,8 +1379,39 @@ class GoLivePulls(PullBase):
         self.assertEqual((r["approved"], r["skipped"]), ([self.g12, self.g13], []))    # as the message said
         self.assertTrue(self.deploy(self.g12).get("approvedAt"))
         self.assertNotIn("pulls", self.gyst())
-        self.assertEqual(self.real.going_live, set())
+        self.assertEqual(self.real.going_live, 0)
         self.assertEqual(self.say(self.g13, thread=post["ts"])["did"], "pull_refused")   # Go Live was sent
+
+    def test_a4_an_overlapping_press_cannot_release_the_first_presses_hold(self):
+        # Codex round 2: a second press for the app, even one that is refused, must not let a pull in during the first.
+        post = self.listed()
+        test, seen = self, []
+
+        async def meanwhile(project, what, text, data):
+            if not seen:
+                seen.append(1)
+                try:
+                    await test.real.act_go_live("gyst", "jay", True, [test.g12])     # overlaps; may or may not run
+                except Exception:  # noqa: BLE001 — either outcome is fine; only the hold matters
+                    pass
+                test.d.going_live = test.real.going_live
+                r = await test.n.on_slack({"team_id": TEAM, "event_id": "EvA5", "event": {
+                    "type": "message", "user": JAY, "text": test.g13, "channel": "DJAY", "ts": "501.0",
+                    "thread_ts": post["ts"], "team": TEAM}})
+                test.assertEqual(r["did"], "pull_refused")
+                test.assertIn("Go Live is being sent", r["say"])
+            return "gyst-lead"
+        self.real._to_coordinator = meanwhile
+        self.go_live([self.g12, self.g13])
+        self.assertEqual(self.real.going_live, 0)
+        self.assertNotIn("pulls", self.gyst())
+
+    def test_a4_a_press_for_any_app_blocks_a_pull_in_every_app(self):
+        post = self.listed()
+        self.d.going_live = 1                                       # a SamVision press is being sent
+        self.assertIn("Go Live is being sent", self.say(self.g12, thread=post["ts"])["say"])
+        self.d.going_live = 0
+        self.assertEqual(self.say(self.g12, thread=post["ts"])["did"], "pulled")
 
     def test_a4_a_pull_in_the_ledger_is_read_again_right_before_each_approval(self):
         self.listed()

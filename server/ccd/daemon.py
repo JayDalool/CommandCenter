@@ -398,7 +398,7 @@ class Daemon(LeadChat, HqDaemon):
         self.ptys = None          # pty.PtyManager, set by __main__
         self.records_dir = None   # where task records are written; None = off (tests, previews)
         self.night = None         # nightshift.NightShift (reports + supervisor state); set by __main__
-        self.going_live = set()   # projects whose Go Live press is being sent (CC-088: no Slack pull meanwhile)
+        self.going_live = 0       # Go Live presses being sent right now, any app (CC-088: no Slack pull meanwhile)
         self.uitests = None       # uitests.UiTests (UI test runs and Jay's decisions); set by __main__
         self.notifier = None      # notify.Notifier (Slack and ntfy; off until Jay switches it on); set by __main__
         self._activity = {}       # project → when one of its tickets last changed (night-shift progress)
@@ -3797,9 +3797,10 @@ class Daemon(LeadChat, HqDaemon):
         # The coordinator must be reachable before anything is approved: no approval without the message. Every
         # check that can refuse (409) runs before it; after it, a ticket that cannot be approved (its gate moved
         # since the page loaded) is reported in `errors` and never undoes the others.
-        # CC-088: no Slack pull from here until went_live (ReleaseMail.pull refuses it), so the message's list of
+        # CC-088: no Slack pull from here until went_live (ReleaseMail.pull refuses it while any press runs: a counter,
+        # so an overlapping press cannot clear another's hold), so the message's list of
         # approved tickets stays true (Codex round 1). Nothing awaits between the check above and this line.
-        self.going_live.add(project)
+        self.going_live += 1
         try:
             name = await self._to_coordinator(project, "go-live", text, {"approved": pending})
             approved, errors = [], []
@@ -3817,7 +3818,7 @@ class Daemon(LeadChat, HqDaemon):
             if self.night is not None:
                 self.night.went_live(project, approved)
         finally:
-            self.going_live.discard(project)
+            self.going_live -= 1
         return {"ok": True, "project": project, "coordinator": name, "approved": approved, "skipped": skipped,
                 "errors": errors}
 

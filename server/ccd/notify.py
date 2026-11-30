@@ -1133,13 +1133,9 @@ class Notifier:
         return ev.get("type") == "message" and isinstance(ev.get("text"), str)
 
     async def on_slack(self, payload):
-        """One Events API payload from the socket. Anything not from Jay is dropped without a trace in Slack, except
-        that a plain human message in a release list's thread gets Jay one fixed DM (ReleaseMail.foreign, CC-088)."""
+        """One Events API payload from the socket. Anything not from Jay is dropped without a trace in Slack."""
         ev = (payload or {}).get("event") or {}
-        if not self.settings["slack"]:
-            return None
-        if not self.from_jay(ev, payload.get("team_id")):
-            await self.mail.foreign(ev, payload)
+        if not self.settings["slack"] or not self.from_jay(ev, payload.get("team_id")):
             return None
         # Slack redelivers an event after a missed ack or a reconnect: act on each message once.
         mark = ev.get("client_msg_id") or payload.get("event_id") or f"{ev.get('channel')}:{ev.get('ts')}"
@@ -1157,9 +1153,8 @@ class Notifier:
         self.d._event("notify", "notify.slack_reply", f"Slack reply: {result['did']}",
                       project=result.get("project"), ref=(item or {}).get("ref"),
                       data={"kind": result["did"], "count": len(text)})
-        if result.get("say") and (item or {}).get("type") == "release":
-            await self.mail.say(cid, here, result["say"])      # CC-088: held in quiet hours, kept until Slack takes it
-        elif result.get("say"):
+        # CC-088: nothing posts in quiet hours, so a release thread's answer is dropped then (nothing is held or queued).
+        if result.get("say") and not ((item or {}).get("type") == "release" and in_quiet(self.settings, self.clock())):
             await self._reply(cid, here, result["say"])
         if result.get("message_id") is not None:
             self.threads[f"msg:{result['message_id']}"] = {"type": "origin", "channel": cid, "ts": here,
@@ -1581,7 +1576,6 @@ class Notifier:
                 await self.check_needs()
                 if self.settings["slack"]:
                     await self.summaries()
-                    await self.mail.flush()     # CC-088: release-thread replies and notices held in quiet hours
             except Exception as e:  # noqa: BLE001 — notifications never take ccd down
                 self._fail("notify tick", repr(e))
         if self.settings["releaseMail"]:
