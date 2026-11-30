@@ -365,12 +365,20 @@ class Site7Call(unittest.TestCase):
                 h["Retry-After"] = value
             return urllib.error.HTTPError("https://slack.com/api/x", 429, f"Too Many {WORDS}", h, None)
         waits = []
-        for value, want in (("7", 7), (MARK, 1), ("-5", 0), ("99999", 30), (None, 1), ("2.5", 1), ("", 1)):
+        for value, want in (("7", 7), (MARK, 1), ("-5", 0), ("99999", 30), (None, 1), ("2.5", 1), ("", 1),
+                            ("\u0663", 1), ("1_0", 1), (" 4 ", 4)):
             with self.subTest(str(value)), mock.patch.object(notify.time, "sleep", waits.append):
                 waits.clear()
                 w, _ = web(**{"chat.postMessage": [http429(value), {"ok": True, "ts": "1.0"}]})
                 self.assertEqual(w.post("CCC", "hi")["ts"], "1.0")      # a good header still retries
                 self.assertEqual(waits, [want])
+        class Bad:
+            def get(self, key):
+                raise RuntimeError(WORDS)
+        for headers in (Bad(), 5, object()):                  # a headers object that raises or is not one: 1 second
+            err = urllib.error.HTTPError("https://slack.com/api/x", 429, "x", email.message.Message(), None)
+            err.headers = headers
+            self.assertEqual(notify.retry_wait(err), 1)
         with mock.patch.object(notify.time, "sleep", lambda s: None):
             w, _ = web(**{"chat.postMessage": [http429("1"), http429("1"), http429("1")]})
             with self.assertRaises(notify.SlackError) as c:
@@ -696,15 +704,16 @@ class Wire2Shapes(Base):
             ("post", lambda w: w.post("CCC", "x"), {"chat.postMessage": Resp(b"[1]")},
              "chat.postMessage: unreadable answer"),
         ]
-        for i, ts in enumerate((5, "abc", "1.0\n" + MARK, "", None, ["1.0"], "1" * 30 + ".0")):
+        for i, ts in enumerate((5, "abc", "1.0\n" + MARK, "", None, ["1.0"], "1" * 30 + ".0", "\u0661\u0662.\u0663",
+                                "\uff11.\uff10")):         # digits of other scripts are not digits here
             cases.append((f"ts{i}", lambda w: w.post("CCC", "x"), {"chat.postMessage": {"ok": True, "ts": ts}},
                           "chat.postMessage: unexpected answer"))
         for i, cid in enumerate((5, "bad id", "", None, "C" * 40, ["C1"])):
             cases.append((f"dmid{i}", lambda w: w.dm(JAY), {"conversations.open": {"ok": True, "channel": {"id": cid}}},
                           "conversations.open: unexpected answer"))
-        for i, (name, cid, cursor) in enumerate((("ok-name", 5, None), (5, "C1", None), ("Bad Name", "C1", None),
-                                                  ("a" * 90, "C1", None), ("ok-name", "C 1", None),
-                                                  ("ok-name", "C1", 5), ("ok-name", "C1", "x" * 600))):
+        for i, (name, cid, cursor) in enumerate((("ok-name", 5, None), (5, "C1", None), (["x"], "C1", None),
+                                                  ("ok-name", "C 1", None), ("ok-name", "C1", 5),
+                                                  ("ok-name", "C1", "x" * 600))):
             meta = {} if cursor is None else {"next_cursor": cursor}
             # a second, good page follows, so a bad first page that is accepted shows as a success
             cases.append((f"chan{i}", lambda w: w.channels(),
@@ -748,19 +757,121 @@ class Wire2Shapes(Base):
         self.assertEqual((r.status_code, r.json()["slack"]), (200, False))
         self.assertEqual(r.json()["status"]["lastError"], "slack dm: chat.postMessage: unexpected answer")
 
-    def test_a_channel_list_that_names_a_next_page_for_ever_ends(self):
+    def test_a_channel_list_that_names_new_pages_for_ever_ends_at_the_page_limit(self):
         calls = []
 
         def forever(req):
             calls.append(1)
             if len(calls) > 500:                       # a bound of the test's own: never loop for ever
                 raise AssertionError("no page bound")
-            return {"ok": True, "channels": [], "response_metadata": {"next_cursor": "more"}}
+            return {"ok": True, "channels": [], "response_metadata": {"next_cursor": f"c{len(calls)}"}}
         w, _ = web(**{"conversations.list": forever})
         with self.assertRaises(notify.SlackError) as c:
             w.channels()
         self.assertEqual(str(c.exception), "conversations.list: unexpected answer")
         self.assertEqual(len(calls), notify.CHANNEL_PAGES_MAX)
+
+    def test_a_cursor_seen_before_ends_the_list_at_once(self):
+        calls = []
+
+        def same(req):
+            calls.append(1)
+            if len(calls) > 500:
+                raise AssertionError("no repeat check")
+            return {"ok": True, "channels": [], "response_metadata": {"next_cursor": "again"}}
+        w, _ = web(**{"conversations.list": same})
+        with self.assertRaises(notify.SlackError) as c:
+            w.channels()
+        self.assertEqual(str(c.exception), "conversations.list: unexpected answer")
+        self.assertEqual(len(calls), 2)
+
+    def test_a_channel_name_of_any_form_is_kept_as_on_main_and_reaches_no_output(self):
+        names = ["_hidden", "-dash", "\u65e5\u672c\u8a9e", "a" * 81, "Upper", "has space", f"x{MARK}\n", "dot.name", ""]
+        odd = [{"name": n, "id": f"C{i}"} for i, n in enumerate(names)]
+        needed = [{"name": k, "id": "C" + k.upper()} for k in ("cto", "commandcenter", "samvision", "gyst", "mfe")]
+        w, _ = web(**{"conversations.list": {"ok": True, "channels": odd[:4] + needed + odd[4:]}})
+        self.assertEqual(w.channels(), {c["name"]: c["id"] for c in odd + needed})
+        # a configured name of such a form is found, exactly as it was on main
+        with Logs() as logs:
+            n, d, _, _ = make(settings={"slack": True}, conf={"channels": {"gyst": "_hidden"}})
+            real_store(n, d)
+            n._slack = w
+            self.assertEqual(run(n.channel_id("_hidden")), "C0")
+            # an unconfigured one is not found: the same fixed line as for any missing channel
+            with self.assertRaises(notify.SlackError) as c:
+                run(n.channel_id("nothing-here"))
+            self.assertEqual(str(c.exception), "the bot is not in #nothing-here (type /invite @CommandCenter there)")
+            # nothing about the odd names is in the status, GET /api/notify, events or logs
+            run(n.post("commandcenter", "hello"))
+            blob = sinks(n, d, logs, json.dumps(n.threads, default=str) + json.dumps(n.store.get("notify:threads"), default=str))
+            for m in MARKS + ("dot.name", "Upper", "has space", "-dash"):     # (the configured "_hidden" is config, not Slack)
+                self.assertNotIn(m, blob, m)
+        # a wrong type or shape, or a bad id on a name of any form, is still the fixed error
+        for entry in (None, 5, "x", {"id": "C1"}, {"name": "ok"}, {"name": "ok", "id": "bad id"}, {"name": 5, "id": "C1"},
+                      {"name": "ok", "id": None}, {"name": "_odd", "id": "bad id"}, {"name": ["x"], "id": "C1"}):
+            w, _ = web(**{"conversations.list": {"ok": True, "channels": odd + [entry]}})
+            with self.subTest(repr(entry)), self.assertRaises(notify.SlackError) as c:
+                w.channels()
+            self.assertEqual(str(c.exception), "conversations.list: unexpected answer")
+
+    def test_ok_must_be_exactly_true(self):
+        for ok in (False, "true", "false", 1, 0, [], {}, None, "True", [True]):
+            for what, fn, answers in (
+                    ("post", lambda w: w.post("CCC", "x"), {"chat.postMessage": {"ok": ok, "ts": "1.0"}}),
+                    ("dm", lambda w: w.dm(JAY), {"conversations.open": {"ok": ok, "channel": {"id": "D1"}}}),
+                    ("channels", lambda w: w.channels(),
+                     {"conversations.list": {"ok": ok, "channels": [{"name": "cto", "id": "C1"}]}}),
+                    ("socket_url", lambda w: w.socket_url(), {"apps.connections.open": {"ok": ok, "url": "wss://x.invalid/"}})):
+                with self.subTest(what=what, ok=repr(ok)):
+                    w, _ = web(**answers)
+                    with self.assertRaises(notify.SlackError):
+                        fn(w)
+        missing = {"ts": "1.0"}                                      # no ok at all
+        w, _ = web(**{"chat.postMessage": missing})
+        with self.assertRaises(notify.SlackError):
+            w.post("CCC", "x")
+
+    def test_an_upload_with_ok_not_true_does_not_complete(self):
+        for ok in (False, "true", 1, [], {}, None):
+            with self.subTest("first call", ok=repr(ok)):
+                w, wire = web(**{"files.getUploadURLExternal": {"ok": ok, "upload_url": "https://files.slack.com/u",
+                                                                "file_id": "F1"}})
+                with self.assertRaises(notify.SlackError):
+                    w.upload("CCC", "9.0", "a.md", b"x")
+                self.assertEqual(len(wire.sent), 1)                  # the bytes went nowhere
+            with self.subTest("last call", ok=repr(ok)):
+                w, wire = web(**{"files.getUploadURLExternal": {"ok": True, "upload_url": "https://files.slack.com/u",
+                                                                "file_id": "F1"},
+                                 "files.completeUploadExternal": {"ok": ok, "files": [{"id": "F1"}]}})
+                with self.assertRaises(notify.SlackError):           # not shared into the thread: no success
+                    w.upload("CCC", "9.0", "a.md", b"x")
+        absent = {"files.getUploadURLExternal": {"ok": True, "upload_url": "https://files.slack.com/u", "file_id": "F1"},
+                  "files.completeUploadExternal": {"files": []}}
+        w, _ = web(**absent)
+        with self.assertRaises(notify.SlackError):
+            w.upload("CCC", "9.0", "a.md", b"x")
+
+    def test_the_test_route_is_not_a_success_when_ok_is_not_true(self):
+        from starlette.testclient import TestClient
+        from ccd.api import create_app
+        for ok in (False, "true", 1, [], {}, None):
+            store = Store(os.path.join(tempfile.mkdtemp(), "ccd.db"))
+            self.addCleanup(store.close)
+            d = Daemon(cfg(meter={"enabled": False}), store, None, tasks=None)
+            d.dev_gate = security.DeveloperGate("d" * 43)
+            answer = {"channel": {"id": "DJAY"}, "ts": "1.0"}
+            if ok is not None:
+                answer["ok"] = ok
+            w, _ = web(**{"conversations.open": dict(answer), "chat.postMessage": dict(answer)})
+            d.notifier = notify.Notifier(d, {"notify": {"slack": {"jay_member_id": JAY}}}, slack=w)
+            d.notifier.update_settings({"slack": True})
+            guarded, _ = create_app(d, "t" * 43, 7799)
+            c = TestClient(guarded, base_url="http://127.0.0.1:7799")
+            h = {"x-ccd-token": "t" * 43, "content-type": "application/json"}
+            sid = c.post("/api/developer/unlock", content=json.dumps({"token": "d" * 43}), headers=h).json()["session"]
+            r = c.post("/api/notify/test", content="{}", headers=dict(h, **{"x-ccd-developer": sid}))
+            with self.subTest(ok=repr(ok)):
+                self.assertEqual((r.status_code, r.json()["slack"]), (200, False))
 
     def test_a_bad_upload_url_is_a_clean_slack_error_and_sends_nothing_to_it(self):
         for url in (5, None, ["x"], "https://[" + MARK, "https://files.example.com/" + MARK, "http://files.slack.com/u",
@@ -837,6 +948,48 @@ class ErrorLine(unittest.TestCase):
                 ("slack file", notify.SlackError("file upload: HTTP 500"), "slack file: file upload: HTTP 500")):
             n._fail(what, e)
             self.assertEqual(n.status["lastError"], want)
+
+
+class ClaimedClass(unittest.TestCase):
+    """What an object CLAIMS to be (`__class__`) decides nothing: only its real type does."""
+
+    def test_an_object_that_claims_to_be_a_slack_error_has_no_text_written(self):
+        class Liar(Exception):
+            __class__ = property(lambda self: notify.SlackError)
+
+            def __str__(self):
+                return WORDS
+        e = Liar(WORDS)
+        self.assertTrue(isinstance(e, notify.SlackError))             # the claim works for isinstance...
+        self.assertEqual(notify.error_line(e), "unexpected error")    # ...and is ignored here
+        self.assertEqual(notify.class_name(e), "unexpected error")
+
+        class LiesOS(RuntimeError):
+            __class__ = property(lambda self: OSError)
+        self.assertEqual(notify.class_name(LiesOS()), "unexpected error")
+
+        class NotAnException:
+            __class__ = property(lambda self: BaseException)
+
+            def __str__(self):
+                return WORDS
+        n, d, _, _ = make(settings={"slack": True})
+        n._fail("slack socket", NotAnException())
+        self.assertEqual(n.status["lastError"], "slack socket: unexpected error")
+        n._fail("slack socket", e)
+        self.assertEqual(n.status["lastError"], "slack socket: unexpected error")
+
+        class Str(str):                                         # a str subclass is not a line ccd chose either
+            pass
+        n._fail("slack socket", Str(WORDS))
+        self.assertEqual(n.status["lastError"], "slack socket: unexpected error")
+        for m in MARKS:
+            self.assertNotIn(m, json.dumps(d.events, default=str))
+
+    def test_a_real_subclass_of_slack_error_keeps_its_own_line(self):
+        class Mine(notify.SlackError):
+            pass
+        self.assertEqual(notify.error_line(Mine("chat.postMessage: invalid_auth")), "chat.postMessage: invalid_auth")
 
 
 class FixedLines(unittest.TestCase):
@@ -968,13 +1121,48 @@ class Loopback(Base):
 
 
 class Runbook(unittest.TestCase):
+    """The table of what Last error means cannot drift from the code: every name in the closed class table, every
+    Slack code and every fixed line ccd can write has a row."""
+    TEXT = (pathlib.Path(__file__).resolve().parents[2] / "docs" / "runbooks" / "slack-and-ntfy.md").read_text()
+    SECTION = TEXT[TEXT.index("## What Last error means"):TEXT.index("## Release email")]
+
+    def test_every_class_name_in_the_table_has_a_row(self):
+        names = [name for _, name in notify._known_classes()]
+        self.assertGreater(len(names), 30)
+        for name in names:
+            self.assertRegex(self.SECTION, rf"(?<![A-Za-z_]){name}(?![A-Za-z_])", name)
+
+    def test_every_slack_code_has_a_row(self):
+        for code in sorted(notify.SLACK_CODES):
+            self.assertRegex(self.SECTION, rf"(?<![A-Za-z_]){code}(?![A-Za-z_])", code)
+
+    def test_every_fixed_line_the_slack_calls_can_write_has_a_row(self):
+        """The lines are read from the code: each constant part of a SlackError message in SlackWeb, plus the codes and
+        classes ccd words itself."""
+        tree = ast.parse((pathlib.Path(notify.__file__)).read_text())
+        web_class = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "SlackWeb")
+        phrases = set()
+        for node in ast.walk(web_class):
+            if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "SlackError" and node.args:
+                arg = node.args[0]
+                parts = [arg] if isinstance(arg, ast.Constant) else arg.values if isinstance(arg, ast.JoinedStr) else []
+                for part in parts:
+                    if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                        text = part.value.strip(": ").strip()
+                        if text:
+                            phrases.add(text.split(": ")[-1])
+        phrases |= {notify.UNKNOWN_CODE, notify.UNEXPECTED, "failed", "HTTP"}
+        self.assertTrue({"unreadable answer", "unexpected answer", "rate limited", "no Slack upload URL", "HTTP"} <= phrases,
+                        phrases)
+        for phrase in sorted(phrases):
+            self.assertIn(phrase, self.SECTION, phrase)
+
     def test_the_runbook_names_each_line_this_file_expects(self):
-        text = (pathlib.Path(__file__).resolve().parents[2] / "docs" / "runbooks" / "slack-and-ntfy.md").read_text()
-        for line in ("slack socket: InvalidStatus 403", "ConnectionRefusedError 111", "slack dm: chat.postMessage: invalid_auth",
+        for line in ("slack socket: InvalidStatus 403", "ConnectionRefusedError", "slack dm: chat.postMessage: invalid_auth",
                      "missing_scope", "not_allowed_token_type", "not_in_channel", "unknown error", "unreadable answer",
-                     "no Slack upload URL", "slack file:", "notify tick:", "notify event:", "InvalidURI", "ratelimited",
-                     "unexpected error"):
-            self.assertIn(line, text)
+                     "no Slack upload URL", "slack file:", "unexpected error", "InvalidURI", "ratelimited",
+                     "ntfy: <class>", "release mail:"):
+            self.assertIn(line, self.SECTION)
 
 
 # ---- the guards: _fail, SlackError and the log may only be given words ccd chose ------------------------------
@@ -1100,7 +1288,7 @@ def binding_violations(src, filename="notify.py", funcs=None):
                     ok = ((isinstance(par, ast.Call) and par.func is node)
                           or (isinstance(par, ast.ExceptHandler) and par.type is node)
                           or (isinstance(par, ast.Tuple) and isinstance(parents.get(par), ast.ExceptHandler))
-                          or (isinstance(par, ast.Call) and isinstance(par.func, ast.Name) and par.func.id == "isinstance"))
+                          or (isinstance(par, ast.Call) and isinstance(par.func, ast.Name) and par.func.id in ("isinstance", "issubclass")))
                     if not ok:
                         flag(node, "alias of SlackError")
                 if isinstance(node, ast.Name) and ident == "log" and not (

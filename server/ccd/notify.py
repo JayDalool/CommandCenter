@@ -200,10 +200,9 @@ SLACK_CODES = frozenset("""
 UNKNOWN_CODE = "unknown error"
 # Shapes of the fields ccd uses from an otherwise valid answer; anything else is the same SlackError as a wrong-shape
 # answer, so a malformed value is never stored as a thread key, a channel id or an upload target (CC-106, condition C).
-TS_RE = re.compile(r"\d{1,16}\.\d{1,9}")
+TS_RE = re.compile(r"[0-9]{1,16}\.[0-9]{1,9}")      # [0-9], not \d: \d also matches digits of other scripts
 ID_RE = re.compile(r"[A-Za-z0-9]{1,32}")
 CHANNEL_PAGES_MAX = 50
-CHANNEL_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}")
 RETRY_AFTER_MAX = 30
 
 
@@ -220,7 +219,9 @@ def retry_wait(err):
     (CC-106: a bad header used to raise out of the except block with Slack's text in it). Takes the HTTPError itself,
     so no caller handles the header's text."""
     try:
-        return max(0, min(RETRY_AFTER_MAX, int(str((getattr(err, "headers", None) or {}).get("Retry-After")).strip())))
+        raw = str((getattr(err, "headers", None) or {}).get("Retry-After")).strip()
+        # ASCII digits only: int() would also read digits of other scripts and "1_0"
+        return max(0, min(RETRY_AFTER_MAX, int(raw))) if re.fullmatch(r"-?[0-9]{1,9}", raw) else 1
     except Exception:  # noqa: BLE001 — any odd header is just "1 second"
         return 1
 
@@ -284,7 +285,7 @@ def class_name(e):
     try:
         best = None
         for cls, name in _known_classes():
-            if isinstance(e, cls) and (best is None or len(cls.__mro__) > len(best[0].__mro__)):
+            if issubclass(type(e), cls) and (best is None or len(cls.__mro__) > len(best[0].__mro__)):
                 best = (cls, name)
         return best[1] if best else UNEXPECTED
     except Exception:  # noqa: BLE001
@@ -296,23 +297,23 @@ def error_line(e):
     else a name from a closed table (class_name) and, when there is one, a number from a fixed place: the HTTP status
     of a refused WebSocket upgrade, the close code, or errno. Never str(), repr() or args: a connection error can carry
     Slack's one-time ticket URL, a file path or message words."""
-    if isinstance(e, SlackError):
+    if issubclass(type(e), SlackError):        # by the real type: an object that only CLAIMS to be one is not trusted
         return str(e)
     name = class_name(e)
     if name == UNEXPECTED:
         return name
     number = None
     try:
-        if isinstance(e, OSError):
+        if issubclass(type(e), OSError):
             number = _small_int(e.errno, 1, 4095)
         else:
             try:
                 from websockets.exceptions import ConnectionClosed, InvalidStatus
             except ImportError:      # pragma: no cover — websockets is pinned in requirements.txt
                 ConnectionClosed = InvalidStatus = ()
-            if isinstance(e, InvalidStatus):
+            if issubclass(type(e), InvalidStatus):
                 number = _small_int(e.response.status_code, 100, 599)
-            elif isinstance(e, ConnectionClosed):
+            elif issubclass(type(e), ConnectionClosed):
                 number = _small_int(e.rcvd.code, 1000, 4999)
     except Exception:  # noqa: BLE001 — an attribute that is missing or raises is simply left out
         number = None
@@ -468,7 +469,7 @@ class SlackWeb:
                 raise SlackError(f"{method}: {class_name(e)}") from None
             if not isinstance(out, dict):
                 raise SlackError(f"{method}: unreadable answer")
-            if not out.get("ok"):
+            if out.get("ok") is not True:          # exactly true: "true", 1, [] or a missing ok are failures
                 raise SlackError(f"{method}: {slack_code(out.get('error'))}")
             return out
         raise SlackError(f"{method}: rate limited")
@@ -519,7 +520,7 @@ class SlackWeb:
         return self.call("files.completeUploadExternal", body, form=True)
 
     def channels(self):
-        out, cursor = {}, None
+        out, cursor, seen = {}, None, set()
         for _page in range(CHANNEL_PAGES_MAX):      # an answer that names a next page for ever must end (CC-106)
             body = {"types": "private_channel,public_channel", "exclude_archived": True, "limit": 200}
             if cursor:
@@ -527,16 +528,24 @@ class SlackWeb:
             r = self.call("conversations.list", body, form=True)     # as JSON, Slack lists public channels only
             try:
                 for c in r.get("channels") or []:
-                    if not (CHANNEL_NAME_RE.fullmatch(c["name"]) and ID_RE.fullmatch(c["id"])):
+                    name, cid = c["name"], c["id"]
+                    if type(name) is not str or type(cid) is not str:
                         raise ValueError
-                    out[c["name"]] = c["id"]
+                    # The name only keys the private _ids dict and is looked up by the configured name, so a name of
+                    # any form is kept exactly as on main; it is never written anywhere (CC-106).
+                    if not ID_RE.fullmatch(cid):
+                        raise ValueError
+                    out[name] = cid
                 cursor = (r.get("response_metadata") or {}).get("next_cursor")
                 if cursor is not None and not (isinstance(cursor, str) and len(cursor) <= 512):
+                    raise ValueError
+                if cursor and cursor in seen:       # the same next page again would never end
                     raise ValueError
             except Exception:  # noqa: BLE001 — an answer of another shape is a SlackError, not a route 500 (CC-106)
                 raise SlackError("conversations.list: unexpected answer") from None
             if not cursor:
                 return out
+            seen.add(cursor)
         raise SlackError("conversations.list: unexpected answer")
 
     def dm(self, user):
@@ -866,7 +875,10 @@ class Notifier:
         """Record one failure. `e` is the exception itself, never its text (CC-106): error_line() says only its class
         and a fixed number. A string is for ccd's own fixed lines (release mail) and is still redacted."""
         try:
-            line = error_line(e) if isinstance(e, BaseException) else str(e)
+            # By the real type, never __class__: only a str is a line ccd chose; error_line() describes anything else
+            # by its class (an exception) or as the fixed "unexpected error" (any other object, whose str() could be
+            # any text).
+            line = e if type(e) is str else error_line(e)
             msg = redact(line)[0][:200]
         except Exception:  # noqa: BLE001
             msg = "error"
