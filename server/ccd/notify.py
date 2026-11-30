@@ -198,11 +198,20 @@ SLACK_CODES = frozenset("""
     method_deprecated deprecated_endpoint team_added_to_org
 """.split())
 UNKNOWN_CODE = "unknown error"
-# Shapes of the fields ccd uses from an otherwise valid answer; anything else is the same SlackError as a wrong-shape
-# answer, so a malformed value is never stored as a thread key, a channel id or an upload target (CC-106, condition C).
+# Shapes of the fields ccd uses from an otherwise valid answer. A malformed timestamp, dm id, file id or upload URL is the
+# same SlackError as a wrong-shape answer, so it never reports success; a malformed channel entry is skipped (CC-106,
+# condition C). An id is ASCII letters, digits, "_" and "-" only: it becomes a thread key, a request body field and a
+# stored value, so text that carries more (a URL, a token) must never pass for one.
 TS_RE = re.compile(r"[0-9]{1,16}\.[0-9]{1,9}")      # [0-9], not \d: \d also matches digits of other scripts
-ID_RE = re.compile(r"[A-Za-z0-9]{1,32}")
+ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 CHANNEL_PAGES_MAX = 50
+
+
+def clean_id(value):
+    """A Slack id (channel, dm or file) ccd may keep: ASCII text of the id shape that the secret filter would also
+    leave alone, so a token-shaped value is not an id either (CC-106). Ids reach the request body sent back to Slack and
+    the thread keys in the notifier's store, never the status, API, events or log."""
+    return type(value) is str and bool(ID_RE.fullmatch(value)) and not redact(value)[1]
 RETRY_AFTER_MAX = 30
 
 
@@ -298,7 +307,9 @@ def error_line(e):
     of a refused WebSocket upgrade, the close code, or errno. Never str(), repr() or args: a connection error can carry
     Slack's one-time ticket URL, a file path or message words."""
     if issubclass(type(e), SlackError):        # by the real type: an object that only CLAIMS to be one is not trusted
-        return str(e)
+        # The text ccd put in it (args[0], a plain str), never str(e): a subclass could override __str__.
+        text = e.args[0] if e.args else ""
+        return text if type(text) is str else UNEXPECTED
     name = class_name(e)
     if name == UNEXPECTED:
         return name
@@ -486,7 +497,7 @@ class SlackWeb:
             body["username"], body["icon_emoji"] = as_
         r = self.call("chat.postMessage", body)
         ts = r.get("ts")
-        if not (isinstance(ts, str) and TS_RE.fullmatch(ts)):
+        if not (type(ts) is str and TS_RE.fullmatch(ts)):
             raise SlackError("chat.postMessage: unexpected answer")
         return r
 
@@ -495,7 +506,7 @@ class SlackWeb:
         offers. Ask for an upload URL, send the bytes there (no token: the URL is signed), then share the file."""
         r = self.call("files.getUploadURLExternal", {"filename": name, "length": len(data)}, form=True)
         url, fid = r.get("upload_url"), r.get("file_id")
-        if not (isinstance(fid, str) and ID_RE.fullmatch(fid)):
+        if not clean_id(fid):
             raise SlackError("files.getUploadURLExternal: unexpected answer")
         try:
             parts = urllib.parse.urlsplit(url)
@@ -520,39 +531,39 @@ class SlackWeb:
         return self.call("files.completeUploadExternal", body, form=True)
 
     def channels(self):
+        """Channel name -> id. An entry that is not an object, or whose name or id is not usable text, is skipped: one
+        channel ccd does not need must never cost the list (main raised a bare TypeError or KeyError on such an entry
+        and lost it). A list that cannot end (a cursor seen before, or CHANNEL_PAGES_MAX pages) returns what was read:
+        a channel not read is then simply not found, the same as one the bot is not in."""
         out, cursor, seen = {}, None, set()
-        for _page in range(CHANNEL_PAGES_MAX):      # an answer that names a next page for ever must end (CC-106)
+        for _page in range(CHANNEL_PAGES_MAX):
             body = {"types": "private_channel,public_channel", "exclude_archived": True, "limit": 200}
             if cursor:
                 body["cursor"] = cursor
             r = self.call("conversations.list", body, form=True)     # as JSON, Slack lists public channels only
-            try:
-                for c in r.get("channels") or []:
-                    name, cid = c["name"], c["id"]
-                    if type(name) is not str or type(cid) is not str:
-                        raise ValueError
-                    # The name only keys the private _ids dict and is looked up by the configured name, so a name of
-                    # any form is kept exactly as on main; it is never written anywhere (CC-106).
-                    if not ID_RE.fullmatch(cid):
-                        raise ValueError
+            listed = r.get("channels") or []                         # missing or null: no channels, as on main
+            meta = r.get("response_metadata") or {}
+            if not isinstance(listed, list) or not isinstance(meta, dict):
+                raise SlackError("conversations.list: unexpected answer")
+            cursor = meta.get("next_cursor")
+            if not (cursor is None or isinstance(cursor, str)):
+                raise SlackError("conversations.list: unexpected answer")
+            for c in listed:
+                name, cid = (c.get("name"), c.get("id")) if isinstance(c, dict) else (None, None)
+                # The name only keys the private _ids dict and is looked up by the configured name, so a name of any
+                # form is kept as on main; it is never written anywhere (CC-106).
+                if type(name) is str and clean_id(cid):
                     out[name] = cid
-                cursor = (r.get("response_metadata") or {}).get("next_cursor")
-                if cursor is not None and not (isinstance(cursor, str) and len(cursor) <= 512):
-                    raise ValueError
-                if cursor and cursor in seen:       # the same next page again would never end
-                    raise ValueError
-            except Exception:  # noqa: BLE001 — an answer of another shape is a SlackError, not a route 500 (CC-106)
-                raise SlackError("conversations.list: unexpected answer") from None
-            if not cursor:
+            if not cursor or cursor in seen:
                 return out
             seen.add(cursor)
-        raise SlackError("conversations.list: unexpected answer")
+        return out
 
     def dm(self, user):
         r = self.call("conversations.open", {"users": user})
         try:
             cid = r["channel"]["id"]
-            if not ID_RE.fullmatch(cid):
+            if not clean_id(cid):
                 raise ValueError
             return cid
         except Exception:  # noqa: BLE001
@@ -560,7 +571,7 @@ class SlackWeb:
 
     def socket_url(self):
         url = self.call("apps.connections.open", token=self.app).get("url")
-        if not (isinstance(url, str) and 0 < len(url) <= 2048):
+        if type(url) is not str or not url:
             raise SlackError("apps.connections.open: unexpected answer")
         return url
 

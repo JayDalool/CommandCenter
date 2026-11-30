@@ -693,9 +693,13 @@ class Wire2Shapes(Base):
             ("dm", lambda w: w.dm(JAY), {"conversations.open": {"ok": True}}, "conversations.open: unexpected answer"),
             ("dm2", lambda w: w.dm(JAY), {"conversations.open": {"ok": True, "channel": [1]}},
              "conversations.open: unexpected answer"),
-            ("channels", lambda w: w.channels(), {"conversations.list": {"ok": True, "channels": [{"id": "C1"}]}},
-             "conversations.list: unexpected answer"),
             ("channels2", lambda w: w.channels(), {"conversations.list": {"ok": True, "channels": 5}},
+             "conversations.list: unexpected answer"),
+            ("channels3", lambda w: w.channels(), {"conversations.list": {"ok": True, "channels": {"name": "x", "id": "C1"}}},
+             "conversations.list: unexpected answer"),
+            ("channels4", lambda w: w.channels(), {"conversations.list": {"ok": True, "channels": "gyst"}},
+             "conversations.list: unexpected answer"),
+            ("channels5", lambda w: w.channels(), {"conversations.list": {"ok": True, "channels": [], "response_metadata": [1]}},
              "conversations.list: unexpected answer"),
             ("socket", lambda w: w.socket_url(), {"apps.connections.open": {"ok": True}},
              "apps.connections.open: unexpected answer"),
@@ -708,23 +712,10 @@ class Wire2Shapes(Base):
                                 "\uff11.\uff10")):         # digits of other scripts are not digits here
             cases.append((f"ts{i}", lambda w: w.post("CCC", "x"), {"chat.postMessage": {"ok": True, "ts": ts}},
                           "chat.postMessage: unexpected answer"))
-        for i, cid in enumerate((5, "bad id", "", None, "C" * 40, ["C1"])):
+        for i, cid in enumerate((5, "bad id", "", None, "C" * 70, ["C1"], "C\x00", f"https://host.invalid/?x={MARK}", BOT, APP, "C1/" + MARK)):
             cases.append((f"dmid{i}", lambda w: w.dm(JAY), {"conversations.open": {"ok": True, "channel": {"id": cid}}},
                           "conversations.open: unexpected answer"))
-        for i, (name, cid, cursor) in enumerate((("ok-name", 5, None), (5, "C1", None), (["x"], "C1", None),
-                                                  ("ok-name", "C 1", None), ("ok-name", "C1", 5),
-                                                  ("ok-name", "C1", "x" * 600))):
-            meta = {} if cursor is None else {"next_cursor": cursor}
-            # a second, good page follows, so a bad first page that is accepted shows as a success
-            cases.append((f"chan{i}", lambda w: w.channels(),
-                          {"conversations.list": [{"ok": True, "channels": [{"name": name, "id": cid}],
-                                                   "response_metadata": meta},
-                                                  {"ok": True, "channels": [{"name": "later", "id": "C9"}]}]},
-                          "conversations.list: unexpected answer"))
-        cases.append(("meta", lambda w: w.channels(), {"conversations.list": {"ok": True, "channels": [],
-                                                                                "response_metadata": [1]}},
-                      "conversations.list: unexpected answer"))
-        for i, fid in enumerate((5, "", "bad id", None, ["F1"])):
+        for i, fid in enumerate((5, "", "bad id", None, ["F1"], f"https://host.invalid/?x={MARK}", BOT, APP)):
             cases.append((f"fid{i}", lambda w: w.upload("CCC", "9.0", "a.md", b"x"),
                           {"files.getUploadURLExternal": {"ok": True, "upload_url": "https://files.slack.com/u",
                                                           "file_id": fid}},
@@ -757,62 +748,148 @@ class Wire2Shapes(Base):
         self.assertEqual((r.status_code, r.json()["slack"]), (200, False))
         self.assertEqual(r.json()["status"]["lastError"], "slack dm: chat.postMessage: unexpected answer")
 
-    def test_a_channel_list_that_names_new_pages_for_ever_ends_at_the_page_limit(self):
+    def test_a_channel_list_that_names_new_pages_for_ever_returns_what_was_read_at_the_page_limit(self):
         calls = []
 
         def forever(req):
             calls.append(1)
-            if len(calls) > 500:                       # a bound of the test's own: never loop for ever
-                raise AssertionError("no page bound")
-            return {"ok": True, "channels": [], "response_metadata": {"next_cursor": f"c{len(calls)}"}}
+            if len(calls) > 500:                       # the fake's own end, whatever the code does: it never hangs
+                return {"ok": True, "channels": []}
+            return {"ok": True, "channels": [{"name": f"c{len(calls)}", "id": f"C{len(calls)}"}],
+                    "response_metadata": {"next_cursor": f"c{len(calls)}"}}
         w, _ = web(**{"conversations.list": forever})
-        with self.assertRaises(notify.SlackError) as c:
-            w.channels()
-        self.assertEqual(str(c.exception), "conversations.list: unexpected answer")
+        got = w.channels()
         self.assertEqual(len(calls), notify.CHANNEL_PAGES_MAX)
+        self.assertEqual(len(got), notify.CHANNEL_PAGES_MAX)            # nothing read is lost
+        self.assertEqual(got["c1"], "C1")
+        self.assertNotIn(f"c{notify.CHANNEL_PAGES_MAX + 1}", got)
 
-    def test_a_cursor_seen_before_ends_the_list_at_once(self):
+    def test_a_cursor_seen_before_returns_what_was_read_at_once(self):
         calls = []
 
         def same(req):
             calls.append(1)
             if len(calls) > 500:
-                raise AssertionError("no repeat check")
-            return {"ok": True, "channels": [], "response_metadata": {"next_cursor": "again"}}
+                return {"ok": True, "channels": []}
+            return {"ok": True, "channels": [{"name": f"c{len(calls)}", "id": f"C{len(calls)}"}],
+                    "response_metadata": {"next_cursor": "again"}}
         w, _ = web(**{"conversations.list": same})
-        with self.assertRaises(notify.SlackError) as c:
-            w.channels()
-        self.assertEqual(str(c.exception), "conversations.list: unexpected answer")
+        self.assertEqual(w.channels(), {"c1": "C1", "c2": "C2"})
         self.assertEqual(len(calls), 2)
 
+    def test_a_channel_not_read_before_the_limit_is_not_found_with_the_fixed_line(self):
+        state = {"n": 0}
+
+        def pages(req):
+            state["n"] += 1
+            n = state["n"]
+            if n > 500:
+                return {"ok": True, "channels": []}
+            return {"ok": True, "channels": [{"name": f"c{n}", "id": f"C{n}"}], "response_metadata": {"next_cursor": f"p{n}"}}
+        n, d, _, _ = make(settings={"slack": True})
+        n._slack, _ = web(**{"conversations.list": pages})
+        with self.assertRaises(notify.SlackError) as c:
+            run(n.channel_id("gyst"))
+        self.assertEqual(str(c.exception), "the bot is not in #gyst (type /invite @CommandCenter there)")
+        self.assertEqual(run(n.channel_id("c3")), "C3")                 # one that was read is found
+
+    def test_a_channel_entry_ccd_does_not_need_never_costs_the_list(self):
+        needed = [{"name": k, "id": "C" + k.upper()} for k in ("cto", "commandcenter", "samvision", "gyst", "mfe")]
+        bad = [None, 5, "x", ["name"], {"id": "C1"}, {"name": "ok"}, {"name": 5, "id": "C1"}, {"name": [MARK], "id": "C1"},
+               {"name": "ok1", "id": None}, {"name": "ok2", "id": 5}, {"name": "ok3", "id": ""}, {"name": "ok4", "id": "C 1"},
+               {"name": "ok5", "id": "C" * 70}, {"name": "ok6", "id": MARK + " words"}, {"name": "ok7", "id": "C\x00"},
+               {"name": MARK, "id": ["C1"]}, {"name": {"a": MARK}, "id": "C1"},
+               {"name": "ok8", "id": f"https://host.invalid/path?x={MARK}"}, {"name": "ok9", "id": BOT},
+               {"name": "ok10", "id": APP}, {"name": "ok11", "id": "C1/../" + MARK}, {"name": "ok12", "id": "C1:" + MARK}]
+        w, _ = web(**{"conversations.list": {"ok": True, "channels": bad[:8] + needed + bad[8:]}})
+        got = w.channels()
+        self.assertEqual(got, {c["name"]: c["id"] for c in needed})
+        self.assertNotIn(MARK, json.dumps(got))
+        with Logs() as logs:
+            n, d, _, _ = make(settings={"slack": True})
+            real_store(n, d)
+            n._slack = w
+            self.assertEqual(run(n.channel_id("gyst")), "CGYST")
+            run(n.post("commandcenter", "hello"))
+            self.assertClean(logs)
+        # if the configured channel's own entry is the bad one, the lookup ends as for a channel that is not there
+        w, _ = web(**{"conversations.list": {"ok": True, "channels": [{"name": "gyst", "id": None}] + needed[:1]}})
+        n, d, _, _ = make(settings={"slack": True})
+        n._slack = w
+        with self.assertRaises(notify.SlackError) as c:
+            run(n.channel_id("gyst"))
+        self.assertEqual(str(c.exception), "the bot is not in #gyst (type /invite @CommandCenter there)")
+
+    def test_a_missing_or_null_channel_list_is_empty_as_on_main_and_another_shape_is_the_fixed_error(self):
+        for answer in ({"ok": True}, {"ok": True, "channels": None}, {"ok": True, "channels": []}):
+            w, _ = web(**{"conversations.list": answer})
+            self.assertEqual(w.channels(), {})
+        for channels in ({"name": "x", "id": "C1"}, "gyst", 5, True, 1.5):
+            w, _ = web(**{"conversations.list": {"ok": True, "channels": channels}})
+            with self.subTest(repr(channels)), self.assertRaises(notify.SlackError) as c:
+                w.channels()
+            self.assertEqual(str(c.exception), "conversations.list: unexpected answer")
+        for meta in ([1], "x", {"next_cursor": 5}, {"next_cursor": ["a"]}, {"next_cursor": {}}):
+            w, _ = web(**{"conversations.list": {"ok": True, "channels": [{"name": "a", "id": "C1"}],
+                                                 "response_metadata": meta}})
+            with self.subTest(repr(meta)), self.assertRaises(notify.SlackError) as c:
+                w.channels()
+            self.assertEqual(str(c.exception), "conversations.list: unexpected answer")
+
+    def test_a_long_cursor_and_a_long_socket_url_are_accepted_as_on_main(self):
+        w, _ = web(**{"conversations.list": [{"ok": True, "channels": [{"name": "a", "id": "C1"}],
+                                              "response_metadata": {"next_cursor": "x" * 3000}},
+                                             {"ok": True, "channels": [{"name": "b", "id": "C2"}]}]})
+        self.assertEqual(w.channels(), {"a": "C1", "b": "C2"})
+        w, _ = web(**{"apps.connections.open": {"ok": True, "url": "wss://x.invalid/?t=" + "a" * 3000}})
+        self.assertTrue(w.socket_url().startswith("wss://x.invalid/"))
+
+    def test_a_very_long_socket_url_is_used_and_written_nowhere_even_when_connect_refuses_it(self):
+        from websockets.exceptions import InvalidURI
+        long_url = f"wss://wss-primary.invalid/link/?ticket={MARK}-" + "t" * 5000 + f"&app_id=A0{MARK}"
+
+        class Slack(FakeSlack):
+            def socket_url(self):
+                return long_url
+        n, d, _, _ = make(settings={"slack": True})
+        real_store(n, d)
+        n._slack = Slack()
+        seen = []
+
+        def connect(url, **kw):
+            seen.append(url)
+            self.d_stop = True
+            n.d._stopping = True
+            raise InvalidURI(url, f"refused {url}")
+
+        async def fake_sleep(s):
+            return None
+        with Logs() as logs, mock.patch.object(notify.asyncio, "sleep", fake_sleep):
+            run(n.socket_loop(connect=connect))
+            self.assertEqual(seen, [long_url])                          # the whole URL reached connect
+            self.assertEqual(n.status["lastError"], "slack socket: InvalidURI")
+            blob = sinks(n, d, logs, json.dumps(n.threads, default=str))
+            for m in MARKS + ("wss-primary", "app_id"):
+                self.assertNotIn(m, blob, m)
+
     def test_a_channel_name_of_any_form_is_kept_as_on_main_and_reaches_no_output(self):
-        names = ["_hidden", "-dash", "\u65e5\u672c\u8a9e", "a" * 81, "Upper", "has space", f"x{MARK}\n", "dot.name", ""]
+        names = ["_hidden", "-dash", "日本語", "a" * 500, "Upper", "has space", f"x{MARK}\n", "dot.name", ""]
         odd = [{"name": n, "id": f"C{i}"} for i, n in enumerate(names)]
         needed = [{"name": k, "id": "C" + k.upper()} for k in ("cto", "commandcenter", "samvision", "gyst", "mfe")]
         w, _ = web(**{"conversations.list": {"ok": True, "channels": odd[:4] + needed + odd[4:]}})
         self.assertEqual(w.channels(), {c["name"]: c["id"] for c in odd + needed})
-        # a configured name of such a form is found, exactly as it was on main
         with Logs() as logs:
             n, d, _, _ = make(settings={"slack": True}, conf={"channels": {"gyst": "_hidden"}})
             real_store(n, d)
             n._slack = w
             self.assertEqual(run(n.channel_id("_hidden")), "C0")
-            # an unconfigured one is not found: the same fixed line as for any missing channel
             with self.assertRaises(notify.SlackError) as c:
                 run(n.channel_id("nothing-here"))
             self.assertEqual(str(c.exception), "the bot is not in #nothing-here (type /invite @CommandCenter there)")
-            # nothing about the odd names is in the status, GET /api/notify, events or logs
             run(n.post("commandcenter", "hello"))
             blob = sinks(n, d, logs, json.dumps(n.threads, default=str) + json.dumps(n.store.get("notify:threads"), default=str))
-            for m in MARKS + ("dot.name", "Upper", "has space", "-dash"):     # (the configured "_hidden" is config, not Slack)
+            for m in MARKS + ("dot.name", "Upper", "has space", "-dash"):     # (the configured "_hidden" is config)
                 self.assertNotIn(m, blob, m)
-        # a wrong type or shape, or a bad id on a name of any form, is still the fixed error
-        for entry in (None, 5, "x", {"id": "C1"}, {"name": "ok"}, {"name": "ok", "id": "bad id"}, {"name": 5, "id": "C1"},
-                      {"name": "ok", "id": None}, {"name": "_odd", "id": "bad id"}, {"name": ["x"], "id": "C1"}):
-            w, _ = web(**{"conversations.list": {"ok": True, "channels": odd + [entry]}})
-            with self.subTest(repr(entry)), self.assertRaises(notify.SlackError) as c:
-                w.channels()
-            self.assertEqual(str(c.exception), "conversations.list: unexpected answer")
 
     def test_ok_must_be_exactly_true(self):
         for ok in (False, "true", "false", 1, 0, [], {}, None, "True", [True]):
@@ -991,6 +1068,14 @@ class ClaimedClass(unittest.TestCase):
             pass
         self.assertEqual(notify.error_line(Mine("chat.postMessage: invalid_auth")), "chat.postMessage: invalid_auth")
 
+        class Wordy(notify.SlackError):                         # its own __str__ is not trusted: args[0] is what ccd wrote
+            def __str__(self):
+                return WORDS
+        self.assertEqual(notify.error_line(Wordy("chat.postMessage: invalid_auth")), "chat.postMessage: invalid_auth")
+        self.assertEqual(notify.error_line(Wordy(WORDS.encode())), "unexpected error")
+        self.assertEqual(notify.error_line(notify.SlackError()), "")
+        self.assertEqual(notify.error_line(notify.SlackError(5)), "unexpected error")
+
 
 class FixedLines(unittest.TestCase):
     """What other channels write is unchanged: a string is a line ccd chose, still redacted."""
@@ -1157,6 +1242,57 @@ class Runbook(unittest.TestCase):
         for phrase in sorted(phrases):
             self.assertIn(phrase, self.SECTION, phrase)
 
+    def test_every_label_and_log_line_has_a_row(self):
+        """The labels are read from every _fail call, the log messages from the code."""
+        labels, logmsgs = set(), set()
+        for path in ("notify.py", "releasemail.py"):
+            tree = ast.parse((pathlib.Path(notify.__file__).parent / path).read_text())
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "_fail":
+                    arg = node.args[0]
+                    if isinstance(arg, ast.Constant):
+                        labels.add(arg.value)
+                    elif isinstance(arg, ast.JoinedStr):
+                        labels.add("".join(v.value if isinstance(v, ast.Constant) else "<where>" for v in arg.values))
+                if isinstance(node, ast.Dict):
+                    for k, v in zip(node.keys, node.values):
+                        if isinstance(k, ast.Constant) and k.value == "msg" and isinstance(v, ast.Constant):
+                            logmsgs.add(v.value)
+        daemon = ast.parse((pathlib.Path(notify.__file__).parent / "daemon.py").read_text())
+        fn = next(n for n in ast.walk(daemon) if isinstance(n, ast.AsyncFunctionDef) and n.name == "task_work_op_async")
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and getattr(node.func.value, "id", "") == "log" \
+                    and node.args and isinstance(node.args[0], ast.Constant):
+                logmsgs.add(node.args[0].value.split(":")[0] + ":" + node.args[0].value.split(":")[1])
+        self.assertTrue({"slack reply", "slack channels", "slack agent reply", "slack file", "slack socket", "notify tick",
+                         "notify event", "ntfy", "release mail", "release mail test", "slack <where>"} <= labels, labels)
+        self.assertTrue({"notify failed", "notify failed: event not stored", "notify: agent reply failed"} <= logmsgs, logmsgs)
+        for label in sorted(labels):
+            self.assertIn(f"`{label}`", self.SECTION, label)
+        for line in sorted(logmsgs):
+            self.assertIn(line, self.SECTION)
+
+    def test_each_token_is_named_for_the_calls_that_use_it(self):
+        """apps.connections.open is the one call made with the app-level token; the rest use the bot token."""
+        tree = ast.parse((pathlib.Path(notify.__file__)).read_text())
+        web_class = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "SlackWeb")
+        app_methods = {n.args[0].value for n in ast.walk(web_class) if isinstance(n, ast.Call)
+                       and getattr(n.func, "attr", "") == "call" and n.args and isinstance(n.args[0], ast.Constant)
+                       and any(k.arg == "token" and ast.unparse(k.value) == "self.app" for k in n.keywords)}
+        bot_methods = {n.args[0].value for n in ast.walk(web_class) if isinstance(n, ast.Call)
+                       and getattr(n.func, "attr", "") == "call" and n.args and isinstance(n.args[0], ast.Constant)
+                       and not any(k.arg == "token" for k in n.keywords)}
+        self.assertEqual(app_methods, {"apps.connections.open"})
+        self.assertTrue(bot_methods and not (bot_methods & app_methods))
+        rows = [r for r in self.SECTION.splitlines() if r.startswith("|")]
+        app_row = next(r for r in rows if "apps.connections.open: invalid_auth" in r)
+        self.assertIn("xapp-", app_row)
+        self.assertNotIn("xoxb-", app_row)
+        bot_row = next(r for r in rows if "chat.postMessage: invalid_auth" in r)
+        self.assertIn("xoxb-", bot_row)
+        self.assertNotIn("xapp-", bot_row)
+        self.assertIn("except `apps.connections.open`", bot_row)
+
     def test_the_runbook_names_each_line_this_file_expects(self):
         for line in ("slack socket: InvalidStatus 403", "ConnectionRefusedError", "slack dm: chat.postMessage: invalid_auth",
                      "missing_scope", "not_allowed_token_type", "not_in_channel", "unknown error", "unreadable answer",
@@ -1301,7 +1437,7 @@ def binding_violations(src, filename="notify.py", funcs=None):
                 flag(node, "name given as a string")
             # 2. log calls: no traceback, no extras, a fixed method set
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
-                    and isinstance(node.func.value, ast.Name) and node.func.value.id == "log":
+                    and isinstance(node.func.value, ast.Name) and getattr(node.func.value, "id", "") == "log":
                 if node.func.attr not in LOG_METHODS:
                     flag(node, "log method that writes a traceback")
                 if any(k.arg in (None, "exc_info", "stack_info", "extra") for k in node.keywords):

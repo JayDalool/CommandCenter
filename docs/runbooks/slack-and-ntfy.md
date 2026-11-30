@@ -160,7 +160,8 @@ error's own text, so the line says which kind of failure it was and nothing more
 | `<method>: failed` | Slack said no and gave no code | usually passes; if it repeats, tell the technical reviewer |
 | `<method>: unreadable answer` | Slack's answer was not a JSON object | usually passes |
 | `<method>: unexpected answer` | an answer ccd could not use: a field of the wrong type or form (a timestamp, id or cursor), or a channel list that never ends. | try again; if it repeats, tell the technical reviewer |
-| `slack dm: chat.postMessage: invalid_auth` (or `not_authed`, `token_revoked`) | Slack refused the bot token | put a new bot token (`xoxb-`) in slack.env |
+| `slack dm: chat.postMessage: invalid_auth` (or `not_authed`, `token_revoked`, `token_expired`, `account_inactive`), or the same code from any method except `apps.connections.open` | Slack refused the **bot** token (`xoxb-`), which every call uses except opening the socket | put a new bot token (`xoxb-`) in slack.env |
+| `slack socket: apps.connections.open: invalid_auth` (or `not_authed`, `token_revoked`, `not_allowed_token_type`, `missing_scope`) | Slack refused the **app-level** token (`xapp-`), which only opening the socket uses (it needs the scope `connections:write`) | put a new app-level token (`xapp-`) in slack.env |
 | `slack <where>: <method>: missing_scope` or `not_allowed_token_type` | the token lacks a scope (files need `files:write`) | add the scope and reinstall the app |
 | `slack <where>: <method>: not_in_channel` or `channel_not_found` | the bot is not in that channel | `/invite @CommandCenter` there |
 | `slack <where>: <method>: ratelimited` (or `rate_limited`) | Slack is slowing ccd down | usually passes; ccd waits at most 30 s and retries twice |
@@ -169,6 +170,24 @@ error's own text, so the line says which kind of failure it was and nothing more
 | `<what>: unexpected error` | a failure of a kind ccd does not list (a bug in ccd, or something new), so ccd writes no more | tell the technical reviewer when it repeats |
 | `ntfy: <class>` (such as `TimeoutError`, `HTTPError`, `URLError`) | the phone push failed; this line is worded as before CC-106 | check the topic address and the network |
 | `release mail: <app>: <reason>` | the release digest failed; worded as before CC-106 | see Release email below |
+
+`<what>` says where it happened:
+
+| `<what>` | Where |
+|---|---|
+| `slack socket` | the Socket Mode connection (opening it, reading from it, or its close) |
+| `slack <where>`: `slack dm`, `slack cto`, or `slack <channel>` for each project channel | posting a message to Jay's DM or to a channel |
+| `slack reply` | posting a reply in a thread, or handling a message that came from Slack |
+| `slack agent reply` | posting an agent's answer to Jay's question |
+| `slack channels` | re-reading the channel list after the bot was invited somewhere |
+| `slack file` | uploading a lead's file |
+| `notify tick`, `notify event` | ccd's own notifier loops (needs, summaries, events) |
+| `ntfy` | the phone push |
+| `release mail`, `release mail test` | the release digest, and the test mail from Settings |
+
+The log has the same failure as one JSON line (`{"msg": "notify failed", "what": …, "error": …}`). If the event could not
+be stored (the disk is full, say) a second line says `notify failed: event not stored` with the class of that failure.
+A failed reply to an agent's question logs `notify: agent reply failed: <class>`.
 
 Slack's own codes are shown only when they are one of these: `missing_scope`, `not_allowed_token_type`, `invalid_auth`,
 `not_authed`, `account_inactive`, `token_revoked`, `token_expired`, `no_permission`, `access_denied`,
