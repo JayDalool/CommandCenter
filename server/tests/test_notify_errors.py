@@ -748,23 +748,22 @@ class Wire2Shapes(Base):
         self.assertEqual((r.status_code, r.json()["slack"]), (200, False))
         self.assertEqual(r.json()["status"]["lastError"], "slack dm: chat.postMessage: unexpected answer")
 
-    def test_a_channel_list_that_names_new_pages_for_ever_returns_what_was_read_at_the_page_limit(self):
+    def test_a_channel_list_of_more_than_fifty_pages_is_read_in_full(self):
         calls = []
 
-        def forever(req):
+        def pages(req):
             calls.append(1)
-            if len(calls) > 500:                       # the fake's own end, whatever the code does: it never hangs
-                return {"ok": True, "channels": []}
-            return {"ok": True, "channels": [{"name": f"c{len(calls)}", "id": f"C{len(calls)}"}],
-                    "response_metadata": {"next_cursor": f"c{len(calls)}"}}
-        w, _ = web(**{"conversations.list": forever})
+            n = len(calls)
+            more = {"response_metadata": {"next_cursor": f"p{n}"}} if n < 120 else {}
+            return dict({"ok": True, "channels": [{"name": f"c{n}", "id": f"C{n}"}]}, **more)
+        w, _ = web(**{"conversations.list": pages})
         got = w.channels()
-        self.assertEqual(len(calls), notify.CHANNEL_PAGES_MAX)
-        self.assertEqual(len(got), notify.CHANNEL_PAGES_MAX)            # nothing read is lost
-        self.assertEqual(got["c1"], "C1")
-        self.assertNotIn(f"c{notify.CHANNEL_PAGES_MAX + 1}", got)
+        self.assertEqual(len(calls), 120)
+        self.assertEqual(len(got), 120)
+        self.assertFalse(got.stopped)
+        self.assertEqual(got["c120"], "C120")
 
-    def test_a_cursor_seen_before_returns_what_was_read_at_once(self):
+    def test_a_cursor_seen_before_stops_reading_and_is_marked(self):
         calls = []
 
         def same(req):
@@ -774,24 +773,41 @@ class Wire2Shapes(Base):
             return {"ok": True, "channels": [{"name": f"c{len(calls)}", "id": f"C{len(calls)}"}],
                     "response_metadata": {"next_cursor": "again"}}
         w, _ = web(**{"conversations.list": same})
-        self.assertEqual(w.channels(), {"c1": "C1", "c2": "C2"})
+        got = w.channels()
+        self.assertEqual(got, {"c1": "C1", "c2": "C2"})
+        self.assertTrue(got.stopped)
         self.assertEqual(len(calls), 2)
 
-    def test_a_channel_not_read_before_the_limit_is_not_found_with_the_fixed_line(self):
-        state = {"n": 0}
+    def test_a_page_that_repeats_under_a_new_cursor_stops_reading_and_is_marked(self):
+        calls = []
 
-        def pages(req):
-            state["n"] += 1
-            n = state["n"]
-            if n > 500:
+        def again(req):
+            calls.append(1)
+            if len(calls) > 500:
                 return {"ok": True, "channels": []}
-            return {"ok": True, "channels": [{"name": f"c{n}", "id": f"C{n}"}], "response_metadata": {"next_cursor": f"p{n}"}}
+            return {"ok": True, "channels": [{"name": "c1", "id": "C1"}],
+                    "response_metadata": {"next_cursor": f"p{len(calls)}"}}
+        w, _ = web(**{"conversations.list": again})
+        got = w.channels()
+        self.assertEqual((dict(got), got.stopped, len(calls)), ({"c1": "C1"}, True, 2))
+
+    def test_a_channel_not_found_after_a_repeated_cursor_gets_its_own_line_never_not_in_the_channel(self):
+        def pages(req):
+            return {"ok": True, "channels": [{"name": "c1", "id": "C1"}], "response_metadata": {"next_cursor": "same"}}
         n, d, _, _ = make(settings={"slack": True})
         n._slack, _ = web(**{"conversations.list": pages})
         with self.assertRaises(notify.SlackError) as c:
             run(n.channel_id("gyst"))
-        self.assertEqual(str(c.exception), "the bot is not in #gyst (type /invite @CommandCenter there)")
-        self.assertEqual(run(n.channel_id("c3")), "C3")                 # one that was read is found
+        self.assertEqual(str(c.exception), notify.CHANNEL_LIST_STOPPED)
+        self.assertNotIn("not in", str(c.exception))
+        self.assertNotIn("gyst", str(c.exception))
+        self.assertEqual(run(n.channel_id("c1")), "C1")                 # one that was read is found
+        # a list that ended normally still says the bot is not in the channel
+        n2, d2, _, _ = make(settings={"slack": True})
+        n2._slack, _ = web(**{"conversations.list": {"ok": True, "channels": [{"name": "c1", "id": "C1"}]}})
+        with self.assertRaises(notify.SlackError) as c2:
+            run(n2.channel_id("gyst"))
+        self.assertEqual(str(c2.exception), "the bot is not in #gyst (type /invite @CommandCenter there)")
 
     def test_a_channel_entry_ccd_does_not_need_never_costs_the_list(self):
         needed = [{"name": k, "id": "C" + k.upper()} for k in ("cto", "commandcenter", "samvision", "gyst", "mfe")]
@@ -1242,6 +1258,31 @@ class Runbook(unittest.TestCase):
         for phrase in sorted(phrases):
             self.assertIn(phrase, self.SECTION, phrase)
 
+    def test_every_fixed_line_the_notifier_writes_has_a_row(self):
+        """ccd's own SlackError lines outside SlackWeb (channel lookup, tokens, member ID, lead files) are read from the
+        code: each constant, and each module constant it names, must have a row."""
+        tree = ast.parse((pathlib.Path(notify.__file__)).read_text())
+        consts = {t.id: n.value.value for n in tree.body if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant)
+                  and isinstance(n.value.value, str) for t in n.targets if isinstance(t, ast.Name)}
+        web_class = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "SlackWeb")
+        inside = {id(n) for n in ast.walk(web_class)}
+        lines = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "SlackError" and node.args \
+                    and id(node) not in inside:
+                arg = node.args[0]
+                if isinstance(arg, ast.Name):
+                    lines.add(consts[arg.id])
+                elif isinstance(arg, ast.Constant):
+                    lines.add(arg.value)
+                elif isinstance(arg, ast.JoinedStr):
+                    lines.add("".join(v.value if isinstance(v, ast.Constant) else "{}" for v in arg.values))
+        self.assertTrue({notify.CHANNEL_LIST_STOPPED, notify.SECRET_FILE, "no Slack tokens yet (slack.env)",
+                         "the bot is not in #{} (type /invite @CommandCenter there)", "file too large to upload",
+                         "not a file this lead sent", "Jay's Slack member ID is not in config.json yet"} <= lines, lines)
+        for line in sorted(lines):
+            self.assertTrue(any(line.replace("{}", word) in self.SECTION for word in ("<channel>", "<file>")), line)
+
     def test_every_label_and_log_line_has_a_row(self):
         """The labels are read from every _fail call, the log messages from the code."""
         labels, logmsgs = set(), set()
@@ -1319,7 +1360,7 @@ FAIL_LINES = {
 }
 # What a SlackError message may interpolate: a method, an int HTTP code, a table class name, a file or a channel name.
 SLACK_ERROR_PARTS = {"method", "http_code(e)", "class_name(e)", "p.name", "name", "slack_code(out.get('error'))"}
-SLACK_ERROR_NAMES = {"SECRET_FILE"}
+SLACK_ERROR_NAMES = {"SECRET_FILE", "CHANNEL_LIST_STOPPED"}
 INTERP_NAMES = {"method", "name", "p", "out"}
 SAFE_SINKS = {"error_line", "class_name", "http_code", "retry_wait"}
 LOG_METHODS = {"warning", "info", "debug", "error"}

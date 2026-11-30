@@ -173,6 +173,14 @@ error's own text, so the line says which kind of failure it was and nothing more
 | `slack <where>: <method>: ratelimited` (or `rate_limited`) | Slack is slowing ccd down | usually passes; ccd waits at most 30 s and retries twice |
 | `slack <where>: <method>: unknown error` | Slack sent a code ccd does not list, so ccd shows no more of it | open Slack's status page and check the app's logs in Slack (Your Apps); ccd cannot show more |
 | `slack file: file upload: HTTP 4xx` or a class name, `files.getUploadURLExternal: no Slack upload URL` | the file did not upload; its name and size were listed instead | see the scope rows above |
+| `slack <where>: the bot is not in #<channel> (type /invite @CommandCenter there)` | the channel list was read to its end and the bot is not in that channel | `/invite @CommandCenter` there |
+| `slack <where>: conversations.list: the channel list repeated a page, so reading stopped early` | Slack's channel list sent a page or cursor ccd had already read, so ccd stopped instead of looping; the channel was not found, which does not mean the bot is missing from it | try again; if it repeats, tell the technical reviewer |
+| `slack <where>: no Slack tokens yet (slack.env)` | `slack.env` has no bot token | put the tokens in slack.env (setup step 2) |
+| `slack <where>: Jay's Slack member ID is not in config.json yet` | `jay_member_id` is empty, so ccd cannot open Jay's DM | add it to config.json (setup step 3) |
+| `slack file: not a file this lead sent` or `file too large to upload` | the file is not one this lead sent in Messages, or is over 50 MB; it was listed instead | none, or send a smaller file |
+| `slack ...: <file> must be a plain file, not a link`, `<file> must be a regular file`, `<file> must belong to the user ccd runs as`, `<file> must be readable by its owner only (chmod 600)` | the token file (`<file>` is `slack.env`) failed ccd's safety check | fix the file: a plain file, owned by the ccd user, `chmod 600` |
+| `<file> could not be read as text` | the token file (`slack.env`) is not valid text | write it again as plain text |
+| `slack file: this file looks like it holds a password, token or key` | ccd found a secret in a text file and kept it on the server; its name was listed instead | none |
 | `<what>: unexpected error` | a failure of a kind ccd does not list (a bug in ccd, or something new), so ccd writes no more | tell the technical reviewer when it repeats |
 | `ntfy: <class>` (such as `TimeoutError`, `HTTPError`, `URLError`) | the phone push failed; this line is worded as before CC-106 | check the topic address and the network |
 | `release mail: <app>: <reason>` | the release digest failed; worded as before CC-106 | see Release email below |

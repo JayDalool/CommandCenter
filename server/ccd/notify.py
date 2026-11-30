@@ -178,6 +178,11 @@ NEED_LABEL = {"plan": "Plan needs approval", "merge": "Ready to merge", "ui": "U
               "blocked": "Agent waiting", "flag": "Needs you"}
 
 
+class ChannelList(dict):
+    """Channel name -> id, plus whether reading the list stopped early (a cursor seen before)."""
+    stopped = False
+
+
 class SlackError(Exception):
     """A failure of a Slack call, worded only by ccd (method, HTTP code, class name or a fixed code), never by what
     the remote side or a lower library said: CC-106."""
@@ -204,7 +209,9 @@ UNKNOWN_CODE = "unknown error"
 # stored value, so text that carries more (a URL, a token) must never pass for one.
 TS_RE = re.compile(r"[0-9]{1,16}\.[0-9]{1,9}")      # [0-9], not \d: \d also matches digits of other scripts
 ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
-CHANNEL_PAGES_MAX = 50
+# Said when a channel is not found AND the list stopped early on a page or cursor it had already seen. A fixed line with
+# no channel name: the stop is Slack's list misbehaving, not proof that the bot is missing from the channel (CC-106).
+CHANNEL_LIST_STOPPED = "conversations.list: the channel list repeated a page, so reading stopped early"
 
 
 def clean_id(value):
@@ -533,10 +540,11 @@ class SlackWeb:
     def channels(self):
         """Channel name -> id. An entry that is not an object, or whose name or id is not usable text, is skipped: one
         channel ccd does not need must never cost the list (main raised a bare TypeError or KeyError on such an entry
-        and lost it). A list that cannot end (a cursor seen before, or CHANNEL_PAGES_MAX pages) returns what was read:
-        a channel not read is then simply not found, the same as one the bot is not in."""
-        out, cursor, seen = {}, None, set()
-        for _page in range(CHANNEL_PAGES_MAX):
+        and lost it). There is no page limit (a workspace may have many channels); a cursor seen before is the only
+        stop, so a list that cannot end does not loop. It returns what was read with `stopped` set, so a channel not
+        found is reported as that and never as "the bot is not in it"."""
+        out, cursor, seen = ChannelList(), None, set()
+        while True:
             body = {"types": "private_channel,public_channel", "exclude_archived": True, "limit": 200}
             if cursor:
                 body["cursor"] = cursor
@@ -548,16 +556,21 @@ class SlackWeb:
             cursor = meta.get("next_cursor")
             if not (cursor is None or isinstance(cursor, str)):
                 raise SlackError("conversations.list: unexpected answer")
+            fresh = usable = False
             for c in listed:
                 name, cid = (c.get("name"), c.get("id")) if isinstance(c, dict) else (None, None)
                 # The name only keys the private _ids dict and is looked up by the configured name, so a name of any
                 # form is kept as on main; it is never written anywhere (CC-106).
                 if type(name) is str and clean_id(cid):
+                    usable, fresh = True, fresh or out.get(name) != cid
                     out[name] = cid
-            if not cursor or cursor in seen:
+            if not cursor:
+                return out
+            # A page that adds nothing new is the same page again, even under a new cursor.
+            if cursor in seen or (usable and not fresh):
+                out.stopped = True
                 return out
             seen.add(cursor)
-        return out
 
     def dm(self, user):
         r = self.call("conversations.open", {"users": user})
@@ -871,6 +884,8 @@ class Notifier:
         if name not in self._ids:
             self._ids = await self._call(self.slack().channels)
         cid = self._ids.get(name)
+        if not cid and getattr(self._ids, "stopped", False):
+            raise SlackError(CHANNEL_LIST_STOPPED)
         if not cid:
             raise SlackError(f"the bot is not in #{name} (type /invite @CommandCenter there)")
         return cid
