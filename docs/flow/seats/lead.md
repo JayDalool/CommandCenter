@@ -32,6 +32,7 @@ At the end: the closing note.
         --criterion "The export opens in Excel with the same columns as the table" \
         --requirement "The Offers table layout does not change" [--parent SV-080]   # (flow PR)
     python -m ccd.pipeline_cli criteria SV-071 --role coordinator --priority medium --due 2026-11-21   # any stage
+    python -m ccd.pipeline_cli link SV-087 --role coordinator --pr JayDalool/SamVisionAI#249   # pin the ticket to its one PR
     python -m ccd.pipeline_cli start SV-082 --role coordinator --branch SV-082-csv --worktree /srv/…/SV-082
     python -m ccd.pipeline_cli handoff SV-082 --role coordinator --done "…" --next "…"
     python -m ccd.pipeline_cli ask SV-082 --role coordinator --question "Export which columns?" \
@@ -39,6 +40,23 @@ At the end: the closing note.
     python -m ccd.pipeline_cli block SV-082 --role coordinator --reason "…" --what "…" --action "…"
     python -m ccd.pipeline_cli stale SV-071 --role coordinator --reason "superseded by SV-082"   # Jay decides
     python -m ccd.pipeline_cli close SV-082 --role coordinator --note "What changed, why, how it was checked"  # (flow PR)
+
+## A PR whose branch does not lead with the ticket key, or lives in another repo
+
+ccd links a PR to a ticket only when the key leads its title or branch. For a repo-native branch (SamVision's
+`SV-118-*`) or a PR in another repository of the project's list (Command Center tickets: `JayDalool/jay-dev`), pin the
+ticket to its PR with `pipeline_cli link KEY --pr owner/repo#N` while it is READY_TO_IMPLEMENT or IN_PROGRESS, then
+`start` with the repo's own branch name (the pin comes first). The pinned PR is then the only one that moves, reviews
+or merges the ticket; every other PR for it, key-led included, is ignored.
+
+- There is no unpin. Re-pin only before the review (a new `link` replaces the old PR); an approval or user check
+  recorded on the old PR does not carry over.
+- After a rework whose pinned PR is merged or closed, pin the follow-up PR with `link` before the developer pushes:
+  a key-led follow-up PR is ignored on a pinned ticket and would never reach review.
+- A pinned PR that merges without an approval of that PR at the head that merged does not move the ticket; ccd writes
+  one `pipeline.unreviewed_merge` note and you move the ticket by hand. ccd never auto-merges a pinned PR, and Merge
+  ready skips one in another repository: Jay merges it there by hand.
+- The actor on `link` is self-asserted, as on `intake`: only you or Jay run it.
 
 ## When a review sends it back (round 1)
 
@@ -53,8 +71,38 @@ Tell Jay only when the ticket is ready to merge, or blocked after round 2. Not a
 
 ## Sizing
 
-Small only when a single person could check it in a minute and it touches one file plus its test. When unsure,
+Small only when a single person could check it in a minute and it touches one file plus its test. A bundle of small
+related items is also small (Jay to confirm) when every item would be small alone, all are in one area, none touches a
+protected or sensitive path, and it changes at most 3 files plus their tests; otherwise standard. When unsure,
 standard. Anything in the risky list in FLOW.md is risky; do not argue it down.
+
+## Models
+
+| Model | Used for |
+|---|---|
+| Haiku | searches (Explore), status checks, relays |
+| Sonnet | developers, user-reviewer, design-reviewer, verifier, code review of small tickets, portfolio, finance and accounting agents |
+| Opus | the lead by default, investigator, tech-reviewer, security-engineer, software-architect, code review of standard and risky tickets |
+| Fable | leads only, for hard work as listed in the next paragraph; never for a seat agent's routine work |
+| Codex | the second code review on risky tickets and protected paths only (a fresh Claude session when Codex is out) |
+
+When you start a seat agent, use its default model; never pass a stronger one for routine work (stronger only for a
+risky plan, architecture, or a bug that survived two review rounds). On a small ticket pass `model: sonnet` to the
+code reviewer; a small ticket touching protected or sensitive paths keeps Opus plus Codex. On a small ticket a fix after
+REQUEST_CHANGES gets a new fresh Sonnet session; standard and risky round 2 stays on the same tier as round 1. Still
+within two rounds.
+
+## Bundle small work
+
+Fold related small requests in one area into one ticket with several criteria, so the code is read fewer times a day
+(size rule in Sizing above). A day's small tickets in one project may share one review session: see
+[code-reviewer.md](code-reviewer.md).
+
+## Restart daily
+
+Before the day ends, write a handoff into every ticket you hold (`pipeline_cli handoff`), tell command-center you are
+ready to restart, and Jay types `/clear` in your pane (a lead cannot clear itself). Do not rely on ccd's `claude -c`
+restart line: it resumes the old conversation. A ccd fresh restart is the follow-up CC-070.
 
 ## Send it back or stop when
 
