@@ -132,20 +132,33 @@ index, [docs/runbooks/](docs/runbooks/) (pick the `tasks-db-vN-rollback.md` page
 to copy the tasks.db backup back: that loses rows written since.
 
 **Release check (CC-063).** After the restart `go-live.sh` runs `server/ccd/release_check.py` for up to about 3
-minutes. It looks at three things only: the API answers healthy, ccd is a new process that is running (not crashed),
-and the page loads (`GET /` returns a whole HTML page). Once the check is running, anything not clearly healthy counts
-as failed, and so does an error inside the check itself (named `checker error: <class>`, with no error text). It
-changes nothing and rolls nothing back. Healthy: `release check: healthy` and exit 0. Failed: exit 3, the alert in the
-pane, a line in the release log, and a post to Jay in Messages when ccd is up. The alert names the release and the
-failed checks, links the runbook index, and says when no previous release is recorded. Run go-live with the 10-minute
-Bash timeout. Exit 0: record pass. Exit 3: record fail and wait for Jay. Exit 1, 2 or 5: record nothing and wait for
-Jay.
+minutes. It looks at three things only: the API answers healthy, ccd is running with the process systemd reports
+(not crashed), and the page loads (`GET /` returns a whole HTML page). Anything not clearly healthy counts as failed.
+One wrapper covers the whole run: the first error anywhere in it (setup, a check, the log write, the token read, the
+post) ends the check as failed at once, named `checker error: <class>` (the class only, never the error text) in the
+pane, the log line and the alert. Nothing is retried, so at most one post is made, and an unanswered post is never
+repeated. It changes nothing and rolls nothing back. Healthy: `release check: healthy` and exit 0. Failed: exit 3, the
+alert in the pane, a line in the release log, and one post to Jay in Messages when it can be made. The alert names the
+release and the failed checks, links the runbook index, and says when no previous release is recorded. A healthy run
+whose log line cannot be written is failed, not a pass. Run go-live with the 10-minute Bash timeout. Exit 0: record
+pass. Exit 3: record fail and wait for Jay. Any other exit (1, 2, 4, 5 or higher): record nothing and wait for Jay.
 
-What can still fail without a Messages alert (the pane and the exit code are then all there is): go-live stopped before
-the check ran (exit 1, the pane names the step); `python3` missing or `release_check.py` missing or broken, so the check
-cannot start (exit 2); ccd down or its token file unreadable, so the post fails (the pane alert and the log line
-remain, `notified: false`); the release log cannot be written (a healthy run is then exit 5, not a pass). A post that
-timed out is not retried, so it can be missing or, rarely, stored once.
+What cannot alert (the pane and the exit code are then all there is):
+
+- `python3` missing, or `release_check.py` missing or broken: no check runs; go-live prints `the release check could not
+  run (exit N)` and the runbook link, exit 2. A steps file that cannot be read: `release check cannot run: <class>`,
+  exit 2.
+- go-live stopped before the check ran: exit 1, and the pane names the step.
+- A kill signal, or the 10-minute Bash timeout, ending the run part-way: there is no result at all, not even a log line.
+- An unusable pane (output cannot be printed): nothing is shown; the post and the log line are still tried.
+- An unusable post (ccd down, the token file missing, unreadable or not UTF-8, an error or no answer from ccd): the
+  pane alert and the log line remain, with `notified: false`. A token or post error also adds
+  `release check: the Messages post failed: <class>; it is not retried` to the pane and `postError` to the log line;
+  an error answer or silence adds `(not confirmed in Messages: ...)`. A post that timed out after leaving may still
+  have been stored once.
+- An unusable release log: the alert and the post are made, and the pane adds
+  `release check: the release log could not be written: <class>`. A healthy run then ends as failed (exit 3), naming
+  the class in its alert.
 
 ## Roll back
 

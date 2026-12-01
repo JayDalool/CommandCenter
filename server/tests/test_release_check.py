@@ -243,7 +243,9 @@ class CheckTest(unittest.TestCase):
         text = rc.alert_text(bad, "releases/x", "a" * 40, "c" * 40, "STEPS")
         self.assertIn("failed api, ui", text)
 
-    def test_q415_an_exception_inside_each_check_is_that_check_failing_by_class(self):
+    def test_q426_an_exception_inside_a_check_is_not_absorbed_by_the_sampling_rules(self):
+        # Was test_q415_..._is_that_check_failing_by_class: Check no longer turns an exception into one failing
+        # check (a later good sample then read healthy); it propagates to run_release_check (see WrapperTest).
         def boom(*a, **k):
             raise ValueError("secret detail /home/x")
         orig = self.w.http
@@ -257,14 +259,14 @@ class CheckTest(unittest.TestCase):
                 self.setUp()
                 args = dict(http=self.w.http, unit=self.w.unit)
                 args.update(kw)
-                result, bad = rc.Check(clock=self.clock, sleep=self.clock.sleep, **args).run()
-                self.assertEqual(result, "failed")
-                self.assertEqual(bad, {name: "checker error: ValueError"})   # the class only, no message
+                with self.assertRaises(ValueError):
+                    rc.Check(clock=self.clock, sleep=self.clock.sleep, **args).run()
         self.setUp()
         chk = self.w.check()
         chk.check_daemon = boom
-        result, bad = chk.run()
-        self.assertEqual((result, bad), ("failed", {"daemon": "checker error: ValueError"}))
+        with self.assertRaises(ValueError):
+            chk.run()
+        self.assertEqual(self.clock.t, 1000.0)       # at once: no grace, no second sample
 
     def test_deadline_hanging_http_and_systemctl_end_by_the_hard_deadline(self):
         self.w.hang = True
@@ -304,32 +306,18 @@ class CheckTest(unittest.TestCase):
 
 
 class AlertTest(unittest.TestCase):
-    def test_notify_retries_three_times_then_gives_up(self):
-        clock = Clock()
-        calls = []
-        ok = rc.notify(lambda t: calls.append(t) or False, "x", clock=clock, sleep=clock.sleep)
-        self.assertFalse(ok)
-        self.assertEqual(len(calls), 3)
-        self.assertLessEqual(clock.t - 1000, rc.NOTIFY_WINDOW_S)
-
-    def test_notify_never_retries_an_ambiguous_post(self):
-        # Codex r3: a POST that timed out may be stored; each POST makes a new message, so a retry shows it twice
-        calls = []
-        self.assertFalse(rc.notify(lambda t: calls.append(t) or None, "x"))
-        self.assertEqual(len(calls), 1)
-
-    def test_post_only_a_refused_connection_counts_as_unsent(self):
+    # Q426 replaced the three notify() tests (retry up to 3 times, never retry an ambiguous post, stop at the first
+    # success) and the make_post status test: there is no retry loop any more, one attempt whatever the answer.
+    def test_post_alert_is_one_attempt_and_true_only_for_a_2xx_answer(self):
+        tmp = Path(tempfile.mkdtemp(prefix="rc-post-", dir=os.environ.get("TMPDIR")))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        (tmp / "t").write_text("x\n")
         seen = {}
-
-        def post_with(status):
-            http = lambda m, path, h, b, t: (status, b"")      # noqa: E731
-            tmp = Path(tempfile.mkdtemp(prefix="rc-post-", dir=os.environ.get("TMPDIR")))
-            self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
-            (tmp / "t").write_text("x\n")
-            return rc.make_post(1, str(tmp / "t"), "c", http)("hi")
-        seen["ok"], seen["refused"], seen["timeout"], seen["500"] = (post_with(200), post_with(rc.NOT_SENT),
-                                                                      post_with(None), post_with(500))
-        self.assertEqual(seen, {"ok": True, "refused": False, "timeout": None, "500": None})
+        for label, status in (("ok", 200), ("refused", 0), ("timeout", None), ("500", 500)):
+            calls = []
+            http = lambda m, path, h, b, t: calls.append(1) or (status, b"")      # noqa: E731
+            seen[label] = (rc.post_alert(1, str(tmp / "t"), "c", http, "hi"), len(calls))
+        self.assertEqual(seen, {"ok": (True, 1), "refused": (False, 1), "timeout": (False, 1), "500": (False, 1)})
 
     def test_append_log_writes_the_whole_line_after_short_writes(self):
         tmp = Path(tempfile.mkdtemp(prefix="rc-log-", dir=os.environ.get("TMPDIR")))
@@ -352,11 +340,6 @@ class AlertTest(unittest.TestCase):
                 rc.append_log(str(tmp / "l.jsonl"), {"a": 1})
         finally:
             os.write = real
-
-    def test_notify_stops_at_first_success(self):
-        calls = []
-        self.assertTrue(rc.notify(lambda t: calls.append(t) or True, "x"))
-        self.assertEqual(len(calls), 1)
 
 
 class Loopback(threading.Thread):
@@ -615,11 +598,9 @@ class CliTest(unittest.TestCase):
         calls = []
 
         def post_boom(*a, **k):
-            def post(text):
-                calls.append(1)
-                raise RuntimeError("post exploded")
-            return post
-        code, out = self._inproc(make_post=post_boom)
+            calls.append(1)
+            raise RuntimeError("post exploded")
+        code, out = self._inproc(post_alert=post_boom)
         self.assertEqual(code, 3)
         self.assertEqual(len(calls), 1)               # no retry loop
         self.assertIn("docs/runbooks/", out)
@@ -633,7 +614,7 @@ class CliTest(unittest.TestCase):
             raise KeyError("x")
         from unittest import mock
         with mock.patch.object(rc.Check, "run", broken_run):
-            code, out = self._inproc(make_post=lambda *a, **k: (lambda text: posted.append(text) or True))
+            code, out = self._inproc(post_alert=lambda port, tf, conv, http, text: posted.append(text) or True)
         self.assertEqual(code, 3)
         self.assertIn("checker error: KeyError", posted[-1])
         self.assertNotIn("'x'", posted[-1])           # no error text
@@ -643,7 +624,7 @@ class CliTest(unittest.TestCase):
     def test_q415_an_exception_in_the_log_write_is_not_a_stray_code(self):
         from unittest import mock
         with mock.patch.object(rc, "append_log", side_effect=ValueError("x")):
-            code, out = self._inproc(make_post=lambda *a, **k: (lambda text: True))
+            code, out = self._inproc(post_alert=lambda *a, **k: True)
         self.assertEqual(code, 3)
 
     def test_c7_ccd_down_prints_in_the_pane_and_logs_notified_false(self):
@@ -668,13 +649,15 @@ class CliTest(unittest.TestCase):
         self.assertFalse(json.loads(self.log.read_text())["notified"])
 
     def test_log_a_lost_log_line_is_not_a_pass(self):
-        # Codex r3: a failed log append still printed healthy and exited 0, with no release record
+        # Codex r3: a failed log append still printed healthy and exited 0, with no release record. Q426: it is an
+        # error like any other, so the run is failed (exit 3, was 5) and alerts once, naming the class.
         self.log.parent.mkdir(parents=True)
         self.log.mkdir()                       # the log path is a directory: the append cannot work
         r = self.run_cli(self.fake_ccd(), ["--old-pid", "400"])
-        self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
-        self.assertIn("do not record deployed as pass", r.stdout)
-        self.assertIn("could not write the release log", r.stderr)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertNotIn("healthy", r.stdout)
+        self.assertIn("checker error: IsADirectoryError", r.stdout)
+        self.assertEqual(len(self.posts), 1)
 
     def test_log_a_lost_log_line_keeps_the_alert_and_its_exit_code(self):
         self.log.parent.mkdir(parents=True)
@@ -704,6 +687,210 @@ class CliTest(unittest.TestCase):
         self.assertIn('"systemctl", "--user", "show", "ccd"', calls[0])
         for banned in ("restart", "stop", "start", "pip", "npm", "git", "tasks.db", "ln"):
             self.assertNotIn(f'"{banned}"', calls[0])
+
+
+class WrapperTest(unittest.TestCase):
+    """Jay's answer 426: one wrapper around the whole run. The first exception anywhere (setup, any check on any
+    sample, grace, log write, token read, post) ends the check as FAILED at once: exit 3, its class (never its text)
+    in the pane, the log and the alert, at most one post, and no retry of anything. Fake clock: no time passes."""
+
+    SECRET = "SECRET-TEXT /home/x/token"
+
+    def setUp(self):
+        self.clock = Clock()
+        self.w = World(self.clock)
+        self.tmp = Path(tempfile.mkdtemp(prefix="rc-wrap-", dir=os.environ.get("TMPDIR")))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.steps = self.tmp / "steps.txt"
+        self.steps.write_text("Runbook index: docs/runbooks/\n")
+        self.token = self.tmp / "token"
+        self.token.write_text("tok-value\n")
+        self.log = self.tmp / "d" / "releases.jsonl"
+        self.posts, self.post_status, self.post_exc, self.token_reads = [], 200, None, 0
+        self.counts = {}
+
+    def fake_http(self, port, method, path, headers=None, body=None, timeout=5):
+        if method == "POST":
+            self.posts.append(json.loads(body)["text"])
+            if self.post_exc:
+                raise self.post_exc
+            return self.post_status, b""
+        return self.w.http(method, path, headers, body, timeout)
+
+    def boom_at(self, stage, nth):
+        """Raise on the nth call of `stage`; every other call is the healthy world."""
+        def hit():
+            self.counts[stage] = self.counts.get(stage, 0) + 1
+            if self.counts[stage] == nth:
+                raise ValueError(self.SECRET)
+        return hit
+
+    def run_cli(self, patches=(), faults=()):
+        from contextlib import ExitStack, redirect_stderr, redirect_stdout
+        import builtins
+        import io
+        from unittest import mock
+        orig_check, real_open = rc.Check, builtins.open
+        hits = {s: self.boom_at(s, n) for s, n in faults}
+
+        def http(port, method, path, headers=None, body=None, timeout=5):
+            if method == "GET" and path == "/api/health" and "api" in hits:
+                hits["api"]()
+            if method == "GET" and path == "/" and "ui" in hits:
+                hits["ui"]()
+            return self.fake_http(port, method, path, headers, body, timeout)
+
+        def unit(t):
+            if "daemon" in hits:
+                hits["daemon"]()
+            return self.w.unit(t)
+
+        def make_check(**kw):
+            return orig_check(clock=self.clock, sleep=self.clock.sleep, **kw)
+
+        def counting_open(path, *a, **k):
+            if str(path) == str(self.token):
+                self.token_reads += 1
+            return real_open(path, *a, **k)
+        out, err = io.StringIO(), io.StringIO()
+        with ExitStack() as st:
+            st.enter_context(mock.patch.object(rc, "loopback_http", http))
+            st.enter_context(mock.patch.object(rc, "systemctl_show", unit))
+            st.enter_context(mock.patch.object(rc, "Check", make_check))
+            st.enter_context(mock.patch("builtins.open", counting_open))
+            for p in patches:
+                st.enter_context(p)
+            st.enter_context(redirect_stdout(out))
+            st.enter_context(redirect_stderr(err))
+            code = rc.main(["--port", "1", "--steps-file", str(self.steps), "--log-file", str(self.log),
+                            "--token-file", str(self.token), "--from", "a" * 40, "--to", "b" * 40, "--web", "rel"])
+        return code, out.getvalue(), err.getvalue()
+
+    def entries(self):
+        return [json.loads(x) for x in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def assert_failed(self, code, out, err, cls="ValueError", posts=1, logged=True):
+        self.assertEqual(code, 3, out + err)
+        self.assertEqual(len(self.posts), posts)
+        self.assertIn(f"checker error: {cls}", out)
+        everything = out + err + "".join(self.posts) + (self.log.read_text() if self.log.exists() else "")
+        self.assertNotIn("SECRET-TEXT", everything)            # the class only, never the text
+        self.assertNotIn("/home/x", everything)
+        if posts:
+            self.assertIn(f"checker error: {cls}", self.posts[0])
+            self.assertIn("docs/runbooks/", self.posts[0])
+        if logged:
+            (entry,) = self.entries()
+            self.assertEqual(entry["result"], "failed")
+            self.assertIn(f"checker error: {cls}", entry["reason"])
+
+    def test_q426_healthy_run_is_unchanged(self):
+        code, out, err = self.run_cli()
+        self.assertEqual((code, out.strip(), self.posts), (0, "release check: healthy", []))
+        (entry,) = self.entries()
+        self.assertEqual((entry["result"], entry["notified"], entry["samples"]), ("healthy", False, 16))
+
+    def test_q426_an_exception_in_each_check_on_the_first_sample_fails_at_once(self):
+        for stage in ("api", "ui", "daemon"):
+            with self.subTest(stage):
+                self.setUp()
+                code, out, err = self.run_cli(faults=[(stage, 1)])     # every later sample would be healthy
+                self.assert_failed(code, out, err)
+                self.assertEqual((self.clock.t, self.clock.slept), (1000.0, []))   # no grace, no further sample
+
+    def test_q426_an_exception_on_a_later_sample_after_good_ones_fails_at_once(self):
+        for stage, nth in (("api", 8), ("ui", 12), ("daemon", 15)):   # in the window, and late, just before the last sample
+            with self.subTest(stage):
+                self.setUp()
+                code, out, err = self.run_cli(faults=[(stage, nth)])
+                self.assert_failed(code, out, err)
+                self.assertLess(self.clock.t, 1000.0 + 150)           # it did not run on to a healthy end
+
+    def test_q426_an_exception_inside_the_grace_period_is_not_forgiven(self):
+        code, out, err = self.run_cli(faults=[("api", 2)])             # sample 2 is at 10 s, inside the 30 s grace
+        self.assert_failed(code, out, err)
+        self.assertEqual(self.clock.t, 1010.0)
+
+    def test_q426_an_exception_in_the_daemon_judgement_fails_at_once(self):
+        from unittest import mock
+        n = {"i": 0}
+
+        def check_daemon(self_, state):
+            n["i"] += 1
+            if n["i"] == 3:
+                raise ValueError(WrapperTest.SECRET)
+            return ""
+        code, out, err = self.run_cli([mock.patch.object(rc.Check, "check_daemon", check_daemon)])
+        self.assert_failed(code, out, err)
+
+    def test_q426_setup_failure_constructing_the_check_alerts_and_logs(self):
+        from unittest import mock
+        code, out, err = self.run_cli([mock.patch.object(rc, "Check", side_effect=KeyError(self.SECRET))])
+        self.assert_failed(code, out, err, cls="KeyError")
+
+    def test_q426_a_log_write_failure_after_a_healthy_run_is_failed_with_one_alert(self):
+        from unittest import mock
+        code, out, err = self.run_cli([mock.patch.object(rc, "append_log", side_effect=OSError(self.SECRET))])
+        self.assert_failed(code, out, err, cls="OSError", logged=False)
+        self.assertNotIn("healthy", out)
+        self.assertIn("release log", out + err)
+
+    def test_q426_a_log_write_failure_after_a_failed_run_keeps_one_alert_and_says_so(self):
+        from unittest import mock
+        self.w.api = (500, b"")
+        code, out, err = self.run_cli([mock.patch.object(rc, "append_log", side_effect=OSError(self.SECRET))])
+        self.assertEqual((code, len(self.posts)), (3, 1))
+        self.assertIn("release log could not be written: OSError", out)
+        self.assertNotIn("SECRET-TEXT", out + err + "".join(self.posts))
+
+    def test_q426_token_read_failures_are_one_attempt_named_by_class_and_never_posted(self):
+        def missing():
+            self.token.unlink()
+
+        def unreadable():
+            self.token.unlink()
+            self.token.mkdir()
+
+        def not_utf8():
+            self.token.write_bytes(b"\xff\xfe\x00bad")
+        for label, setup, cls in (("not found", missing, "FileNotFoundError"),
+                                  ("unreadable", unreadable, "IsADirectoryError"),
+                                  ("non-UTF-8", not_utf8, "UnicodeDecodeError")):
+            with self.subTest(label):
+                self.setUp()
+                self.w.api = (500, b"")
+                setup()
+                code, out, err = self.run_cli()
+                self.assertEqual((code, self.posts, self.token_reads), (3, [], 1))   # one read, no retry loop
+                self.assertIn(f"the Messages post failed: {cls}", out)
+                (entry,) = self.entries()
+                self.assertEqual((entry["result"], entry["notified"], entry["postError"]), ("failed", False, cls))
+                self.assertIn("docs/runbooks/", out)
+                self.assertEqual(self.clock.slept.count(5), 0)       # no 5 s pause between attempts
+
+    def test_q426_a_post_that_raises_is_one_attempt_named_in_pane_and_log(self):
+        self.w.api = (500, b"")
+        self.post_exc = RuntimeError(self.SECRET)
+        code, out, err = self.run_cli()
+        self.assertEqual((code, len(self.posts)), (3, 1))
+        self.assertIn("the Messages post failed: RuntimeError", out)
+        (entry,) = self.entries()
+        self.assertEqual((entry["notified"], entry["postError"]), (False, "RuntimeError"))
+        self.assertNotIn("SECRET-TEXT", out + err + self.log.read_text())
+
+    def test_q426_an_ambiguous_post_is_never_repeated(self):
+        self.w.api = (500, b"")
+        self.post_status = None                                      # timed out after the request left
+        code, out, err = self.run_cli()
+        self.assertEqual((code, len(self.posts)), (3, 1))
+        self.assertIn("not retried", out)
+        self.assertFalse(self.entries()[0]["notified"])
+
+    def test_q426_a_refused_post_is_not_retried_either(self):
+        self.w.api = (500, b"")
+        self.post_status = 0                                         # the old "never sent" status: still one attempt
+        code, out, err = self.run_cli()
+        self.assertEqual((code, len(self.posts), self.clock.slept.count(5)), (3, 1, 0))
 
 
 class GoLiveTemplateTest(unittest.TestCase):
