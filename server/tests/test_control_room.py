@@ -58,7 +58,7 @@ class Routing(Base):
     def test_rework_goes_to_implementation_and_replan_to_planning(self):
         k = self.ticket()
         self.to_review(k)
-        self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer")
+        self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", session="review-1")
         t, _, _ = self.pl.rework(k, "button overlaps on mobile", "jay")
         self.assertEqual(t["status"], "IN_PROGRESS")
         self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation")
@@ -75,7 +75,7 @@ class Routing(Base):
         self.to_review(k)
         self.pl.role(k, "implementer", "agent:implementer", model="sonnet", session="sv-x")
         with self.assertRaises(TaskError):
-            self.pl.review(k, "APPROVE", HEAD, "agent:implementer")
+            self.pl.review(k, "APPROVE", HEAD, "agent:implementer", session="sv-review")
         with self.assertRaises(TaskError):
             self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="sv-x")
         self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="sv-review", pr=self.pr())
@@ -329,7 +329,7 @@ class Records(Base):
                               "## Acceptance criteria\n- [ ] works on all screen sizes\n- [ ] no breaking changes")
         k = t["key"]
         self.to_review(k)
-        self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", findings=[{"summary": "overlap on mobile"}])
+        self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", findings=[{"summary": "overlap on mobile"}], session="review-1")
         self.pl.rework(k, "overlap on mobile", "agent:coordinator")
         self.pl.evidence(k, "screenshot", "mobile.png", None, "agent:verifier")
         t, w = self.ts.get(k), self.pl.work(k)
