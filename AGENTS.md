@@ -48,6 +48,12 @@ a rule for agents now:
 `AGENTS.md`, `CLAUDE.md`. Never weaken the rails, and never change your own or another agent's authority.
 CI configuration is never changed without Jay's explicit approval.
 
+Approval tiers (D-010, FLOW.md): a plan that touches the D-007 rails, `.claude/**`, `.github/**`,
+`AGENTS.md`, `CLAUDE.md`, adds a migration, a screen or feature or anything customers see is Tier 2 and needs Jay's plan
+approval first; a fix, polish, tests or small change is Tier 1 only for a code, test, doc or style file in a folder FLOW.md names
+(Command Center: `server/tests`, `web/app/src`, `web/app/tests`, `web/app/e2e`, `docs` except `docs/flow`) and skips that
+plan gate, never the code review, user check or Jay's merge; unclear is Tier 2.
+
 ## Git and pull requests
 
 - One ticket, one branch, one worktree, one PR. Branch names start with the ticket key (`CC-123-short-name`).
