@@ -332,7 +332,7 @@ class Readiness(Base):
                          (True, [], [{"key": key, "would": "release", "reasons": []}]))
         ev = self.events(key)
         self.assertEqual([(e[1], e[2]) for e in ev], [("system:auto-release", "release.dry_run")])
-        self.assertTrue(ev[0][3].startswith("would release in Wed 2026-11-18 22:00 "), ev[0][3])
+        self.assertTrue(ev[0][3].startswith("manifest ticket eligible to release in Wed 2026-11-18 22:00 "), ev[0][3])
 
 
 class SeparateFromMerge(Base):
@@ -365,48 +365,7 @@ class SeparateFromMerge(Base):
         self.assertEqual(autorelease.item_reasons(facts, False), [])
 
 
-class Outcome(Base):
-    def test_after_the_window_one_outcome_row_and_one_event_per_item(self):
-        a, b, c = self.ready(n=3)
-        self.through()
-        self.set_deploy(a, result="pass", deployedAt=W + 600, deployedBy="jay")
-        self.set_deploy(b, result="fail", deployedAt=W + 900, deployedBy="agent:coordinator")
-        self.tick(W + 2 * 3600 - 1)
-        self.assertEqual(self.rows(phase="outcome"), [])
-        self.tick(W + 2 * 3600)
-        self.tick(W + 3 * 3600)
-        out = self.rows(phase="outcome")
-        self.assertEqual(len(out), 1)
-        self.assertEqual(out[0]["items"], [{"key": a, "result": "pass", "at": W + 600},
-                                           {"key": b, "result": "fail", "at": W + 900},
-                                           {"key": c, "result": "none", "at": None}])
-        self.assertEqual(set(out[0]), {"phase", "window", "at", "items", "delivered"})
-        texts = {k: [e[3] for e in self.events(k)] for k in (a, b, c)}
-        self.assertEqual((texts[a][1:], texts[b][1:], texts[c][1:]),
-                         (["released: pass"], ["released: fail"], ["not released"]))
-        stored = json.dumps(self.led()) + json.dumps([list(e) for e in self.events()])
-        self.assertNotIn("jay", stored.replace("Jay", ""))
-        self.assertNotIn("agent:coordinator", stored)
-        api = self.ar.public(["commandcenter"])["projects"]["commandcenter"]["outcome"]
-        self.assertEqual(api["items"], out[0]["items"])
-
-    def test_a_deploy_in_a_later_window_is_not_this_windows_outcome(self):
-        """A restart that skipped a week must not count next week's deploy as the earlier window's pass."""
-        key = self.ready()[0]
-        self.through()
-        self.set_deploy(key, result="pass", deployedAt=W + 7 * 86400 + 600)
-        self.tick(W + 7 * 86400 + 3600)
-        out = [r for r in self.rows(phase="outcome") if r["window"] == W]
-        self.assertEqual(out[0]["items"], [{"key": key, "result": "none", "at": None}])
-
-    def test_a_deploy_just_before_the_next_window_still_counts(self):
-        key = self.ready()[0]
-        self.through()
-        nxt = W + 7 * 86400
-        self.set_deploy(key, result="pass", deployedAt=nxt - 60)
-        self.tick(nxt - 30)
-        self.assertEqual(self.rows(phase="outcome")[0]["items"], [{"key": key, "result": "pass", "at": nxt - 60}])
-
+class NoCommit(Base):
     def test_a_dry_run_checks_no_commit(self):
         """Question 255: the pinned sha and range check are slice 2; no row, answer or source claims a commit check."""
         self.ready()
@@ -414,6 +373,8 @@ class Outcome(Base):
         d = self.decision()
         self.assertEqual(set(d), {"eligible", "blockers", "items", "phase", "window", "at", "manifest", "local",
                                   "delivered"})
+        self.assertNotIn("outcome", set(self.ar.public(["commandcenter"])["projects"]["commandcenter"]))
+        self.assertEqual(self.rows(phase="outcome"), [])
         wr = self.ar.public(["commandcenter"])["projects"]["commandcenter"]["wouldRelease"]
         self.assertEqual(set(wr), {"window", "at", "eligible", "blockers", "items"})
         src = Path(autorelease.__file__).read_text()
@@ -462,6 +423,54 @@ class StopUnderLock(Base):
         self.stop.unlink()
         self.assertTrue(self.ar._save(db, "commandcenter", led))
         self.assertEqual(self.led()["rows"], [])
+
+
+class _Spy:
+    """A connection whose INSERT into `table` first runs `hook` (creating the stop file inside the write)."""
+
+    def __init__(self, db, table, hook):
+        self.db, self.table, self.hook = db, table, hook
+
+    def execute(self, sql, *args):
+        if sql.lstrip().startswith("INSERT INTO " + self.table):
+            self.hook()
+        return self.db.execute(sql, *args)
+
+
+class StopDuringWrite(Base):
+    """CC-081 round 3, finding 1: a stop file created during the write must not leave the row saved."""
+
+    def test_a_stop_file_created_during_the_ledger_write_leaves_no_row(self):
+        self.ready()
+        db = sqlite3.connect(self.store.path, isolation_level=None)
+        self.addCleanup(db.close)
+        led = self.ar.ledger("commandcenter")
+        led["rows"] = [{"phase": "decision", "window": W, "items": []}]
+        spy = _Spy(db, "kv", lambda: self.stop.write_text(""))
+        self.assertFalse(self.ar._save(spy, "commandcenter", led))
+        self.assertIsNone(self.led())
+
+    def test_a_stop_file_created_during_the_ticket_write_leaves_no_event(self):
+        key = self.ready()[0]
+        db = sqlite3.connect(self.ts.path, isolation_level=None)
+        self.addCleanup(db.close)
+        spy = _Spy(db, "ticket_events", lambda: self.stop.write_text(""))
+        r = Pipeline.release_dry_run(spy, "commandcenter", key, "x", {"window": W, "phase": "decision"},
+                                     guard=self.ar.on)
+        self.assertIsNone(r)
+        self.assertEqual(self.events(), [])
+
+    def test_a_refused_decision_save_does_not_deliver_anything(self):
+        self.ready()
+        calls = []
+
+        def refuse(db, project, led, window=None):
+            calls.append(window)
+            return False
+        self.ar._save = refuse
+        self.tick(W + 60)
+        self.assertEqual(self.events(), [])
+        self.assertTrue(calls)              # refused each time; nothing downstream saved or delivered
 
 
 class Hold(Base):
@@ -518,6 +527,27 @@ class Dedup(Base):
         self.tick(W + 600)
         self.decision()
         self.assertEqual(len(self.events(key)), 1)
+
+    def test_replaying_an_older_window_after_a_newer_decision_writes_no_second_decision(self):
+        """Finding 4: the check looks at every retained decision, not only the newest, and again under the save lock."""
+        self.ready()
+        self.through()
+        self.rel.set_window(4, "22:00")
+        self.tick(at(19, 22, 1))
+        self.rel.set_window(3, "22:00")
+        self.ar = self.make()           # a restart, then the clock replays the older window
+        self.tick(W + 120)
+        self.assertEqual(sorted(r["window"] for r in self.rows(phase="decision")), sorted([W, at(19, 22)]))
+
+    def test_the_save_itself_refuses_a_second_decision_for_one_window(self):
+        self.ready()
+        self.through()
+        db = sqlite3.connect(self.store.path, isolation_level=None)
+        self.addCleanup(db.close)
+        stale = {"rows": [], "hold": None}      # a reader that had not seen the stored decision
+        stale["rows"].insert(0, {"phase": "decision", "window": W, "items": []})
+        self.assertFalse(self.ar._save(db, "commandcenter", stale, window=W))
+        self.assertEqual(len(self.rows(phase="decision")), 1)
 
     def test_a_window_moved_within_the_release_writes_nothing_more(self):
         self.ready()
@@ -699,7 +729,7 @@ class Safety(WithDaemon):
         self.assertEqual(hits, [])
         led = d.store.get("auto_release:commandcenter")[0]
         self.assertTrue([r for r in led["rows"] if r["phase"] == "decision"][-1]["eligible"])
-        self.assertEqual(len(self.events()), 4)
+        self.assertEqual(len(self.events()), 2)    # one decision note per manifest ticket
         self.assertEqual(d.store.last_seq(), before_events)        # no daemon event, so nothing for Slack to post
         self.assertEqual(snap(), before)
         self.assertTrue(all(not e[2].startswith("pipeline.") for e in self.events()))
@@ -764,7 +794,7 @@ class HttpGet(ApiBase):
         self.assertEqual((a["mode"], a["stopped"], sorted(a["projects"])), ("off", None, ["commandcenter", "gyst"]))
         cc = a["projects"]["commandcenter"]
         self.assertEqual(cc["wouldRelease"]["blockers"], ["no manifest emailed"])
-        self.assertEqual(set(cc), {"wouldRelease", "outcome", "held"})
+        self.assertEqual(set(cc), {"wouldRelease", "held"})
         self.assertIsNone(a["projects"]["gyst"]["wouldRelease"])
 
 

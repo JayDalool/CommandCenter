@@ -1285,9 +1285,9 @@ class Pipeline:
         connection, and nothing else: no status, gate, work row or updated_at. The kind is not pipeline.*, so
         idle/stale, Slack, the daily counts and the shadow engine never read it as a step (security review
         condition 3). Written only for a ticket of `project`, and at most once per ticket, window and phase, so a
-        retry after a partial write never duplicates it. True when it wrote. `guard` is asked once the write lock is held
-        and before anything is written: when it says no (the stop file appeared while the lock was awaited) nothing is
-        written and the result is None."""
+        retry after a partial write never duplicates it. True when it wrote. `guard` is asked once the write lock is held,
+        before the write and again before the commit: when it says no (the stop file appeared) nothing stays written
+        and the result is None."""
         db.execute("BEGIN IMMEDIATE")
         try:
             if guard is not None and not guard():
@@ -1302,6 +1302,9 @@ class Pipeline:
                 db.execute("INSERT INTO ticket_events(ticket_id, at, actor, kind, trigger, data) VALUES (?,?,?,?,?,?)",
                            (row[0], _now(), "system:auto-release", "release.dry_run", str(text)[:300],
                             json.dumps(data)))
+            if guard is not None and not guard():   # the stop file appeared during the write: undo it (CC-081)
+                db.execute("ROLLBACK")
+                return None
             db.execute("COMMIT")
         except BaseException:
             db.execute("ROLLBACK")

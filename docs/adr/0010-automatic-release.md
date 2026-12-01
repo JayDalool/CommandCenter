@@ -17,7 +17,7 @@ poorly in one round (CC-057, 063, 070, 071).
 
 1. **Slice 1 (this ticket): a dry run that only records.** `ccd/autorelease.py`, behind `auto_release` (`"off"`
    default, `"dry_run"`; nothing else is accepted, and no value releases), with a stop file. For each window it
-   records the manifest, eligibility with reasons, and later the actual deploy outcome per ticket. It deploys,
+   records the manifest and eligibility with reasons. Recording what was actually deployed is slice 2. It deploys,
    restarts, approves, rolls back and changes no gate, ever. No new route: `GET /api/release` gains `autoRelease`.
 2. **Eligibility is its own check** (c4), not merge readiness: the project is on the allow list (GYST, Command
    Center), live and not paused; a delivered digest exists; each item is verifying, with a live deploy requested,

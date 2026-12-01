@@ -1,8 +1,8 @@
 """Automatic release, slice 1: the dry run (CC-081; docs/adr/0010-automatic-release.md, proposed).
 
 At each weekly release window it RECORDS, for GYST and Command Center only, what an automatic release would ship (the
-emailed manifest of CC-078), whether it would be eligible and why not, and after the window what was actually
-deployed. That is all it does. It checks no commit: the release target (a sha captured with the digest) and the check
+emailed manifest of CC-078) and whether it would be eligible and why not. It records no deploy outcome: that is
+slice 2. That is all it does. It checks no commit: the release target (a sha captured with the digest) and the check
 that the shipped range carries only manifest tickets come with slice 2, once the digest carries a sha (question 255). It deploys, restarts, approves, rolls back and changes no gate or status, ever: the
 release stays Jay's Go Live press (README "No dangerous endpoints", ADR 0006). The real release is slices 2-3, each
 Jay's own decision (question 230).
@@ -11,10 +11,9 @@ Switch (c8): config.json `auto_release`, read once at start. Only the exact stri
 "off", "on", true and anything else read as off and write nothing. While the stop file
 <CCD_STATE_DIR>/auto-release.stop exists, or cannot be checked, it writes nothing either.
 
-Ledger: ccd.db kv `auto_release:<project>` = {rows: newest first, hold}. A row is one phase of one window: `decision`
-(at the window) or `outcome` (after it). Rows and the `release.dry_run` ticket events hold ticket keys, short shas,
-fixed reason phrases and timestamps only: never a commit subject, a ticket title or who deployed (GYST holds health
-data). A failed-release hold has no clear in this slice: Jay's clear comes with slice 3.
+Ledger: ccd.db kv `auto_release:<project>` = {rows: newest first, hold}. A row is the one `decision` of one
+window. Rows and the `release.dry_run` ticket events hold ticket keys, fixed reason phrases and timestamps only:
+never a commit subject, a ticket title or who deployed (GYST holds health data). A failed-release hold has no clear in this slice: Jay's clear comes with slice 3.
 
 All of a tick's work (files and both databases) runs in one worker thread on its own SQLite connections, with a
 busy timeout, and the loop waits for it at most TICK_DEADLINE: a locked database or a stuck read never stalls ccd
@@ -49,7 +48,7 @@ STOP_FILE = Path(os.environ.get("CCD_AUTO_RELEASE_STOP", STATE_DIR / "auto-relea
 DEPLOYS_DIR = Path(os.environ.get("CCD_DEPLOYS_DIR", LEGACY / "deploys"))
 
 KIND = "release.dry_run"        # deliberately not pipeline.*: nothing that counts pipeline steps may read it as one
-LEDGER_MAX = 24                 # 12 windows x (decision, outcome)
+LEDGER_MAX = 12                 # 12 windows, one decision each
 DB_TIMEOUT = 2.0                # s a worker statement waits for another writer before the tick gives up
 TICK_DEADLINE = 30.0            # s the event loop waits for one tick's worker
 LOG_MAX = 256 * 1024            # bytes read from the end of a jsonl log
@@ -227,12 +226,11 @@ def eligibility(project, manifest, facts, p):
 
 
 def _note(row, item):
-    """The fixed text of one ticket's note for a ledger row, rebuilt the same way on every delivery attempt."""
-    if row["phase"] == "decision":
-        if item["would"] == "release":
-            return f"would release in {row['local']}"
-        return f"would hold: {'; '.join(item['reasons'] + row['blockers'])}"
-    return "not released" if item["result"] == "none" else f"released: {item['result']}"
+    """The fixed text of one ticket's note, rebuilt the same way on every delivery attempt. It speaks of this manifest
+    ticket only: other changes riding along in main are unchecked in this slice (Codex finding 5)."""
+    if item["would"] == "release":
+        return f"manifest ticket eligible to release in {row['local']}; other changes in main are unchecked"
+    return f"manifest ticket would hold: {'; '.join(item['reasons'] + row['blockers'])}"
 
 
 # ----- the dry run -----
@@ -311,18 +309,31 @@ class AutoRelease:
         led = led if isinstance(led, dict) else {}
         return {"rows": list(led.get("rows") or []), "hold": led.get("hold")}
 
-    def _save(self, db, project, led):
-        """True when written. The stop file is checked again once the write lock is held: a writer that held the lock
-        while the file appeared must not still write afterwards (Codex round 2, c8)."""
+    def _save(self, db, project, led, window=None):
+        """True when written. The stop file is checked once the write lock is held, immediately before the write, and
+        again right after it: a file that appears during the write undoes the row instead of leaving it saved
+        (Codex round 2, c8; round 3 finding 1). With `window`, the stored ledger is read inside the same transaction
+        and the save is refused when it already holds a decision for that release: one decision per project and
+        window, whatever an older replay or a restart did before (finding 4)."""
         led["rows"] = led["rows"][:LEDGER_MAX]
         db.execute("BEGIN IMMEDIATE")
         try:
             if not self.on():
                 db.execute("ROLLBACK")
                 return False
+            if window is not None:
+                row = db.execute("SELECT value FROM kv WHERE key=?", (f"auto_release:{project}",)).fetchone()
+                stored = json.loads(row[0]) if row else {}
+                if any(r.get("phase") == "decision" and same_release(r["window"], window)
+                       for r in (stored.get("rows") or []) if isinstance(r, dict)):
+                    db.execute("ROLLBACK")
+                    return False
             db.execute("INSERT INTO kv(key, value, at) VALUES (?,?,?) "
                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, at=excluded.at",
                        (f"auto_release:{project}", json.dumps(led), time.time()))
+            if not self.on():
+                db.execute("ROLLBACK")
+                return False
             db.execute("COMMIT")
         except BaseException:
             db.execute("ROLLBACK")
@@ -335,9 +346,10 @@ class AutoRelease:
         led = self.ledger(p, kv)
         facts = self.pipeline.release_facts(p, [], now, db=tdb)
         good, bad = release_log(p, self.deploys_dir)
-        self._hold(kv, p, led, good, bad, facts, now)
-        self._decide(kv, tdb, p, led, good, now)
-        self._outcomes(kv, tdb, p, led, now)
+        # A refused save (the stop file appeared) ends the project's tick: nothing downstream may act on a row that
+        # was not committed (Codex round 3, finding 1).
+        if self._hold(kv, p, led, good, bad, facts, now) is False or self._decide(kv, tdb, p, led, good, now) is False:
+            return
         self._deliver(kv, tdb, p, led)
 
     def _hold(self, kv, p, led, good, bad, facts, now):
@@ -351,7 +363,7 @@ class AutoRelease:
         if last_bad is None or (last_good is not None and last_good >= last_bad) or not self.on():
             return
         led["hold"] = {"since": last_bad, "at": now}
-        self._save(kv, p, led)      # refused by a stop file that appeared meanwhile: the next tick starts over
+        return self._save(kv, p, led)   # False: a stop file appeared meanwhile; the next tick starts over
 
     def _manifest(self, kv, p, window):
         """(keys, invalid count) of the delivered digest for this release, or (None, 0, None): no manifest
@@ -369,9 +381,8 @@ class AutoRelease:
 
     def _decide(self, kv, tdb, p, led, good, now):
         start, _cut = release_mod.next_window(self.releases.window, now)
-        newest = next((r for r in led["rows"] if r["phase"] == "decision"), None)
-        if newest and same_release(newest["window"], start):
-            return              # c7: once per release, across restarts and a window moved within the release
+        if any(r["phase"] == "decision" and same_release(r["window"], start) for r in led["rows"]):
+            return              # c7: once per release, across restarts, replays and a window moved within the release
         if not (start <= now < start + WINDOW_S):
             return
         manifest, invalid = self._manifest(kv, p, start)
@@ -385,47 +396,21 @@ class AutoRelease:
             return
         led["rows"].insert(0, dict(result, phase="decision", window=start, at=now, manifest=manifest is not None,
                                    local=self._local(start), delivered=False))
-        self._save(kv, p, led)
-
-    def _outcomes(self, kv, tdb, p, led, now):
-        """c5: after the window, what actually happened to each item, from its deploy record: the fixed result and
-        its time, never who deployed (Codex finding 7)."""
-        for dec in [r for r in led["rows"] if r["phase"] == "decision"]:
-            w = dec["window"]
-            if now < w + WINDOW_S or any(r["phase"] == "outcome" and same_release(r["window"], w)
-                                         for r in led["rows"]):
-                continue
-            # A deploy counts for this window only from its start to the next window's: after a restart that skipped
-            # a week, next week's deploy must not be recorded as this one's (Codex round 2).
-            end = release_mod.next_window(self.releases.window, w + WINDOW_S)[0]
-            facts = self.pipeline.release_facts(p, [i["key"] for i in dec["items"]], now, db=tdb)["items"]
-            items = []
-            for it in dec["items"]:
-                f = facts.get(it["key"]) or {}
-                done = (f.get("env") == "live" and f.get("result") in ("pass", "fail")
-                        and w <= (f.get("deployedAt") or 0) < end)
-                items.append({"key": it["key"], "result": f["result"] if done else "none",
-                              "at": f["deployedAt"] if done else None})
-            if not self.on():
-                return
-            led["rows"].insert(0, {"phase": "outcome", "window": w, "at": now, "items": items, "delivered": False})
-            if not self._save(kv, p, led):
-                return
+        return self._save(kv, p, led, window=start)
 
     def _deliver(self, kv, tdb, p, led):
         """The ticket notes of every row not yet marked delivered. The row is committed first and each note is
         written at most once (Pipeline.release_dry_run checks), so a crash or a failed insert anywhere is finished
         by a later tick, never duplicated (Codex finding 9)."""
         for row in led["rows"]:
-            if row.get("delivered") or row["phase"] not in ("decision", "outcome"):
+            if row.get("delivered") or row["phase"] != "decision":
                 continue
             for it in row["items"]:
                 if not self.on():
                     return
                 if self.pipeline.release_dry_run(
                         tdb, p, it["key"], _note(row, it),
-                        {"window": row["window"], "phase": row["phase"],
-                         **({"would": it["would"]} if row["phase"] == "decision" else {"result": it["result"]})},
+                        {"window": row["window"], "phase": "decision", "would": it["would"]},
                         guard=self.on) is None:
                     return              # the stop file appeared while the write lock was awaited: nothing written
             row["delivered"] = True
@@ -439,17 +424,15 @@ class AutoRelease:
     # ----- reading -----
 
     def public(self, projects):
-        """GET /api/release autoRelease: the newest decision as `wouldRelease` (a dry-run record, never a go), the
-        newest outcome and the hold, from the kv ledger only."""
+        """GET /api/release autoRelease: the newest decision as `wouldRelease` (a dry-run record, never a go) and the
+        hold, from the kv ledger only."""
         out = {"mode": self.mode, "stopped": self.stopped, "projects": {}}
         for p in ALLOWED:
             if p not in projects:
                 continue
             led = self.ledger(p)
             dec = next((r for r in led["rows"] if r["phase"] == "decision"), None)
-            outc = next((r for r in led["rows"] if r["phase"] == "outcome"), None)
             out["projects"][p] = {
                 "wouldRelease": {k: dec.get(k) for k in ("window", "at", "eligible", "blockers", "items")} if dec else None,
-                "outcome": {k: outc.get(k) for k in ("window", "at", "items")} if outc else None,
                 "held": led["hold"]}
         return out
