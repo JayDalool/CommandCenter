@@ -245,10 +245,11 @@ python3 -I "$REPO/server/ccd/release_check.py" --port "$PORT" --steps-file "$STE
     --token-file "${CCD_TOKEN_FILE:-$HOME/.config/command-center/ccd.token}" \
     --from "$PREV_SHA" --to "$(git rev-parse HEAD)" --web "$(basename "$NEW_LINK")" --prev-web "$PREV_WEB_NAME" \
     --old-pid "$OLD_PID" "${RESTART_ARG[@]}" || check_rc=$?
-# 0, 3 and 5 are the checker's own verdicts. Anything else (no python3, a missing or broken file, a crash) means
-# no verdict at all: say so and point at the runbook instead of passing a stray 1 or 127 through.
+# 0, 3 and 5 are the checker's own verdicts (a stray 4 is an old checker's "unclear": failed, never healthy).
+# Anything else (no python3, a missing or broken file, a crash) means no verdict at all: say so and point at the runbook instead of passing a stray 1 or 127 through.
 case "$check_rc" in
   0|3|5) ;;
+  4) echo "go-live: the release check exited 4, which it no longer uses: treated as failed" >&2; check_rc=3 ;;
   *) echo "go-live: the release check could not run (exit $check_rc)" >&2; cat "$STEPS" >&2; check_rc=2 ;;
 esac
 trap - ERR

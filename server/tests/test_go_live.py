@@ -419,10 +419,12 @@ sys.exit(int(os.environ.get("STUB_EXIT", "0")))
                 self.assertEqual(r.returncode, code, r.stdout + r.stderr)
                 self.assertIn("do not record deployed as pass", r.stderr)
 
-    def test_there_is_no_unclear_exit_4_any_more(self):
-        # Q296: a check that is not clearly healthy is failed (3); a stray 4 from a broken checker is "could not run"
+    def test_a_stray_exit_4_is_failed_never_healthy_and_never_could_not_run(self):
+        # Q296 removed "unclear"; Q415: an old checker's 4 must not read as healthy (0) or as could-not-run (2)
         _, r = self.go(STUB_EXIT=4)
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("treated as failed", r.stderr)
+        self.assertIn("do not record deployed as pass", r.stderr)
         self.assertNotIn("inconclusive", SCRIPT.read_text())
 
     def test_old_ccd_down_before_the_restart_still_gives_the_old_pid(self):

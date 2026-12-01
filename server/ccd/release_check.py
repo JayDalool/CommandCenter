@@ -13,6 +13,10 @@ alert, never a broken release (Jay's choice after #144 failed two Codex rounds o
 
 Run as a file, not as a module: it imports no ccd code, so a half-switched checkout cannot break the check itself.
 
+Anything the check itself hits while running (an exception in a check, a token file that is not UTF-8, a failing
+post) ends as failed, named "checker error: <class>" with no error text, and is posted and logged like any failure
+(Q415). What cannot alert: the process never starting (no python3, a broken file) and go-live stopping before it runs.
+
 Exit: 0 healthy, 3 failed, 2 cannot run, 5 healthy but the release-log line could not be written (no log line =
 no pass). Healthy prints one line; otherwise the alert (it links the runbook index; it prints no rollback commands,
 Jay decides) goes to stdout and, once, to Jay's Messages as the project lead.
@@ -119,6 +123,11 @@ def systemctl_show(timeout=REQ_BUDGET_S):
     return {"active": kv.get("ActiveState", ""), "pid": num("MainPID"), "restarts": num("NRestarts")}
 
 
+def error_reason(e):
+    """The class only, never the text: an exception message can carry a path, a header or a token (CC-063)."""
+    return f"checker error: {type(e).__name__}"
+
+
 def cut(text, n=REASON_MAX):
     return " ".join(str(text).split())[:n]
 
@@ -140,6 +149,7 @@ class Check:
         self.last = {}
         self.watched_pid = None
         self.pid_changed = ""
+        self.health = None
 
     def left(self):
         return self.deadline - self.clock()
@@ -218,21 +228,36 @@ class Check:
         cut it short: a half-finished sample is never a verdict."""
         self.samples += 1
         bad = {}
-        api = self.check_api()
+        # An exception inside any one check is that check failing, named by class (Q415): never a crash of the run.
+        self.health = None
+        try:
+            api = self.check_api()
+        except Exception as e:
+            api = error_reason(e)
         if api:
             bad["api"] = api
         if self.left() <= 0:
             return None, ""
-        state = self.unit(self.budget())
+        try:
+            state = self.unit(self.budget())
+            unit_error = ""
+        except Exception as e:
+            state, unit_error = None, error_reason(e)
         crash = ""
         # An explicit restart resets NRestarts to 0, so any rise is systemd restarting a crashed ccd. The baseline is
         # 0, never the first read: a crash before the first read must not be absorbed (tech review).
         if state and state["restarts"] and state["restarts"] > 0:
             crash = f"ccd crashed and was restarted by systemd (NRestarts {state['restarts']})"
-        daemon = crash or self.check_daemon(state)
+        try:
+            daemon = crash or unit_error or self.check_daemon(state)
+        except Exception as e:
+            daemon = error_reason(e)
         if daemon:
             bad["daemon"] = daemon
-        ui = self.check_ui()
+        try:
+            ui = self.check_ui()
+        except Exception as e:
+            ui = error_reason(e)
         if ui:
             bad["ui"] = ui
         if self.left() <= 0:
@@ -328,7 +353,7 @@ def make_post(port, token_file, conv, http):
         try:
             with open(token_file) as f:
                 token = f.read().strip()
-        except OSError:
+        except (OSError, ValueError):   # ValueError: a token file that is not UTF-8; nothing was sent
             return False
         headers = {"Host": f"127.0.0.1:{port}", "X-CCD-Token": token, "X-CCD-Actor": f"agent:lead-{conv}",
                    "Content-Type": "application/json"}
@@ -361,15 +386,28 @@ def main(argv=None):
         p.add_argument(f"--{name}", type=float, default=default, help=argparse.SUPPRESS)
     a = p.parse_args(argv)
     try:
-        with open(a.steps_file) as f:
+        with open(a.steps_file, encoding="utf-8", errors="replace") as f:
             steps = f.read()
     except OSError as e:
         print(f"release check cannot run: {e.strerror}", file=sys.stderr)
         return 2
+    try:
+        return run_release_check(a, steps)
+    except Exception as e:
+        # Last resort (Q415): nothing the check hits may end as a stray exit code. Healthy is never claimed here.
+        print(f"Release check FAILED: {error_reason(e)}. The result may not have been logged or posted. "
+              "No rollback was done.", file=sys.stderr)
+        return EXIT["failed"]
+
+
+def run_release_check(a, steps):
     http = lambda m, path, h, b, t: loopback_http(a.port, m, path, h, b, t)  # noqa: E731
     chk = Check(http=http, unit=lambda t: systemctl_show(t), old_pid=a.old_pid or None,
                 grace=a.grace, window=a.window, interval=a.interval, slack=a.slack)
-    result, bad = chk.run()
+    try:
+        result, bad = chk.run()
+    except Exception as e:
+        result, bad = "failed", {"checker": error_reason(e)}
     if a.restart_failed:
         # A restart that failed is a failed release however the samples came out, and it joins whatever they found
         # (CC-063, Codex r4).
@@ -378,17 +416,23 @@ def main(argv=None):
     notified = False
     text = ""
     if result != "healthy":
-        text = alert_text(bad, a.web or a.to_sha[:7], a.to_sha, a.from_sha, steps)
-        notified = notify(make_post(a.port, a.token_file, a.conversation, http), text)
+        try:
+            text = alert_text(bad, a.web or a.to_sha[:7], a.to_sha, a.from_sha, steps)
+            notified = notify(make_post(a.port, a.token_file, a.conversation, http), text)
+        except Exception as e:
+            # An exception in the post itself: one attempt only, no retry loop, the pane text and the log still follow.
+            notified = False
+            text = text or (f"Release check FAILED: {a.web or a.to_sha[:7]} {error_reason(e)}.\n" + steps.strip())
     entry = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "from": a.from_sha, "to": a.to_sha, "web": a.web,
              "prevWeb": a.prev_web, "result": result, "check": ",".join(bad),
              "reason": cut("; ".join(bad.values())), "samples": chk.samples, "notified": notified}
     logged = True
     try:
         append_log(a.log_file, entry)
-    except OSError as e:
+    except Exception as e:
         logged = False
-        print(f"release check: could not write the release log: {e.strerror or e}", file=sys.stderr)
+        print(f"release check: could not write the release log: {getattr(e, 'strerror', None) or type(e).__name__}",
+              file=sys.stderr)
     if result == "healthy":
         print("release check: healthy" + ("" if logged else " but NOT logged: do not record deployed as pass"))
         return EXIT["healthy"] if logged else EXIT_LOG_LOST

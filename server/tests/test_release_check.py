@@ -243,6 +243,29 @@ class CheckTest(unittest.TestCase):
         text = rc.alert_text(bad, "releases/x", "a" * 40, "c" * 40, "STEPS")
         self.assertIn("failed api, ui", text)
 
+    def test_q415_an_exception_inside_each_check_is_that_check_failing_by_class(self):
+        def boom(*a, **k):
+            raise ValueError("secret detail /home/x")
+        orig = self.w.http
+        cases = {
+            "api": dict(http=lambda m, path, h, b, t: boom() if path == "/api/health" else orig(m, path, h, b, t)),
+            "ui": dict(http=lambda m, path, h, b, t: boom() if path == "/" else orig(m, path, h, b, t)),
+            "daemon": dict(unit=boom),
+        }
+        for name, kw in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                args = dict(http=self.w.http, unit=self.w.unit)
+                args.update(kw)
+                result, bad = rc.Check(clock=self.clock, sleep=self.clock.sleep, **args).run()
+                self.assertEqual(result, "failed")
+                self.assertEqual(bad, {name: "checker error: ValueError"})   # the class only, no message
+        self.setUp()
+        chk = self.w.check()
+        chk.check_daemon = boom
+        result, bad = chk.run()
+        self.assertEqual((result, bad), ("failed", {"daemon": "checker error: ValueError"}))
+
     def test_deadline_hanging_http_and_systemctl_end_by_the_hard_deadline(self):
         self.w.hang = True
         result, _ = self.w.check().run()
@@ -363,6 +386,17 @@ class Loopback(threading.Thread):
                 if not chunk:
                     return
                 data += chunk
+            # Read the whole request, body included: answering and closing with a body still unread resets the
+            # connection, and the test then raced the POST's arrival (flaky c7 test, Q415).
+            head, _, body = data.partition(b"\r\n\r\n")
+            m = re.search(rb"(?i)content-length:\s*(\d+)", head)
+            want = int(m.group(1)) if m else 0
+            while len(body) < want:
+                chunk = c.recv(4096)
+                if not chunk:
+                    break
+                body += chunk
+            data = head + b"\r\n\r\n" + body
             self.requests.append(data)
             self.behave(c, data)
         except OSError:
@@ -547,6 +581,70 @@ class CliTest(unittest.TestCase):
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertEqual(json.loads(self.log.read_text())["check"], "api,daemon")
         self.assertIn("restart ccd failed", r.stdout)
+
+    def test_q415_a_token_file_that_is_not_utf8_still_alerts_and_logs(self):
+        self.token.write_bytes(b"\xff\xfe\x00bad")
+        r = self.run_cli(self.fake_ccd(health_ok=False))
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("Release check FAILED", r.stdout)
+        self.assertIn("docs/runbooks/", r.stdout)
+        entry = json.loads(self.log.read_text())
+        self.assertEqual((entry["result"], entry["notified"]), ("failed", False))
+        self.assertEqual(self.posts, [])      # nothing was sent: the token could not be read
+
+    def _inproc(self, **patches):
+        """main() in this process with the loopback and systemctl faked: for faults a subprocess cannot inject."""
+        from unittest import mock
+        base = dict(loopback_http=lambda *a, **k: (500, b""),
+                    systemctl_show=lambda t: {"active": "active", "pid": 500, "restarts": 0})
+        base.update(patches)
+        stack = [mock.patch.object(rc, k, v) for k, v in base.items()]
+        for m in stack:
+            m.start()
+            self.addCleanup(m.stop)
+        import io
+        from contextlib import redirect_stdout, redirect_stderr
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            code = rc.main(["--port", "1", "--steps-file", str(self.steps), "--log-file", str(self.log),
+                            "--token-file", str(self.token), "--to", "b" * 40, "--web", "rel",
+                            "--grace", "0", "--window", "1", "--interval", "1", "--slack", "3"])
+        return code, out.getvalue()
+
+    def test_q415_an_exception_in_the_alert_post_is_logged_exit_3_and_not_retried(self):
+        calls = []
+
+        def post_boom(*a, **k):
+            def post(text):
+                calls.append(1)
+                raise RuntimeError("post exploded")
+            return post
+        code, out = self._inproc(make_post=post_boom)
+        self.assertEqual(code, 3)
+        self.assertEqual(len(calls), 1)               # no retry loop
+        self.assertIn("docs/runbooks/", out)
+        entry = json.loads(self.log.read_text())
+        self.assertEqual((entry["result"], entry["notified"]), ("failed", False))
+
+    def test_q415_an_exception_that_escapes_the_run_is_failed_posted_and_logged(self):
+        posted = []
+
+        def broken_run(self):
+            raise KeyError("x")
+        from unittest import mock
+        with mock.patch.object(rc.Check, "run", broken_run):
+            code, out = self._inproc(make_post=lambda *a, **k: (lambda text: posted.append(text) or True))
+        self.assertEqual(code, 3)
+        self.assertIn("checker error: KeyError", posted[-1])
+        self.assertNotIn("'x'", posted[-1])           # no error text
+        entry = json.loads(self.log.read_text().splitlines()[-1])
+        self.assertEqual((entry["check"], entry["notified"]), ("checker", True))
+
+    def test_q415_an_exception_in_the_log_write_is_not_a_stray_code(self):
+        from unittest import mock
+        with mock.patch.object(rc, "append_log", side_effect=ValueError("x")):
+            code, out = self._inproc(make_post=lambda *a, **k: (lambda text: True))
+        self.assertEqual(code, 3)
 
     def test_c7_ccd_down_prints_in_the_pane_and_logs_notified_false(self):
         s = socket.socket()

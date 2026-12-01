@@ -133,12 +133,19 @@ to copy the tasks.db backup back: that loses rows written since.
 
 **Release check (CC-063).** After the restart `go-live.sh` runs `server/ccd/release_check.py` for up to about 3
 minutes. It looks at three things only: the API answers healthy, ccd is a new process that is running (not crashed),
-and the page loads (`GET /` returns a whole HTML page). Anything not clearly healthy counts as failed. It changes
-nothing and rolls nothing back. Healthy: `release check: healthy` and exit 0. Failed: the pane shows the alert, and the
-check also posts it to Jay in Messages when ccd is up. It names the
-release and the failed checks, links the runbook index, and says when no previous release is recorded. Run go-live
-with the 10-minute Bash timeout. Exit 0: record pass. Exit 3: record fail and wait for Jay. Exit 1, 2 or 5: record
-nothing and wait for Jay.
+and the page loads (`GET /` returns a whole HTML page). Once the check is running, anything not clearly healthy counts
+as failed, and so does an error inside the check itself (named `checker error: <class>`, with no error text). It
+changes nothing and rolls nothing back. Healthy: `release check: healthy` and exit 0. Failed: exit 3, the alert in the
+pane, a line in the release log, and a post to Jay in Messages when ccd is up. The alert names the release and the
+failed checks, links the runbook index, and says when no previous release is recorded. Run go-live with the 10-minute
+Bash timeout. Exit 0: record pass. Exit 3: record fail and wait for Jay. Exit 1, 2 or 5: record nothing and wait for
+Jay.
+
+What can still fail without a Messages alert (the pane and the exit code are then all there is): go-live stopped before
+the check ran (exit 1, the pane names the step); `python3` missing or `release_check.py` missing or broken, so the check
+cannot start (exit 2); ccd down or its token file unreadable, so the post fails (the pane alert and the log line
+remain, `notified: false`); the release log cannot be written (a healthy run is then exit 5, not a pass). A post that
+timed out is not retried, so it can be missing or, rarely, stored once.
 
 ## Roll back
 
