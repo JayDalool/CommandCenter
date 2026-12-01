@@ -596,7 +596,8 @@ Jay talks to the CTO and each project lead in HQ's Messages (docs/API.md, Messag
   memory and retries only those on every tick, so a failing event store or marker never repeats the row or the Slack
   message. A ccd restart forgets that memory: an event still unwritten at the restart is lost, so Slack never gets that
   alert, while its Messages row stays and, once the marker was written, is not posted again; and each restart while the
-  marker still cannot be written posts the row once more. Nothing is posted while the
+  marker still cannot be written posts the row once more and, when that row's event is written, sends its Slack message
+  once more. Nothing is posted while the
   meter has not read the logs for 15 minutes. The event `budget.alert` carries the conversation and message ids and the
   alert text (amounts and the app's name, no ticket content); Slack posts it as the app, never in a client project's channel.
 
