@@ -141,7 +141,10 @@ def inbox(conv, peek=False, as_json=False, out=sys.stdout):
     print(f"{len(msgs)} unread message(s) from Jay in {conv}, oldest first:\n", file=out)
     for m in msgs:
         via = " · from Slack" if m.get("via") == "slack" else ""
-        print(f"#{m['id']} · {_when(m['at'])}{via}", file=out)
+        # The ticket Jay wrote under (a ticket's Slack thread): printed, not only in --json, so a lead never asks
+        # him which task he meant (Slack, 2026-11-30).
+        ref = f" · {m['ref']}" if m.get("ref") else ""
+        print(f"#{m['id']} · {_when(m['at'])}{via}{ref}", file=out)
         if m.get("text"):
             print(m["text"], file=out)
         for f, path, err in saved[m["id"]]:

@@ -393,6 +393,17 @@ class Cli(unittest.TestCase):
             self.assertEqual(fh.read(), PNG)
         shutil.rmtree(base)
 
+    def test_inbox_text_shows_the_ticket_a_slack_message_came_from(self):
+        # Slack, 2026-11-30: the lead found CC-104 only in --json and asked Jay which task he meant.
+        msgs = [{"id": 8, "at": 0, "via": "slack", "ref": "CC-104", "text": "Answer: recommended", "files": []},
+                {"id": 9, "at": 0, "via": "slack", "ref": None, "text": "hello", "files": []}]
+        out = io.StringIO()
+        with mock.patch.object(chat_cli, "call", return_value=(0, {"messages": msgs, "recent": []})):
+            self.assertEqual(chat_cli.inbox("commandcenter", out=out), 0)
+        lines = out.getvalue().splitlines()
+        self.assertTrue(any(line.startswith("#8 · ") and line.endswith(" · from Slack · CC-104") for line in lines))
+        self.assertTrue(any(line.startswith("#9 · ") and line.endswith(" · from Slack") for line in lines))
+
 
 if __name__ == "__main__":
     unittest.main()
