@@ -7,6 +7,7 @@ import shutil
 import sqlite3
 import tempfile
 import unittest
+from decimal import Decimal
 from unittest import mock
 from zoneinfo import ZoneInfo
 
@@ -14,7 +15,7 @@ from ccd import budgets, registry, security, tasks
 from ccd import chat as chat_mod
 
 from .test_api import ApiBase, JSON
-from .test_notify import JAY, make, run
+from .test_notify import JAY, FakeSlack, make, run
 
 WIN = ZoneInfo("America/Winnipeg")
 APPS = ["samvision", "gyst", "mfe", "gauzemate", "commandcenter"]
@@ -121,6 +122,16 @@ class Settings(unittest.TestCase):
             budgets.clean_settings([], APPS)
         self.assertEqual(budgets.clean_settings(dict(ok, weekUsd="1000000"), APPS)["weekUsd"], "1000000.00")
 
+    def test_an_amount_out_of_range_is_a_refusal_never_a_crash(self):
+        # Codex round 1: "-1e100" reached quantize() and raised InvalidOperation, a 500 instead of the documented 400.
+        shares = {a: 0 for a in APPS}
+        shares["samvision"] = 100
+        for bad in ("-1e100", "1e400", "-1e400", "1e-400", "NaN", "sNaN", "Infinity", "-Infinity", "", "  ", True, False,
+                    float("inf"), float("nan"), 10 ** 5000, -10 ** 5000, "0.004", "-0.01", [], {}):
+            with self.assertRaises(budgets.BudgetError, msg=type(bad).__name__):
+                budgets.clean_settings({"weekUsd": bad, "shares": shares}, APPS)
+        self.assertEqual(budgets.clean_settings({"weekUsd": "0.005", "shares": shares}, APPS)["weekUsd"], "0.01")
+
     def test_an_app_share_of_the_week_is_rounded_to_the_cent_half_up(self):
         s = settings(weekUsd="100.01")
         usd, _ = budgets._line_limits(s, 33)
@@ -202,6 +213,19 @@ class Lines(unittest.TestCase):
         self.assertEqual(self.line(self.report(), "samvision")["level"], 0)
         use(self.ts.db, self.now - 4, 0.01, project="samvision")                 # 25.00 = 50.00%
         self.assertEqual(self.line(self.report(), "samvision")["level"], 50)
+
+    def test_many_rows_are_summed_exactly_so_ten_and_seventy_cents_of_a_dollar_is_exactly_80_percent(self):
+        # Codex round 1: SUM() over SQLite REAL gave 0.7999999999999999 here, so level 50 and a missed 80% alert.
+        use(self.ts.db, self.now - 5, 0.10)
+        use(self.ts.db, self.now - 4, 0.70)
+        line = self.line(self.report(settings(weekUsd="1.00")), "*")
+        self.assertEqual((line["spentUsd"], line["pct"], line["level"]), (0.8, 80.0, 80))
+        use(self.ts.db, self.now - 3, None, tokens=1_000_000)                     # an unpriced row adds exactly too
+        for i in range(20):
+            use(self.ts.db, self.now - 2, 0.1, project="gyst")
+        spent, _ = budgets._spent(self.ts.db, self.start, self.start + 7 * 86400)
+        fi = budgets.fallback_prices()[0]
+        self.assertEqual(spent, Decimal("2.8") + Decimal(repr(float(fi))))
 
     def test_a_token_limit_raises_the_level_when_it_is_the_tighter_one(self):
         use(self.ts.db, self.now - 5, 1.0, tokens=900)
@@ -360,6 +384,30 @@ class WeekApi(ApiBase):
         self.assertEqual(self.get("/api/usage").json()["budgetWeek"]["settings"]["weekUsd"], "90.00")
         self.assertEqual(self.tickets.db.execute("SELECT COUNT(*) FROM budget_changes").fetchone()[0], 2)
 
+    def test_an_amount_out_of_range_over_http_is_a_400_never_a_500(self):
+        for bad in ("-1e100", "1e400", "NaN", "Infinity", True, ""):
+            r = self.save(weekUsd=bad)
+            self.assertEqual(r.status_code, 400, msg=repr(bad)[:30])
+        self.assertIsNone(self.tickets.latest_budget_change())
+
+    def test_with_the_task_system_off_a_valid_save_is_the_controlled_503_and_the_reads_still_work(self):
+        # Codex round 1: a valid unlocked save dereferenced self.tasks (None) and answered 500.
+        headers = self.dev()
+        self.daemon.tasks = None
+        r = self.client.post("/api/budgets/week", content=json.dumps(self.body()), headers=headers)
+        self.assertEqual(r.status_code, 503)
+        self.assertIn("task system", r.text)
+        self.assertEqual(self.client.post("/api/budgets/week", content=json.dumps(self.body()), headers=JSON).status_code, 403)
+        bw = self.get("/api/usage").json()["budgetWeek"]
+        self.assertEqual((bw["enabled"], bw["lines"]), (False, []))
+        self.assertEqual(self.daemon.budget_tick(at(2026, 11, 25, 12)), [])
+
+    def test_the_api_reads_an_omitted_token_limit_as_none_and_keeps_a_sent_one(self):
+        self.assertEqual(self.save(weekTokens=5_000_000).status_code, 200)
+        self.assertEqual(self.tickets.latest_budget_change()["body"]["weekTokens"], 5_000_000)
+        self.assertEqual(self.save().status_code, 200)                            # the API: omission means no token limit
+        self.assertIsNone(self.tickets.latest_budget_change()["body"]["weekTokens"])
+
     # ---- the alerts ----
 
     def spend(self, usd, project="samvision", when=None):
@@ -427,15 +475,67 @@ class WeekApi(ApiBase):
         self.assertEqual(self.alerts(), [])
         self.assertEqual(self.levels(self.tick(now + 300)), [80])
 
-    def test_a_failed_record_after_the_post_repeats_it_once(self):
+    def test_a_failed_record_is_retried_next_tick_without_posting_again(self):
+        # Codex round 1 (bounded alerts): ccd remembers in memory what it posted, so a record that fails once is
+        # written on the next tick and the Messages row is not repeated.
         self.save()
         self.spend(42.5)
         now = at(2026, 11, 25, 12)
         with mock.patch.object(self.store, "put", side_effect=sqlite3.OperationalError("locked")):
             self.assertEqual(len(self.tick(now)), 1)
-        self.assertEqual(len(self.tick(now + 300)), 1)                            # posted again, now recorded
+        self.assertEqual(self.tick(now + 300), [])
         self.assertEqual(self.tick(now + 600), [])
+        self.assertEqual(len(self.alerts()), 1)
+        self.assertEqual(len(self.events("budget.alert")), 1)
+
+    def marker(self, conv="samvision"):
+        return self.store.get(f"budget:alerts:app:{conv}:2026-11-23")[0]
+
+    def test_an_event_that_fails_forever_never_repeats_the_message_and_lands_once_when_it_recovers(self):
+        self.save()
+        self.spend(42.5)
+        now = at(2026, 11, 25, 12)
+        with mock.patch.object(self.store, "append", side_effect=sqlite3.OperationalError("full")):
+            for i in range(5):
+                self.tick(now + 300 * i)
+            self.assertEqual(len(self.alerts()), 1)                               # tick 1 only
+            self.assertEqual(self.marker(), {"sent": [50, 80]})                   # the record is written despite it
+        self.assertEqual(self.events("budget.alert"), [])
+        self.tick(now + 1800)                                                    # recovered: the event lands, once
+        self.tick(now + 2100)
+        self.assertEqual(len(self.events("budget.alert")), 1)
+        self.assertEqual(len(self.alerts()), 1)
+
+    def test_a_marker_that_fails_forever_posts_once_per_run_and_once_more_after_a_restart(self):
+        self.save()
+        self.spend(42.5)
+        now = at(2026, 11, 25, 12)
+        with mock.patch.object(self.store, "put", side_effect=sqlite3.OperationalError("locked")):
+            for i in range(5):
+                self.tick(now + 300 * i)
+            self.assertEqual((len(self.alerts()), len(self.events("budget.alert"))), (1, 1))
+            self.daemon._budget_owed.clear()                                    # a restart forgets ccd's memory
+            for i in range(5, 10):
+                self.tick(now + 300 * i)
+            self.assertEqual((len(self.alerts()), len(self.events("budget.alert"))), (2, 2))   # one repeat, then bounded
+        self.tick(now + 4000)                                                    # recovered: recorded, nothing posted
+        self.assertEqual(self.marker(), {"sent": [50, 80]})
+        self.assertEqual(self.tick(now + 4300), [])
         self.assertEqual(len(self.alerts()), 2)
+
+    def test_event_and_marker_both_failing_then_recovering_on_tick_3_post_once_in_all(self):
+        self.save()
+        self.spend(42.5)
+        now = at(2026, 11, 25, 12)
+        with mock.patch.object(self.store, "append", side_effect=sqlite3.OperationalError("full")), \
+                mock.patch.object(self.store, "put", side_effect=sqlite3.OperationalError("locked")):
+            self.assertEqual(len(self.tick(now)), 1)
+            self.assertEqual(self.tick(now + 300), [])
+        self.assertEqual(self.tick(now + 600), [])                                # tick 3: both written, no new post
+        self.assertEqual(self.marker(), {"sent": [50, 80]})
+        self.assertEqual(len(self.events("budget.alert")), 1)
+        self.assertEqual(self.tick(now + 900), [])
+        self.assertEqual((len(self.alerts()), len(self.events("budget.alert"))), (1, 1))
 
     def test_a_change_after_95_posted_never_posts_95_again_the_same_week(self):
         self.save()
@@ -536,6 +636,26 @@ class Slack(unittest.TestCase):
         posts = [p for p in slack.posts if "weekly budget" in p["text"]]
         self.assertEqual([p["channel"] for p in posts], ["CSV", "CCTO"])
         self.assertTrue(all(p["as"] is None and "Not your bill" in p["text"] for p in posts))
+
+    def test_a_budget_alert_for_a_client_projects_mapped_channel_posts_nothing(self):
+        # Codex round 1: the channel is mapped on purpose, so the only thing between this alert and Slack is the
+        # client guard at the top of Notifier.relay_budget_alert (`if proj and self.client(proj): return`). Without it
+        # `chan` is "gauzemate" and the alert is posted there: this test then sees a post and fails.
+        n, d, slack, _ = make(settings={"slack": True}, conf={"channels": {"gauzemate": "gauzemate"}})
+        self.assertIn("gauzemate", n.conf["client_projects"])
+        self.assertEqual(n.conf["channels"]["gauzemate"], "gauzemate")
+        n._ids = dict(FakeSlack().channels(), gauzemate="CGM")                    # the bot is in that channel: the fake's
+        run(n.post("gauzemate", "control"))                                       # list has no gauzemate, so a missing
+        self.assertEqual([p["channel"] for p in slack.posts], ["CGM"])            # channel could not be what stops a post
+        del slack.posts[:]
+        run(n.on_event({"source": "budget", "kind": "budget.alert", "project": "gauzemate",
+                        "text": "Estimate: GauzeMate used 80% of its weekly budget. Not your bill.",
+                        "data": {"conversation": "gauzemate"}}))
+        self.assertEqual(slack.posts, [])
+        run(n.on_event({"source": "budget", "kind": "budget.alert", "project": "samvision",
+                        "text": "Estimate: SamVision used 80% of its weekly budget. Not your bill.",
+                        "data": {"conversation": "samvision"}}))
+        self.assertEqual(len(slack.posts), 1)                                     # the same path does post for an app
 
 
 if __name__ == "__main__":

@@ -28,6 +28,26 @@ export function evenShares(keys: string[], paused: string[] = []): Record<string
   return out;
 }
 
+/** The saved shares as a form can edit them after the roster changed (CC-064, Codex round 1): ccd zeroes an app paused
+ *  since the save and drops one that is gone, so what is left may add up to less than 100. Keep a paused app at 0, give
+ *  the rest their share of 100 in proportion (largest remainder, earlier app first on a tie), or evenly when nothing is
+ *  left. `changed` says the saved shares did not add up to 100, so the form must be saved to match. */
+export function normalizeShares(saved: Record<string, number>, keys: string[], paused: string[] = []): { shares: Record<string, number>; changed: boolean } {
+  const live = keys.filter((k) => !paused.includes(k));
+  const had = live.map((k) => Math.max(0, Math.round(saved[k] ?? 0)));
+  const total = had.reduce((n, x) => n + x, 0);
+  const zero = Object.fromEntries(keys.map((k) => [k, 0]));
+  if (total === 100) return { shares: { ...zero, ...Object.fromEntries(live.map((k, i) => [k, had[i]])) }, changed: false };
+  if (!live.length) return { shares: zero, changed: true };
+  if (total === 0) return { shares: evenShares(keys, paused), changed: true };
+  const ideal = had.map((x) => x * 100 / total);
+  const floors = ideal.map(Math.floor);
+  let spare = 100 - floors.reduce((n, x) => n + x, 0);
+  const order = ideal.map((x, i) => [x - Math.floor(x), i] as const).sort((a, b) => b[0] - a[0] || a[1] - b[1]);
+  for (const [, i] of order) { if (spare <= 0) break; floors[i] += 1; spare -= 1; }
+  return { shares: { ...zero, ...Object.fromEntries(live.map((k, i) => [k, floors[i]])) }, changed: true };
+}
+
 /** One slider moved to `value`: the others share what is left in proportion to what they had (largest remainder, so
  *  the total stays exactly 100), or evenly when they had nothing. Moving a slider never changes it by itself. */
 export function rebalance(shares: Record<string, number>, key: string, value: number, paused: string[] = []): Record<string, number> {

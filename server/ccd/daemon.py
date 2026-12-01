@@ -373,6 +373,7 @@ class Daemon(LeadChat, HqDaemon):
         meter_cfg = (cfg.get("meter") or {}) if isinstance(cfg, dict) else {}
         self.meter = meter_mod.Meter(tasks.db, roots=meter_cfg.get("roots"), attribute=self._meter_attribute) \
             if has_db and meter_cfg.get("enabled", True) else None
+        self._budget_owed = {}      # weekly alerts posted but not fully written yet (event, marker); see budget_tick
         self.meter_read_at = None   # last successful meter pass (time.time()); None until the first one
         # Onboarding groundwork (D-024 proposed; Jay 2026-10-23): agent registration records, drafts, validation,
         # reads and the shadow budget report (D-033). Off unless config.json says "onboarding_groundwork": true; read
@@ -2893,23 +2894,29 @@ class Daemon(LeadChat, HqDaemon):
         budget_changes row; changes no work and holds nothing."""
         if actor != "jay" or not developer:
             raise ActionError(403, "Developer Unlock required: the budget is Jay's")
+        ts = self._need_tasks()          # CC-064: task system off is a controlled 503 like every task route, not a 500
         try:
             clean = budgets_mod.clean_settings(body, list(self._budget_apps()), paused=self._budget_paused())
         except budgets_mod.BudgetError as e:
             raise ActionError(400, str(e))
-        self.tasks.add_budget_change(actor, "hq", "settings", clean)
+        ts.add_budget_change(actor, "hq", "settings", clean)
         self._event("action", "action.budget_settings", "weekly budget saved", data={"kind": "budget_settings"})
         return self.budget_week_state()
 
     def budget_tick(self, now=None):
         """After each meter pass: post one Messages alert per line and level per week (50, 80, 95, 100). Nothing is
-        posted until the meter has read the logs lately (the spend is then unknown). Post first, then record: a
-        failed post is tried again next tick, a failed record repeats the alert once. Returns the alerts posted."""
+        posted until the meter has read the logs lately (the spend is then unknown). Post first, then record. A failed
+        post is tried again next tick. Once the Messages row exists, ccd keeps what it still owes (the event, the
+        marker) in memory and retries only those every tick, so a failing event store or marker never repeats the
+        row or the Slack message; the one repeat left is after a ccd restart while the marker still cannot be written
+        (memory is gone and the marker is the only record), then bounded again. Returns the alerts posted."""
         now = time.time() if now is None else now
         posted = []
         try:
             if self.chat is None or getattr(self.tasks, "db", None) is None or self._budget_settings() is None:
                 return posted
+            for k, o in list(self._budget_owed.items()):   # what an earlier tick posted but could not write yet
+                self._budget_settle(k, o)
             state = self.budget_week_state(now)
             if state["stale"]:
                 return posted
@@ -2918,7 +2925,11 @@ class Daemon(LeadChat, HqDaemon):
                 if conv not in self.chat_ids():
                     continue
                 key = f"budget:alerts:{line['scope']}:{line['key']}:{state['weekKey']}"
-                level, rec = budgets_mod.alert_due(line, self.store.get(key)[0])
+                owed = self._budget_owed.get(key)
+                rec = self.store.get(key)[0]
+                if owed:                                    # still unwritten: memory is the record, not the store
+                    rec = {"sent": sorted(set((rec or {}).get("sent", [])) | set(owed["rec"]["sent"]))}
+                level, rec = budgets_mod.alert_due(line, rec)
                 if level is None:
                     continue
                 text = budgets_mod.alert_text(line, state["weekKey"])
@@ -2929,16 +2940,37 @@ class Daemon(LeadChat, HqDaemon):
                     continue
                 posted.append({"line": key, "level": level, "conversation": conv, "messageId": msg["id"]})
                 # budget.alert, not chat.reply: no lead wrote it, and Slack posts it as the app (notify.py).
-                self._event("budget", "budget.alert", text, severity="warn" if level >= 95 else "info",
-                            project=None if conv == chat_mod.CTO else conv,
-                            data={"kind": "budget_alert", "conversation": conv, "messageId": msg["id"]})
-                try:
-                    self.store.put(key, rec)
-                except Exception as e:  # noqa: BLE001
-                    log.warning(json.dumps({"msg": "budget alert not recorded", "line": key, "error": repr(e)[:160]}))
+                ev = (("budget", "budget.alert", text), {
+                    "severity": "warn" if level >= 95 else "info", "project": None if conv == chat_mod.CTO else conv,
+                    "data": {"kind": "budget_alert", "conversation": conv, "messageId": msg["id"]}})
+                # A later level keeps an earlier level's unwritten event (it is a different message).
+                owed = {"rec": rec, "wrote": False, "events": (owed["events"] if owed else []) + [ev]}
+                self._budget_owed[key] = owed
+                self._budget_settle(key, owed)
         except Exception as e:  # noqa: BLE001 — an alert is a notice; it never affects the meter loop
             log.warning(json.dumps({"msg": "budget tick failed", "error": repr(e)[:200]}))
         return posted
+
+    def _budget_settle(self, key, owed):
+        """Write what a posted alert still owes: its event (Slack follows it) and its once-per-week marker. Each is
+        tried on its own and again on every tick until it lands, and nothing here posts a Messages row, so a failing
+        event store or marker can never repeat the alert (CC-064, Codex round 1). Done: the entry is dropped."""
+        while owed["events"]:
+            args, kw = owed["events"][0]
+            try:
+                self._event(*args, **kw)
+                owed["events"].pop(0)
+            except Exception as e:  # noqa: BLE001
+                log.warning(json.dumps({"msg": "budget alert event not recorded", "line": key, "error": repr(e)[:160]}))
+                break
+        if not owed["wrote"]:
+            try:
+                self.store.put(key, owed["rec"])
+                owed["wrote"] = True
+            except Exception as e:  # noqa: BLE001
+                log.warning(json.dumps({"msg": "budget alert not recorded", "line": key, "error": repr(e)[:160]}))
+        if owed["wrote"] and not owed["events"]:
+            self._budget_owed.pop(key, None)
 
     def usage_state(self, days=14):
         if self.meter is None:

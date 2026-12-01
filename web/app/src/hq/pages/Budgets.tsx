@@ -16,7 +16,7 @@ import type { BudgetLine, BudgetsState, BudgetWeek, BudgetWeekLine, UsageState }
 import { tokens, usd } from "../../components/Usage";
 import { devOr, unlockDialogOpen, useDevActive } from "../../components/DevMode";
 import { Kpi, Pill, cx, plural } from "./ui";
-import { amountCents, centsText, evenShares, rebalance, shareCents } from "./budgetShares";
+import { amountCents, centsText, evenShares, normalizeShares, rebalance, shareCents } from "./budgetShares";
 
 /** on: the last good reading, with the error of a later read that failed, if one did. */
 type Shadow = { s: "loading" } | { s: "off" } | { s: "failed"; error: string } | { s: "on"; data: BudgetsState; error?: string };
@@ -180,8 +180,12 @@ function WeeklyBudget({ week, onSaved }: { week: BudgetWeek; onSaved: (w: Budget
   const reset = week.settings?.week ?? week.defaultWeek ?? { weekday: 1, hour: 0, tz: "America/Winnipeg" };
   const saved = week.settings;
   // Every field starts from what is saved and follows a newer save (another tab, the CTO later), unless Jay is editing.
-  const base = useMemo(() => ({ amount: saved?.weekUsd ?? "", shares: { ...evenShares(keys, paused), ...(saved?.shares ?? {}), ...Object.fromEntries(paused.map((k) => [k, 0])) },
-    weekday: reset.weekday, hour: reset.hour }), [week.changedAt, keys.join(","), paused.join(",")]);   // eslint-disable-line react-hooks/exhaustive-deps
+  // ccd zeroes an app paused after the save and drops a removed one, so saved shares can add up to less than 100: they
+  // are normalized to 100 here, and `rebalanced` then lets Save work at once (CC-064, Codex round 1).
+  const base = useMemo(() => {
+    const n = saved ? normalizeShares(saved.shares, keys, paused) : { shares: evenShares(keys, paused), changed: false };
+    return { amount: saved?.weekUsd ?? "", shares: n.shares, weekday: reset.weekday, hour: reset.hour, rebalanced: n.changed };
+  }, [week.changedAt, keys.join(","), paused.join(",")]);   // eslint-disable-line react-hooks/exhaustive-deps
   const [form, setForm] = useState(base);
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -194,7 +198,10 @@ function WeeklyBudget({ week, onSaved }: { week: BudgetWeek; onSaved: (w: Budget
     if (cents == null || total !== 100) return;
     if (!devOr(save)) return;
     setBusy(true); setNote(null);
-    app.api.saveBudgetWeek({ weekUsd: centsText(cents), shares: form.shares, week: { weekday: form.weekday, hour: form.hour, tz: reset.tz } })
+    // A token limit set through the API is kept: the route reads an omitted weekTokens as "no limit", and HQ has no
+    // field for it, so an HQ edit must send the saved one back (CC-064, Codex round 1).
+    app.api.saveBudgetWeek({ weekUsd: centsText(cents), shares: form.shares, week: { weekday: form.weekday, hour: form.hour, tz: reset.tz },
+      ...(saved?.weekTokens != null ? { weekTokens: saved.weekTokens } : {}) })
       .then((w) => { onSaved(w); setDirty(false); setNote({ tone: "ok", text: "Saved. Alerts follow this budget from the next meter reading." }); })
       .catch((e: unknown) => setNote({ tone: "bad", text: e instanceof Error ? e.message : String(e) }))
       .finally(() => setBusy(false));
@@ -238,9 +245,11 @@ function WeeklyBudget({ week, onSaved }: { week: BudgetWeek; onSaved: (w: Budget
         <p className={cx("hq-bud-total", total !== 100 && "t-bad")} role="status">Shares add up to {total}%.</p>
       </fieldset>
       <div className="hq-bud-actions">
-        <button type="submit" className="hq-btn" disabled={busy || cents == null || total !== 100 || !dirty}>{busy ? "Saving…" : "Save budget"}</button>
+        <button type="submit" className="hq-btn" disabled={busy || cents == null || total !== 100 || !(dirty || base.rebalanced)}>{busy ? "Saving…" : "Save budget"}</button>
         {!active && <span className="hq-note">Saving needs Developer Unlock. <button type="button" className="hq-link" onClick={unlockDialogOpen}>Unlock…</button></span>}
         {form.amount !== "" && cents == null && <span className="hq-note t-bad">Enter dollars and cents, for example 250 or 250.50.</span>}
+        {base.rebalanced && !dirty && !note && <span className="hq-note" role="status">Shares were rebalanced to add up to 100, because an app was
+          paused or removed. Save to keep them.</span>}
         {note && <span className={cx("hq-note", `t-${note.tone}`)} role="status">{note.text}</span>}
       </div>
     </form>

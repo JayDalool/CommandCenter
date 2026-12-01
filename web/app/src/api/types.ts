@@ -671,7 +671,7 @@ export interface BudgetWeek {
   meter: { lastReadAt: number | null; stale: boolean; staleAfterSeconds: number };
   changedAt?: number | null; changedBy?: string | null;
 }
-export interface BudgetWeekSave { weekUsd: string; shares: Record<string, number>; week: BudgetWeekReset }
+export interface BudgetWeekSave { weekUsd: string; weekTokens?: number; shares: Record<string, number>; week: BudgetWeekReset }
 /** GET /api/onboarding/budgets (D-033 in shadow, ccd/budgets.py). 404 while the onboarding groundwork is off. */
 export interface BudgetLine {
   scope: "company" | "project" | "agent"; key: string; period: "day" | "month";

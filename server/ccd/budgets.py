@@ -62,6 +62,7 @@ def period_bounds(now, period, week=None):
 WEEK_LEVELS = (50, 80, 95, 100)
 DEFAULT_WEEK = {"weekday": 1, "hour": 0, "tz": "America/Winnipeg"}      # weekday 0 = Sunday, as the release window
 CENT = Decimal("0.01")
+HALF_CENT = Decimal("0.005")
 WEEK_USD_MAX = Decimal("1000000")
 WEEK_TOKENS_MAX = 10 ** 12
 ESTIMATE = "Estimate, not your bill"
@@ -114,9 +115,11 @@ def _money(value, what):
         raise BudgetError(f"{what} must be a number of US dollars")
     try:
         d = Decimal(str(value).strip())
-    except InvalidOperation:
+    except (InvalidOperation, ValueError):            # ValueError: an int of thousands of digits has no str()
         raise BudgetError(f"{what} must be a number of US dollars") from None
-    if not d.is_finite() or d > WEEK_USD_MAX or d.quantize(CENT, ROUND_HALF_UP) <= 0:
+    # Bounds before quantize (CC-064, Codex round 1): quantize() raises InvalidOperation on "-1e100", which would
+    # escape as a 500. Half a cent is the smallest amount that still rounds half-up to 0.01.
+    if not d.is_finite() or d > WEEK_USD_MAX or d < HALF_CENT:
         raise BudgetError(f"{what} must be at least 0.01 and at most {WEEK_USD_MAX} US dollars")
     return d.quantize(CENT, ROUND_HALF_UP)
 
@@ -173,11 +176,19 @@ def _spent(db, start, end, project=None):
     no known price counts at the most expensive listed price, as report() does, so the estimate errs high."""
     fi, fo, fr, fw = fallback_prices()
     where, args = ("project = ?", (project,)) if project else ("1", ())
-    usd, fallback, tokens = db.execute(
-        "SELECT SUM(cost_usd), SUM(CASE WHEN cost_usd IS NULL THEN (input * ? + output * ? + cache_read * ? + "
-        "cache_write * ?) / 1e6 END), SUM(input + output + cache_read + cache_write) FROM usage_records "
-        f"WHERE at >= ? AND at < ? AND source != 'reported' AND {where}", (fi, fo, fr, fw, start, end, *args)).fetchone()
-    return Decimal(repr(float(usd or 0))) + Decimal(repr(float(fallback or 0))), int(tokens or 0)
+    span = f"FROM usage_records WHERE at >= ? AND at < ? AND source != 'reported' AND {where}"
+    # CC-064 (Codex round 1): SQL SUM() over REAL adds binary floats (0.10 + 0.70 gave 0.7999999999999999, level 50
+    # not 80). Each stored dollar figure is read at its shortest decimal form and added as a Decimal; the unpriced
+    # rows' tokens are whole numbers, so SQL sums them exactly and the price multiplies them once, in Decimal.
+    priced = db.execute(f"SELECT cost_usd {span} AND cost_usd IS NOT NULL", (start, end, *args)).fetchall()
+    usd = sum((Decimal(repr(float(r[0]))) for r in priced), Decimal(0))
+    ti, to, tr, tw, tokens = db.execute(
+        "SELECT SUM(CASE WHEN cost_usd IS NULL THEN input END), SUM(CASE WHEN cost_usd IS NULL THEN output END), "
+        "SUM(CASE WHEN cost_usd IS NULL THEN cache_read END), SUM(CASE WHEN cost_usd IS NULL THEN cache_write END), "
+        f"SUM(input + output + cache_read + cache_write) {span}", (start, end, *args)).fetchone()
+    price = [Decimal(repr(float(x))) for x in (fi, fo, fr, fw)]
+    fallback = sum((Decimal(int(n or 0)) * p for n, p in zip((ti, to, tr, tw), price)), Decimal(0)) / 1000000
+    return usd + fallback, int(tokens or 0)
 
 
 def week_report(db, now, settings, apps, meter_at=None, names=None):

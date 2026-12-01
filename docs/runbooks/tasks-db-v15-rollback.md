@@ -28,8 +28,12 @@ It changes no existing table, row, index or trigger (the migration drill proves 
 The in-place rollback refuses, changing nothing, while `budget_changes` holds a row: those rows are Jay's budget history
 and cannot be deleted (the triggers see to that, which is why the table is only ever dropped whole).
 
-Jay can also just stop using the budget: alerts need a saved row, so without a new save nothing more is posted. Posted
-alerts stay in Messages (`chat.db`, unaffected by this migration); their once-per-week memory is in ccd.db's `kv`
+Alerts do not stop when Jay stops saving. After every meter reading ccd takes the newest saved row and posts any level
+that line has newly reached, this week and in every later week (the week's start moves on by itself and each week's
+levels arm again), for as long as that row is the newest and the code that reads it is running. There is no switch to turn
+alerts off. What stops them: the v14 ccd or older code, which ignores the table (the third row above); a restore from a
+backup taken before the first save (**C** of the v10 runbook; the table is then empty again, and alerts need a row). A saved row cannot be deleted, so saving a different budget changes the amounts, never the fact that
+alerts follow. Posted alerts stay in Messages (`chat.db`, unaffected by this migration); their once-per-week memory is in ccd.db's `kv`
 keys `budget:alerts:*`, which an older ccd ignores.
 
 ## How this was tested

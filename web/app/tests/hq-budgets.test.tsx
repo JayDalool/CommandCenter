@@ -10,7 +10,7 @@ import { loadHqFrame } from "../src/components/Shell";
 import { developer, setDevSession } from "../src/api/developer";
 import { ApiError } from "../src/api/client";
 import type { BudgetWeek, BudgetWeekLine, UsageState } from "../src/api/types";
-import { amountCents, centsText, evenShares, rebalance, shareCents } from "../src/hq/pages/budgetShares";
+import { amountCents, centsText, evenShares, normalizeShares, rebalance, shareCents } from "../src/hq/pages/budgetShares";
 import { state, tasks } from "./helpers";
 
 const APPS = [{ key: "samvision", name: "SamVision" }, { key: "gyst", name: "GYST" }, { key: "mfe", name: "MFE" }];
@@ -92,6 +92,16 @@ describe("the weekly budget's arithmetic", () => {
     const s = rebalance({ a: 50, b: 0, c: 50 }, "a", 70, ["b"]);
     expect(s).toEqual({ a: 70, b: 0, c: 30 });
     expect(rebalance({ a: 50, b: 0, c: 50 }, "a", 40, ["b", "c"])).toEqual({ a: 100, b: 0, c: 0 });
+  });
+});
+
+describe("shares after the roster changed (CC-064, Codex round 1)", () => {
+  it("scales what is left to exactly 100, keeps a paused app at 0 and drops an app that is gone", () => {
+    expect(normalizeShares({ a: 50, b: 30, c: 0 }, ["a", "b", "c"], ["c"])).toEqual({ shares: { a: 63, b: 37, c: 0 }, changed: true });
+    expect(normalizeShares({ a: 50, b: 30, c: 20 }, ["a", "b", "c"], [])).toEqual({ shares: { a: 50, b: 30, c: 20 }, changed: false });
+    expect(normalizeShares({ a: 20, gone: 80 }, ["a", "b"], [])).toEqual({ shares: { a: 100, b: 0 }, changed: true });   // the removed app's 80 is gone
+    expect(normalizeShares({ gone: 100 }, ["a", "b"], [])).toEqual({ shares: { a: 50, b: 50 }, changed: true });         // nothing left: even
+    expect(normalizeShares({ a: 0, b: 0 }, ["a", "b"], ["b"])).toEqual({ shares: { a: 100, b: 0 }, changed: true });
   });
 });
 
@@ -196,6 +206,43 @@ describe("Budgets: the weekly budget", () => {
       week: { weekday: 0, hour: 17, tz: "America/Winnipeg" } });
     await waitFor(() => expect(p).toHaveTextContent("Saved."));
     expect(values(c)).toEqual([60, 24, 16]);
+  });
+
+  it("a saved app paused afterwards opens the form at 100, Save works at once, and the page says it was rebalanced", async () => {
+    load();
+    developer.set({ active: true, expiresAt: Date.now() + 3600_000, error: null });
+    const save = vi.spyOn(app.api, "saveBudgetWeek").mockResolvedValue(WEEK());
+    // ccd zeroes the paused app's share on read, so the saved shares now add up to 80: 50 + 30 + 0.
+    const w = WEEK({ apps: [APPS[0], APPS[1], { ...APPS[2], paused: true }],
+      settings: { ...WEEK().settings!, shares: { samvision: 50, gyst: 30, mfe: 0 } } });
+    const c = await show(w);
+    const p = panel(c);
+    expect(Number(slider(c, "SamVision").value) + Number(slider(c, "GYST").value) + Number(slider(c, "MFE (paused)").value)).toBe(100);
+    expect([slider(c, "SamVision").value, slider(c, "GYST").value, slider(c, "MFE (paused)").value]).toEqual(["63", "37", "0"]);
+    expect(p.querySelector(".hq-bud-total")).toHaveTextContent("Shares add up to 100%");
+    expect(p).toHaveTextContent(/rebalanced/i);
+    const button = within(p).getByRole("button", { name: "Save budget" });
+    expect(button).toBeEnabled();                                                   // no slider had to move first
+    fireEvent.click(button);
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(save.mock.calls[0][0].shares).toEqual({ samvision: 63, gyst: 37, mfe: 0 });
+  });
+
+  it("an edit in HQ keeps a token limit that was set through the API", async () => {
+    load();
+    developer.set({ active: true, expiresAt: Date.now() + 3600_000, error: null });
+    const limited = WEEK({ settings: { ...WEEK().settings!, weekTokens: 5_000_000 } });     // ccd answers with the saved limit
+    const save = vi.spyOn(app.api, "saveBudgetWeek").mockResolvedValue(limited);
+    const c = await show(limited);
+    const p = panel(c);
+    fireEvent.change(within(p).getByLabelText("Weekly amount (US dollars, estimate)"), { target: { value: "120.50" } });
+    fireEvent.click(within(p).getByRole("button", { name: "Save budget" }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(save.mock.calls[0][0].weekTokens).toBe(5_000_000);
+    fireEvent.change(slider(c, "SamVision"), { target: { value: "60" } });          // a slider edit keeps it too
+    fireEvent.click(within(p).getByRole("button", { name: "Save budget" }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+    expect(save.mock.calls[1][0].weekTokens).toBe(5_000_000);
   });
 
   it("a bad amount blocks the save, and a refusal from ccd is shown", async () => {
