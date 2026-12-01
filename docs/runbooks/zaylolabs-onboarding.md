@@ -47,7 +47,11 @@ fails the drift test. Codex reviews it; Jay merges and restarts. It releases mes
 
 ## d. Rollback, in this order
 
-1. Stop work in ZL sessions; close open `repo:ZL`, `codex:ZL`, `claude:ZL` and ZL ticket terminals.
+1. Cancel or archive every open ZL ticket first (Jay does this; no agent step does). Removing the row clears the
+   pause on existing ZL tickets: with no registry row, ccd has no pause to read for `zaylolabs` and does not check the
+   config entry, so an agent that declares itself could still step a kept ticket (`ZL-001`) even with the entry
+   removed. A `go-live.sh` rollback does the same without a PR. Pinned by a test; this is a known limit, not a fix.
+   Stop work in ZL sessions; close open `repo:ZL`, `codex:ZL`, `claude:ZL` and ZL ticket terminals.
 2. Remove the `zaylolabs` entry from `projects` and `task_projects`, and its `dispatch_projects` and Slack channel
    keys. Restart ccd.
 3. If the unpause PR was merged, revert it first; then revert this PR. If a deploy went out through `go-live.sh`,

@@ -20,11 +20,14 @@ os.makedirs(os.environ["CCD_HANDOFF"], exist_ok=True)
 
 # CC-105 hazard 2: the suite runs git in every registered project root (workspace, scm, polls). The Zaylo Labs
 # checkout has not been reviewed, and git there obeys its own .git/config (hooks, fsmonitor), so no test may reach it.
-# Keep its real path for the tripwire and the registry pin, and point the row (once it exists) at an EMPTY folder under
+# Keep its real path (read from the registry row BEFORE the swap below, so test_registry pins the row's own root and
+# not a literal compared to itself) for the tripwire and the registry pin, and point the row (once it exists) at an EMPTY folder under
 # _TMP: empty, not missing, because test_cc_terminal and test_claude_pty skip when any registered root is missing.
 # This covers this process only; no test starts a zaylolabs terminal, child ccd or cc-terminal.
-ZAYLOLABS_ROOT = "/srv/server/repos/Zaylolabs-Web"
 from ccd import registry as _registry  # noqa: E402  (after the env lines above, as every ccd import must be)
+
+# KeyError, not a default, when the row or its root is missing: the suite must not start on a row without a root.
+ZAYLOLABS_ROOT = _registry.PROJECTS["zaylolabs"]["root"]
 
 if "zaylolabs" in _registry.PROJECTS:
     _zl_root = os.path.join(_TMP, "zaylolabs-root")

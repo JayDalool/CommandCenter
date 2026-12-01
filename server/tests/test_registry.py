@@ -26,7 +26,8 @@ class TheRegistry(unittest.TestCase):
         row = registry.PROJECTS["zaylolabs"]
         self.assertEqual((row["name"], row["prefix"], row["legacy"], row["github"], row["pipeline"]),
                          ("Zaylo Labs Website", "ZL", (), "JayDalool/Zaylolabs-Web", {"merge": "owner"}))
-        self.assertEqual(tests.ZAYLOLABS_ROOT, "/srv/server/repos/Zaylolabs-Web")   # the suite swaps the row's root
+        # tests.ZAYLOLABS_ROOT is the row's own root, read before the suite swaps it for an empty temp folder.
+        self.assertEqual(tests.ZAYLOLABS_ROOT, "/srv/server/repos/Zaylolabs-Web")
         self.assertEqual(registry.prefixes()["ZL"], "zaylolabs")
         self.assertEqual(registry.legacy_of("zaylolabs"), ())
 

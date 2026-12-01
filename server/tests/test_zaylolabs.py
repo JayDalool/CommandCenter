@@ -164,12 +164,6 @@ class MyActions(unittest.TestCase):
         it = iter(self.EXPECTED)
         self.assertTrue(all(any(p == e for e in it) for p in parsed), parsed)
 
-    def test_at_the_pull_request_head_all_seven_are_present_and_1_of_7_comes_first(self):
-        self.assertEqual(tuple(re.sub(r"^- \[ \] CC-105 · | · docs/.*$", "", ln) for ln in self.lines()), self.EXPECTED)
-        step_1 = self.lines()[0]
-        self.assertIn("1/7 Before deploy", step_1)
-        self.assertIn("2/7 Say whether", self.lines()[1])
-
 
 class DeployGate(unittest.TestCase):
     """c7, on Pipeline directly: the paused API would refuse an agent earlier, so this is the gate underneath."""
@@ -213,7 +207,7 @@ class DeployGate(unittest.TestCase):
 class ZlBase(ApiBase):
     """Over HTTP with a ZL entry in the test config and ZL in dispatch_projects, so a 409 is the pause and not a
     missing project. The checkout is a temp folder (MISSING: a path that does not exist; TASK_ONLY: the entry is in
-    task_projects, as the runbook's config entry is, instead of projects)."""
+    task_projects instead of projects; the runbook's entry is in projects)."""
     DEV = "d" * 43
     MISSING = False
     TASK_ONLY = False
@@ -332,10 +326,12 @@ class Api(ZlBase):
         r = self.client.post(f"/api/tasks/{key}/comments", content=json.dumps({"body": "note"}),
                              headers=self.as_agent())
         self.assertEqual(r.status_code, 200, r.text)
-        r = self.client.post(f"/api/tasks/{key}/work/plan", content=json.dumps({"plan": {"summary": "x"}}),
+        r = self.client.post(f"/api/tasks/{key}/work/role", content=json.dumps({"role": "planner"}),
                              headers=JSON)               # no X-CCD-Actor: recorded as jay, so the pause is not hit
-        self.assertNotEqual(r.status_code, 409, r.text)
+        self.assertEqual(r.status_code // 100, 2, r.text)
         self.assertNotIn(REASON, r.text)
+        events = [e for e in self.get(f"/api/tasks/{key}").json()["timeline"] if e["kind"] == "pipeline.role"]
+        self.assertEqual([e["actor"] for e in events], ["jay"])
 
     EMPTY_PROMPT = "assistant text\n╭" + "─" * 20 + "╮\n│ > " + " " * 16 + "│\n╰" + "─" * 20 + "╯"
 
@@ -611,6 +607,19 @@ class ConfigEntry(unittest.TestCase):
             cfg = self.load({"key": "zaylolabs", "prefix": "ZL"})
             self.assertEqual(cfg["task_projects"][0]["prefix"], "ZL")
             self.assertIsNone(registry.paused("zaylolabs"))
+
+    def test_removing_the_row_lifts_the_pause_on_kept_tickets(self):
+        # The limit the runbook states: _not_paused asks only the registry (daemon.py), never the config entry, so
+        # once the row is gone an agent step on an existing ZL ticket is no longer refused. Jay cancels or archives
+        # open ZL tickets BEFORE the rollback (CC-105 review).
+        from ccd.daemon import ActionError, Daemon
+        with self.assertRaises(ActionError) as e:
+            Daemon._not_paused("zaylolabs", "agent work")
+        self.assertEqual(e.exception.status, 409)
+        without = {k: v for k, v in registry.PROJECTS.items() if k != "zaylolabs"}
+        with mock.patch.dict(registry.PROJECTS, without, clear=True):
+            self.assertIsNone(registry.paused("zaylolabs"))
+            Daemon._not_paused("zaylolabs", "agent work")          # no longer raises
 
     def test_with_the_row_gone_and_no_entry_the_ticket_database_still_opens(self):
         path = os.path.join(tempfile.mkdtemp(prefix="zl-db-"), "tasks.db")

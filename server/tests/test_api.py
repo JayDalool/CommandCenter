@@ -109,13 +109,16 @@ _PATH_EVENTS = {"open", "os.listdir", "os.scandir", "os.mkdir", "os.remove", "os
 
 def _is_live(path):
     try:
-        raw = os.path.abspath(os.fsdecode(path))
+        path = os.fsdecode(path)
+        # abspath only for the early ZL match (no stat of that checkout). The realpath below runs on the ORIGINAL
+        # path: realpath(abspath(p)) would collapse link/../x lexically and miss a symlink into a live root.
+        raw = os.path.abspath(path)
         if raw == ZL_LIVE or raw.startswith(ZL_LIVE + os.sep):
             return True
-        path = os.path.realpath(raw)
+        path = os.path.realpath(path)
     except (TypeError, ValueError):
         return False
-    return any(path == r or path.startswith(r + os.sep) for r in LIVE_ROOTS)
+    return any(path == r or path.startswith(r + os.sep) for r in LIVE_ROOTS + (ZL_LIVE,))
 
 
 def _live_data_hook(event, args):
@@ -614,6 +617,13 @@ class NoLiveDataTripwire(unittest.TestCase):
         for event, args in (("open", (ZL_LIVE,)), ("os.listdir", (ZL_LIVE + "/src",)),
                             ("subprocess.Popen", ("git", ["git", "-C", ZL_LIVE, "status"], None, None))):
             self.assertTrue(self.tripwire(lambda e=event, a=args: sys.audit(e, *a)), event)
+
+    def test_a_symlink_into_a_live_root_is_caught_even_with_dotdot_after_it(self):
+        # link -> <live>/docs, so link/../x really is <live>/x. realpath on the ORIGINAL path sees that; collapsing
+        # the ".." lexically first (abspath) lands in the temp folder and misses it (CC-105 review).
+        link = os.path.join(tempfile.mkdtemp(prefix="tripwire-link-"), "link")
+        os.symlink(os.path.join(PROJECTS[1]["path"], "docs"), link)
+        self.assertTrue(self.attempt(open, os.path.join(link, "..", "x")))
 
     def test_git_in_a_temp_root_is_not_flagged(self):
         import subprocess
