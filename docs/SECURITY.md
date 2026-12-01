@@ -682,3 +682,30 @@ the use to a project and ticket); **message text is never stored**. A work step 
 object; it is shown separately and never added to the totals (it is usually the same replies again). Costs are estimates at Anthropic list prices (a subscription is not billed per token; Codex is counted in
 tokens only). Profile budgets (`target.budget`) are displayed against month-to-date use; nothing is stopped when one
 is passed. Set `"meter": {"enabled": false}` in config to turn reading the logs off.
+
+## The user check gate (CC-116)
+
+One function, `flow.user_check_owed`, decides whether a ticket's user check counts. The code review, the merge gate,
+Jay's merge OK (`confirm merge`), Merge ready, Slack's merge reply, ccd's auto-merge and the lists all ask it. A pass
+counts only for the criteria, requirements and size it checked, and a real change of any of them (or a ticket moved
+back from Verifying with no recorded merge of its reviewed PR) drops the check, the code approval and `merge:<head>`
+in the same transaction, for every writer of `ticket_flow` and `tickets.status` (`Pipeline._settle`).
+
+What it does **not** hold, said plainly:
+
+- **Merging by hand.** ccd cannot stop a merge Jay or an agent does with a GitHub login outside ccd; the gate only
+  governs what ccd records and offers.
+- **Labels.** A label, flag or type that changes the route is not a scope edit and drops nothing (only Jay, with
+  Developer Unlock, changes them on a ticket in the pipeline); it makes the check owed, so the merge paths refuse.
+- **Scope edited while a check or review is running.** A pass or an APPROVE sent for the head the reviewer read counts
+  for the scope stored at the moment it is recorded: an edit made after the reviewer read the criteria and before the
+  pass/APPROVE lands is not seen by that reviewer. The pass marks the criteria of that moment, so the text nobody read
+  can count. Follow-up on CC-104.
+- **A merge recorded for one PR of a ticket with several.** `merge.pr` keeps only the last merge, so a ticket with two
+  merged PRs can lose its check and approval on a scope edit in Verifying (harmless: verify, deploy and close do not
+  read them).
+- **Pinned tickets after a drop.** `pin_merged` records nothing while a ticket is in Verifying or In Review without an
+  approval, so a pinned ticket whose PR then merges waits for Jay's one move to Verifying. Follow-up on CC-104.
+- **Who can write a pass.** Every seat runs as the same operating-system user; any process running as that user can
+  write a stored pass without a `scope` key straight into tasks.db, and it counts as a pass written before CC-116. The
+  API never writes one without it.

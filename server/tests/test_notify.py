@@ -684,6 +684,21 @@ class Replies(ReplyBase):
         self.assertEqual(self.reply("Merge it.", ts)["did"], "approved_merge")
         self.assertEqual(self.d.merged, [("SV-39", self.HEAD)])
 
+    def test_a_ticket_in_errors_after_the_send_is_never_reported_as_merging(self):
+        # CC-116 condition 7: the ticket was dropped (scope edit, hand move) while the message was being sent.
+        self.n.update_settings({"replyScope": "all"})
+        self.d.work["SV-43"] = {"review": {"verdict": "APPROVE", "head": self.HEAD, "pr": "o/r#8"}}
+
+        async def dropped(key, head):
+            return {"merging": [{"key": key, "head": head}], "skipped": [],
+                    "errors": [{"key": key, "error": "it is no longer ready to merge: In Review; not approved"}]}
+        self.d.slack_merge = dropped
+        ts = self.send(need("SV-43", "gate", "merge", text="Ready to merge: PR o/r#8 approved and green"))
+        r = self.reply("merge", ts)
+        self.assertEqual(r["did"], "merge_skipped")
+        self.assertIn("no longer ready to merge", r["say"])
+        self.assertNotIn("Merging", r["say"])
+
     def test_a_merge_reply_after_a_new_head_merges_nothing(self):
         self.n.update_settings({"replyScope": "all"})
         self.d.work["SV-41"] = {"review": {"verdict": "APPROVE", "head": self.HEAD, "pr": "o/r#6"}}

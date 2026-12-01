@@ -54,6 +54,16 @@ def size_ticket(pl, key, size):
         pl._flow_set(pl.ts._id_of(key), time.time(), size=size)
 
 
+def checked(pl, key, head=HEAD):
+    """CC-116: record a passed user check for `key` as the user reviewer's pass would have (every criterion marked in
+    that call, scope stored). A ticket whose route has a user check needs one before Jay's merge OK counts."""
+    from ccd import flow
+    tid = pl.ts._id_of(key)
+    crit = [{"id": "c1", "text": "it works", "state": "pass", "by": "agent:user-reviewer", "at": 1.0, "head": head}]
+    pl._flow_set(tid, time.time(), criteria=crit, user_check={
+        "result": "pass", "head": head, "pr": None, "scope": flow.scope_digest({"criteria": crit, "requirements": []})})
+
+
 class Base(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.mkdtemp(prefix="am-")
@@ -255,6 +265,25 @@ class Skips(Base):
         w = self.daemon.pipeline.work(k)
         self.assertEqual(w["gate"], "merge")
         self.assertIn("needs Jay", w["gateReason"])
+
+    async def test_a_scope_edit_while_gh_view_runs_merges_nothing_and_writes_no_hold(self):
+        # CC-116: Jay edits the requirements (or drags the ticket to Verifying and back) while `gh pr view` runs: the
+        # edit drops the approval in its own transaction, so the late re-read sees a ticket that is not ready.
+        for label, edit in (("scope edit", lambda k: self.daemon.pipeline.define(k, "jay", requirements=["new"],
+                                                                                 developer=True)),
+                            ("hand move through Verifying", lambda k: (self.tickets.update(k, {"status": "VERIFYING"}, "jay"),
+                                                                       self.tickets.update(k, {"status": "READY_TO_MERGE"},
+                                                                                           "jay")))):
+            with self.subTest(label):
+                self.gh.calls.clear()
+                k = self.ready(number=20 + len(label))
+                self.gh.on_view = lambda k=k, edit=edit: edit(k)
+                await self.daemon._auto_merge()
+                self.assertEqual(self.gh.of("merge"), [])
+                self.assertEqual(self.tickets.get(k)["status"], "IN_REVIEW")
+                self.assertNotIn("pipeline.auto_merge_held", self.kinds(k))
+                self.assertIsNone(self.daemon.pipeline.work(k)["review"]["verdict"])
+                self.gh.on_view = None
 
     async def test_the_stop_file_is_checked_right_before_the_merge(self):
         k = self.ready()
@@ -523,6 +552,7 @@ class Gates(Base):
 
     async def test_jays_decision_stops_ccd_from_opening_a_second_gate(self):
         k = self.ready(labels=["ui"])          # ui: the classifier would hold it
+        checked(self.daemon.pipeline, k)       # CC-116: a ui ticket's merge OK needs its user check
         self.ungate(k)
         self.daemon.pipeline.hold_merge(k, HEAD, "first hold")
         self.daemon.pipeline.confirm(k, "merge", "jay")
@@ -533,6 +563,7 @@ class Gates(Base):
 
     async def test_jay_confirming_a_gate_before_any_hold_also_blocks_the_candidate(self):
         k = self.ready(labels=["ui"])
+        checked(self.daemon.pipeline, k)       # CC-116: a ui ticket's merge OK needs its user check
         self.daemon.pipeline.confirm(k, "merge", "jay") if self.daemon.pipeline.work(k)["gate"] else None
         self.assertIn(f"merge:{HEAD}", self.daemon.pipeline.work(k)["confirmed"])
         await self.daemon._auto_merge()

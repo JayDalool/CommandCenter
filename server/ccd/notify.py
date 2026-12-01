@@ -1660,8 +1660,12 @@ class Notifier:
             if gate == "merge":
                 # The Merge button's own path, for this one PR at the head the DM showed.
                 m = await self.d.slack_merge(key, item["head"])
-                if not m.get("merging"):
-                    why = "; ".join(esc(s.get("reason")) for s in m.get("skipped") or []) or "it is no longer ready"
+                # CC-116: a ticket in `errors` was dropped (scope edit, hand move) while the message was sent: the
+                # lead was told to check it first, but Slack must not say "Merging" for it.
+                errs = [e for e in m.get("errors") or [] if str(e.get("key")).upper() == str(key).upper()]
+                if not m.get("merging") or errs:
+                    why = "; ".join(esc(s.get("reason")) for s in m.get("skipped") or []) \
+                        or "; ".join(esc(e.get("error")) for e in errs) or "it is no longer ready"
                     return {"did": "merge_skipped", "say": f"Not merged: {why}."}
                 return {"did": "approved_merge", "say": "Merging: the lead merges this PR at that head and reports "
                                                        "in the ticket's thread."}
