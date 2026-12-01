@@ -691,6 +691,26 @@ class ControlRoomApi(PipelineApi):
                           ("c5", "Second", "open")])                           # c2 is gone for good, c5 starts open
         self.assertEqual(crit(), r.json()["criteria"])
 
+    def test_the_criteria_op_refuses_a_save_whose_base_went_stale_and_writes_nothing(self):       # CC-100
+        self.ticket("IN_PROGRESS")
+        self.step("criteria", {"criteria": ["First", "Second"]}, "jay", self.dev())
+        crit = lambda: self.get("/api/tasks/SV-056/work").json()["criteria"]
+        base = {"criteria": [{"id": c["id"], "text": c["text"]} for c in crit()], "requirements": [], "size": "", "due": ""}
+        self.step("criteria", {"criteria": ["First", "Second", "Third"]}, "jay", self.dev())      # another tab
+        before = crit()
+        r = self.step("criteria", {"criteria": ["Mine"], "base": base}, "jay", self.dev())
+        self.assertEqual((r.status_code, "criteria changed since your draft" in r.text), (409, True), r.text)
+        self.assertEqual(crit(), before)
+        r = self.step("criteria", {"criteria": ["Mine"], "base": "nonsense"}, "jay", self.dev())
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertEqual(crit(), before)
+        # Past investigation an agent is still refused whatever base it sends, and Jay still needs Unlock.
+        self.assertEqual(self.step("criteria", {"criteria": ["Mine"], "base": base}, "agent:coordinator", self.dev()).status_code, 409)
+        self.assertEqual(self.step("criteria", {"criteria": ["Mine"], "base": base}, "jay", None).status_code, 403)
+        base["criteria"] = [{"id": c["id"], "text": c["text"]} for c in before]
+        r = self.step("criteria", {"criteria": ["Mine"], "base": base}, "jay", self.dev())
+        self.assertEqual(r.status_code, 200, r.text)
+
     def test_a_writer_handover_sends_one_fixed_sentence_never_the_checkpoint_text(self):
         self.ticket("IN_PROGRESS")
         self.task_agent()

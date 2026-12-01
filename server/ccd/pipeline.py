@@ -1873,13 +1873,58 @@ class Pipeline:
                 continue
         return top
 
+    @staticmethod
+    def _clean_base(base):
+        """CC-100: the optional values a draft started from. Anything malformed is refused before a transaction opens,
+        so a bad base can never write a thing."""
+        if base is None:
+            return None
+        if not isinstance(base, dict) or not base or set(base) - {"criteria", "requirements", "size", "due"}:
+            raise TaskError(400, "base is {criteria?, requirements?, size?, due?}")
+        out = {}
+        if "criteria" in base:
+            raw = base["criteria"]
+            if (not isinstance(raw, list) or len(raw) > flow_mod.MAX_CRITERIA
+                    or not all(isinstance(c, dict) and set(c) == {"id", "text"} and isinstance(c["text"], str)
+                               and isinstance(c["id"], str) and CRITERION_ID_RE.match(c["id"]) for c in raw)):
+                raise TaskError(400, "base.criteria is a list of {id, text}")
+            out["criteria"] = [(c["id"], c["text"]) for c in raw]
+        if "requirements" in base:
+            raw = base["requirements"]
+            if (not isinstance(raw, list) or len(raw) > flow_mod.MAX_REQUIREMENTS
+                    or not all(isinstance(r, str) for r in raw)):
+                raise TaskError(400, "base.requirements is a list of text")
+            out["requirements"] = list(raw)
+        if "size" in base:
+            if base["size"] not in (None, "", *flow_mod.SIZES):
+                raise TaskError(400, f"base.size is empty or one of {', '.join(flow_mod.SIZES)}")
+            out["size"] = base["size"] or ""
+        if "due" in base:
+            d = base["due"]
+            if d not in (None, ""):
+                if not isinstance(d, str) or not DATE_RE.match(d):
+                    raise TaskError(400, "base.due is a date, YYYY-MM-DD, or empty")
+                try:
+                    datetime.date.fromisoformat(d)
+                except ValueError:
+                    raise TaskError(400, "base.due is a date, YYYY-MM-DD, or empty")
+            out["due"] = d or ""
+        return out
+
     def define(self, key, actor, criteria=None, requirements=None, size=None, developer=False, priority=None,
-               due=None):
+               due=None, base=None):
         """Edit the acceptance criteria, requirements or size. The lead while the ticket is in intake or
         investigation; Jay at any time while it is open. An edited criterion is open again. A size goes up freely;
         only Jay lowers a risky ticket, and a ticket the policy makes risky stays risky. Priority and due date change
-        no scope: the lead sets them at any stage while the ticket is open (so older tickets get them too)."""
+        no scope: the lead sets them at any stage while the ticket is open (so older tickets get them too).
+
+        CC-100: `base` is what the caller's draft started from. Inside this same transaction (the write lock is held
+        from _tx's begin), every field the save changes is compared with the stored value, and one that moved since
+        the draft refuses the whole save with nothing written. Without a base nothing is compared (pipeline_cli, the
+        lead, older clients). Only fields the save changes are compared: saving criteria while someone moves the
+        due date is fine, because the save does not touch the due date."""
         self._lead(actor, "editing the criteria")
+        base = self._clean_base(base)
         if size is not None and size not in flow_mod.SIZES:
             raise TaskError(400, f"size must be one of {', '.join(flow_mod.SIZES)}")
         if priority is not None:
@@ -1898,6 +1943,15 @@ class Pipeline:
                 raise TaskError(409, f"{t['key']} is past investigation; only Jay edits its criteria now")
             if scope and actor == "jay" and not early and not developer:
                 raise TaskError(403, "Developer Unlock required: changing a ticket past investigation is Jay's")
+            if base is not None:
+                stored = {"criteria": [(c["id"], c["text"]) for c in f["criteria"]],
+                          "requirements": list(f["requirements"]), "size": f["size"] or "",
+                          "due": (datetime.datetime.fromtimestamp(t["dueAt"], DUE_TZ).date().isoformat()
+                                  if t["dueAt"] else "")}
+                for name, changing in (("criteria", criteria is not None), ("requirements", requirements is not None),
+                                       ("size", size is not None), ("due", due is not None)):
+                    if changing and name in base and base[name] != stored[name]:
+                        raise TaskError(409, f"{t['key']}: the {name} changed since your draft; nothing was saved")
             cols, said, fields, ids_changed = {}, [], {}, {}
             if priority is not None:
                 fields["priority"] = priority

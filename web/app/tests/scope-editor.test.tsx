@@ -70,7 +70,10 @@ it("Save sends kept criteria as {id,text}, new ones as text, and only the fields
   await waitFor(() => expect(op).toHaveBeenCalledTimes(1));
   expect(op).toHaveBeenCalledWith("SV-056", "criteria", {
     criteria: [{ id: "c1", text: "First, reworded" }, { id: "c3", text: "Third" }, { new: true, text: "Fourth" }],
-    requirements: ["keep the URL", "no new route"], size: "risky" });
+    requirements: ["keep the URL", "no new route"], size: "risky",
+    // CC-100: the values the draft started from, for every field it changes, so ccd can refuse a stale save.
+    base: { criteria: [{ id: "c1", text: "First" }, { id: "c2", text: "Second" }, { id: "c3", text: "Third" }],
+      requirements: ["keep the URL"], size: "standard" } });
 });
 
 it("a save with nothing changed sends nothing", () => {
@@ -98,7 +101,8 @@ it("past investigation without Unlock: explains, sends nothing, opens the dialog
   // The dialog (mounted by the shell in the app) settles with ok: here the shell is absent, so press the button.
   fireEvent.click(screen.getByRole("button", { name: "Developer Unlock" }));
   await waitFor(() => expect(op).toHaveBeenCalledTimes(1));
-  expect(op).toHaveBeenCalledWith("SV-056", "criteria", { criteria: [{ id: "c1", text: "First" }, { id: "c2", text: "Second, reworded" }, { id: "c3", text: "Third" }] });
+  expect(op).toHaveBeenCalledWith("SV-056", "criteria", { criteria: [{ id: "c1", text: "First" }, { id: "c2", text: "Second, reworded" }, { id: "c3", text: "Third" }],
+    base: { criteria: [{ id: "c1", text: "First" }, { id: "c2", text: "Second" }, { id: "c3", text: "Third" }] } });
   window.removeEventListener("cc:dev-unlock", dialog);
 });
 
@@ -225,7 +229,8 @@ it("a new row with the words of a removed row is sent as a new row, never as pla
   type("New criterion 3", "Second");
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(op).toHaveBeenCalledTimes(1));
-  expect(op.mock.calls[0][2]).toEqual({ criteria: [{ id: "c1", text: "First" }, { id: "c3", text: "Third" }, { new: true, text: "Second" }] });
+  expect(op.mock.calls[0][2]).toEqual({ criteria: [{ id: "c1", text: "First" }, { id: "c3", text: "Third" }, { new: true, text: "Second" }],
+    base: { criteria: [{ id: "c1", text: "First" }, { id: "c2", text: "Second" }, { id: "c3", text: "Third" }] } });
 });
 
 it("a refresh while editing does not turn an untouched field into a change, and a changed field that moved underneath is refused", async () => {
@@ -238,7 +243,7 @@ it("a refresh while editing does not turn an untouched field into a change, and 
   fireEvent.change(screen.getByRole("textbox", { name: "Requirement 2" }), { target: { value: "mine" } });
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(op).toHaveBeenCalledTimes(1));
-  expect(op.mock.calls[0][2]).toEqual({ requirements: ["keep the URL", "mine"] });      // only what Jay touched
+  expect(op.mock.calls[0][2]).toEqual({ requirements: ["keep the URL", "mine"], base: { requirements: ["keep the URL"] } });      // only what Jay touched
   cleanup();
   op.mockClear();
   mount(work());
@@ -340,4 +345,45 @@ it("a due date changed elsewhere while the draft is open is not overwritten, als
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
   expect(screen.getByRole("status")).toHaveTextContent("changed while you were editing");
   expect(op).not.toHaveBeenCalled();
+});
+
+it("a save ccd refuses as stale shows its line, keeps the draft, and Reload starts again from the stored values (CC-100)", async () => {
+  const line = "SV-056: the criteria changed since your draft; nothing was saved";
+  const op = vi.spyOn(app.api, "workOp").mockRejectedValue(new ApiError(409, line));
+  mount(work());
+  edit();
+  type("Criterion c1", "My wording");
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(line));
+  expect(screen.getByRole("status").textContent).toBe(line);                 // ccd's one line, not doubled
+  expect((screen.getByRole("textbox", { name: "Criterion c1" }) as HTMLInputElement).value).toBe("My wording");
+  const stored = work({ criteria: [crit("c1", "First, by someone else"), crit("c2", "Second"), crit("c3", "Third")] } as never);
+  vi.spyOn(app.api, "taskWork").mockResolvedValue(stored);
+  vi.spyOn(app.api, "task").mockResolvedValue(T);
+  fireEvent.click(screen.getByRole("button", { name: "Reload stored values" }));
+  await waitFor(() => expect((screen.getByRole("textbox", { name: "Criterion c1" }) as HTMLInputElement).value).toBe("First, by someone else"));
+  expect(screen.queryByRole("button", { name: "Reload stored values" })).toBeNull();
+  // The next save is measured against the reloaded values.
+  op.mockResolvedValue(stored);
+  type("Criterion c2", "Mine now");
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(op).toHaveBeenCalledTimes(2));
+  expect((op.mock.calls[1][2] as { base: { criteria: { text: string }[] } }).base.criteria[0].text).toBe("First, by someone else");
+});
+
+it("a resume after Unlock sends the draft's own base, not a re-read one (CC-100)", async () => {
+  developer.set({ active: false } as never);
+  const op = vi.spyOn(app.api, "workOp").mockResolvedValue(work());
+  mount(work());
+  edit();
+  type("Criterion c2", "Reworded");
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(op).not.toHaveBeenCalled();
+  // Something unrelated moves in the live copy (the draft does not touch size); the base must stay what the draft opened on.
+  act(() => works.set({ "SV-056": work({ size: "risky" } as never) }));
+  developer.set({ active: true } as never);
+  fireEvent.click(screen.getByRole("button", { name: "Developer Unlock" }));
+  await waitFor(() => expect(op).toHaveBeenCalledTimes(1));
+  expect((op.mock.calls[0][2] as { base: unknown }).base).toEqual({
+    criteria: [{ id: "c1", text: "First" }, { id: "c2", text: "Second" }, { id: "c3", text: "Third" }] });
 });

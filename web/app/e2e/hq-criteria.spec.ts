@@ -59,7 +59,9 @@ for (const theme of ["dark", "light"] as const) {
         await page.keyboard.press("Control+Enter");             // save from the keyboard
 
         await expect.poll(() => posts.length).toBe(1);
-        expect(posts[0]).toEqual({ criteria: [{ id: "c1", text: "Five comps show today" }, { new: true, text: "Brand new" }] });
+        expect(posts[0]).toEqual({ criteria: [{ id: "c1", text: "Five comps show today" }, { new: true, text: "Brand new" }],
+          // CC-100: the values the draft started from, so ccd refuses the save if they moved.
+          base: { criteria: [{ id: "c1", text: "Five comps show" }, { id: "c2", text: "Sold dates are used" }] } });
         await expect(section.getByText("Brand new")).toBeVisible();
         await expect(section.getByRole("button", { name: "Edit" })).toBeFocused();   // focus returns where it came from
         expect(await page.evaluate(wide)).toBe(true);

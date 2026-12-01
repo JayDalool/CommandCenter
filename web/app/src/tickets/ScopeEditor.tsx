@@ -47,6 +47,8 @@ export function ScopeEditor({ t }: { t: TicketDetail }) {
   const [due, setDue] = useState("");
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // CC-100: ccd refused the save because a field moved since this draft started; the draft stays, and Jay may reload.
+  const [stale, setStale] = useState(false);
   // CC-100: the ticket the draft was made for. The pane reuses this component when Jay moves to another ticket, and a
   // draft once went to the wrong ticket; the mount is keyed by ticket and every send names this key and re-checks it.
   const draftKey = useRef(t.key);
@@ -76,17 +78,31 @@ export function ScopeEditor({ t }: { t: TicketDetail }) {
   const isEarly = early(work.status, work.flow?.stage);
   const dueNow = localDay(t.dueAt);
 
-  const open = () => {
-    setRows(crit.map((c) => rowOf(c.id, c.text)));
-    setReqs(wReqs.map((r) => rowOf(null, r)));
-    setSize(work.size ?? "");
-    setDue(dueNow);
+  const openWith = (w: TicketWork, dueDay: string) => {
+    const c = w.criteria ?? [], r = w.requirements ?? [];
+    setRows(c.map((x) => rowOf(x.id, x.text)));
+    setReqs(r.map((x) => rowOf(null, x)));
+    setSize(w.size ?? "");
+    setDue(dueDay);
     setNote(null);
+    setStale(false);
     draftKey.current = t.key;
-    base.current = { crit: crit.map((c) => ({ ...c })), reqs: [...wReqs], size: work.size ?? "", due: dueNow };
+    base.current = { crit: c.map((x) => ({ ...x })), reqs: [...r], size: w.size ?? "", due: dueDay };
     draftId.current++;
     queued.current = null;
     setEditing(true);
+  };
+  const open = () => openWith(work, dueNow);
+  /** Throw the draft away and start again from what ccd stores now (after a save was refused as stale). */
+  const reload = async () => {
+    const key = draftKey.current;
+    if (busy || key !== t.key) return;
+    try {
+      const [tk, wk] = await Promise.all([app.api.task(key), app.api.taskWork(key)]);
+      if (key !== draftKey.current) return;
+      setWork(wk);
+      openWith(wk, localDay(tk.dueAt));
+    } catch { setNote("Could not reload the ticket. Your draft is still here."); }
   };
   const close = () => { refocus.current = true; draftId.current++; queued.current = null; setEditing(false); setNote(null); };
 
@@ -157,6 +173,7 @@ export function ScopeEditor({ t }: { t: TicketDetail }) {
     const changed = "This ticket changed while you were editing. Nothing was saved. Cancel, then edit it again.";
     sending.current = true;
     setBusy(true);
+    setStale(false);
     try {
       // After Unlock the page's copy can be minutes old (the CLI may have changed the ticket meanwhile), so the check
       // runs on a fresh read of the ticket and its work record, never on the cache.
@@ -169,14 +186,24 @@ export function ScopeEditor({ t }: { t: TicketDetail }) {
         if (id !== draftId.current) return;
       }
       if (conflicting(body, fresh)) { setNote(changed); return; }
-      const next = await app.api.workOp(key, "criteria", body);
+      // CC-100: the values this draft started from, for each field it changes, so ccd can refuse the save inside its
+      // own write when one of them moved after the check above. Always the draft's own, never a fresh read: a resume
+      // after Unlock must not re-base onto an edit made in between.
+      const b = base.current!;
+      const sentBase: Record<string, unknown> = {};
+      if ("criteria" in body) sentBase.criteria = b.crit.map((c) => ({ id: c.id, text: c.text }));
+      if ("requirements" in body) sentBase.requirements = b.reqs;
+      if ("size" in body) sentBase.size = b.size;
+      if ("due" in body) sentBase.due = b.due;
+      const next = await app.api.workOp(key, "criteria", { ...body, base: sentBase });
       setWork(next);
       app.toast(`${key}: scope saved`);
       close();
     } catch (e) {
       // ccd writes nothing on a refusal, and Jay's edits stay in the form so he can retry or copy them.
       const m = e instanceof Error ? e.message : String(e);
-      setNote(e instanceof ApiError && e.status === 403 && m.startsWith("Developer Unlock") ? PAST_LINE : `${m}. Nothing was saved.`);
+      if (e instanceof ApiError && e.status === 409 && m.includes("since your draft")) { setStale(true); setNote(m); }
+      else setNote(e instanceof ApiError && e.status === 403 && m.startsWith("Developer Unlock") ? PAST_LINE : `${m}. Nothing was saved.`);
     } finally { sending.current = false; setBusy(false); }
   };
 
@@ -243,7 +270,8 @@ export function ScopeEditor({ t }: { t: TicketDetail }) {
       <div className="row" style={{ flexWrap: "wrap" }}>
         <button type="submit" className="btn is-primary is-sm" disabled={busy}>Save</button>
         <button type="button" className="btn is-sm" onClick={close}>Cancel</button>
-        {note && !unlocked && <button type="button" className="btn is-jay is-sm" onClick={() => { if (devOr(save)) save(); }}>Developer Unlock</button>}
+        {stale && <button type="button" className="btn is-sm" disabled={busy} onClick={() => void reload()}>Reload stored values</button>}
+        {note && !unlocked && !stale && <button type="button" className="btn is-jay is-sm" onClick={() => { if (devOr(save)) save(); }}>Developer Unlock</button>}
         <span className="muted mono-xs">Ctrl+Enter save · Esc cancel</span>
       </div>
     </form>

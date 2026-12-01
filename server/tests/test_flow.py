@@ -253,6 +253,112 @@ class Criteria(Base):
         self.assertEqual(events[0][1], "criteria updated: 2 criteria")
         self.assertNotIn("added", events[0][2])
 
+    # CC-100: a save carries the values its draft started from; ccd refuses it, writing nothing, when a field the save
+    # changes has moved since.
+    def events(self, k):
+        return self.ts.db.execute("SELECT COUNT(*) FROM ticket_events WHERE ticket_id=?", (self.ts._id_of(k),)).fetchone()[0]
+
+    def snapshot(self, k):
+        return json.dumps([self.pl.work(k), self.ts.get(k)["dueAt"], self.events(k)], sort_keys=True, default=str)
+
+    def base_of(self, k):
+        w, t = self.pl.work(k), self.ts.get(k)
+        due = datetime.datetime.fromtimestamp(t["dueAt"], pipeline.DUE_TZ).date().isoformat() if t["dueAt"] else ""
+        return {"criteria": [{"id": c["id"], "text": c["text"]} for c in w["criteria"]],
+                "requirements": list(w["requirements"]), "size": w["size"] or "", "due": due}
+
+    # Each field, edited by the lead (an agent), by "someone else", and by Jay in another tab, between draft and save.
+    CHANGES = {"criteria": {"criteria": ["Moved underneath"]}, "requirements": {"requirements": ["moved"]},
+               "size": {"size": "risky"}, "due": {"due": "2999-01-01"}}
+    MINE = {"criteria": {"criteria": [{"id": "c1", "text": "My wording"}, {"id": "c2", "text": "Sold dates are used"}]},
+            "requirements": {"requirements": ["mine"]}, "size": {"size": "risky"}, "due": {"due": "2999-02-02"}}
+    EDITORS = (("agent:coordinator", False), ("jay", True))
+
+    def test_a_save_is_refused_when_a_field_it_changes_moved_since_the_draft(self):
+        for field in self.CHANGES:
+            for actor, dev in self.EDITORS:
+                with self.subTest(field=field, by=actor):
+                    k = self.sized("standard")
+                    base = self.base_of(k)
+                    mine = dict(self.MINE[field])
+                    self.pl.define(k, actor, developer=dev, **self.CHANGES[field])
+                    before = self.snapshot(k)
+                    msg = self.refused(409, self.pl.define, k, "jay", developer=True, base=base, **mine)
+                    self.assertIn(field, msg)
+                    self.assertIn("nothing was saved", msg)
+                    self.assertEqual(self.snapshot(k), before)               # no partial save, no event
+
+    def test_a_refused_save_writes_none_of_its_other_fields(self):
+        k = self.sized("standard")
+        base = self.base_of(k)
+        self.pl.define(k, "agent:coordinator", requirements=["moved"])
+        before = self.snapshot(k)
+        self.refused(409, self.pl.define, k, "agent:coordinator", criteria=["Brand new"], requirements=["mine"],
+                     size="risky", due="2999-01-01", priority="URGENT", base=base)
+        self.assertEqual(self.snapshot(k), before)
+        self.assertNotEqual(self.ts.get(k)["priority"], "URGENT")
+
+    def test_an_unchanged_base_saves_and_a_resumed_draft_with_its_old_base_is_refused(self):
+        k = self.sized("standard")
+        base = self.base_of(k)
+        self.pl.define(k, "jay", criteria=["First", "Second"], developer=True, base=base)
+        self.assertEqual([c["text"] for c in self.pl.work(k)["criteria"]], ["First", "Second"])
+        # Resume after Unlock sends the same draft and the same base, never a re-read one: an edit between is refused.
+        stale = self.base_of(k)
+        self.pl.define(k, "agent:coordinator", criteria=[{"id": c["id"], "text": c["text"]} for c in self.pl.work(k)["criteria"]]
+                       + ["Added meanwhile"])
+        before = self.snapshot(k)
+        self.refused(409, self.pl.define, k, "jay", criteria=["Overwrite"], developer=True, base=stale)
+        self.assertEqual(self.snapshot(k), before)
+
+    def test_only_the_fields_a_save_changes_are_compared(self):
+        k = self.sized("standard")
+        base = self.base_of(k)
+        self.pl.define(k, "agent:coordinator", due="2999-01-01")           # someone moves the due date
+        self.pl.define(k, "agent:coordinator", criteria=["Five comps show", "Sold dates, newest first"], base=base)
+        self.assertEqual(self.pl.work(k)["criteria"][1]["text"], "Sold dates, newest first")
+        self.assertEqual(self.ts.get(k)["dueAt"], datetime.datetime(2999, 1, 1, 23, 59, tzinfo=pipeline.DUE_TZ).timestamp())     # untouched by the criteria save
+
+    def test_two_saves_from_the_same_draft_the_second_is_refused(self):
+        k = self.sized("standard")
+        base = self.base_of(k)
+        self.pl.define(k, "agent:coordinator", criteria=["Winner"], base=base)
+        before = self.snapshot(k)
+        self.refused(409, self.pl.define, k, "agent:coordinator", criteria=["Loser"], base=base)
+        self.assertEqual(self.snapshot(k), before)
+        self.assertEqual([c["text"] for c in self.pl.work(k)["criteria"]], ["Winner"])
+
+    def test_a_write_landing_after_the_check_but_before_the_lock_is_still_caught(self):
+        k = self.sized("standard")
+        base = self.base_of(k)
+        real = self.pl._clean_base
+
+        def clean_then_race(b):                                           # the other writer commits just before our BEGIN
+            out = real(b)
+            self.pl._clean_base = real
+            self.pl.define(k, "agent:coordinator", criteria=["Raced in"])
+            return out
+        self.pl._clean_base = clean_then_race
+        self.refused(409, self.pl.define, k, "agent:coordinator", criteria=["Mine"], base=base)
+        self.assertEqual([c["text"] for c in self.pl.work(k)["criteria"]], ["Raced in"])
+
+    def test_no_base_behaves_as_before(self):
+        k = self.sized("standard")
+        self.pl.define(k, "agent:coordinator", criteria=["One"])
+        self.pl.define(k, "agent:coordinator", criteria=["Two"], base=None)
+        self.assertEqual([c["text"] for c in self.pl.work(k)["criteria"]], ["Two"])
+
+    def test_a_malformed_base_is_refused_and_writes_nothing(self):
+        k = self.sized("standard")
+        before = self.snapshot(k)
+        good = self.base_of(k)
+        for bad in ("c1", [], {}, {"criteria": "x"}, {"criteria": [{"id": "c1"}]}, {"criteria": [{"id": "x", "text": "t"}]},
+                    {"criteria": [{"id": "c1", "text": 5}]}, {"requirements": [1]}, {"size": "huge"},
+                    {"due": "tomorrow"}, {"due": "2026-13-45"}, {"due": 5}, dict(good, extra=1)):
+            with self.subTest(base=bad):
+                self.refused(400, self.pl.define, k, "agent:coordinator", criteria=["Mine"], base=bad)
+                self.assertEqual(self.snapshot(k), before)
+
     def test_only_jay_lowers_a_risky_ticket(self):
         k = self.sized("risky")
         self.refused(403, self.pl.define, k, "agent:coordinator", size="standard")
