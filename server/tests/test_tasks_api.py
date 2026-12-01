@@ -632,6 +632,49 @@ class PipelineApi(Automation):
         for k in ("pipeline.intake", "pipeline.plan_reviewed", "pipeline.user_checked", "pipeline.closed_note"):
             self.assertIn(k, kinds)
 
+    def _in_review(self):
+        self.ticket("INBOX")
+        self.step("plan", {"plan": {"summary": "the feature", "tests": ["unit"]}, "model": "opus"}, "agent:planner")
+        self.step("start", {"branch": "SV-056-feature", "worktree": "/srv/server/worktrees/sv/SV-056"})
+        head = "94" * 20
+        self.gh.data["samvision"]["prs"] = [dict(pr(94, "SV-056: the feature"), headRefName="SV-056-feature", headRefOid=head)]
+        self.poll()
+        self.assertEqual(self.tickets.get("SV-056")["status"], "IN_REVIEW")
+        return head
+
+    def test_a_refused_review_records_no_usage_and_an_accepted_one_records_one(self):
+        # CC-072: usage used to be metered before Pipeline.review validated, so a refused review left a row.
+        from ccd import meter
+        self.daemon.meter = meter.Meter(self.tickets.db, [])
+        rows = lambda: self.tickets.db.execute("SELECT COUNT(*) FROM usage_records").fetchone()[0]
+        head = self._in_review()
+        self.step("role", {"role": "implementer", "session": "dev-1"}, "agent:implementer")
+        usage = {"model": "claude-haiku-5-5", "inputTokens": 100, "outputTokens": 10}
+        for verdict in ("APPROVE", "REQUEST_CHANGES"):
+            for session in (None, "", "   ", "dev-1"):
+                body = {"verdict": verdict, "head": head, "usage": usage}
+                if session is not None:
+                    body["session"] = session
+                r = self.step("review", body, "agent:reviewer")
+                self.assertIn(r.status_code, (400, 409), (verdict, session, r.text))
+                self.assertEqual(rows(), 0, (verdict, session))
+        r = self.step("review", {"verdict": "REQUEST_CHANGES", "head": head, "session": "review-1", "usage": usage},
+                      "agent:reviewer")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(rows(), 1)
+
+    def test_a_metering_error_after_an_accepted_review_leaves_the_review_standing(self):
+        from ccd import meter
+        m = meter.Meter(self.tickets.db, [])
+        m.report = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("meter down"))
+        self.daemon.meter = m
+        head = self._in_review()
+        r = self.step("review", {"verdict": "APPROVE", "head": head, "session": "review-1",
+                                 "usage": {"model": "claude-haiku-5-5", "inputTokens": 1, "outputTokens": 1}},
+                      "agent:reviewer")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self.tickets.get("SV-056")["status"], "READY_TO_MERGE")
+
     def test_rework_returns_to_review_only_on_a_new_head(self):
         a, b = "94" * 20, "95" * 20
         for number, actor in ((56, "agent:coordinator"), (57, "jay")):
@@ -867,7 +910,7 @@ class PipelineApi(Automation):
                           "https://github.com/JayDalool/SamVisionAI/pull/94", "t", "jay")
         self.gh.data["samvision"]["prs"] = [dict(pr(94, "SV-056: x"), headRefOid="a" * 40)]
         self.poll()
-        self.step("review", {"verdict": "REQUEST_CHANGES", "head": "a" * 40}, "agent:reviewer")
+        self.step("review", {"verdict": "REQUEST_CHANGES", "head": "a" * 40, "session": "review-1"}, "agent:reviewer")
         for body in ({"status": "READY_TO_MERGE"}, {"status": "DONE"}):
             self.assertEqual(self.patch(body).status_code, 409, body)
         self.assertEqual(self.tickets.get("SV-056")["status"], "IN_REVIEW")

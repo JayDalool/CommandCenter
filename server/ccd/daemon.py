@@ -1733,7 +1733,9 @@ class Daemon(LeadChat, HqDaemon):
             raise ActionError(400, "body must be an object")
         pl = self.pipeline
         meta = {"model": body.get("model"), "session": body.get("session")}
-        if "usage" in body:
+        # CC-072: a review is metered only after Pipeline.review accepted it (below), so a refused review
+        # (400/409) writes no usage row. The other steps keep their order: metering first, as before.
+        if "usage" in body and op != "review":
             self._meter_report(key, op, actor, body)
         if op == "plan":
             r = self._wrap(pl.plan, key, body.get("plan"), actor, **meta)
@@ -1749,6 +1751,8 @@ class Daemon(LeadChat, HqDaemon):
                 raise ActionError(409, f"{t['key']} has several open PRs linked; one PR per ticket review")
             r = self._wrap(pl.review, key, body.get("verdict"), body.get("head"), actor, body.get("findings") or [],
                            pr=self._pr_state(t), **meta)
+            if "usage" in body:
+                self._meter_report(key, op, actor, body)   # never raises: a metering error leaves the review standing
         elif op == "verify":
             r = self._wrap(pl.verify, key, body.get("result"), body.get("evidence"), actor, **meta)
         elif op == "confirm":
