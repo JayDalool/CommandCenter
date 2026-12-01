@@ -878,6 +878,22 @@ class Wire2Shapes(Base):
         got = w.channels()
         self.assertEqual((dict(got), got.stopped, len(calls)), ({"a": "CA"}, False, 31))
 
+    def test_different_pages_under_the_same_cursor_are_read_on_to_a_later_page(self):
+        """Codex round 3: the stop needs the page AND the cursor read before. Here the cursor repeats but every page is
+        new, so all three are read and nothing is marked stopped. A cursor-only signature would stop at call 2 and
+        lose channel c (CC-106)."""
+        pages = [{"name": k, "id": "C" + k.upper()} for k in "abc"]
+        calls = []
+
+        def same_cursor(req):
+            calls.append(1)
+            i = len(calls) - 1
+            more = {"response_metadata": {"next_cursor": "same"}} if i < 2 else {}
+            return dict({"ok": True, "channels": [pages[i]]}, **more)
+        w, _ = web(**{"conversations.list": same_cursor})
+        got = w.channels()
+        self.assertEqual((dict(got), got.stopped, len(calls)), ({"a": "CA", "b": "CB", "c": "CC"}, False, 3))
+
     def test_a_channel_not_found_after_a_repeated_cursor_gets_its_own_line_never_not_in_the_channel(self):
         def pages(req):
             return {"ok": True, "channels": [{"name": "c1", "id": "C1"}], "response_metadata": {"next_cursor": "same"}}
@@ -1326,6 +1342,10 @@ class Runbook(unittest.TestCase):
                                  for f in firsts), 1, key)
         row = next(r for r in self.ROWS if "ratelimited`" in r.split("|")[1])
         self.assertIn("only an HTTP 429", row)
+        # Codex round 3: the stop needs the same page AND the same cursor; "a page or cursor" said either was enough.
+        row = next(r for r in self.ROWS if "repeated a page" in r.split("|")[1])
+        self.assertIn("the same page under the same cursor", row)
+        self.assertNotIn("page or cursor", row)
         row = next(r for r in self.ROWS if "not_allowed_token_type`" in r.split("|")[1]
                    and "apps.connections.open" not in r.split("|")[1])
         self.assertNotIn("add the scope", row)
@@ -1626,9 +1646,11 @@ def binding_violations(src, filename="notify.py", funcs=None):
 
 
 class Guards(unittest.TestCase):
-    """What these guards CHECK, and nothing more: the files named in KNOWN_FILES (the only ccd modules that call `_fail`
-    or build a `SlackError` today), read as source. They look at the spelling and the plain bindings of `_fail`,
-    `SlackError`, `log` and the caught name inside those files. They CANNOT catch: an alias or import of these names
+    """What these guards CHECK, and nothing more. The `_fail` and `SlackError` checks read the files named in
+    KNOWN_FILES (the only ccd modules that call `_fail` or build a `SlackError` today) as source. The binding and log
+    check reads only notify.py and the one daemon.py method task_work_op_async (answer 421), not all of KNOWN_FILES.
+    They look at the spelling and the plain bindings of `_fail`, `SlackError`, `log` and the caught name in what they
+    read. They CANNOT catch: an alias or import of these names
     made in another module, a new module that is not listed here (add it to KNOWN_FILES), a nested function or lambda
     (the caught name is followed across them, and a parameter that shadows it is not noticed), a name that shadows
     another, or text sent anywhere but `_fail`, `SlackError` and `log`. The five Slack thread replies in THREAD_REPLY
