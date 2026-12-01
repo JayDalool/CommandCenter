@@ -32,6 +32,7 @@ At the end: the closing note.
         --criterion "The export opens in Excel with the same columns as the table" \
         --requirement "The Offers table layout does not change" [--parent SV-080]   # (flow PR)
     python -m ccd.pipeline_cli criteria SV-071 --role coordinator --priority medium --due 2026-11-21   # any stage
+    python -m ccd.pipeline_cli link SV-087 --role coordinator --pr JayDalool/SamVisionAI#249   # pin the ticket to its one PR
     python -m ccd.pipeline_cli start SV-082 --role coordinator --branch SV-082-csv --worktree /srv/…/SV-082
     python -m ccd.pipeline_cli handoff SV-082 --role coordinator --done "…" --next "…"
     python -m ccd.pipeline_cli ask SV-082 --role coordinator --question "Export which columns?" \
@@ -39,6 +40,23 @@ At the end: the closing note.
     python -m ccd.pipeline_cli block SV-082 --role coordinator --reason "…" --what "…" --action "…"
     python -m ccd.pipeline_cli stale SV-071 --role coordinator --reason "superseded by SV-082"   # Jay decides
     python -m ccd.pipeline_cli close SV-082 --role coordinator --note "What changed, why, how it was checked"  # (flow PR)
+
+## A PR whose branch does not lead with the ticket key, or lives in another repo
+
+ccd links a PR to a ticket only when the key leads its title or branch. For a repo-native branch (SamVision's
+`SV-118-*`) or a PR in another repository of the project's list (Command Center tickets: `JayDalool/jay-dev`), pin the
+ticket to its PR with `pipeline_cli link KEY --pr owner/repo#N` while it is READY_TO_IMPLEMENT or IN_PROGRESS, then
+`start` with the repo's own branch name (the pin comes first). The pinned PR is then the only one that moves, reviews
+or merges the ticket; every other PR for it, key-led included, is ignored.
+
+- There is no unpin. Re-pin only before the review (a new `link` replaces the old PR); an approval or user check
+  recorded on the old PR does not carry over.
+- After a rework whose pinned PR is merged or closed, pin the follow-up PR with `link` before the developer pushes:
+  a key-led follow-up PR is ignored on a pinned ticket and would never reach review.
+- A pinned PR that merges without an approval of that PR at the head that merged does not move the ticket; ccd writes
+  one `pipeline.unreviewed_merge` note and you move the ticket by hand. ccd never auto-merges a pinned PR, and Merge
+  ready skips one in another repository: Jay merges it there by hand.
+- The actor on `link` is self-asserted, as on `intake`: only you or Jay run it.
 
 ## When a review sends it back (round 1)
 
@@ -50,6 +68,20 @@ A failed user check or a code review asking for changes in round 1 is not Jay's 
 3. When the developer hands off again, start a fresh user check (where the route has one) and a fresh code review on the new head.
 
 Tell Jay only when the ticket is ready to merge, or blocked after round 2. Not after a round-1 send-back.
+
+## When Jay answers in Slack
+
+A message from Slack shows its ticket in `cc-inbox` (`#457 · … · from Slack · CC-104`): never ask Jay which task he
+meant when it is there. You cannot record his answer, so do not list questions for him to answer back to you. Tell
+him to reply with the question's number and his pick, anywhere in Slack (`305 1`, `305 recommended`, one per line
+for several), or to say `questions` in the ticket's thread to see them. ccd records those itself.
+
+When you `ask`, the recommended option must be one that you or ccd can carry out once Jay picks it from Slack (Jay,
+2026-11-30). A step only Jay can do at jay-server is never the recommended option: starting a session in a herdr pane
+by hand, typing a command, or allowing a command the auto-mode classifier refused. Put such a step in another option,
+with why it needs his desk. A user check or verifier that needs a fresh pane is yours to staff; if you cannot, say so
+and recommend what moves without it (block or hold the ticket so the others can start). Never ask Jay to approve a
+command the classifier refused so that an agent can run it.
 
 ## Sizing
 

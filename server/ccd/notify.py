@@ -490,6 +490,80 @@ def bad_pick(q, text):
     return bool(marks) and any(not 0 <= j < len(opts) for j in marks)
 
 
+# Jay types "Answer: recommended", "recomended", "1" (Slack, 2026-11-30). The "answer:" word is dropped before a
+# reply is read as a pick, and "recommended" (any spelling Jay used) takes the question's recommended option.
+ANSWER_WORD_RE = re.compile(r"^\s*(?:answer|pick|choose|option)\b\s*[:=\-]?\s*(?=\S)", re.I)
+RECOMMENDED_RE = re.compile(r"^\s*(?:the\s+|go\s+with\s+(?:the\s+)?)?(?:rec|rec+om+e?n+d+e?d?)"
+                            r"(?:\s+(?:one|option|choice))?\s*[.!]*\s*$|^\s*(?:⭐|:star:)\s*$", re.I)
+# "305 1", "Q305: recommended", "#305 · 2": a question named by its number (the numbers HQ and the lead show), then the
+# pick. "CC-104 1" names the ticket instead. One per line for several.
+NAMED_QID_RE = re.compile(r"^\s*(?:q|question|#)?\s*(\d{1,7})\s*(?:[:.)·=\-]\s*|\s+)(.+?)\s*$", re.I)
+NAMED_KEY_RE = re.compile(r"^\s*([A-Z][A-Z0-9-]{0,20}-\d{1,6})\s*(?:[:.)·=\-]\s*|\s+)(.+?)\s*$", re.I)
+SHOW_RE = re.compile(r"^\s*(?:(?:please\s+)?(?:show|see|list|repost|what\s+are)\s+(?:me\s+)?(?:the\s+|all\s+|my\s+|open\s+)*"
+                     r"questions?(?:\s+(?:here|again|of\s+this\s+(?:task|ticket)|for\s+this\s+(?:task|ticket)))?"
+                     r"|(?:open\s+)?questions)\s*[?.!]*\s*$", re.I)
+LIST_MAX = 8      # questions one Slack list shows; the rest are in CommandCenter
+
+
+def answer_text(text):
+    """The reply without a leading "Answer:" word."""
+    return ANSWER_WORD_RE.sub("", text or "", count=1).strip()
+
+
+def is_recommended(text):
+    return bool(RECOMMENDED_RE.match(answer_text(text)))
+
+
+def looks_like_pick(text):
+    """A reply that can only be a pick: option numbers or letters, "recommended", yes or no. Never a sentence."""
+    t = answer_text(text)
+    return bool(t) and (_marks(t) is not None or is_recommended(t) or t.strip(" .!").lower() in ("yes", "no"))
+
+
+def named_answers(text):
+    """[(question number or ticket key, pick)] when every line of the reply names a question or ticket and picks
+    for it; None otherwise. A line that is only picks ("1 3") is not a name: it is two picks."""
+    out = []
+    for line in [x for x in (text or "").splitlines() if x.strip()]:
+        line = answer_text(line)
+        if _marks(line) is not None:
+            return None
+        m = NAMED_KEY_RE.match(line)
+        if m and is_ticket(m.group(1).upper()):
+            ref = m.group(1).upper()
+        else:
+            m = NAMED_QID_RE.match(line)
+            if not m:
+                return None
+            ref = int(m.group(1))
+        pick = m.group(2)
+        if not looks_like_pick(pick):
+            return None
+        out.append((ref, pick))
+    return out or None
+
+
+def resolve_answer(q, a, which="This question", letters=False):
+    """(the answer to record, None), or (None, what to tell Jay) for a pick the question does not have."""
+    a = (a or "").strip()
+    t = answer_text(a)
+    if is_recommended(t):
+        rec = q.get("recommended")
+        if q.get("kind") != "choice" or not isinstance(rec, int) or not 0 <= rec < len(q.get("options") or []):
+            return None, f"{which} has no recommended option, so nothing was recorded. Reply with your pick."
+        return str(q["options"][rec]).strip(), None
+    if looks_like_pick(t):
+        a = t
+    if bad_pick(q, a):
+        n = len(q["options"])
+        return None, (f"{which} has options " + (f"a–{LETTERS[n - 1]}" if letters else f"1–{n}")
+                      + ". Reply with those, or start with Other: for your own answer.")
+    a = pick_option(q, a)
+    if q.get("kind") == "yesno" and a.strip().lower() not in ("yes", "no") and not a.lower().startswith("other:"):
+        return None, f"“{esc(q['text'][:120])}” is yes or no (or Other: …)."
+    return a.strip(), None
+
+
 def _cut(text, n):
     """Agent text on ONE line of the DM: line breaks collapsed, so it cannot pass a line of its own off as ccd's
     (a "Technical review" or "Reply approve" line); cut at n characters, marked with "…"."""
@@ -583,6 +657,7 @@ class Notifier:
         self.threads = dict(self.store.get("notify:threads", {})[0] or {})
         self.tickets = dict(self.store.get("notify:tickets", {})[0] or {})    # ticket key -> its thread in Slack
         self.daily = dict(self.store.get("notify:daily", {})[0] or {})
+        self.last_dm = self.store.get("notify:last_dm", None)[0]     # "cid:ts" of ccd's latest top-level DM post
         self._queue = None
         seen_ev, _ = self.store.get("notify:events", [])
         self.seen_events = collections.deque(seen_ev or [], maxlen=SEEN_EVENTS_MAX)
@@ -713,6 +788,10 @@ class Notifier:
             return None
         self.status.update(slack="ok", lastSentAt=self.clock())
         ts = r.get("ts")
+        if where == "dm" and thread_ts is None and ts:
+            # A bare pick typed in the DM answers this post only if it is a questions DM (dm_pick).
+            self.last_dm = f"{cid}:{ts}"
+            self.store.put("notify:last_dm", self.last_dm)
         if item is not None and ts:
             self.threads[f"{cid}:{ts}"] = dict(item, at=self.clock())
             if len(self.threads) > THREADS_MAX:
@@ -738,7 +817,8 @@ class Notifier:
         """One test DM, one test push and (Release email on) one test email, each reported on its own. lastError is
         cleared first, so it holds only what failed in this test."""
         self.status["lastError"] = None
-        ts = await self.post("dm", "CommandCenter test: Slack works. Reply here to check that replies reach ccd.")
+        ts = await self.post("dm", "CommandCenter test: Slack works. Reply in this thread to check that your replies "
+                                   "reach CommandCenter.", item={"type": "test"})
         pushed = await self.push("CommandCenter test", self.link())
         mailed = await self.mail.send_test() if self.settings["releaseMail"] else False
         return {"ok": True, "slack": bool(ts), "ntfy": pushed, "mail": mailed, "status": dict(self.status)}
@@ -983,9 +1063,19 @@ class Notifier:
         if text.startswith(key + " "):
             text = text[len(key) + 1:]
         root = await self._ticket_thread(key, ev.get("project"), chan)
-        if root is not None:
-            await self.post(chan, esc(text), thread_ts=root, who=SEATS.get(data.get("actor")),
-                            broadcast=data.get("kind") in PIPELINE_ALERTS)
+        if root is None:
+            return
+        body = esc(text)
+        if data.get("kind") == "pipeline.questions":
+            # The questions themselves, not only "Claude needs 1 answer": Jay answers where he reads them, and a
+            # bare pick in this thread answers exactly these (ticket_pick).
+            mine = [x for x in self.open_by_id(ev.get("project")).values() if x[1] == key]
+            if mine:
+                body = "\n".join([body] + self.question_lines(mine) + [self.how_to_answer(mine, here=True)])
+                self.tickets[key] = dict(self.tickets.get(key) or {}, qids=[q["id"] for _, _, q in mine[:LIST_MAX]])
+                self.store.put("notify:tickets", self.tickets)
+        await self.post(chan, body, thread_ts=root, who=SEATS.get(data.get("actor")),
+                        broadcast=data.get("kind") in PIPELINE_ALERTS)
 
     def _ticket_item(self, cid, ts):
         """A ticket's thread found from notify:tickets, for a root that `threads` has already pruned (it keeps
@@ -1161,13 +1251,46 @@ class Notifier:
         return True
 
     async def handle_reply(self, cid, item, text):
+        r = await self._handle_reply(cid, item, text)
+        if str(r.get("did") or "").startswith("lead_") and (looks_like_pick(text) or named_answers(text)):
+            open_ = self.open_by_id()
+            if open_:
+                # Said by ccd, not left to the lead: a pick that went to the lead as chat is not an answer.
+                first = next(iter(open_))
+                r = dict(r, say=(r.get("say") or "") + f" That was not recorded as an answer: reply with the "
+                                                       f"question's number and your pick (`{first} 1`), or say "
+                                                       "*questions* to see the open ones.")
+        return r
+
+    async def _handle_reply(self, cid, item, text):
         if not text:
             return {"did": "empty"}
+        if item and item.get("type") == "test":
+            # The test DM's own thread: say the reply arrived and pass it to no one (it used to reach the CTO).
+            return {"did": "test_reply", "say": "Got it: your Slack replies reach CommandCenter. This reply went to "
+                                                "no one else."}
         if item and item.get("type") == "ticket":
-            return await self.to_lead(item.get("project"), text, item.get("ref"))
+            proj, key = item.get("project"), item.get("ref")
+            if not self.client(proj):
+                named = named_answers(text)
+                if named and self._all_open(named):
+                    return await self.answer_named(named)
+                if SHOW_RE.match(text):
+                    return self.show_questions(proj, key)
+                if looks_like_pick(text):
+                    r = await self.ticket_pick(key, proj, text)
+                    if r:
+                        return r
+            return await self.to_lead(proj, text, key)
         if item and item.get("type") == "need":
             proj, ref = item.get("project"), item.get("ref")
             if not self.client(proj):
+                named = named_answers(text)
+                if named and self._all_open(named):
+                    # "305 1" names its question wherever it is typed, but only when each name is an open question
+                    # Slack may answer: "12 apples" stays this question's own answer, and a typo reaches the lead
+                    # with ccd's note that nothing was recorded.
+                    return await self.answer_named(named)
                 if item.get("kind") == "questions" and not item.get("stale") and text.rstrip().endswith("?"):
                     # Jay asks the agent back instead of answering (Jay, 2026-11-16): nothing is recorded as an answer.
                     return dict(await self.ask_back(ref, text, proj), project=proj)
@@ -1200,9 +1323,25 @@ class Notifier:
                 return {"did": "deploy_word_needed", "project": proj,
                         "say": "Nothing was deployed: reply *deploy* to deploy by this plan."}
             return await self.to_lead(proj, text, ref)
+        if self._dm is None and cid not in self._ids.values():
+            # After a restart ccd knows its DM's id only once it has posted there; Jay's DM was "ignored" till then.
+            try:
+                await self.dm_id()
+            except SlackError as e:
+                self._fail("slack dm", e)
         to = self._route(cid)
         if to is None and cid not in self._ids.values() and await self._reread_channels(cid):
             to = self._route(cid)
+        if to and not self.client(to):
+            named = named_answers(text)
+            if named and self._all_open(named):
+                return await self.answer_named(named)
+            if SHOW_RE.match(text):
+                return self.show_questions(None if to == "cto" else to)
+            if cid == self._dm and looks_like_pick(text):
+                r = await self.dm_pick(text)
+                if r:
+                    return r
         if to:
             return await self.to_lead(to, text, None)
         return {"did": "ignored"}
@@ -1285,24 +1424,23 @@ class Notifier:
         qs = [open_[i] for i in qids]
         if len(qs) == 1:
             parts = [text]
+        elif is_recommended(text):
+            parts = [text] * len(qs)       # "recommended" on a message of several: each one's recommended option
         else:
             found = dict(re.findall(r"(?m)^\s*(\d{1,2})[.):]\s*(.+?)\s*$", text))
             parts = [found.get(str(i)) for i in range(1, len(qs) + 1)]
             if not all(parts):
                 return {"did": "answer_incomplete",
                         "say": f"There are {len(qs)} questions. Reply with numbered lines (1. …, 2. …), one per question."}
+        answers = []
         for i, (q, a) in enumerate(zip(qs, parts), 1):
-            if bad_pick(q, a):
-                which = f"Question {i} has" if len(qs) > 1 else "This question has"
-                n = len(q["options"])
-                return {"did": "answer_invalid",
-                        "say": f"{which} options " + (f"a–{LETTERS[n - 1]}" if len(qs) > 1 else f"1–{n}")
-                               + ". Reply with those, or start with Other: for your own answer."}
-        parts = [pick_option(q, a) for q, a in zip(qs, parts)]
-        for q, a in zip(qs, parts):
-            if q.get("kind") == "yesno" and a.strip().lower() not in ("yes", "no") and not a.lower().startswith("other:"):
-                return {"did": "answer_invalid", "say": f"“{esc(q['text'][:120])}” is yes or no (or Other: …)."}
-        answers = [{"id": q["id"], "answer": a.strip()} for q, a in zip(qs, parts)]
+            got, why = resolve_answer(q, a, f"Question {i}" if len(qs) > 1 else "This question", letters=len(qs) > 1)
+            if why:
+                return {"did": "answer_invalid", "say": why}
+            answers.append({"id": q["id"], "answer": got})
+        return await self._record(key, answers)
+
+    async def _record(self, key, answers):
         try:
             # Jay, identified by his Slack member ID: answering is within what a Slack reply may do (C3, D4).
             r = await self.d.task_answers(key, {"answers": answers}, actor="jay", developer=True, via="slack")
@@ -1320,6 +1458,143 @@ class Notifier:
             else:
                 said = "Answered. Not delivered yet: " + esc(str(r.get("reason") or "no session was reached")) + "."
         return {"did": "answered", "say": said}
+
+    # ----- answering from anywhere in Slack (Jay, 2026-11-30) -----
+    # Before, only a reply in the questions DM's own thread was recorded; a reply in the ticket's channel thread or
+    # in the DM itself reached the lead as chat, and question 305 stayed open after Jay answered it twice.
+
+    def open_by_id(self, project=None):
+        """{question id: (project, ticket key, question)}: every open question a Slack reply may answer (never a
+        client project's), oldest ticket first as the needs list orders them."""
+        out = {}
+        for n in self.needs():
+            proj, key = n.get("project"), n.get("ref")
+            if n.get("kind") != "questions" or not is_ticket(key) or self.client(proj):
+                continue
+            if project and proj != project:
+                continue
+            for q in self.open_questions(key):
+                out.setdefault(q["id"], (proj, key, q))
+        return out
+
+    def question_lines(self, items):
+        """Open questions as a Slack list: each one's number, ticket and text, its options under it as a quote, the
+        recommended one starred. Agent text stays on one line each."""
+        lines = []
+        for _, key, q in items[:LIST_MAX]:
+            lines.append(f"*{q['id']}* · {esc(key)} · {esc(_cut(q['text'], 400))}")
+            if q.get("kind") == "choice":
+                for j, o in enumerate(q.get("options") or []):
+                    line = f">*{j + 1}*  {esc(_cut(o, 200))}"
+                    if q.get("recommended") == j:
+                        line += "  ⭐ _recommended_" + (f": {esc(_cut(q.get('why'), 300))}" if q.get("why") else "")
+                    lines.append(line)
+            elif q.get("kind") == "yesno":
+                lines.append(">yes or no")
+        if len(items) > LIST_MAX:
+            lines.append(f"_…and {len(items) - LIST_MAX} more in CommandCenter._")
+        return lines
+
+    def how_to_answer(self, items, here=False):
+        first = items[0][2]["id"] if items else 305
+        tail = ("Reply here with the option's number or *recommended*, or anywhere in Slack with the question's "
+                f"number and your pick: `{first} 1`") if here else \
+            f"To answer, reply anywhere in Slack with the question's number and your pick: `{first} 1`"
+        return f"_{tail}, or `{first} recommended`. Several at once: one per line._"
+
+    def show_questions(self, project=None, key=None):
+        """Jay's "show me the questions": the open ones of this ticket, this project, or (DM, #cto) all of them."""
+        found = list(self.open_by_id(project).values())
+        if key:
+            found = [x for x in found if x[1] == key]
+        if not found:
+            where = key or (self.name(project) if project else "any project")
+            return {"did": "questions_none", "project": project, "say": f"No open questions for {esc(where)}."}
+        if key:
+            t = dict(self.tickets.get(key) or {})
+            if t:
+                # What this thread showed: a bare pick here answers exactly these (ticket_pick).
+                self.tickets[key] = dict(t, qids=[q["id"] for _, _, q in found[:LIST_MAX]])
+                self.store.put("notify:tickets", self.tickets)
+        head = f"{plural(len(found), 'open question')}" + (f" on {esc(key)}" if key else "") + ":"
+        body = "\n".join([head] + self.question_lines(found) + [self.how_to_answer(found, here=bool(key))])
+        return {"did": "questions_shown", "project": project, "say": body}
+
+    def _all_open(self, pairs):
+        open_ = self.open_by_id()
+        keys = {x[1] for x in open_.values()}
+        return all((ref in open_) if isinstance(ref, int) else (ref in keys) for ref, _ in pairs)
+
+    async def answer_named(self, pairs):
+        """Answers named by question number ("305 1") or ticket ("CC-104 recommended"). Every line is checked
+        before anything is recorded; a ticket with several open questions needs the question's number."""
+        open_ = self.open_by_id()
+        picked, seen = [], set()
+        for ref, pick in pairs:
+            if isinstance(ref, int):
+                if ref not in open_:
+                    return {"did": "answer_unknown",
+                            "say": f"Question {ref} is not open (answered already, or not one Slack can answer), so "
+                                   "nothing was recorded. Say *questions* to see the open ones."}
+                proj, key, q = open_[ref]
+            else:
+                mine = [x for x in open_.values() if x[1] == ref]
+                if not mine:
+                    return {"did": "answer_unknown", "say": f"{esc(ref)} has no open question, so nothing was recorded."}
+                if len(mine) > 1:
+                    return {"did": "answer_which", "project": mine[0][0],
+                            "say": f"{esc(ref)} has {len(mine)} open questions, so nothing was recorded. Name the one "
+                                   "you mean:\n" + "\n".join(self.question_lines(mine) + [self.how_to_answer(mine)])}
+                proj, key, q = mine[0]
+            if q["id"] in seen:
+                return {"did": "answer_invalid", "say": f"Question {q['id']} was answered twice here, so nothing was "
+                                                        "recorded. Name each question once."}
+            seen.add(q["id"])
+            got, why = resolve_answer(q, pick, f"Question {q['id']}")
+            if why:
+                return {"did": "answer_invalid", "project": proj, "say": why}
+            picked.append((proj, key, q["id"], got))
+        by_ticket = {}
+        for proj, key, qid, got in picked:
+            by_ticket.setdefault((proj, key), []).append({"id": qid, "answer": got})
+        said, dids = [], []
+        for (proj, key), answers in by_ticket.items():
+            r = await self._record(key, answers)
+            dids.append(r["did"])
+            what = "; ".join(f"{a['id']}: “{esc(cut(a['answer'], 120))}”" for a in answers)
+            said.append(f"*{esc(key)}* · {what}. {r['say']}")
+        did = "answered" if all(d == "answered" for d in dids) else "answer_failed"
+        return {"did": did, "project": picked[0][0], "say": "\n".join(said)}
+
+    async def ticket_pick(self, key, project, text):
+        """A bare pick in a ticket's channel thread ("1", "Answer: recommended"). It answers what ccd last showed in
+        that thread, when those questions are all still open; otherwise ccd shows the open ones and records nothing,
+        so a pick never lands on a question Jay has not seen. None when the ticket has no open question."""
+        mine = [x for x in self.open_by_id(project).values() if x[1] == key]
+        if not mine:
+            return None
+        open_ids = {x[2]["id"] for x in mine}
+        shown = [i for i in (self.tickets.get(key) or {}).get("qids") or []]
+        if shown and set(shown) <= open_ids and (len(shown) == 1 or is_recommended(text)):
+            r = await self.answer(key, text, shown)
+            return dict(r, project=project)
+        r = self.show_questions(project, key)
+        lead = ("Nothing was recorded yet: these questions changed since this thread showed them. "
+                if shown and not set(shown) <= open_ids else "Nothing was recorded yet. ")
+        if len(mine) > 1 and shown and set(shown) <= open_ids:
+            lead = "Nothing was recorded: this ticket has several open questions, so name the one you mean. "
+        return dict(r, did="answer_shown", say=lead + r["say"])
+
+    async def dm_pick(self, text):
+        """A bare pick typed in the DM itself, not in a thread: it answers the questions DM ccd posted last, only
+        when ccd's latest DM post is that questions DM (not a lead's reply, not another item)."""
+        item = self.threads.get(self.last_dm or "")
+        if not item or item.get("type") != "need" or item.get("kind") != "questions" or item.get("stale") \
+                or self.client(item.get("project")) or not is_ticket(item.get("ref")):
+            return None
+        r = await self.answer(item["ref"], text, item.get("qids") or [])
+        return dict(r, project=item.get("project"), say=f"For *{esc(item['ref'])}* (the latest questions message): "
+                                                       + r["say"])
 
     def allows(self, gate, project=None):
         """Whether a Slack reply closes this gate now: fixed in code (SLACK_GATES), then Jay's replyScope. A blocker
