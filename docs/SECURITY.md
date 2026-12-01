@@ -687,9 +687,13 @@ is passed. Set `"meter": {"enabled": false}` in config to turn reading the logs 
 
 One function, `flow.user_check_owed`, decides whether a ticket's user check counts. The code review, the merge gate,
 Jay's merge OK (`confirm merge`), Merge ready, Slack's merge reply, ccd's auto-merge and the lists all ask it. A pass
-counts only for the criteria, requirements and size it checked, and a real change of any of them (or a ticket moved
-back from Verifying with no recorded merge of its reviewed PR) drops the check, the code approval and `merge:<head>`
-in the same transaction, for every writer of `ticket_flow` and `tickets.status` (`Pipeline._settle`).
+counts only for the criteria, requirements and size it checked. A real change of any of them drops the check, the
+code approval and `merge:<head>`; a ticket moved back from Verifying with no recorded merge of its reviewed PR drops
+only the code approval and Jay's merge OK (`merge:<head>`), and the user check stays (D2: it still counts for the same
+head and scope). Both happen in the same transaction, for every writer of `ticket_flow` and `tickets.status`
+(`Pipeline._settle`). A row an older build already returned from Verifying is left alone by polls and handoffs; an
+explicit fresh APPROVE on it consumes the spent merge OK before the new approval is written, so the ticket gets a new
+merge gate.
 
 What it does **not** hold, said plainly:
 

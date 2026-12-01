@@ -44,7 +44,9 @@ Two rules keep an old approval from outliving what it approved (CC-116, one plac
 - **A ticket that went through Verifying with no recorded merge of its reviewed PR loses its approval and merge OK
   when it moves back to an earlier stage** (Jay's drag to Verifying and back, or a block there). The user check stays,
   so the way on is a fresh code review at the same head, then Jay's new merge OK. Rows old code already returned are
-  left as they are by the poll, a restart or a handoff; they are settled the next time something moves their status.
+  left as they are by the poll, a restart or a handoff; they are settled the next time something moves their status,
+  or, for an In Review row, when a fresh APPROVE is recorded: that review consumes Jay's spent merge OK first, so the
+  ticket reaches Ready to Merge with a new gate and needs his new OK.
   If GitHub then shows the PR merged, a ticket that was returned to Ready to Merge moves to Verifying and records the
   merge with one `unreviewed_merge` alarm; one Jay returned to In Review by hand waits for his one move to Verifying
   (ccd never undoes a status he set), and a pinned ticket (`pin_merged` never records in Verifying) is freed by the

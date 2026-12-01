@@ -172,7 +172,10 @@ MERGE_TEMPLATE = (
     "Merge from Jay via {via}: merge {project}'s ready PRs now, one at a time, in this order:\n"
     "{items}\n"
     "Jay approved exactly these PRs at exactly these heads. For each one, in order:\n"
-    "1. Check: the ticket is still Ready to Merge (python -m ccd.pipeline_cli work <KEY>), the PR is open, its head "
+    "1. Check: the ticket is still Ready to Merge (python -m ccd.pipeline_cli work <KEY>) and still eligible to "
+    "merge: its user check passed at exactly the approved head with every criterion marked pass (a label that "
+    "puts a user check on its route, e.g. ui, or an edited criterion, requirement or size makes it owed again, "
+    "and then it is not eligible), the PR is open, its head "
     "is still the approved head above, CI is green on that head, and GitHub "
     "can merge it into main without a new commit on the branch. If not — the head changed, CI is not green, there "
     "is a conflict, or GitHub wants the branch updated first — skip it and say why. Never rebase, update or push "
@@ -1324,11 +1327,12 @@ class Daemon(LeadChat, HqDaemon):
         `teardown`: a close ends the task's sessions (pipeline steps, Jay with Developer Unlock); a plain edit
         with the ordinary token only records that they were left running."""
         # CC-116: what TaskStore.update settled (an approval a hand move made stale) after its commit. Popped before
-        # it is announced: _pipeline_result calls _announce again and must not find the same entries.
+        # anything is announced: _pipeline_result calls _announce again and must not find the same entries. They
+        # are announced AFTER this call's own changes, so a Verifying → Ready to Merge hand move that settled back
+        # to In Review ends live activity with the corrective event, the true state (CC-116 finding 5).
+        queued = []
         if self.pipeline is not None and self.pipeline.settled:
             queued, self.pipeline.settled[:] = list(self.pipeline.settled), []
-            for tk, ch, ev in queued:
-                self._pipeline_result(tk, ch, ev)
         if changes:
             self._record_soon(ticket["key"])
         for c in changes:
@@ -1344,6 +1348,8 @@ class Daemon(LeadChat, HqDaemon):
                 to = c["to"] if not isinstance(c["to"], (list, dict)) else None
                 self._task_event("task.updated", ticket, f"{f} {frm if frm not in (None, '') else '—'} → "
                                  f"{to if to not in (None, '') else '—'}", {"kind": f, "from": frm, "to": to})
+        for tk, ch, ev in queued:
+            self._pipeline_result(tk, ch, ev)
 
     def _need_tasks(self):
         if self.tasks is None:
@@ -3787,13 +3793,15 @@ class Daemon(LeadChat, HqDaemon):
                 errors.append({"key": r["key"], "error": f"it is no longer ready to merge: "
                                                          f"{hold or t2['status'].replace('_', ' ').lower()}; not approved"})
                 continue
+            # CC-116 finding 2: head and approval are rechecked for BOTH gate states (a ticket with no gate used to
+            # skip this), together with the eligibility above, so a `ui` label added during the send is caught.
+            if w2["review"]["verdict"] != "APPROVE" or self.pipeline.review_head(r["key"]) != r["head"]:
+                errors.append({"key": r["key"], "error": "its reviewed head or approval changed while the message "
+                                                        "was sent; not approved"})
+                continue
             if r["gate"] != "merge":
                 continue
             # Jay's authorisation, recorded for this exact head (merge:<sha>) — only if the review still covers it.
-            if self.pipeline.review_head(r["key"]) != r["head"]:
-                errors.append({"key": r["key"], "error": "its reviewed head changed while the message was sent; "
-                                                        "not approved"})
-                continue
             try:
                 self._pipeline_result(*self._wrap(self.pipeline.confirm, r["key"], "merge", actor, via),
                                       actor=actor)

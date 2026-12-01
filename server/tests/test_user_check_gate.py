@@ -9,7 +9,7 @@ import pathlib
 import unittest
 from unittest import mock
 
-from ccd import flow, pipeline, security
+from ccd import flow, pipeline, registry, security
 from tests.helpers import pr as gh_pr
 from tests.test_api import AUTH, JSON, ApiBase
 from tests.test_flow import HEAD, HEAD2, Base
@@ -298,6 +298,23 @@ class SpentApproval(Gate):
         for _ in range(3):
             self.poll(k)
         self.assertEqual(len(self.kinds(k, "pipeline.ready_to_merge")), 2)
+
+    def test_a_legacy_in_review_row_loses_jays_spent_ok_on_a_fresh_same_head_approve(self):
+        """CC-116 finding 1: an old build returned this row from Verifying and kept the approval and Jay's OK. Polls
+        leave it alone (condition 1); the explicit fresh APPROVE consumes the spent OK, so the ticket promotes with
+        a NEW merge gate instead of on the old authorization."""
+        k = self.ready()
+        self.row_at(k, "IN_REVIEW")
+        self.assertTrue(self.merge_ok(k))
+        for _ in range(3):
+            self.poll(k)
+        self.assertTrue(self.merge_ok(k))                      # a poll leaves the row alone
+        t, _, _ = self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-2", pr=self.pr())
+        self.assertEqual(t["status"], "READY_TO_MERGE")
+        self.assertFalse(self.merge_ok(k))                     # the old OK did not authorize this merge
+        self.assertEqual(self.pl.work(k)["gate"], "merge")     # a new gate waits for Jay
+        self.pl.confirm(k, "merge", "jay")
+        self.assertTrue(self.merge_ok(k))
 
     def test_a_moved_back_recorded_merge_keeps_its_approval(self):
         k = self.ready()
@@ -850,7 +867,7 @@ class HttpGate(ApiBase):
     def work(self, key=None):
         return self.get(f"/api/tasks/{key or self.key}/work").json()
 
-    def lane(self, number=56, no=56, label=None, check=False, confirm=False):
+    def lane(self, number=56, no=56, label=None, check=False, confirm=False, pin=False):
         """A small ticket at Ready to Merge on its own PR, Jay's merge gate open (or his OK given)."""
         t, _ = self.tickets.create("samvision", "feature", number=no, status="INBOX", description="Comps are empty")
         k = t["key"]
@@ -861,6 +878,9 @@ class HttpGate(ApiBase):
             self.tickets.update(k, {"labels": [label]}, "jay")
         r = self.step("start", {"branch": f"{k}-feature", "worktree": f"/srv/w/{k}"}, key=k)
         self.assertEqual(r.status_code, 200, r.text)
+        if pin:   # CC-071: the lead pinned the ticket to its PR, so only the pin (not the key) moves it
+            r = self.step("link", {"pr": f"{registry.github_of('samvision')}#{number}"}, key=k)
+            self.assertEqual(r.status_code, 200, r.text)
         prs = [x for x in self.gh.data["samvision"]["prs"] if x["number"] != number]
         self.gh.data["samvision"]["prs"] = prs + [dict(gh_pr(number, f"{k}: feature"), headRefName=f"{k}-feature",
                                                        headRefOid=head)]
@@ -904,6 +924,27 @@ class HttpGate(ApiBase):
         for _ in range(2):
             self.poll()
         self.assertEqual(self.work(k)["status"], "IN_REVIEW")
+
+    def test_a_hand_move_settled_back_announces_the_move_first_and_the_correction_last(self):
+        """CC-116 finding 5: Verifying -> Ready to Merge by hand settles to In Review. Live activity must end with
+        the true state, so the corrective event follows the original one."""
+        k, head = self.lane()
+        self.assertEqual(self.patch_status(k, "VERIFYING").status_code, 200)
+        with self.client.websocket_connect("/api/events", headers=AUTH) as ws:
+            self.assertEqual(ws.receive_json()["type"], "hello")
+            r = self.patch_status(k, "READY_TO_MERGE")
+            self.assertEqual((r.status_code, r.json()["status"]), (200, "IN_REVIEW"), r.text)
+            moves, seen = [], []
+            for _ in range(12):
+                ev = ws.receive_json()["event"]
+                d = ev.get("data") or {}
+                seen.append((ev["kind"], d.get("kind")))
+                if ev["kind"] == "task.updated" and d.get("kind") == "status":
+                    moves.append(d["to"])
+                if ("task.pipeline", "pipeline.not_ready") in seen and len(moves) >= 2:
+                    break
+        self.assertEqual(moves, ["READY_TO_MERGE", "IN_REVIEW"], seen)
+        self.assertEqual(self.daemon.pipeline.settled, [])
 
     def test_merge_ready_skips_an_owed_ticket_and_sends_nothing_while_another_still_goes(self):
         a, _ = self.lane(56, 56)
@@ -949,6 +990,52 @@ class HttpGate(ApiBase):
             self.assertFalse([g for g in w["confirmed"] if g.startswith("merge:")])
         text = [p for m, p in self.fake.calls if m == "agent.prompt"][-1]["text"]
         self.assertIn("the ticket is still Ready to Merge", text)
+
+    def test_a_ui_label_added_during_the_send_is_caught_and_the_instruction_says_to_recheck_eligibility(self):
+        """CC-116 finding 2: the label leaves the ticket Ready to Merge, so only the eligibility recheck (the one
+        function) sees the check owed; the sent instruction names it too."""
+        a, ha = self.lane(56, 56)                              # merge gate open
+        b, hb = self.lane(57, 57, confirm=True)                 # Jay's OK given: no gate
+        real = self.daemon._to_coordinator
+
+        async def send_then_label(*args, **kw):
+            name = await real(*args, **kw)
+            for k in (a, b):
+                self.tickets.update(k, {"labels": ["ui"]}, "jay")
+            return name
+        self.daemon._to_coordinator = send_then_label
+        try:
+            r = self.client.post("/api/jay/merge", content=json.dumps(
+                {"project": "samvision", "items": [{"key": a, "head": ha}, {"key": b, "head": hb}]}),
+                headers=self.dev())
+        finally:
+            self.daemon._to_coordinator = real
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(sorted(e["key"] for e in r.json()["errors"]), sorted([a, b]))
+        self.assertIn("user check", r.json()["errors"][0]["error"])
+        self.assertFalse([g for g in self.work(a)["confirmed"] if g.startswith("merge:")])   # never approved
+        text = [p for m, p in self.fake.calls if m == "agent.prompt"][-1]["text"]
+        self.assertIn("still eligible to merge", text)
+        self.assertIn("label", text)
+
+    def test_a_changed_review_head_during_the_send_is_an_error_for_a_gateless_ticket_too(self):
+        b, hb = self.lane(57, 57, confirm=True)
+        self.assertIsNone(self.work(b)["gate"])
+        real = self.daemon._to_coordinator
+
+        async def send_then_move(*args, **kw):
+            name = await real(*args, **kw)
+            self.daemon.pipeline.review_head = lambda key: "9" * 40
+            return name
+        self.daemon._to_coordinator = send_then_move
+        try:
+            r = self.client.post("/api/jay/merge", content=json.dumps(
+                {"project": "samvision", "items": [{"key": b, "head": hb}]}), headers=self.dev())
+        finally:
+            self.daemon._to_coordinator = real
+            del self.daemon.pipeline.review_head
+        self.assertEqual([e["key"] for e in r.json()["errors"]], [b])
+        self.assertIn("head or approval", r.json()["errors"][0]["error"])
 
     def test_a_slack_merge_reports_a_dropped_ticket_and_the_dm_never_says_merging(self):
         a, ha = self.lane(56, 56)
@@ -999,6 +1086,43 @@ class HttpGate(ApiBase):
                 self.assertEqual(len([e for e in tl if e["kind"] == "pipeline.unreviewed_merge"]), 1)
                 r = self.step("verify", {"result": "pass", "evidence": "health ok"}, "agent:verifier", key=k)
                 self.assertEqual(r.status_code, 200, r.text)
+
+
+    def test_a_pinned_ticket_merge_seen_after_a_drop_through_the_real_poll(self):
+        """CC-116 condition 3 for a PINNED ticket: after the spent-approval drop, a failed first poll, then a
+        GitHub merge listed with its head and a squash sha. pin_merged never records into In Review, so: one
+        alarm, never Verifying without a merge record, the row stays In Review (no approval, no OK)."""
+        k, head = self.lane(58, 58, confirm=True, pin=True)
+        ref = f"{registry.github_of('samvision')}#58"
+        self.assertEqual(self.pipeline_pin(k), ref)
+        self.assertEqual(self.patch_status(k, "VERIFYING").status_code, 200)
+        self.assertEqual(self.patch_status(k, "READY_TO_MERGE").status_code, 200)
+        self.assertEqual(self.work(k)["status"], "IN_REVIEW")
+        self.gh.fail = True
+        self.poll()                                                            # the first poll after the drop failed
+        self.gh.fail = False
+        self.gh.data["samvision"]["prs"] = []
+        self.gh.data["samvision"]["merged"] = [{"number": 58, "title": "pinned work", "url": "u", "headRefOid": head,
+                                                "mergedAt": "2026-10-03T00:00:00Z",
+                                                "mergeCommit": {"oid": "f" * 40}}]
+        for _ in range(3):
+            self.poll()
+        w = self.work(k)
+        self.assertEqual((w["status"], w["merge"], w["review"]["verdict"]), ("IN_REVIEW", None, None))
+        tl = self.get(f"/api/tasks/{k}").json()["timeline"]
+        self.assertEqual(len([e for e in tl if e["kind"] == "pipeline.unreviewed_merge"]), 1)
+        self.assertFalse([e for e in tl if e["kind"] == "pipeline.merged"])
+        # Observed, and reported to the lead as a decision: Jay's one move to Verifying frees it, and verification
+        # then works although pin_merged recorded no merge (it never records in Verifying). Not changed here.
+        self.assertEqual(self.patch_status(k, "VERIFYING").status_code, 200)
+        for _ in range(2):
+            self.poll()
+        self.assertIsNone(self.work(k)["merge"])
+        r = self.step("verify", {"result": "pass", "evidence": "health ok"}, "agent:verifier", key=k)
+        self.assertEqual(r.status_code, 200, r.text)
+
+    def pipeline_pin(self, k):
+        return self.daemon.pipeline.pin_of(k)
 
 
 class SameAnswer(Gate):

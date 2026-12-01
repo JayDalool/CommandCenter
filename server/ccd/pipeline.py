@@ -1135,6 +1135,15 @@ class Pipeline:
             work = {"review_verdict": verdict, "review_head": head, "review_pr": (pr or {}).get("ref"), "roles": roles}
             events = [("pipeline.review", f"approved at {head[:7]}", {"verdict": verdict, "head": head})]
             status = {}
+            if self._spent(tid, w):
+                # CC-116 finding 1: a row an old build returned from Verifying still holds Jay's merge OK. This
+                # review's own event would make `_spent` false before `_settle` looks, so the spent OK is consumed
+                # here, before the replacement approval is written and before `_ready` decides the gate. Polls and
+                # handoffs leave such rows alone (condition 1); only this explicit review reaches here.
+                if w["gate"] == "merge":
+                    work.update(gate=None, gate_reason=None)
+                w = dict(w, confirmed=_no_merge(w["confirmed"]), gate=work.get("gate", w["gate"]))
+                work["confirmed"] = w["confirmed"]
             if t["status"] == "READY_TO_MERGE" and head != w["review"]["head"]:
                 # A new head: re-decide from IN_REVIEW; a merge gate for the old head closes.
                 status = {"status": "IN_REVIEW"}
