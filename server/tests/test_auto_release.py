@@ -208,6 +208,28 @@ class Flag(Base):
         self.assertFalse(self.ar.stopped)
         self.decision()
 
+    def test_a_stop_path_of_any_kind_counts_as_present(self):
+        """CC-081 round 5, c8: the path itself is checked, not what a symlink points at. A dangling link used to read
+        as absent, and an unreadable parent must stop the tick too."""
+        self.ready()
+        target = Path(self.tmp) / "target"
+        target.write_text("")
+        dangling, to_file, a_dir = (Path(self.tmp) / n for n in ("dangling", "to-file", "a-dir"))
+        os.symlink(Path(self.tmp) / "nowhere", dangling)
+        os.symlink(target, to_file)
+        a_dir.mkdir()
+        locked = Path(self.tmp) / "locked"
+        locked.mkdir()
+        (locked / "auto-release.stop").write_text("")
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o700)
+        for path in (dangling, to_file, a_dir, locked / "auto-release.stop"):
+            with self.subTest(path.name):
+                self.ar.stop_file = path
+                self.through()
+                self.assertEqual((self.led(), self.events()), (None, []))
+                self.assertTrue(self.ar.stopped)
+
 
 class AllowList(Base):
     def test_the_allow_list_is_exactly_gyst_and_commandcenter(self):
@@ -538,6 +560,37 @@ class Dedup(Base):
         self.ar = self.make()           # a restart, then the clock replays the older window
         self.tick(W + 120)
         self.assertEqual(sorted(r["window"] for r in self.rows(phase="decision")), sorted([W, at(19, 22)]))
+
+    def test_replaying_a_window_older_than_the_newest_recorded_is_refused_even_past_the_retention(self):
+        """Round 5: 13 weekly decisions evict the first from the 12-row ledger; replaying it must not be recorded
+        again, evict a newer row or push the newest out of wouldRelease."""
+        base = datetime.datetime(2026, 11, 18, 22, tzinfo=WPG)
+        weeks = [(base + datetime.timedelta(days=7 * k)).timestamp() for k in range(13)]
+        for w in weeks:
+            self.tick(w + 60)
+        before = (self.led(), self.events())
+        self.assertEqual(len(self.rows(phase="decision")), 12)
+        self.assertEqual(self.rows(phase="decision")[0]["window"], weeks[12])
+        self.assertNotIn(weeks[0], [r["window"] for r in self.rows(phase="decision")])
+        self.tick(weeks[0] + 60)
+        self.assertEqual((self.led(), self.events()), before)
+        self.assertEqual(self.ar.public(["commandcenter"])["projects"]["commandcenter"]["wouldRelease"]["window"],
+                         weeks[12])
+        # equal to the newest: today's dedup, nothing changes
+        self.tick(weeks[12] + 120)
+        self.assertEqual((self.led(), self.events()), before)
+
+    def test_the_save_refuses_a_decision_older_than_the_newest_stored(self):
+        self.ready()
+        self.through()
+        newer = at(25, 22)
+        self.rel.set_window(3, "22:00")
+        self.tick(newer + 60)
+        db = sqlite3.connect(self.store.path, isolation_level=None)
+        self.addCleanup(db.close)
+        old = {"rows": [{"phase": "decision", "window": at(11, 22), "items": []}], "hold": None}
+        self.assertFalse(self.ar._save(db, "commandcenter", old, window=at(11, 22)))
+        self.assertEqual([r["window"] for r in self.rows(phase="decision")], [newer, W])
 
     def test_the_save_itself_refuses_a_second_decision_for_one_window(self):
         self.ready()

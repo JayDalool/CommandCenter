@@ -16,7 +16,7 @@ To switch off: set `"off"` (or remove the key) and restart.
 
 ## Stop at once
 
-    touch ~/command-center/state/auto-release.stop      # nothing more is written, from the next tick (60 s)
+    touch ~/command-center/state/auto-release.stop      # (anything at that path, a link included) nothing more is written, from the next tick (60 s)
     rm ~/command-center/state/auto-release.stop         # resume
 
 ## Drill before relying on it (c7)
@@ -34,7 +34,9 @@ the CC-081 tests (`server/tests/test_auto_release.py`, class `Dedup`) cover the 
   release in …; other changes in main are unchecked" or "manifest ticket would hold: …". At most one per ticket and window.
 - The raw ledger: `sqlite3 ~/command-center/state/ccd.db "SELECT value FROM kv WHERE key='auto_release:commandcenter'"`.
 
-Each row is the one `decision` of a window (one per project and window, also after a restart or a replay). They hold ticket keys, fixed
+Each row is the one `decision` of a window (one per project and window, also after a restart). A decision for a window
+older than the newest one recorded is refused, so a replay writes nothing, evicts nothing and changes no `wouldRelease`.
+The ledger keeps the newest 12 rows: the 13th decision pushes the oldest out. Rows hold ticket keys, fixed
 reasons and times only, never who deployed. A row stays `delivered: false` until every ticket note is written; a
 later tick finishes it after a crash or a locked database.
 

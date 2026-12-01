@@ -74,11 +74,21 @@ def same_release(a, b):
     return abs(a - b) < WINDOW_S
 
 
+def older_than_newest(rows, window):
+    """True when a decision already recorded is for a later release than `window`. Judged by the window the decision
+    is for, never by when it was written (`at`): a replayed or restarted tick writes a new `at` for an old window.
+    The newest row survives the 12-row retention, so a window that was evicted is still refused (CC-081 round 5)."""
+    return any(r.get("phase") == "decision" and isinstance(r.get("window"), (int, float))
+               and r["window"] > window and not same_release(r["window"], window)
+               for r in rows if isinstance(r, dict))
+
+
 def stopped(path):
-    """The stop file is present, or its state cannot be told. Only "no such file" counts as absent: Path.exists
-    swallows permission and I/O errors as False, which would fail open (Codex finding 2)."""
+    """The stop path holds anything, or its state cannot be told. Only "no such file" counts as absent: Path.exists
+    swallows permission and I/O errors as False, which would fail open (Codex finding 2). lstat, not stat: a symlink
+    is itself an entry, so a dangling one still stops the dry run (CC-081 round 5, c8). The one check every caller uses."""
     try:
-        os.stat(path)
+        os.lstat(path)
     except FileNotFoundError:
         return False
     except OSError:
@@ -324,8 +334,10 @@ class AutoRelease:
             if window is not None:
                 row = db.execute("SELECT value FROM kv WHERE key=?", (f"auto_release:{project}",)).fetchone()
                 stored = json.loads(row[0]) if row else {}
-                if any(r.get("phase") == "decision" and same_release(r["window"], window)
-                       for r in (stored.get("rows") or []) if isinstance(r, dict)):
+                srows = stored.get("rows") or []
+                if older_than_newest(srows, window) or any(
+                        r.get("phase") == "decision" and same_release(r["window"], window)
+                        for r in srows if isinstance(r, dict)):
                     db.execute("ROLLBACK")
                     return False
             db.execute("INSERT INTO kv(key, value, at) VALUES (?,?,?) "
@@ -383,6 +395,8 @@ class AutoRelease:
         start, _cut = release_mod.next_window(self.releases.window, now)
         if any(r["phase"] == "decision" and same_release(r["window"], start) for r in led["rows"]):
             return              # c7: once per release, across restarts, replays and a window moved within the release
+        if older_than_newest(led["rows"], start):
+            return              # a replay of a window older than the newest recorded: nothing recorded
         if not (start <= now < start + WINDOW_S):
             return
         manifest, invalid = self._manifest(kv, p, start)
