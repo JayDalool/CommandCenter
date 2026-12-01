@@ -37,6 +37,12 @@ cd /srv/server/repos/CommandCenter/server
 .venv/bin/python -m ccd.notify_cli status
 ```
 
+Reply in the test DM's thread: ccd answers there that the reply arrived, and passes it to no one. If nothing comes
+back, posting works but replies do not reach ccd. Check, in order: Settings → Slack shows "Your replies: connected"
+(`notify_cli status`, `socket`); the Slack app subscribes to the bot events `message.im` (and `message.groups` for
+the private channels) and App Home → Messages Tab lets you send messages to the app; `jay_member_id` is your own
+member ID (ccd drops everyone else's messages without a word), and `team_id`, if set, is this workspace.
+
 Other settings: `quiet 22:00 07:00`, `scope answers|answers_low_risk|all`, `summary` (post the summaries now), `off …`.
 The same settings are `GET/PUT /api/notify` for the Settings screen.
 
@@ -103,10 +109,24 @@ ccd reads only messages whose author is `jay_member_id`, never edits or bot mess
 - The scope is `answers` by default; Jay changes it in Settings → Slack and phone, or `notify_cli scope …`, both
   with Developer Unlock. The gate lists are fixed in code (`notify.PLAN_GATES`, `LOW_RISK_GATES`, `SHIP_GATES`) and
   checked again in the daemon, which also checks the scope for merges and deploys. Client projects never approve.
-- **A ticket's thread:** the reply goes to the project's lead, tagged with the ticket. It never answers a
-  question or approves a gate: answer a question in the DM it came in (its own thread there).
+- **Answering from anywhere** (Jay, 2026-11-30). Every question has a number (HQ and the lead show it). A reply
+  that names it and picks, anywhere in Slack, records the answer: `305 1`, `Q305: recommended`, or one per line for
+  several (all are checked before any is recorded). `CC-104 1` names the ticket instead, when it has one open
+  question; with several, ccd lists them and records nothing. `recommended` (`Answer: recommended`, any spelling
+  Jay uses) takes the question's recommended option, and is refused on a question without one. `questions` (or
+  "show me the questions") lists the open ones with their numbers: in the DM or `#cto` all of them, in a project
+  channel that project's, in a ticket's thread that ticket's. Client projects' questions are never listed or
+  answered.
+- **A ticket's thread:** the questions step shows the questions and their options there. A bare pick (`1`,
+  `recommended`) answers exactly what ccd last showed in that thread when those questions are still open; with
+  several open, only `recommended` (each one's own) or a named pick. Otherwise ccd shows the open questions and
+  records nothing. Everything else goes to the project's lead, tagged with the ticket; it never approves a gate.
+- **The DM itself, outside a thread:** a bare pick answers the questions DM only while that DM is ccd's latest
+  top-level post there (not after a lead's reply or another item).
 - **Anything else** goes to the project's lead through Messages (`Daemon.deliver_to_lead`), and the lead's reply comes
-  back in the same thread. Outside a thread, a project channel goes to its lead; `#cto` and the DM go to the CTO.
+  back in the same thread. Outside a thread, a project channel goes to its lead; `#cto` and the DM go to the CTO. When
+  that text looks like a pick (`1`, `305 1` for a question that is not open), ccd adds that it was not recorded as an
+  answer and how to record one.
 
 ## Files
 
@@ -131,7 +151,8 @@ hidden). A file is at most 20 MB in Messages; ccd uploads at most 50 MB.
 Set `team_id` (Slack: workspace settings, or the `T…` id in any Slack URL) and turn on two-factor sign-in for
 Jay's Slack account: that account can answer agents' questions, approve plans and instruct leads, and with the
 scope `all` merge reviewed PRs and deploy. A reply answers only the questions
-its message showed, and approves only the gate it showed; if either changed since, nothing is recorded. Leads treat a
+its message showed or that it names by number or ticket, and approves only the gate it showed; if either changed
+since, nothing is recorded. Leads treat a
 `via: "slack"` message as unable to approve gated actions.
 
 Every reply is an event (`notify.slack_reply`) with what it did and its length, never its text. A gate closed from
