@@ -64,3 +64,30 @@ for (const [width, height] of [[375, 812], [1280, 800]] as const) {
     expect(await problems(page, watch)).toEqual([]);
   });
 }
+
+// CC-064 design check: bars and their 50/80/95 ticks line up from row to row at 1280; the slider is a 44 px target at 375.
+test("weekly bars share one start and end x at 1280 px", async ({ page, watch }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const week = { ...BUDGET_WEEK, lines: [...BUDGET_WEEK.lines, line("commandcenter", "Command Center", 20, 20, 21, 100)] };
+  await page.route("**/api/usage*", (r) => r.fulfill({ json: { available: false, budgetWeek: week } }));
+  await open(page, "budgets");
+  const bars = page.getByRole("region", { name: "Weekly budget" }).locator(".hq-bud-line .hq-bud-bar");
+  await expect(bars).toHaveCount(5);
+  const edges = await bars.evaluateAll((els) => els.map((e) => { const r = e.getBoundingClientRect(); return [Math.round(r.left), Math.round(r.right)]; }));
+  expect(new Set(edges.map((x) => x[0])).size, `starts ${JSON.stringify(edges)}`).toBe(1);
+  expect(new Set(edges.map((x) => x[1])).size, `ends ${JSON.stringify(edges)}`).toBe(1);
+  expect(await problems(page, watch)).toEqual([]);
+});
+
+for (const [width, height, min] of [[375, 812, 44], [1280, 800, 24]] as const) {
+  test(`share sliders are at least ${min} px high at ${width} px`, async ({ page, watch }) => {
+    await page.setViewportSize({ width, height });
+    await page.route("**/api/usage*", (r) => r.fulfill({ json: { available: false, budgetWeek: BUDGET_WEEK } }));
+    await open(page, "budgets");
+    const heights = await page.getByRole("region", { name: "Weekly budget" }).getByRole("slider")
+      .evaluateAll((els) => els.map((e) => e.getBoundingClientRect().height));
+    expect(heights).toHaveLength(3);
+    for (const h of heights) expect(h).toBeGreaterThanOrEqual(min);
+    expect(await problems(page, watch)).toEqual([]);
+  });
+}

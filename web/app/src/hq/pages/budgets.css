@@ -16,14 +16,26 @@
   display: grid; grid-template-columns: minmax(90px, .6fr) minmax(120px, 2fr) minmax(110px, auto); align-items: center; gap: 4px 14px;
   font-size: var(--hq-fs-sm); color: var(--hq-text);
 }
-:root[data-ui="hq"] .hq-bud-share input[type="range"] { width: 100%; min-width: 0; accent-color: currentColor; }
+/* CC-064 design check: the slider was 16 px high. Height is the hit area (the thumb keeps its look): 24 px with a mouse,
+ * 44 px on a phone (see the max-width block). */
+:root[data-ui="hq"] .hq-bud-share input[type="range"] { width: 100%; min-width: 0; height: 24px; margin: 0; accent-color: currentColor; }
 :root[data-ui="hq"] .hq-bud-share output { color: var(--hq-text-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
 :root[data-ui="hq"] .hq-bud-total { margin: 0; color: var(--hq-text-2); font-size: var(--hq-fs-sm); }
 :root[data-ui="hq"] .hq-bud-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
 @media (max-width: 640px) {
   :root[data-ui="hq"] .hq-bud-share { grid-template-columns: minmax(0, 1fr) auto; }
-  :root[data-ui="hq"] .hq-bud-share input[type="range"] { grid-column: 1 / -1; grid-row: 2; }
+  :root[data-ui="hq"] .hq-bud-share input[type="range"] { grid-column: 1 / -1; grid-row: 2; height: 44px; }
   :root[data-ui="hq"] .hq-bud-field { flex: 1 1 100%; }
 }
 /* CC-064 user check: at 375 px the one-line ellipsis cut "Command Center" off. A name wraps instead of truncating. */
 :root[data-ui="hq"] .hq-budgets .hq-bud-name b.hq-ellip { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+/* CC-064 design check: governance.css gives every line its own grid with auto columns, so each bar's width followed its
+ * own text and the bars and 50/80/95 ticks started and ended at a different x per row. At desktop width the list owns
+ * the columns and each line takes them by subgrid, so every row shares one start and end. Phone keeps the stacked rows. */
+@media (min-width: 761px) {
+  :root[data-ui="hq"] .hq-bud-week .hq-bud-lines { grid-template-columns: minmax(120px, 1.1fr) minmax(80px, 1fr) auto auto; column-gap: 14px; }
+  :root[data-ui="hq"] .hq-bud-week .hq-bud-line { grid-template-columns: subgrid; grid-column: 1 / -1; }
+}
+/* CC-064 design check: the "Unlock…" button.hq-link only sets a colour (office.css), so the browser's grey button chip
+ * showed behind it: orange on grey, about 2.6:1 in Dark. Settings and Seats reset it per page; this page does the same. */
+:root[data-ui="hq"] .hq-bud-actions button.hq-link { padding: 0; border: 0; background: none; font: inherit; font-weight: 600; cursor: pointer; }
