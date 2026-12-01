@@ -1380,8 +1380,8 @@ class Pipeline:
     @staticmethod
     def triage_needed(status, blocked, handoff, open_questions):
         """CC-076 (c20, c8): a BLOCKED ticket with no open question must name its next step AND who owns it, in the
-        block itself or in a later handoff. One check for the work-mode line, GET /api/tasks, `pipeline_cli tasks` and
-        the Slack blocked post, so they never disagree. Auto-blocks (send-backs, failed checks) name neither."""
+        block itself or in a later handoff. One check for the work-mode line, GET /api/tasks and `pipeline_cli tasks`, so
+        they never disagree. Auto-blocks (send-backs, failed checks) name neither."""
         if status != "BLOCKED" or open_questions:
             return False
         b, h = blocked or {}, handoff or {}

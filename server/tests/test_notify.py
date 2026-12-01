@@ -1096,57 +1096,9 @@ class TeamThreads(ReplyBase):
         _, handoff, blocker = self.channel_posts()
         self.assertIn("Completed: Portion tests passed\nNext: Check the review screen (owner: user-reviewer)",
                       handoff["text"])
-        self.assertIn("Preview data missing\nNext: Check the missing fixture (owner: developer)", blocker["text"])
-
-    def test_a_block_with_no_next_step_or_no_owner_says_the_lead_triages_it_today(self):
-        for blocked in ({}, {"action": "Fix the fixture"}, {"owner": "developer"}):
-            self.d.task_work = lambda key, blocked=blocked: {"blocked": blocked}
-            self.step("SV-45", "pipeline.blocked", "Preview data missing", "agent:coordinator")
-            self.assertIn("Preview data missing\nNo next step or owner: the lead triages it today",
-                          self.channel_posts()[-1]["text"])
-
-    def test_the_blocked_post_uses_the_shared_triage_predicate(self):
-        # CC-076 Codex round 1, finding 4: an open question, or a later handoff with next and owner, is not a triage case.
-        from ccd.pipeline import Pipeline
-        cases = [
-            ({"blocked": {"at": 1}, "openQuestions": 1}, "Next: Jay's answer to the open question"),
-            ({"blocked": {"at": 1}, "handoff": {"next": "Re-run CI", "owner": "developer", "at": 2}},
-             "Next: Re-run CI (owner: developer)"),
-            ({"blocked": {"at": 1}, "handoff": {"next": "Re-run CI", "at": 2}},
-             "No next step or owner: the lead triages it today"),
-            ({"blocked": {"at": 1}, "handoff": {"next": "Old", "owner": "lead", "at": 0}},
-             "No next step or owner: the lead triages it today"),
-            # Codex finding on 33371fe: an open question clears triage; a handoff older than the block is not the step.
-            ({"blocked": {"at": 5}, "openQuestions": 1, "handoff": {"next": "Old", "owner": "lead", "at": 1}},
-             "Next: Jay's answer to the open question"),
-        ]
-        for work, expect in cases:
-            self.d.task_work = lambda key, work=work: work
-            self.step("SV-50", "pipeline.blocked", "stuck", "agent:coordinator")
-            post = self.channel_posts()[-1]["text"]
-            self.assertIn(expect, post)
-            needed = Pipeline.triage_needed("BLOCKED", work.get("blocked"), work.get("handoff"),
-                                            work.get("openQuestions", 0))
-            self.assertEqual(needed, "No next step" in post)
-
-    def test_the_blocked_post_puts_a_pending_jay_answer_first_and_a_delayed_post_invents_none(self):
-        # CC-076 Codex finding on d016bdd: a newer handoff hid the pending answer, and a post delayed past a newer
-        # block said "Jay's answer" with no question open.
-        self.d.task_work = lambda key: {"blocked": {"at": 1}, "openQuestions": 1,
-                                        "handoff": {"next": "Re-run CI", "owner": "developer", "at": 2}}
-        self.step("SV-51", "pipeline.blocked", "stuck", "agent:coordinator")
-        post = self.channel_posts()[-1]["text"]
-        self.assertIn("stuck\nNext: Jay's answer to the open question", post)
-        self.assertNotIn("Re-run CI", post)
-        self.d.task_work = lambda key: {"blocked": {"at": 10, "action": "New step", "owner": "developer"},
-                                        "openQuestions": 0, "handoff": {"next": "Old", "owner": "lead", "at": 2}}
-        run(self.n.on_event({"source": "tasks", "kind": "task.pipeline", "project": "samvision", "ref": "SV-51",
-                             "text": "SV-51 stuck earlier", "at": 5,
-                             "data": {"kind": "pipeline.blocked", "actor": "agent:coordinator"}}))
-        post = self.channel_posts()[-1]["text"]
-        self.assertIn("stuck earlier", post)
-        for absent in ("Next:", "Jay's answer", "triages it today"):
-            self.assertNotIn(absent, post)
+        # Jay's answer 422: the blocked post's Next line left #147; it reads as on main, the block text alone.
+        self.assertTrue(blocker["text"].endswith("Preview data missing"))
+        self.assertNotIn("Next:", blocker["text"])
 
     def test_user_check_says_what_was_tested(self):
         self.d.task_work = lambda key: {"userCheck": {"note": "Tried the export on 375px", "at": 1}}
