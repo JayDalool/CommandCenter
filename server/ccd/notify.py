@@ -179,7 +179,7 @@ NEED_LABEL = {"plan": "Plan needs approval", "merge": "Ready to merge", "ui": "U
 
 
 class ChannelList(dict):
-    """Channel name -> id, plus whether reading the list stopped early (a cursor seen before)."""
+    """Channel name -> id, plus whether reading the list stopped early (a page and cursor seen before)."""
     stopped = False
 
 
@@ -540,8 +540,8 @@ class SlackWeb:
     def channels(self):
         """Channel name -> id. An entry that is not an object, or whose name or id is not usable text, is skipped: one
         channel ccd does not need must never cost the list (main raised a bare TypeError or KeyError on such an entry
-        and lost it). There is no page limit (a workspace may have many channels); a cursor seen before is the only
-        stop, so a list that cannot end does not loop. It returns what was read with `stopped` set, so a channel not
+        and lost it). There is no page limit (a workspace may have many channels); the only stop is a page seen
+        before under the same cursor, so a list that repeats itself does not loop. It returns what was read with `stopped` set, so a channel not
         found is reported as that and never as "the bot is not in it"."""
         out, cursor, seen = ChannelList(), None, set()
         while True:
@@ -549,28 +549,33 @@ class SlackWeb:
             if cursor:
                 body["cursor"] = cursor
             r = self.call("conversations.list", body, form=True)     # as JSON, Slack lists public channels only
-            listed = r.get("channels") or []                         # missing or null: no channels, as on main
-            meta = r.get("response_metadata") or {}
+            # Missing or null is "none", as on main. `or` here would also turn false, 0, "" and {} (as channels) and []
+            # (as response_metadata) into "none" and pass them as valid: those are the wrong shape (CC-106).
+            listed = [] if r.get("channels") is None else r.get("channels")
+            meta = {} if r.get("response_metadata") is None else r.get("response_metadata")
             if not isinstance(listed, list) or not isinstance(meta, dict):
                 raise SlackError("conversations.list: unexpected answer")
             cursor = meta.get("next_cursor")
             if not (cursor is None or isinstance(cursor, str)):
                 raise SlackError("conversations.list: unexpected answer")
-            fresh = usable = False
+            page = []
             for c in listed:
                 name, cid = (c.get("name"), c.get("id")) if isinstance(c, dict) else (None, None)
                 # The name only keys the private _ids dict and is looked up by the configured name, so a name of any
                 # form is kept as on main; it is never written anywhere (CC-106).
                 if type(name) is str and clean_id(cid):
-                    usable, fresh = True, fresh or out.get(name) != cid
+                    page.append((name, cid))
                     out[name] = cid
             if not cursor:
                 return out
-            # A page that adds nothing new is the same page again, even under a new cursor.
-            if cursor in seen or (usable and not fresh):
+            # Stop only when this very page AND its cursor were read before: that is a loop. Distinct cursors whose
+            # pages merely overlap go on (the next page may hold a channel main would find), and a list of ever-new
+            # pages has no end by design (answer 272 removed the page limit) (CC-106).
+            sig = (tuple(page), cursor)
+            if sig in seen:
                 out.stopped = True
                 return out
-            seen.add(cursor)
+            seen.add(sig)
 
     def dm(self, user):
         r = self.call("conversations.open", {"users": user})
@@ -1670,7 +1675,9 @@ class Notifier:
             # Jay, identified by his Slack member ID: answering is within what a Slack reply may do (C3, D4).
             r = await self.d.task_answers(key, {"answers": answers}, actor="jay", developer=True, via="slack")
         except Exception as e:  # noqa: BLE001
-            return {"did": "answer_failed", "say": f"Could not record that: {esc(getattr(e, 'message', None) or e)}"}
+            # The class line, never the exception's words: they can carry paths or remote text, and this reply goes to
+            # Slack (CC-106; #175 sends it from any thread).
+            return {"did": "answer_failed", "say": f"Could not record that: {esc(error_line(e))}."}
         if r.get("complete") is False:
             said = "Answered. Another question on this task is still open in CommandCenter."
         else:

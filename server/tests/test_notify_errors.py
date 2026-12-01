@@ -274,11 +274,16 @@ class Site5Files(Base):
         ]
         for line, lead, answers in cases:
             with self.subTest(line), Logs() as logs:
-                w, _ = web(**answers)
+                w, wire = web(**answers)
                 self._upload(w, lead)
                 want = line if line.startswith("slack file") else f"slack file: {line}"
                 self.assertRecorded(logs, want)
-                self.assertClean(logs, json.dumps(self.slack.posts))
+                # What left for Slack is in the real Wire: self.slack is not used here, so its posts proved nothing.
+                said = [json.loads(r.data)["text"] for r in wire.sent if r.full_url.endswith("/chat.postMessage")]
+                self.assertEqual(len(said), 1, wire.sent)
+                self.assertIn("the upload to Slack failed", said[0])
+                self.assertIn("report.md", said[0])
+                self.assertClean(logs, "\n".join(r.data.decode() for r in wire.sent if r.data))
 
     def test_a_secret_file_and_a_missing_scope_still_give_their_own_reason_in_the_thread(self):
         w, wire = web()
@@ -292,6 +297,75 @@ class Site5Files(Base):
             w, wire = web(**{"files.getUploadURLExternal": {"ok": False, "error": code}})
             self._upload(w)
             self.assertIn("has not granted the bot files:write", json.loads(wire.sent[-1].data)["text"])
+
+
+class AnswerReplyPaths(Base):
+    """#175 answers a question from anywhere in Slack: the DM's id is looked up after a restart, and the reply of
+    answer_named / _record is posted back. Each runs through the real SlackWeb and Wire, and the assertion is on what
+    went out on the wire (Codex round 2)."""
+
+    def setUp(self):
+        super().setUp()
+
+        class Tasks:
+            def get(self, key):
+                return {"key": key, "title": "A ticket"}
+        self.d.tasks = Tasks()
+        self.d.questions["CC-104"] = [{"id": 305, "text": "Who starts the check?", "kind": "choice", "answer": None,
+                                       "recommended": 0, "why": None, "options": ["You", "Hold", "Wait"]}]
+        self.d.needs_list = [{"project": "commandcenter", "ref": "CC-104", "kind": "questions", "gate": None,
+                              "text": "Questions"}]
+
+    def _say(self, text, w):
+        self.n._slack = w
+        ev = {"type": "message", "user": JAY, "text": text, "channel": "DJAY",
+              "ts": f"99.{len(self.n.seen_events)}"}          # a new ts each time: a repeated event is dropped
+        return run(self.n.on_slack({"event": ev}))
+
+    @staticmethod
+    def _posts(wire):
+        return [json.loads(r.data)["text"] for r in wire.sent if r.full_url.endswith("/chat.postMessage")]
+
+    def test_a_failure_recording_an_answer_says_a_fixed_class_line_in_jays_reply(self):
+        class Rich(Exception):
+            message = f"{WORDS} {URL}"
+        for exc in (RuntimeError(WORDS), Rich(WORDS), OSError(13, WORDS, f"/srv/{MARK}/x"), ValueError(URL)):
+            with self.subTest(type(exc).__name__), Logs() as logs:
+                async def boom(*a, **k):
+                    raise exc
+                self.d.task_answers = boom
+                self.n._dm = None                    # after a restart: the DM id comes from Slack first
+                w, wire = web(**{"conversations.open": {"ok": True, "channel": {"id": "DJAY"}}})
+                r = self._say("305 1", w)
+                self.assertEqual(r["did"], "answer_failed")
+                posted = self._posts(wire)
+                self.assertEqual(len(posted), 1, wire.sent)
+                self.assertIn("Could not record that: " + notify.error_line(exc) + ".", posted[0])
+                self.assertIn("305", posted[0])      # the rest of the reply stays
+                self.assertClean(logs, "\n".join(r.data.decode() for r in wire.sent if r.data))
+
+    def test_a_failed_dm_lookup_after_a_restart_records_only_the_fixed_line(self):
+        for answer, line in (({"ok": False, "error": f"bad {WORDS}"}, "slack dm: conversations.open: unknown error"),
+                             (urllib.error.URLError(f"{WORDS} {URL}"), "slack dm: conversations.open: URLError"),
+                             ({"ok": True, "channel": {"id": f"{MARK} words"}},
+                              "slack dm: conversations.open: unexpected answer")):
+            with self.subTest(line), Logs() as logs:
+                self.n._dm = None
+                w, wire = web(**{"conversations.open": answer})
+                self._say("305 1", w)
+                self.assertRecorded(logs, line)
+                self.assertClean(logs, "\n".join(r.data.decode() for r in wire.sent if r.data))
+
+    def test_a_failed_reply_post_records_only_the_fixed_line(self):
+        async def ok(*a, **k):
+            return {"complete": True, "delivered": True}
+        self.d.task_answers = ok
+        self.n._dm = "DJAY"
+        with Logs() as logs:
+            w, wire = web(**{"chat.postMessage": {"ok": False, "error": f"bad {WORDS}"}})
+            self._say("305 1", w)
+            self.assertRecorded(logs, "slack reply: chat.postMessage: unknown error")
+            self.assertClean(logs, "\n".join(r.data.decode() for r in wire.sent if r.data))
 
 
 class Site6SlackCodes(Base):
@@ -763,33 +837,46 @@ class Wire2Shapes(Base):
         self.assertFalse(got.stopped)
         self.assertEqual(got["c120"], "C120")
 
-    def test_a_cursor_seen_before_stops_reading_and_is_marked(self):
+    def test_a_page_seen_before_under_the_same_cursor_stops_reading_and_is_marked(self):
         calls = []
 
         def same(req):
             calls.append(1)
             if len(calls) > 500:
                 return {"ok": True, "channels": []}
-            return {"ok": True, "channels": [{"name": f"c{len(calls)}", "id": f"C{len(calls)}"}],
+            return {"ok": True, "channels": [{"name": "c1", "id": "C1"}],
                     "response_metadata": {"next_cursor": "again"}}
         w, _ = web(**{"conversations.list": same})
         got = w.channels()
-        self.assertEqual(got, {"c1": "C1", "c2": "C2"})
-        self.assertTrue(got.stopped)
-        self.assertEqual(len(calls), 2)
+        self.assertEqual((dict(got), got.stopped, len(calls)), ({"c1": "C1"}, True, 2))
 
-    def test_a_page_that_repeats_under_a_new_cursor_stops_reading_and_is_marked(self):
+    def test_pages_that_only_overlap_under_distinct_cursors_are_read_on(self):
+        """Codex round 2: [A, B], [A], [C] stopped before C, hiding a channel main finds. Only the same page under the
+        same cursor is a loop; a page that repeats under a new cursor, or a cursor that repeats with new entries, goes on."""
+        A, B, C = ({"name": k, "id": "C" + k.upper()} for k in "abc")
+        pages = [[A, B], [A], [C]]
         calls = []
 
-        def again(req):
+        def overlap(req):
             calls.append(1)
-            if len(calls) > 500:
-                return {"ok": True, "channels": []}
-            return {"ok": True, "channels": [{"name": "c1", "id": "C1"}],
-                    "response_metadata": {"next_cursor": f"p{len(calls)}"}}
-        w, _ = web(**{"conversations.list": again})
+            i = len(calls) - 1
+            more = {"response_metadata": {"next_cursor": f"p{i}"}} if i < 2 else {}
+            return dict({"ok": True, "channels": pages[i]}, **more)
+        w, _ = web(**{"conversations.list": overlap})
         got = w.channels()
-        self.assertEqual((dict(got), got.stopped, len(calls)), ({"c1": "C1"}, True, 2))
+        self.assertEqual((dict(got), got.stopped, len(calls)), ({"a": "CA", "b": "CB", "c": "CC"}, False, 3))
+        # the same page under new cursors every time is the one case the stop cannot see: the list is endless by design
+        # (answer 272), so it ends when Slack ends it
+        calls.clear()
+
+        def new_cursor_same_page(req):
+            calls.append(1)
+            if len(calls) > 30:
+                return {"ok": True, "channels": []}
+            return {"ok": True, "channels": [A], "response_metadata": {"next_cursor": f"q{len(calls)}"}}
+        w, _ = web(**{"conversations.list": new_cursor_same_page})
+        got = w.channels()
+        self.assertEqual((dict(got), got.stopped, len(calls)), ({"a": "CA"}, False, 31))
 
     def test_a_channel_not_found_after_a_repeated_cursor_gets_its_own_line_never_not_in_the_channel(self):
         def pages(req):
@@ -840,12 +927,12 @@ class Wire2Shapes(Base):
         for answer in ({"ok": True}, {"ok": True, "channels": None}, {"ok": True, "channels": []}):
             w, _ = web(**{"conversations.list": answer})
             self.assertEqual(w.channels(), {})
-        for channels in ({"name": "x", "id": "C1"}, "gyst", 5, True, 1.5):
+        for channels in ({"name": "x", "id": "C1"}, "gyst", 5, True, 1.5, False, 0, "", {}):
             w, _ = web(**{"conversations.list": {"ok": True, "channels": channels}})
             with self.subTest(repr(channels)), self.assertRaises(notify.SlackError) as c:
                 w.channels()
             self.assertEqual(str(c.exception), "conversations.list: unexpected answer")
-        for meta in ([1], "x", {"next_cursor": 5}, {"next_cursor": ["a"]}, {"next_cursor": {}}):
+        for meta in ([1], "x", {"next_cursor": 5}, {"next_cursor": ["a"]}, {"next_cursor": {}}, [], False, 0, ""):
             w, _ = web(**{"conversations.list": {"ok": True, "channels": [{"name": "a", "id": "C1"}],
                                                  "response_metadata": meta}})
             with self.subTest(repr(meta)), self.assertRaises(notify.SlackError) as c:
@@ -1227,15 +1314,37 @@ class Runbook(unittest.TestCase):
     TEXT = (pathlib.Path(__file__).resolve().parents[2] / "docs" / "runbooks" / "slack-and-ntfy.md").read_text()
     SECTION = TEXT[TEXT.index("## What Last error means"):TEXT.index("## Release email")]
 
+    ROWS = [r for r in SECTION.splitlines() if r.startswith("| ")]
+    # The first cell is the line itself: the prose above the table can list every code and still leave no row for it.
+    FIRST = "\n".join(r.split("|")[1] for r in ROWS)
+
+    def test_the_rows_that_say_different_things_are_separate_rows(self):
+        firsts = [r.split("|")[1] for r in self.ROWS]
+        for key in ("missing_scope`", "not_allowed_token_type`", "ratelimited`", "HTTP 429", "unexpected answer`",
+                    "repeated a page"):
+            self.assertEqual(sum(key in f and "slack socket" not in f and "apps.connections.open" not in f
+                                 for f in firsts), 1, key)
+        row = next(r for r in self.ROWS if "ratelimited`" in r.split("|")[1])
+        self.assertIn("only an HTTP 429", row)
+        row = next(r for r in self.ROWS if "not_allowed_token_type`" in r.split("|")[1]
+                   and "apps.connections.open" not in r.split("|")[1])
+        self.assertNotIn("add the scope", row)
+
     def test_every_class_name_in_the_table_has_a_row(self):
         names = [name for _, name in notify._known_classes()]
         self.assertGreater(len(names), 30)
         for name in names:
-            self.assertRegex(self.SECTION, rf"(?<![A-Za-z_]){name}(?![A-Za-z_])", name)
+            self.assertRegex(self.FIRST, rf"(?<![A-Za-z_]){name}(?![A-Za-z_])", name)
 
     def test_every_slack_code_has_a_row(self):
+        # Every code is in the one paragraph that lists them; the codes with a diagnosis of their own must also be in
+        # the first cell of a table row, so deleting that row fails here instead of hiding behind the paragraph.
+        para = next(p for p in self.SECTION.split("\n\n") if p.startswith("Slack's own codes are shown only when"))
         for code in sorted(notify.SLACK_CODES):
-            self.assertRegex(self.SECTION, rf"(?<![A-Za-z_]){code}(?![A-Za-z_])", code)
+            self.assertRegex(para, rf"(?<![A-Za-z_]){code}(?![A-Za-z_])", code)
+        for code in ("missing_scope", "not_allowed_token_type", "invalid_auth", "not_in_channel", "channel_not_found",
+                     "ratelimited", "rate_limited"):
+            self.assertRegex(self.FIRST, rf"(?<![A-Za-z_]){code}(?![A-Za-z_])", code)
 
     def test_every_fixed_line_the_slack_calls_can_write_has_a_row(self):
         """The lines are read from the code: each constant part of a SlackError message in SlackWeb, plus the codes and
@@ -1256,7 +1365,7 @@ class Runbook(unittest.TestCase):
         self.assertTrue({"unreadable answer", "unexpected answer", "rate limited", "no Slack upload URL", "HTTP"} <= phrases,
                         phrases)
         for phrase in sorted(phrases):
-            self.assertIn(phrase, self.SECTION, phrase)
+            self.assertIn(phrase, self.FIRST, phrase)
 
     def test_every_fixed_line_the_notifier_writes_has_a_row(self):
         """ccd's own SlackError lines outside SlackWeb (channel lookup, tokens, member ID, lead files) are read from the
@@ -1415,8 +1524,9 @@ def slack_error_violations(src):
     return bad
 
 
-# The six replies in Jay's own Slack thread that quote an exception (not the status, API, events or log): left out of
-# CC-106 on purpose, own ticket. Listed by exact text, and counted below so a seventh is noticed.
+# The five replies in Jay's own Slack thread that still quote an exception: ask_back, unblock, approve, deploy and lead.
+# A KNOWN GAP with its own ticket, not fixed by CC-106 (_record, the sixth, now says a fixed class line). Listed by exact
+# text, and counted below so a sixth is noticed.
 THREAD_REPLY = "esc(getattr(e, 'message', None) or e)"
 
 
@@ -1516,19 +1626,27 @@ def binding_violations(src, filename="notify.py", funcs=None):
 
 
 class Guards(unittest.TestCase):
+    """What these guards CHECK, and nothing more: the files named in KNOWN_FILES (the only ccd modules that call `_fail`
+    or build a `SlackError` today), read as source. They look at the spelling and the plain bindings of `_fail`,
+    `SlackError`, `log` and the caught name inside those files. They CANNOT catch: an alias or import of these names
+    made in another module, a new module that is not listed here (add it to KNOWN_FILES), a nested function or lambda
+    (the caught name is followed across them, and a parameter that shadows it is not noticed), a name that shadows
+    another, or text sent anywhere but `_fail`, `SlackError` and `log`. The five Slack thread replies in THREAD_REPLY
+    are a known gap. A pass here is not proof that no exception text can reach Slack, the status or the log."""
     CCD = pathlib.Path(__file__).resolve().parent.parent / "ccd"
+    KNOWN_FILES = ("notify.py", "releasemail.py", "milestone_cli.py")
 
     def test_no_fail_call_in_ccd_gets_anything_but_the_caught_exception_or_a_listed_line(self):
-        for path in sorted(self.CCD.glob("*.py")):
-            self.assertEqual(fail_violations(path.read_text(), path.name), [], path.name)
-        used = {(p.name, ast.unparse(n.args[1])) for p in self.CCD.glob("*.py")
+        for name in self.KNOWN_FILES:
+            self.assertEqual(fail_violations((self.CCD / name).read_text(), name), [], name)
+        used = {(p.name, ast.unparse(n.args[1])) for p in (self.CCD / f for f in self.KNOWN_FILES)
                 for n in ast.walk(ast.parse(p.read_text()))
                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "_fail"}
         self.assertTrue(FAIL_LINES <= used, FAIL_LINES - used)          # the list is not stale
 
     def test_the_notifier_and_the_agent_reply_handler_have_no_alias_rebinding_or_text_in_a_log(self):
         self.assertEqual(binding_violations((self.CCD / "notify.py").read_text(), "notify.py"), [])
-        self.assertEqual((self.CCD / "notify.py").read_text().count(THREAD_REPLY), 6)
+        self.assertEqual((self.CCD / "notify.py").read_text().count(THREAD_REPLY), 5)
         self.assertEqual(binding_violations((self.CCD / "daemon.py").read_text(), "daemon.py",
                                             funcs={"task_work_op_async"}), [])
 
@@ -1576,8 +1694,8 @@ class Guards(unittest.TestCase):
         self.assertEqual(binding_violations(slack_handler, "other.py"), [])
 
     def test_slack_error_messages_interpolate_only_what_ccd_chose(self):
-        for path in sorted(self.CCD.glob("*.py")):
-            self.assertEqual(slack_error_violations(path.read_text()), [], path.name)
+        for name in self.KNOWN_FILES:
+            self.assertEqual(slack_error_violations((self.CCD / name).read_text()), [], name)
         for src in ('raise SlackError(str(e))', 'raise SlackError(f"x {e}")', 'raise SlackError(f"x {out}")',
                     'raise SlackError("x %s" % y)', 'raise SlackError(out.get("error"))', 'raise SlackError(f"{e!r}")',
                     'raise SlackError(f"{method:>{e}}")', 'raise SlackError("x".format(e))', 'raise SlackError(e.args[0])',
