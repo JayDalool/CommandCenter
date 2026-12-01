@@ -1054,12 +1054,14 @@ class PinnedPr(Automation):
         return self.client.post(f"/api/tasks/{key or self.key}/links", headers=h, content=json.dumps(body))
 
     def written(self, key=None):
-        """Everything a link write would touch: links, timeline length and the ticket's event count."""
+        """Everything a link write would touch: links, timeline length, the ticket's event count and the
+        ops event stream (task.updated is emitted by daemon._task_event, outside ticket_events)."""
         k = key or self.key
         t = self.tickets.get(k)
         n = self.tickets.db.execute("SELECT COUNT(*) FROM ticket_events e JOIN tickets t ON t.id=e.ticket_id "
                                     "WHERE t.key=?", (k,)).fetchone()[0]
-        return json.dumps(t["links"], sort_keys=True), len(t["timeline"]), n
+        stream = [(e["seq"], e["kind"]) for e in self.daemon.store.since(0) if e["ref"] == k]
+        return json.dumps(t["links"], sort_keys=True), len(t["timeline"]), n, stream
 
     # CC-073
     PRLINK = {"provider": "github", "kind": "pr", "ref": "JayDalool/SamVisionAI#300",
@@ -1097,7 +1099,7 @@ class PinnedPr(Automation):
             self.assertEqual(r.status_code, 200, (actor, r.text))
             link = [x for x in self.tickets.get(self.key)["links"] if x["kind"] == "pr"]
             self.assertEqual(len(link), 1)
-            self.assertEqual(link[0]["created_by"] if "created_by" in link[0] else link[0].get("createdBy"), want)
+            self.assertEqual(link[0]["createdBy"], want)
             self.assertEqual(self.plain_link(actor, dict(self.PRLINK, remove=True)).status_code, 200, actor)
             self.assertEqual([x for x in self.tickets.get(self.key)["links"] if x["kind"] == "pr"], [])
 
@@ -1126,8 +1128,10 @@ class PinnedPr(Automation):
                      {"provider": "legacy", "kind": "legacy_id", "ref": "OLD-1"}):
             r = self.plain_link("agent:implementer", body)
             self.assertEqual(r.status_code, 200, (body, r.text))
-        got = {x["kind"] for x in self.tickets.get(self.key)["links"]}
-        self.assertEqual(got, {"issue", "url", "commit", "legacy_id"})
+        links = self.tickets.get(self.key)["links"]
+        self.assertEqual({x["kind"] for x in links}, {"issue", "url", "commit", "legacy_id"})
+        self.assertEqual({x["createdBy"] for x in links}, {"agent:implementer"})
+        self.assertEqual(len(links), 4)
 
     # P1
     def test_P1_only_the_lead_or_jay_pins_and_a_plain_link_never_does(self):

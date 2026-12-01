@@ -164,7 +164,8 @@ filed under Jay; it is not authentication. Since PR 7 every write is also
 recorded with how far its actor is proven (below), but nothing is refused yet.
 CC-073 adds one actor-based refusal: `POST /api/tasks/{key}/links` refuses a `kind: pr` add or remove
 from any actor but `jay` and `agent:coordinator`. It stops an agent that names itself; it cannot stop one that omits the
-header (recorded as jay) or claims `agent:coordinator`. Only required actor tokens (Phase 2) close that.
+header (recorded as jay) or claims `agent:coordinator`. Only required actor tokens (Phase 2) close that. A refusal changes no
+ticket data, but the global request audit still records the refused request.
 
 **Read-only by design.** The import preview reads files and cached GitHub data
 on its own read-only SQLite connection; there is no apply endpoint. herdr's
