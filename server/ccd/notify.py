@@ -1076,23 +1076,20 @@ class Notifier:
                 text = "\n".join(parts) or text
             elif data.get("kind") == "pipeline.blocked":
                 blocked = work.get("blocked") or {}
-                if (blocked.get("at") or 0) > when:
-                    blocked = {}  # A newer block is a different Slack update.
-                # The same test as the work-mode line and `pipeline_cli tasks` (Pipeline.triage_needed), so the post
-                # never says a next step exists when the lead has been told to triage it.
-                still = Pipeline.triage_needed("BLOCKED", blocked, work.get("handoff"), work.get("openQuestions", 0))
-                if not still and blocked.get("action") and blocked.get("owner"):
-                    text = f"{text}\nNext: {str(blocked['action'])[:220]} (owner: {blocked['owner']})"
-                elif not still:
-                    h = work.get("handoff") or {}
-                    # Only a handoff newer than the block names its next step (as triage_needed); an older one is
-                    # stale, and what clears triage then is the open question (CC-076 Codex finding on 33371fe).
-                    later = (h.get("at") or 0) > ((work.get("blocked") or {}).get("at") or 0)
-                    step = (f"{str(h['next'])[:220]} (owner: {h['owner']})"
-                            if later and h.get("next") and h.get("owner") else "Jay's answer to the open question")
-                    text = f"{text}\nNext: {step}"
-                else:
-                    text = f"{text}\nNo next step or owner: the lead triages it today"
+                # CC-076 Codex finding on d016bdd: one block record, the current one, for both the triage test and
+                # the Next line. A post delayed past a newer block says nothing more: that block's own post does.
+                if (blocked.get("at") or 0) <= when:
+                    h, asked = work.get("handoff") or {}, work.get("openQuestions", 0)
+                    # The same test as the work-mode line and `pipeline_cli tasks` (Pipeline.triage_needed), so the
+                    # post never says a next step exists when the lead has been told to triage it.
+                    if Pipeline.triage_needed("BLOCKED", blocked, h, asked):
+                        text = f"{text}\nNo next step or owner: the lead triages it today"
+                    elif asked:                     # in triage_needed's order: a pending Jay answer comes first
+                        text = f"{text}\nNext: Jay's answer to the open question"
+                    elif blocked.get("action") and blocked.get("owner"):
+                        text = f"{text}\nNext: {str(blocked['action'])[:220]} (owner: {blocked['owner']})"
+                    else:                           # else only a handoff newer than the block clears triage
+                        text = f"{text}\nNext: {str(h['next'])[:220]} (owner: {h['owner']})"
             else:
                 check = work.get("userCheck") or {}
                 if check.get("note") and (check.get("at") or 0) <= when:

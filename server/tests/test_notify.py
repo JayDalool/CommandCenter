@@ -1129,6 +1129,25 @@ class TeamThreads(ReplyBase):
                                             work.get("openQuestions", 0))
             self.assertEqual(needed, "No next step" in post)
 
+    def test_the_blocked_post_puts_a_pending_jay_answer_first_and_a_delayed_post_invents_none(self):
+        # CC-076 Codex finding on d016bdd: a newer handoff hid the pending answer, and a post delayed past a newer
+        # block said "Jay's answer" with no question open.
+        self.d.task_work = lambda key: {"blocked": {"at": 1}, "openQuestions": 1,
+                                        "handoff": {"next": "Re-run CI", "owner": "developer", "at": 2}}
+        self.step("SV-51", "pipeline.blocked", "stuck", "agent:coordinator")
+        post = self.channel_posts()[-1]["text"]
+        self.assertIn("stuck\nNext: Jay's answer to the open question", post)
+        self.assertNotIn("Re-run CI", post)
+        self.d.task_work = lambda key: {"blocked": {"at": 10, "action": "New step", "owner": "developer"},
+                                        "openQuestions": 0, "handoff": {"next": "Old", "owner": "lead", "at": 2}}
+        run(self.n.on_event({"source": "tasks", "kind": "task.pipeline", "project": "samvision", "ref": "SV-51",
+                             "text": "SV-51 stuck earlier", "at": 5,
+                             "data": {"kind": "pipeline.blocked", "actor": "agent:coordinator"}}))
+        post = self.channel_posts()[-1]["text"]
+        self.assertIn("stuck earlier", post)
+        for absent in ("Next:", "Jay's answer", "triages it today"):
+            self.assertNotIn(absent, post)
+
     def test_user_check_says_what_was_tested(self):
         self.d.task_work = lambda key: {"userCheck": {"note": "Tried the export on 375px", "at": 1}}
         self.step("SV-47", "pipeline.user_checked", "user check passed", "agent:user-reviewer")

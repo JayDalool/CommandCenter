@@ -421,6 +421,24 @@ class WorkModeApi(ApiBase):
         [p] = self.prompts()
         self.assertIn("triage today: SV-007.", p["text"])
 
+    def test_work_mode_switched_off_while_the_screen_is_read_types_nothing(self):
+        # CC-076 Codex finding on d016bdd: the switch was checked only before the two awaited herdr reads.
+        self.tickets.create("samvision", "feature", number=56, status="INBOX")
+        self.put("samvision", True, self.dev())
+        self.fake.tails["wE:p2"] = self.EMPTY_PROMPT
+        self.idle_long_ago()
+        read = self.daemon.herdr.read_tail
+
+        async def read_then_switch_off(*a, **kw):
+            out = await read(*a, **kw)
+            self.daemon.work.set("samvision", False)             # Jay switches off while ccd reads the screen
+            return out
+        self.daemon.herdr.read_tail = read_then_switch_off
+        self.tick()
+        self.daemon.herdr.read_tail = read
+        self.assertEqual(self.prompts(), [])
+        self.assertEqual(self.get("/api/work-mode").json()["projects"]["samvision"]["remindersToday"], 0)
+
     def test_a_lead_that_turns_busy_before_the_send_gets_nothing_and_nothing_is_counted(self):
         self.tickets.create("samvision", "feature", number=56, status="INBOX")
         self.put("samvision", True, self.dev())

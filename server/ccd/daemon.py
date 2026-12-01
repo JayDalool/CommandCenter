@@ -1199,6 +1199,10 @@ class Daemon(LeadChat, HqDaemon):
                 if nightshift_mod.input_is_empty(screen["text"]) is not True:
                     self.work.note(key, "input line not empty or not recognised")
                     continue
+                # CC-076 Codex finding on d016bdd: Jay may switch Work Mode off during the two herdr reads above;
+                # check again with no await left before the prompt.
+                if not self.work.active(key):
+                    continue
                 self._broker("pane.input", key, f"work-mode reminder -> pane {agent['pane_id']}")
                 await self.herdr.prompt(agent["pane_id"], workmode_mod.reminder_text(key, nxt, now, tri))
                 # Counted only once it was delivered; finding 3: only a delivered reminder marks its blocked
