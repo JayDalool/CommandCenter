@@ -40,6 +40,13 @@ import re
 # CC-082 (Jay, answer 307): Tier 1 only for these file types: code, tests, docs and styles. None of them is a migration,
 # rule file, secret, workflow or data file (no sql, toml, yml, yaml, json, env, ini, cfg).
 TIER1_EXTS = ("py", "ts", "tsx", "js", "jsx", "go", "sh", "md", "css")
+# Answer 416: and only in these folders (each also covers its subfolders, whole path parts only), less the exceptions.
+# A folder not named here, a file at the root and anything unsure is Tier 2. Command Center names no server/ccd folder:
+# validation/ holds the harness's write guard and skills/ holds agent instruction files.
+TIER1_FOLDERS = {"commandcenter": ("server/tests", "web/app/src", "web/app/tests", "web/app/e2e", "docs"),
+                 "gyst": ("internal/handlers", "internal/xp", "internal/clock", "internal/tzdb", "web/static/js",
+                          "web/static/css", "docs")}
+TIER1_NOT = {"commandcenter": ("docs/flow",), "gyst": ("docs/agents",)}
 
 PROJECTS = {
     "samvision":     {"name": "SamVision",        "prefix": "SV",   "legacy": (),
@@ -65,14 +72,18 @@ PROJECTS = {
                       # CC-071: a CC ticket may be linked (by the lead or Jay) to a PR in these other repos.
                       "link_repos": ("JayDalool/jay-dev",),
                       # The only project that may auto-merge, and only its tests and docs (merge_policy.ALLOW).
-                      "pipeline": {"merge": "low-risk", "plan_tiers": True, "tier1_exts": TIER1_EXTS, "tier2_paths": (
+                      "pipeline": {"merge": "low-risk", "plan_tiers": True, "tier1_exts": TIER1_EXTS,
+                          "tier1_folders": TIER1_FOLDERS["commandcenter"], "tier1_not": TIER1_NOT["commandcenter"],
+                          "tier2_paths": (
                           # The D-007 rails, then agent permissions, CI and the agent instruction files (Jay, q218).
                           "server/ccd/autonomy.py", "server/ccd/broker.py", "server/ccd/security.py",
                           "server/ccd/profiles.py", "server/ccd/merge_policy.py", "policy/**", ".claude/**",
                           ".github/**", "AGENTS.md", "CLAUDE.md")}},
     "gyst":          {"name": "GYST / LifeOps",   "prefix": "GYST", "legacy": (),
                       "root": "/srv/server/repos/gyst-lifeops",     "github": "JayDalool/gyst-lifeops",
-                      "pipeline": {"merge": "owner", "plan_tiers": True, "tier1_exts": TIER1_EXTS, "tier2_paths": (
+                      "pipeline": {"merge": "owner", "plan_tiers": True, "tier1_exts": TIER1_EXTS,
+                          "tier1_folders": TIER1_FOLDERS["gyst"], "tier1_not": TIER1_NOT["gyst"],
+                          "tier2_paths": (
                           # Migrations, agent permissions and the D-005 data, auth and crypto paths (Jay, q218).
                           "**/migrations/**", ".claude/**", "**/models/**", "**/schema*", "**/auth/**",
                           "**/crypto/**")}},   # Jay accepts every GYST merge (2026-10-09)

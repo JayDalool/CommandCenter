@@ -185,7 +185,11 @@ def _folders_in_tree(project, folders):
         return set()
 
 
-def tier1_refusal_paths(project, raw, exts, rails):
+def _under(folder, listed):
+    return any(folder == f or folder.startswith(f + "/") for f in listed)
+
+
+def tier1_refusal_paths(project, raw, exts, rails, allow, deny=()):
     """Why the plan's recorded affected entries are not all Tier 1, else None. Tier 1 needs every entry to be a plain
     <folder>/<name>.<ext> with an allowed ext, in a folder that exists in the project's checkout and is neither a
     migrations folder nor a rail. Anything else (an odd entry, an unreadable tree) is Tier 2 (CC-082, answer 307)."""
@@ -206,6 +210,10 @@ def tier1_refusal_paths(project, raw, exts, rails):
         for pat in rails:
             if re.match("^" + merge_policy._glob(pat.lower()) + "$", e.lower()):
                 return f"{shown} is Tier 2 ({pat})"
+        # Jay's answer 416: a folder is Tier 1 only when it is a listed folder or below one, whole path parts only
+        # (docs-x/ and tests2/ are not docs/ or tests/), and not at or below a folder named as an exception.
+        if not _under(folder, allow) or _under(folder, deny):
+            return f"{shown} is not in a folder on the project's Tier 1 list"
         folders.add(folder)
     missing = sorted(folders - _folders_in_tree(project, folders))
     if missing:
@@ -224,6 +232,11 @@ def _small_tier2_trigger(t):
 
 def tier2_paths_of(project):
     return tuple(registry.pipeline_of(project).get("tier2_paths") or ())
+
+
+def tier1_folders_of(project):
+    pol = registry.pipeline_of(project)
+    return tuple(pol.get("tier1_folders") or ()), tuple(pol.get("tier1_not") or ())
 
 
 def tier1_exts_of(project):
@@ -2129,7 +2142,8 @@ class Pipeline:
         2; this only refuses what a path, the ticket type or its history already rules out."""
         plan = w.get("plan") or {}
         raw = plan.get("affectedRaw")        # a plan recorded before this key existed has none: Tier 2
-        why = tier1_refusal_paths(t["project"], raw, tier1_exts_of(t["project"]), tier2_paths_of(t["project"]))
+        why = tier1_refusal_paths(t["project"], raw, tier1_exts_of(t["project"]), tier2_paths_of(t["project"]),
+                                   *tier1_folders_of(t["project"]))
         if why:
             return why
         # The same floor that bars "small" at intake applies here: a reviewer may raise a tier, never lower it below

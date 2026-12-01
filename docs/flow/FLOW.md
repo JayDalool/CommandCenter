@@ -62,17 +62,20 @@ On GYST and Command Center the technical reviewer records a tier with its reason
   permissions: `.claude/**`, every dot-path and agent files such as `AGENTS.md` and `CLAUDE.md`), `.github/**` (CI) and, on
   GYST, the D-005 data, auth and crypto paths (`**/models/**`, `**/schema*`, `**/auth/**`, `**/crypto/**`). The path list is
   `tier2_paths` in `ccd/registry.py` and the profile's `[enforced]`.
-- **Tier 1 is an explicit list** (answer 307). ccd refuses it unless every entry of the plan's `affected` list, read exactly
+- **Tier 1 is an explicit list** (answers 307 and 416). ccd refuses it unless every entry of the plan's `affected` list, read exactly
   as the investigator sent it, is `<folder>/<name>.<ext>`: `ext` is on `tier1_exts` (py, ts, tsx, js, jsx, go, sh, md,
-  css), the folder exists at origin's default branch (read with git; unreadable is Tier 2), and it is not a migrations
-  folder or a `tier2_paths` match. Anything else is Tier 2: a blank, non-string, padded, comma-separated, glob, `..`,
+  css), the folder is one of `tier1_folders`, or below one, less `tier1_not` (whole path parts: `docs-x/` is not `docs/`), exists at origin's default branch (read with git; unreadable is Tier 2), and it is not a migrations
+  folder or a `tier2_paths` match. Command Center's folders: `server/tests`, `web/app/src`, `web/app/tests`,
+  `web/app/e2e`, `docs`, less `docs/flow`; no `server/ccd` folder is named. GYST's: `internal/handlers`, `internal/xp`,
+  `internal/clock`, `internal/tzdb`, `web/static/js`, `web/static/css`, `docs`, less `docs/agents`. A file at the root or in
+  any other folder (`server/ccd`, `scripts`, `launcher`, `internal/db`, `internal/authlimit`, `cmd/passwordhash`,
+  `scripts/ops`) is Tier 2. Anything else is Tier 2: a blank, non-string, padded, comma-separated, glob, `..`,
   backslash, leading `/` or `~`, trailing `/` or noted entry (a `(comment)` too), a folder name with a dot used as a file
   (`internal/v1.2`), an empty list, or a plan recorded before ccd kept the raw entries. ccd also refuses Tier 1 when the
   ticket's type or labels (feature, new-screen, customer-facing, migration, auth, privacy; `_` and `-` are the same) already
   make it Tier 2 (the same floor that bars `small`: a reviewer can raise a tier, never lower it below), and when the plan
   needed Jay before (a re-plan stays Tier 2).
-- **Tier 1** is a fix, polish, tests or a small change in such files, also in the rest of `server/ccd`, `web/app/src` and
-  `scripts`. It goes straight to Build. Jay still merges those PRs.
+- **Tier 1** is a fix, polish, tests or a small change in such files. It goes straight to Build. Jay still merges those PRs.
 - **Small tickets are Tier 1.** They skip technical review, so no tier is recorded; the Work panel shows "Tier: 1 · small ticket".
   A small ticket must exclude every Tier 2 trigger (the bundle rule already keeps protected paths out).
 - **Unclear is Tier 2.** An APPROVE without a tier, or with `unsure`, is recorded as Tier 2.

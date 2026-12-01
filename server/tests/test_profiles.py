@@ -34,10 +34,15 @@ class RepoPolicy(unittest.TestCase):
             enf = self.policy.profiles[key]["profile"]["enforced"]
             self.assertEqual(enf["plan_tiers"], "on", key)
             self.assertEqual(enf["tier2_paths"], list(registry.pipeline_of(key)["tier2_paths"]), key)
+            for f in ("tier1_exts", "tier1_folders", "tier1_not"):
+                self.assertEqual(enf[f], list(registry.pipeline_of(key)[f]), (key, f))
             self.assertIn("D-010", self.policy.profiles[key]["profile"]["decisions"])
         for key in ("samvision", "mfe", "gauzemate"):
             self.assertNotIn("plan_tiers", self.policy.profiles[key]["profile"]["enforced"], key)
             self.assertNotIn("tier2_paths", self.policy.profiles[key]["profile"]["enforced"], key)
+            for f in ("tier1_exts", "tier1_folders", "tier1_not"):
+                self.assertNotIn(f, self.policy.profiles[key]["profile"]["enforced"], (key, f))
+                self.assertNotIn(f, registry.pipeline_of(key), (key, f))
             self.assertNotIn("plan_tiers", profiles.enforced_now(key))
 
     def test_the_tier_keys_drift_when_either_side_differs(self):                                       # CC-082 c1
@@ -45,6 +50,9 @@ class RepoPolicy(unittest.TestCase):
         self.assertEqual(profiles.drift("gyst", prof), [])
         prof["enforced"]["tier2_paths"] = prof["enforced"]["tier2_paths"][:-1]
         self.assertEqual([d["field"] for d in profiles.drift("gyst", prof)], ["tier2_paths"])
+        prof = copy.deepcopy(self.policy.profiles["commandcenter"]["profile"])
+        prof["enforced"]["tier1_folders"] = prof["enforced"]["tier1_folders"] + ["scripts"]   # a loosened list is drift
+        self.assertEqual([d["field"] for d in profiles.drift("commandcenter", prof)], ["tier1_folders"])
         prof = copy.deepcopy(self.policy.profiles["samvision"]["profile"])
         prof["enforced"]["plan_tiers"] = "on"                     # the profile claims tiers the registry lacks
         self.assertEqual([d["field"] for d in profiles.drift("samvision", prof)], ["plan_tiers"])

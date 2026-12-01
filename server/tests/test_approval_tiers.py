@@ -14,14 +14,17 @@ from .test_flow import PLAN, WT
 PROJECTS = [{"key": "samvision", "name": "SamVision", "prefix": "SV"}, {"key": "gyst", "name": "GYST", "prefix": "GYST"},
             {"key": "commandcenter", "name": "Command Center", "prefix": "CC"},
             {"key": "mfe", "name": "MyFamilyExpenses", "prefix": "MFE"}]
-CC_SMALL_FIXES = ["server/ccd/pipeline.py", "web/app/src/x.tsx", "scripts/y.sh", "server/tests/test_x.py"]
+CC_SMALL_FIXES = ["server/tests/test_x.py", "web/app/src/x.tsx", "web/app/tests/x.test.ts", "docs/x.md"]
 RAILS = ["server/ccd/autonomy.py", "server/ccd/broker.py", "server/ccd/security.py", "server/ccd/profiles.py",
          "server/ccd/merge_policy.py", "policy/x.py", "policy/projects/x.toml", ".claude/settings.json",
          ".github/workflows/ci.yml", "AGENTS.md", "CLAUDE.md"]
 
 
 # The folders the fake checkout has at origin's default branch; ccd reads them with git, which a test must not.
-KNOWN = {"server/ccd", "web/app/src", "scripts", "server/tests", "docs", "policy", "internal", "internal/handlers", "web/src",
+KNOWN = {"server/ccd", "server/ccd/skills", "server/ccd/validation", "web/app/src", "web/app/tests", "web/app/e2e",
+         "scripts", "launcher", "server/tests", "docs", "docs/flow", "docs/agents", "docs/adr", "docs/runbooks", "web/app/src/a", "docs-x", "tests2",
+         "policy", "internal", "internal/handlers", "internal/xp", "internal/clock", "internal/tzdb", "internal/db",
+         "internal/authlimit", "cmd/passwordhash", "scripts/ops", "web/static/js", "web/static/css", "web/src",
          "db/migrate", "alembic", "db/migrations", "internal/models", "internal/auth", "internal/crypto"}
 
 
@@ -66,7 +69,7 @@ class TierOne(Base):
         self.assertNotIn("pipeline.gate_opened", kinds)
 
     def test_the_same_on_gyst(self):                                                       # c8
-        k = self.planned("gyst", ["internal/x.go", "web/src/Card.tsx"])
+        k = self.planned("gyst", ["internal/handlers/x.go", "web/static/js/a.js"])
         self.review(k, 1, "polish")
         self.assertEqual((self.status(k), self.pl.work(k)["gate"]), ("READY_TO_IMPLEMENT", None))
 
@@ -96,7 +99,7 @@ class TierOne(Base):
 class TierTwo(Base):
     def test_every_rail_path_refuses_tier_one(self):                                       # c9
         for path in RAILS:
-            k = self.planned(affected=["server/ccd/pipeline.py", path])
+            k = self.planned(affected=["server/tests/test_x.py", path])
             msg = self.refused(409, self.review, k, 1, "just a fix")
             self.assertIn(path, msg)
             self.assertEqual((self.status(k), self.pl.work(k)["planReview"]), ("RESEARCHING", None))
@@ -169,9 +172,9 @@ class TierTwoRoute(Base):
         "migration (gyst path)": ("gyst", {}, ["db/migrations/007_x.sql"]),
         "reaches customers": ("commandcenter", {"labels": ["customer-facing"]}, None),
         "D-007 rail file": ("commandcenter", {}, ["server/ccd/profiles.py"]),
-        "odd path entry": ("commandcenter", {}, ["server/ccd/pipeline.py (new)"]),
-        "label floor (auth)": ("gyst", {"labels": ["auth"]}, ["internal/x.go"]),
-        "type floor (design)": ("gyst", {"type": "DESIGN"}, ["internal/x.go"]),
+        "odd path entry": ("commandcenter", {}, ["docs/x.md (new)"]),
+        "label floor (auth)": ("gyst", {"labels": ["auth"]}, ["internal/handlers/x.go"]),
+        "type floor (design)": ("gyst", {"type": "DESIGN"}, ["internal/handlers/x.go"]),
     }
 
     def test_each_trigger_opens_the_plan_gate_and_leaves_the_size(self):
@@ -199,7 +202,7 @@ class TierTwoRoute(Base):
     def test_the_floor_binds_at_review_so_a_reviewer_can_raise_but_not_lower(self):
         for project, fields in (("commandcenter", {"type": "FEATURE"}), ("commandcenter", {"type": "DESIGN"}),
                                 ("gyst", {"labels": ["privacy"]}), ("commandcenter", {"labels": ["migration"]})):
-            k = self.planned(project, ["docs/x.md"] if project == "commandcenter" else ["web/src/Card.tsx"], **fields)
+            k = self.planned(project, ["docs/x.md"] if project == "commandcenter" else ["web/static/js/a.js"], **fields)
             self.assertIn("Tier 2", self.refused(409, self.review, k, 1, "a fix"))
             self.review(k, 2, "raised")                                         # raising is always allowed
             self.assertEqual(self.pl.work(k)["gate"], "plan")
@@ -218,38 +221,68 @@ class Tier1Entries(unittest.TestCase):
     Each odd entry below must make the plan Tier 2 on both projects; removing the guard behind a row fails that row."""
     EXTS = registry.TIER1_EXTS
     ODD = {
-        "not a string": 123, "null": None, "a list": ["server/ccd/x.py"], "blank": "", "spaces only": "   ",
-        "leading space": " server/ccd/x.py", "trailing space": "server/ccd/x.py ", "newline": "server/ccd/x.py\n",
-        "tab": "server/ccd/x.py\tmore", "control character": "server/ccd/x\x07.py", "backslash": "server\\ccd\\x.py",
-        "dot dot": "server/../server/ccd/x.py", "dot dot in a name": "server/ccd/a..b.py", "leading slash": "/server/ccd/x.py",
-        "tilde": "~/server/ccd/x.py", "trailing slash": "server/ccd/", "comma list": "server/ccd/a.py,server/ccd/b.py",
-        "comma and space": "server/ccd/a.py, server/ccd/b.py", "glob": "server/ccd/*.py", "brace": "server/ccd/{a,b}.py",
-        "note in parentheses": "server/ccd/x.py (new)", "note after a space": "server/ccd/x.py new",
-        "line suffix": "server/ccd/x.py:12", "rename arrow": "server/ccd/x.py -> server/ccd/y.py",
-        "a dot folder": ".github/x.py", "a file at the root": "x.py", "a folder that is not there": "nope/x.py",
-        "an extension not on the list": "server/ccd/x.sql", "no extension": "server/ccd/Makefile",
-        "a dot file": "server/ccd/.hidden", "a dotted folder with no file": "internal/v1.2",
-        "upper-case extension": "server/ccd/x.PY", "a migration extension": "internal/001_init.sql",
+        "not a string": 123, "null": None, "a list": ["docs/x.py"], "blank": "", "spaces only": "   ",
+        "leading space": " docs/x.py", "trailing space": "docs/x.py ", "newline": "docs/x.py\n",
+        "tab": "docs/x.py\tmore", "control character": "docs/x\x07.py", "backslash": "docs\\x.py",
+        "dot dot": "docs/../docs/x.py", "dot dot in a name": "docs/a..b.py", "leading slash": "/docs/x.py",
+        "tilde": "~/docs/x.py", "trailing slash": "docs/", "comma list": "docs/a.py,docs/b.py",
+        "comma and space": "docs/a.py, docs/b.py", "glob": "docs/*.py", "brace": "docs/{a,b}.py",
+        "note in parentheses": "docs/x.py (new)", "note after a space": "docs/x.py new",
+        "line suffix": "docs/x.py:12", "rename arrow": "docs/x.py -> docs/y.py",
+        "a dot folder": ".github/x.py", "a file at the root": "x.py", "a folder that is not there": "docs/nope/x.py",
+        "an extension not on the list": "docs/x.sql", "no extension": "docs/Makefile",
+        "a dot file": "docs/.hidden", "a dotted folder with no file": "internal/v1.2",
+        "upper-case extension": "docs/x.PY", "a migration extension": "internal/001_init.sql",
         "workflow file": "scripts/ci.yml", "data file": "docs/x.json",
     }
 
-    def refusal(self, project, entries):
+    def refusal(self, project, entries, allow=None, deny=None):
         meta = registry.pipeline_of(project)
         with mock.patch.object(pipeline, "_folders_in_tree", lambda p, folders: set(folders) & KNOWN):
-            return tier1_refusal_paths(project, entries, self.EXTS, meta["tier2_paths"])
+            return tier1_refusal_paths(project, entries, self.EXTS, meta["tier2_paths"],
+                                       meta["tier1_folders"] if allow is None else allow,
+                                       meta["tier1_not"] if deny is None else deny)
 
     def test_every_odd_entry_makes_the_plan_tier_two_on_both_projects(self):
         for project in ("commandcenter", "gyst"):
-            self.assertIsNone(self.refusal(project, ["server/ccd/ok.py"]), project)       # the control: a plain entry passes
+            self.assertIsNone(self.refusal(project, ["docs/ok.py"]), project)       # the control: a plain entry passes
             for name, entry in self.ODD.items():
                 with self.subTest(project=project, entry=name):
-                    self.assertIsNotNone(self.refusal(project, ["server/ccd/ok.py", entry]))
+                    self.assertIsNotNone(self.refusal(project, ["docs/ok.py", entry]))
 
-    def test_a_plain_entry_in_an_existing_folder_with_a_listed_type_passes(self):
-        for entry in ("server/ccd/pipeline.py", "web/app/src/x.tsx", "scripts/y.sh", "server/tests/test_x.py",
-                      "docs/a-b_c.v2.md", "internal/x.go", "web/src/app.css", "web/src/a.js", "web/src/b.jsx",
-                      "web/src/c.ts"):
-            self.assertIsNone(self.refusal("gyst", [entry]), entry)
+    PASS = {"commandcenter": ("server/tests/test_x.py", "web/app/src/x.tsx", "web/app/src/a/b.ts", "web/app/tests/x.test.ts",
+                              "web/app/e2e/x.spec.ts", "docs/x.md", "docs/adr/a-b_c.v2.md", "docs/runbooks/x.md"),
+            "gyst": ("internal/handlers/x.go", "internal/xp/x.go", "internal/clock/x.go", "internal/tzdb/x.go",
+                     "web/static/js/a.js", "web/static/css/app.css", "docs/x.md", "docs/adr/y.md")}
+    # answer 416: every path Jay's check named, and the folder-name look-alikes, are Tier 2
+    FAIL = {"commandcenter": ("docs/flow/FLOW.md", "docs/flow/seats/x.md", "server/ccd/pipeline.py", "server/ccd/tasks.py",
+                              "server/ccd/skills/x.md", "server/ccd/validation/x.py", "scripts/y.sh", "launcher/x.py",
+                              "policy/x.py", "docs-x/a.md", "tests2/a.py", "server/tests2/a.py", "web/app/src2/a.ts",
+                              "web/app/a.ts", "web/app/e2e2/a.ts", "x.md"),
+            "gyst": ("docs/agents/README.md", "internal/authlimit/x.go", "cmd/passwordhash/x.go", "internal/db/x.go",
+                     "scripts/ops/x.sh", "internal/services/x.go", "internal/handlers2/x.go", "web/static/js2/a.js",
+                     "docs-x/a.md", "tests2/a.go", "internal/xpx/a.go", "web/static/a.js", "x.md")}
+
+    def test_the_listed_folders_and_their_subfolders_pass_and_everything_else_is_tier_two(self):
+        for project in ("commandcenter", "gyst"):
+            for e in self.PASS[project]:
+                with self.subTest(project=project, pass_=e):
+                    self.assertIsNone(self.refusal(project, [e]))
+            for e in self.FAIL[project]:
+                with self.subTest(project=project, fail=e):
+                    self.assertIsNotNone(self.refusal(project, [e]))
+
+    def test_each_listed_folder_is_needed_and_each_exception_is_needed(self):
+        for project in ("commandcenter", "gyst"):
+            meta = registry.pipeline_of(project)
+            for f in meta["tier1_folders"]:
+                with self.subTest(project=project, without=f):
+                    rest = tuple(x for x in meta["tier1_folders"] if x != f)
+                    self.assertIsNotNone(self.refusal(project, [f + "/x.md"], allow=rest))
+            for f in meta["tier1_not"]:
+                with self.subTest(project=project, still=f):
+                    self.assertIsNotNone(self.refusal(project, [f + "/x.md"]))
+                    self.assertIsNone(self.refusal(project, [f + "/x.md"], deny=()))
 
     def test_no_entries_and_a_non_list_are_tier_two(self):
         for raw in (None, [], "server/ccd/x.py", {"a": 1}):
@@ -265,7 +298,7 @@ class Tier1Entries(unittest.TestCase):
 
     def test_a_folder_that_cannot_be_read_is_tier_two(self):
         with mock.patch.object(pipeline, "_folders_in_tree", lambda p, folders: set()):
-            self.assertIn("not a folder", tier1_refusal_paths("gyst", ["internal/x.go"], self.EXTS, ()))
+            self.assertIn("not a folder", tier1_refusal_paths("gyst", ["internal/handlers/x.go"], self.EXTS, (), ("internal/handlers",)))
 
     def test_the_folder_check_reads_git_objects_and_fails_closed(self):
         run = mock.Mock(side_effect=[mock.Mock(returncode=0, stdout="origin/master\n"),
@@ -286,13 +319,13 @@ class RawPlanRoute(Base):
     """The full route: intake cleans the plan, but Tier 1 reads the entries as sent (Codex 3 finding 1)."""
     def test_an_entry_that_cleaning_would_repair_still_bars_tier_one(self):
         for project in ("commandcenter", "gyst"):
-            for name, entry in (("blank", ""), ("null", None), ("integer", 7), ("padded", " server/ccd/x.py "),
-                                ("note", "server/ccd/x.py (new)"), ("list", "server/ccd/a.py,server/ccd/b.py")):
+            for name, entry in (("blank", ""), ("null", None), ("integer", 7), ("padded", " docs/x.py "),
+                                ("note", "docs/x.py (new)"), ("list", "docs/a.py,docs/b.py")):
                 with self.subTest(project=project, entry=name):
                     k = self.ts.create(project, "Tier test", description="A change to look at")[0]["key"]
                     self.pl.intake(k, "standard", ["It works"], "agent:coordinator", priority="MEDIUM")
                     self.pl.role(k, "planner", "agent:planner", session="inv-1")
-                    self.pl.plan(k, dict(PLAN, affected=["server/ccd/ok.py", entry]), "agent:planner", session="inv-1")
+                    self.pl.plan(k, dict(PLAN, affected=["docs/ok.py", entry]), "agent:planner", session="inv-1")
                     self.refused(409, self.review, k, 1, "a fix")
                     self.assertIsNone(self.pl.work(k)["planReview"])
 
@@ -372,7 +405,7 @@ class NothingElseMoves(Base):
             "SELECT data FROM ticket_events WHERE kind='pipeline.gate_opened' AND ticket_id=?", (tid,))]
 
     def test_a_tier_one_ticket_runs_the_whole_route_to_jays_merge_and_release(self):       # c6, c10, c11
-        k = self.planned("gyst", ["internal/x.go"])
+        k = self.planned("gyst", ["internal/handlers/x.go"])
         self.assertEqual(self.run_route(k, "gyst", 1, "a fix"), ["merge"])
         self.assertEqual(registry.pipeline_of("gyst")["merge"], "owner")
         self.assertEqual(registry.pipeline_of("commandcenter")["merge"], "low-risk")      # unchanged; auto_merge is off

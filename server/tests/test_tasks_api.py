@@ -3,7 +3,9 @@ import json
 import os
 import tempfile
 
-from ccd import registry
+from unittest import mock
+
+from ccd import pipeline, registry
 
 from .helpers import wait_sync, pr
 from .test_api import AUTH, HOST, JSON, PORT, TOKEN, ApiBase
@@ -988,6 +990,13 @@ class PinnedPr(Automation):
         # CC-082: Command Center has approval tiers; with no tier an APPROVE is Tier 2 and waits for Jay, so these
         # lanes (which test PR pinning, not the plan gate) record a Tier 1 on a plan that names a plain, ordinary path.
         tiered = project == "commandcenter"
+        # CC-082: ccd reads the project's folders from its git checkout at review time. A test must not depend on this
+        # machine's checkout (CI has none, so every Tier 1 was refused and the lane never reached Build), so say which
+        # folders exist.
+        if tiered:
+            patcher = mock.patch.object(pipeline, "_folders_in_tree", lambda project, folders: set(folders))
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.step("plan", {"plan": {"summary": "the feature", **({"affected": ["server/tests/test_x.py"]} if tiered else {})},
                            "session": f"inv-{number}"}, "agent:planner")
         review = {"verdict": "APPROVE", "note": "ok", "session": f"tr-{number}"}
