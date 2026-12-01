@@ -2,6 +2,7 @@
 
 Steps only Jay can do. Newest first. Delete a line when it's done.
 
+- [ ] CC-089 · Install CTO deny rules in /home/jay/cto · docs/runbooks/cto-deny-rules.md
 - [ ] CC-081 · Set auto_release dry_run; restart mid-window, check one row · docs/runbooks/auto-release.md
 - [ ] CC-096 · Install weekly build-cache prune cron line after Jay's yes · docs/runbooks/build-cache-prune.md
 - [ ] CC-078 · Create mail.env (0600) for release email · docs/runbooks/slack-and-ntfy.md
