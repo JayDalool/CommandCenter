@@ -1,8 +1,11 @@
 """Release check (CC-063): after scripts/go-live.sh restarts ccd, watch the new release for about 3 minutes and ALERT.
 
-    python3 -I server/ccd/release_check.py --port 7777 --web-dir DIR --new-dir DIR/releases/<x> --steps-file F
-        --log-file releases.jsonl --token-file F --from SHA --to SHA --web NAME --prev-web NAME
-        [--old-pid N] [--herdr-ok true|false|unknown]
+    python3 -I server/ccd/release_check.py --port 7777 --steps-file F --log-file releases.jsonl --token-file F
+        --from SHA --to SHA --web NAME --prev-web NAME [--old-pid N] [--restart-failed]
+
+Three checks only (Jay's shrink, Q296): the API answers healthy, ccd is the new process and running, and the page
+loads (GET / is a complete HTML page). Anything that is not clearly healthy is failed and alerts: there is no
+"unclear" result.
 
 It changes nothing. Its only subprocess is `systemctl --user show ccd`; it never deploys, restarts, stops, rolls
 back, switches git or web/current, runs pip or npm, or writes tasks.db. A wrong verdict costs one false or missed
@@ -10,15 +13,14 @@ alert, never a broken release (Jay's choice after #144 failed two Codex rounds o
 
 Run as a file, not as a module: it imports no ccd code, so a half-switched checkout cannot break the check itself.
 
-Exit: 0 healthy, 3 failed, 4 inconclusive, 2 cannot run, 5 healthy but the release-log line could not be written
-(no log line = no pass). Healthy prints one line; otherwise the alert (it links the rollback runbook; it prints no
-rollback commands, Jay decides) goes to stdout and, once, to Jay's Messages as the project lead.
+Exit: 0 healthy, 3 failed, 2 cannot run, 5 healthy but the release-log line could not be written (no log line =
+no pass). Healthy prints one line; otherwise the alert (it links the runbook index; it prints no rollback commands,
+Jay decides) goes to stdout and, once, to Jay's Messages as the project lead.
 """
 import argparse
 import http.client
 import json
 import os
-import re
 import subprocess
 import sys
 import threading
@@ -30,10 +32,11 @@ STREAK_TO_FAIL = 2      # one bad sample never fails a release alone
 REASON_MAX = 200
 NOTIFY_ATTEMPTS, NOTIFY_WINDOW_S = 3, 30
 MAX_BODY = 16_000_000
-EXIT = {"healthy": 0, "failed": 3, "inconclusive": 4}
+EXIT = {"healthy": 0, "failed": 3}
 EXIT_LOG_LOST = 5
 NOT_SENT = 0   # loopback_http status: the connection was refused, so the request never left (safe to retry)
 CHECKS = ("api", "daemon", "ui")
+PREV_NONE = "No previous release is recorded for this deploy, so there is nothing recorded to go back to."
 
 
 def loopback_http(port, method, path, headers=None, body=None, timeout=REQ_BUDGET_S):
@@ -81,6 +84,9 @@ def _tracked_http(port, method, path, headers, body, timeout, holder):
                 return None, b""
             chunk = resp.read1(65536)
             if not chunk:
+                # EOF with bytes still owed under Content-Length is a half-sent page, not a short page (Codex r4).
+                if resp.length:
+                    return None, b""
                 return resp.status, data
             data += chunk
             if len(data) > MAX_BODY:
@@ -92,10 +98,13 @@ def _tracked_http(port, method, path, headers, body, timeout, holder):
 
 
 def systemctl_show(timeout=REQ_BUDGET_S):
-    """{ActiveState, MainPID, NRestarts} from the one subprocess this check runs; None when it cannot answer."""
+    """{ActiveState, MainPID, NRestarts} from the one subprocess this check runs; None when it cannot answer.
+    `timeout` is the time left to the hard deadline, with no floor: a floor let a probe overrun it (Codex r4)."""
+    if timeout <= 0:
+        return None
     try:
         r = subprocess.run(["systemctl", "--user", "show", "ccd", "-p", "ActiveState", "-p", "MainPID",
-                            "-p", "NRestarts"], capture_output=True, text=True, timeout=max(0.1, timeout))
+                            "-p", "NRestarts"], capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError):
         return None
     if r.returncode != 0:
@@ -117,10 +126,10 @@ def cut(text, n=REASON_MAX):
 class Check:
     """One watch. Every outside effect is a parameter, so tests run it on a fake clock with no sleeping."""
 
-    def __init__(self, *, http, unit, new_dir, old_pid=None, herdr_ok=None, clock=time.monotonic, sleep=time.sleep,
+    def __init__(self, *, http, unit, old_pid=None, clock=time.monotonic, sleep=time.sleep,
                  grace=GRACE_S, window=WINDOW_S, interval=INTERVAL_S, slack=SLACK_S):
-        self.http, self.unit, self.new_dir = http, unit, new_dir
-        self.old_pid, self.herdr_ok = old_pid, herdr_ok
+        self.http, self.unit = http, unit
+        self.old_pid = old_pid
         self.clock, self.sleep = clock, sleep
         self.grace, self.window, self.interval = grace, window, interval
         self.start = clock()
@@ -185,38 +194,28 @@ class Check:
                 return "/api/health reports no pid, so it cannot be tied to the unit's process"
             if hp != pid:
                 return f"/api/health pid {hp} is not the unit's MainPID {pid}"
-            # herdr is not part of a release: judged only if it was healthy before the restart.
-            herdr = h.get("herdr") if isinstance(h.get("herdr"), dict) else {}
-            if self.herdr_ok is True and herdr.get("ok") is not True:
-                return "herdr was connected before the restart and is not now"
         return ""
 
     def check_ui(self):
-        try:
-            with open(os.path.join(self.new_dir, "index.html"), "rb") as f:
-                want = f.read()
-        except OSError:
-            return "the new release has no readable index.html"
+        """GET / must be a complete HTML page. Not compared byte for byte with the build (Jay's shrink, Q296)."""
         status, body = self.get("/")
         if status is None:
             return "GET / gave no answer"
         if status != 200:
             return f"GET / gave HTTP {status}"
-        if body != want:
-            return "GET / is not the new release's index.html"
-        for asset in sorted(set(re.findall(rb"""(?:src|href)=["'](/assets/[^"'?#]+)""", want))):
-            name = asset.decode("ascii", "replace")
-            status, abody = self.get(name)
-            if status != 200:
-                return f"{name} gave " + ("no answer" if status is None else f"HTTP {status}")
-            # An SPA fallback answers a missing JS or CSS file with index.html and 200; status alone would pass it
-            # (CC-063 c1).
-            if abody == want or abody.lstrip()[:9].lower() == b"<!doctype" or abody.lstrip()[:5].lower() == b"<html":
-                return f"{name} returned an HTML page, not the file"
+        text = body.decode("utf-8", "replace").lstrip("\ufeff \t\r\n")
+        while text.startswith("<!--") and "-->" in text:      # a leading comment is still an HTML page
+            text = text[text.index("-->") + 3:].lstrip()
+        low = text.lower()
+        if not low:
+            return "GET / returned an empty page"
+        if not (low.startswith("<!doctype html") or low.startswith("<html")) or not low.rstrip().endswith("</html>"):
+            return "GET / did not return a complete HTML page"
         return ""
 
     def sample(self):
-        """One pass over the three checks -> ({check: reason}, crashed_reason)."""
+        """One pass over the three checks -> ({check: reason}, crashed_reason), or (None, "") when the hard deadline
+        cut it short: a half-finished sample is never a verdict."""
         self.samples += 1
         bad = {}
         api = self.check_api()
@@ -224,7 +223,7 @@ class Check:
             bad["api"] = api
         if self.left() <= 0:
             return None, ""
-        state = self.unit(max(0.1, min(REQ_BUDGET_S, self.left())))
+        state = self.unit(self.budget())
         crash = ""
         # An explicit restart resets NRestarts to 0, so any rise is systemd restarting a crashed ccd. The baseline is
         # 0, never the first read: a crash before the first read must not be absorbed (tech review).
@@ -237,7 +236,7 @@ class Check:
         if ui:
             bad["ui"] = ui
         if self.left() <= 0:
-            return None, ""   # ran into the deadline: a half-finished sample is never a verdict
+            return None, ""
         if state and isinstance(state["pid"], int) and state["pid"] > 0:
             if self.watched_pid and state["pid"] != self.watched_pid:
                 self.pid_changed = f"ccd's process changed during the check (pid {self.watched_pid} to {state['pid']})"
@@ -245,25 +244,26 @@ class Check:
         return bad, crash
 
     def run(self):
-        """-> (result, {check: reason}). Ends by the hard deadline on every path."""
+        """-> ("healthy" | "failed", {check: reason}). Ends by the hard deadline on every path; not clearly healthy
+        by then is failed."""
         while True:
             if self.left() <= 0:
-                return "inconclusive", {"-": "no steady verdict before the deadline: " + cut(self.describe())}
+                return "failed", self.last or {"release": "no steady healthy result before the deadline"}
             bad, crash = self.sample()
             if bad is None:
                 continue   # loops to the deadline branch above
             elapsed = self.clock() - self.start
-            if self.pid_changed:
-                # Samples each matching "their" MainPID must not add up to a healthy run across two processes.
-                return "inconclusive", {"daemon": self.pid_changed}
             counting = elapsed >= self.grace      # bad samples in the grace period do not count
             for c in CHECKS:
                 self.streak[c] = self.streak[c] + 1 if (c in bad and counting) else 0
             self.last = bad
             self.ok_streak = 0 if bad else self.ok_streak + 1
             if crash:
-                # Keep every failure of this sample, not only the crash (Codex r3).
+                # A confirmed crash outranks a changed process, and keeps every failure of this sample (Codex r3, r4).
                 return "failed", {**bad, "daemon": crash}
+            if self.pid_changed:
+                # Samples each matching "their" MainPID must not add up to a healthy run across two processes.
+                return "failed", {**bad, "daemon": self.pid_changed}
             failed = {c: bad[c] for c in CHECKS if c in bad and self.streak[c] >= STREAK_TO_FAIL}
             if failed:
                 return "failed", failed
@@ -274,19 +274,17 @@ class Check:
                 continue
             self.sleep(max(0, min(self.interval, self.left())))
 
-    def describe(self):
-        return "; ".join(f"{c}: {r}" for c, r in self.last.items()) or "samples kept alternating"
-
 
 # ---- alert, log, notify ----
-def alert_text(result, bad, to, to_sha, steps):
-    """`steps` is a pointer to the rollback runbook, never commands: the check cannot know a safe rollback (an old
-    release against a newer database, a step that fails half-way), so Jay decides from the runbook (CC-063)."""
+def alert_text(bad, to, to_sha, from_sha, steps):
+    """`steps` is a pointer to the runbook index, never commands: the check cannot know a safe rollback (an old
+    release against a newer database, a step that fails half-way), so Jay decides from the runbooks (CC-063)."""
     what = "; ".join(f"{c}: {r}" for c, r in bad.items())
-    head = ("Release check FAILED" if result == "failed" else "Release check INCONCLUSIVE")
-    kind = ("failed " + ", ".join(c for c in bad if c != "-")) if result == "failed" else "gave no steady verdict"
-    return (f"{head}: {to} ({to_sha[:7]}) {kind}: {cut(what, 600)}. "
-            "This check changed nothing; whatever is running now is untouched.\n" + steps.strip())
+    text = (f"Release check FAILED: {to} ({to_sha[:7]}) failed {', '.join(bad)}: {cut(what, 600)}. "
+            "This check changed nothing; whatever is running now is untouched.\n")
+    if not from_sha:
+        text += PREV_NONE + "\n"
+    return text + steps.strip()
 
 
 def append_log(path, entry):
@@ -347,8 +345,7 @@ def make_post(port, token_file, conv, http):
 def main(argv=None):
     p = argparse.ArgumentParser(prog="release_check")
     p.add_argument("--port", type=int, required=True)
-    p.add_argument("--new-dir", required=True, help="the new UI release directory (holds index.html)")
-    p.add_argument("--steps-file", required=True, help="the rollback runbook pointer go-live wrote; shown in the alert")
+    p.add_argument("--steps-file", required=True, help="the runbook-index pointer go-live wrote; shown in the alert")
     p.add_argument("--log-file", required=True)
     p.add_argument("--token-file", required=True)
     p.add_argument("--conversation", default="commandcenter")
@@ -358,8 +355,7 @@ def main(argv=None):
     p.add_argument("--prev-web", default="")
     p.add_argument("--old-pid", type=int, default=0)
     p.add_argument("--restart-failed", action="store_true",
-                   help="go-live's systemctl restart failed: healthy samples are then logged and alerted as failed")
-    p.add_argument("--herdr-ok", choices=("true", "false", "unknown"), default="unknown")
+                   help="go-live's systemctl restart failed: the release is then failed, whatever the samples say")
     # Test-only timings; go-live never passes them.
     for name, default in (("grace", GRACE_S), ("window", WINDOW_S), ("interval", INTERVAL_S), ("slack", SLACK_S)):
         p.add_argument(f"--{name}", type=float, default=default, help=argparse.SUPPRESS)
@@ -371,20 +367,21 @@ def main(argv=None):
         print(f"release check cannot run: {e.strerror}", file=sys.stderr)
         return 2
     http = lambda m, path, h, b, t: loopback_http(a.port, m, path, h, b, t)  # noqa: E731
-    chk = Check(http=http, unit=lambda t: systemctl_show(t), new_dir=a.new_dir, old_pid=a.old_pid or None,
-                herdr_ok={"true": True, "false": False}.get(a.herdr_ok),
+    chk = Check(http=http, unit=lambda t: systemctl_show(t), old_pid=a.old_pid or None,
                 grace=a.grace, window=a.window, interval=a.interval, slack=a.slack)
     result, bad = chk.run()
-    if a.restart_failed and result == "healthy":
-        # go-live exits 1 for a failed restart; the log and Messages must not say healthy for the same release (CC-063).
-        result, bad = "failed", {"daemon": "systemctl restart ccd failed during go-live"}
+    if a.restart_failed:
+        # A restart that failed is a failed release however the samples came out, and it joins whatever they found
+        # (CC-063, Codex r4).
+        result, bad = "failed", {**bad, "daemon": "systemctl restart ccd failed during go-live"
+                                 + (f"; {bad['daemon']}" if "daemon" in bad else "")}
     notified = False
     text = ""
     if result != "healthy":
-        text = alert_text(result, bad, a.web or os.path.basename(a.new_dir), a.to_sha, steps)
+        text = alert_text(bad, a.web or a.to_sha[:7], a.to_sha, a.from_sha, steps)
         notified = notify(make_post(a.port, a.token_file, a.conversation, http), text)
     entry = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "from": a.from_sha, "to": a.to_sha, "web": a.web,
-             "prevWeb": a.prev_web, "result": result, "check": ",".join(c for c in bad if c != "-"),
+             "prevWeb": a.prev_web, "result": result, "check": ",".join(bad),
              "reason": cut("; ".join(bad.values())), "samples": chk.samples, "notified": notified}
     logged = True
     try:
@@ -398,7 +395,7 @@ def main(argv=None):
     print(text)
     if not notified:
         print("(not confirmed in Messages: it was not sent, or may have been sent once without a reply; it is not "
-              "retried, to avoid a duplicate. Logged as notified=false)")
+              "retried, to avoid a duplicate)")
     return EXIT[result]
 
 

@@ -171,8 +171,9 @@ class GoLiveTest(GoLiveBase):
         r = self.run_script("--dry-run")
         self.assertEqual(r.returncode, 0, r.stderr)
         text = r.stdout.split("Rollback would be:")[1]
-        self.assertIn("docs/runbooks/tasks-db-v10-rollback.md", text)
-        self.assertTrue((SCRIPT.parents[1] / "docs" / "runbooks" / "tasks-db-v10-rollback.md").is_file())
+        self.assertIn("docs/runbooks/", text)
+        self.assertIn("https://github.com/JayDalool/CommandCenter/tree/main/docs/runbooks", text)
+        self.assertTrue((SCRIPT.parents[1] / "docs" / "runbooks").is_dir())
         for banned in ("git switch", "ln -sfn", "pip install", "migration_safety", "systemctl", "deploy-web.sh", "cp "):
             self.assertNotIn(banned, text)
         self.assert_untouched(full)
@@ -271,6 +272,10 @@ class GoLiveTest(GoLiveBase):
             ("no web/current", lambda: (web / "current").unlink()),
             ("a rev this checkout does not have", lambda: self.release("0" * 40)),
             ("a release with no index.html", lambda: (self.release(before), (web / "current").resolve().joinpath("index.html").unlink())),
+            # Codex r4: a ref name in the revision slot (HEAD) used to resolve to the current commit, a made-up previous
+            ("a ref name instead of a hex revision", lambda: ((web / "current").unlink(), (web / "releases" / "x-HEAD").mkdir(parents=True, exist_ok=True),
+                                                              (web / "releases" / "x-HEAD" / "index.html").write_text("<html></html>"),
+                                                              (web / "current").symlink_to("releases/x-HEAD"))),
             ("a name with no commit in it", lambda: ((web / "current").unlink(), (web / "current").symlink_to("releases/odd"))),
         ):
             with self.subTest(label):
@@ -384,7 +389,8 @@ sys.exit(int(os.environ.get("STUB_EXIT", "0")))
         args = self.check_args()
         self.assertEqual(len(args.splitlines()), 1)
         self.assertIn("--old-pid 400", args)
-        self.assertIn("--herdr-ok true", args)
+        self.assertNotIn("herdr", args)
+        self.assertNotIn("--new-dir", args)
         self.assertIn(f"--from {live}", args)
         self.assertIn(f"--to {new}", args)
         self.assertNotIn("do not record", r.stdout + r.stderr)
@@ -401,23 +407,28 @@ sys.exit(int(os.environ.get("STUB_EXIT", "0")))
         self.assertEqual(len(self.restarts()), 1)
         # the text the check shows links the runbook and holds no command, and never copies the backup
         steps = self.steps()
-        self.assertIn("docs/runbooks/tasks-db-v10-rollback.md", steps)
+        self.assertIn("docs/runbooks/", steps)
         for banned in ("git switch", "ln -sfn", "pip install", "migration_safety rollback", "systemctl", "cp "):
             self.assertNotIn(banned, steps)
 
-    def test_exit_4_and_2_pass_through_with_the_same_warning(self):
-        for code in (4, 2):
+    def test_exit_2_and_5_pass_through_with_the_same_warning(self):
+        for code in (2, 5):
             with self.subTest(code=code):
                 self.setUp()
                 _, r = self.go(STUB_EXIT=code)
                 self.assertEqual(r.returncode, code, r.stdout + r.stderr)
                 self.assertIn("do not record deployed as pass", r.stderr)
 
-    def test_old_ccd_down_before_the_restart_does_not_judge_herdr(self):
+    def test_there_is_no_unclear_exit_4_any_more(self):
+        # Q296: a check that is not clearly healthy is failed (3); a stray 4 from a broken checker is "could not run"
+        _, r = self.go(STUB_EXIT=4)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertNotIn("inconclusive", SCRIPT.read_text())
+
+    def test_old_ccd_down_before_the_restart_still_gives_the_old_pid(self):
         (self.tmp / "health.json").unlink()
         self.go()
         args = self.check_args()
-        self.assertIn("--herdr-ok unknown", args)
         self.assertIn("--old-pid 400", args)        # still taken from systemctl's MainPID
 
     def test_c9_no_previous_release_is_said_in_the_steps_and_never_a_head_guess(self):
@@ -426,6 +437,7 @@ sys.exit(int(os.environ.get("STUB_EXIT", "0")))
         _, r = self.go()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("--from  --to", self.check_args())
+        self.assertIn("No previous release is recorded", self.steps())
         self.assertNotIn("--restart-failed", self.check_args())
 
     def test_a_failing_restart_still_runs_the_check(self):
@@ -442,7 +454,7 @@ sys.exit(int(os.environ.get("STUB_EXIT", "0")))
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("--restart-failed", self.check_args())   # so the release log says failed, not healthy
         self.assertIn("do not record deployed as pass", r.stderr)
-        self.assertIn("docs/runbooks/tasks-db-v10-rollback.md", r.stderr)
+        self.assertIn("docs/runbooks/", r.stderr)
         self.assertNotIn("Live is on", r.stdout)
 
     def test_exit_5_healthy_but_not_logged_passes_through(self):
@@ -465,27 +477,23 @@ sys.exit(int(os.environ.get("STUB_EXIT", "0")))
                     _, r = self.go(STUB_EXIT=1)
                 self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
                 self.assertIn("could not run", r.stderr)
-                self.assertIn("docs/runbooks/tasks-db-v10-rollback.md", r.stderr)
+                self.assertIn("docs/runbooks/", r.stderr)
                 self.assertIn("do not record deployed as pass", r.stderr)
-
-    def test_exit_2_when_the_new_release_has_no_index_prints_the_runbook(self):
-        (self.tmp / "noindex").write_text("1\n")
-        _, r = self.go()
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertIn("docs/runbooks/tasks-db-v10-rollback.md", r.stderr)
 
     def test_a_failing_step_after_the_switch_prints_where_and_the_steps(self):
         (self.tmp / "pip_rc").write_text("1\n")
         new, r = self.go()
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("go-live stopped at: server requirements", r.stderr)
-        self.assertIn("docs/runbooks/tasks-db-v10-rollback.md", r.stderr)
+        self.assertIn("docs/runbooks/", r.stderr)
         self.assertIn("do not record deployed as pass", r.stderr)
         self.assertFalse(self.stub_marker.exists())     # the check never ran
         self.assertEqual(self.restarts(), [])
 
     def test_c9_the_check_is_a_stdlib_file_run_isolated(self):
         script = SCRIPT.read_text()
+        # Codex r4: the one systemctl read before the restart is time-bounded, so a missing user bus cannot stall go-live
+        self.assertIn("timeout 5 systemctl --user show ccd -p MainPID", script)
         self.assertIn('python3 -I "$REPO/server/ccd/release_check.py"', script)
         # the live script never rolls back itself: no stop/start of ccd and no git switch outside the printed steps
         deploy_part = script.split('echo "== restart ccd"')[1].split("cat <<EOF")[0]

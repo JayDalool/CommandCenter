@@ -15,7 +15,7 @@ from pathlib import Path
 from ccd import release_check as rc
 
 MODULE = Path(rc.__file__)
-INDEX = b'<html><script src="/assets/app.js"></script><link href="/assets/app.css"></html>'
+PAGE = b'<!doctype html><html><head><script src="/assets/app.js"></script></head><body><div id="root"></div></body></html>\n'
 
 
 class Clock:
@@ -34,14 +34,10 @@ class Clock:
 class World:
     """What ccd looks like to the check; tests flip fields over time."""
 
-    def __init__(self, clock, tmp):
+    def __init__(self, clock):
         self.clock = clock
-        self.new_dir = str(tmp)
-        (tmp / "index.html").write_bytes(INDEX)
-        self.api = (200, json.dumps({"pid": 500, "herdr": {"ok": True}}).encode())
-        self.index = (200, INDEX)
-        self.assets = {"/assets/app.js": 200, "/assets/app.css": 200}
-        self.asset_body = b""
+        self.api = (200, json.dumps({"pid": 500}).encode())
+        self.index = (200, PAGE)
         self.state = {"active": "active", "pid": 500, "restarts": 0}
         self.calls = []
         self.hang = False
@@ -53,11 +49,7 @@ class World:
             self.clock.t += timeout
             return None, b""
         self.clock.t += self.probe_cost
-        if path == "/api/health":
-            return self.api
-        if path == "/":
-            return self.index
-        return self.assets.get(path, 404), self.asset_body
+        return self.api if path == "/api/health" else self.index
 
     def unit(self, timeout=rc.REQ_BUDGET_S):
         self.calls.append(("systemctl", "show", timeout))
@@ -68,36 +60,31 @@ class World:
         return dict(self.state) if self.state else None
 
     def check(self, **kw):
-        return rc.Check(http=self.http, unit=self.unit, new_dir=self.new_dir, clock=self.clock,
-                        sleep=self.clock.sleep, **kw)
+        return rc.Check(http=self.http, unit=self.unit, clock=self.clock, sleep=self.clock.sleep, **kw)
 
 
 class CheckTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="rc-test-", dir=os.environ.get("TMPDIR")))
-        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.clock = Clock()
-        self.w = World(self.clock, self.tmp)
+        self.w = World(self.clock)
 
     def test_c1_healthy_after_grace_and_window_sampling_every_10s(self):
-        chk = self.w.check(old_pid=400, herdr_ok=True)
+        chk = self.w.check(old_pid=400)
         result, bad = chk.run()
         self.assertEqual((result, bad), ("healthy", {}))
         self.assertEqual(chk.samples, 16)              # t=0,10,...,150
         self.assertEqual(self.clock.t - 1000.0, 150)   # grace 30 + window 120, no longer
-        paths = {c[1] for c in self.w.calls}
-        self.assertTrue({"/api/health", "/", "/assets/app.js", "/assets/app.css", "show"} <= paths)
+        self.assertEqual({c[1] for c in self.w.calls}, {"/api/health", "/", "show"})   # three checks, no asset probes
         self.assertTrue(all(s == 10 for s in self.clock.slept))
 
     def failing(self, mutate):
         mutate(self.w)
-        return self.w.check(old_pid=400, herdr_ok=True).run()
+        return self.w.check(old_pid=400).run()
 
     def test_c6_each_failing_check_is_named(self):
         cases = {
             "api": lambda w: setattr(w, "api", (500, b"")),
-            "ui": lambda w: w.assets.update({"/assets/app.js": 404}),
-            "ui2": lambda w: setattr(w, "index", (200, b"<html>the old release</html>")),
+            "ui": lambda w: setattr(w, "index", (404, b"")),
             "daemon": lambda w: w.state.update(active="inactive"),
             "daemon2": lambda w: w.state.update(pid=501),                      # health.pid != MainPID
             "daemon3": lambda w: w.state.update(pid=400),                      # still the old process
@@ -107,18 +94,36 @@ class CheckTest(unittest.TestCase):
                 self.setUp()
                 result, bad = self.failing(mutate)
                 self.assertEqual(result, "failed")
-                self.assertIn(name.rstrip("23"), bad)
+                self.assertEqual(set(bad), {name.rstrip("23")})
         self.setUp()
         result, bad = self.failing(lambda w: w.state.update(pid=400))
         self.assertIn("pre-restart process", bad["daemon"])
 
+    def test_c1_the_page_must_be_a_complete_html_page(self):
+        # Jay's shrink: the page loads. An empty, half-sent or non-HTML 200 is a failure; a BOM or a leading comment
+        # is still a page (Codex r4: HTML starting with a comment was missed).
+        for label, body, ok in (
+            ("whole page", PAGE, True),
+            ("BOM and comment first", b"\xef\xbb\xbf<!-- built -->\n" + PAGE, True),
+            ("empty", b"", False),
+            ("cut off", PAGE[:-20], False),
+            ("json", b'{"a":1}', False),
+            ("plain text", b"Bad gateway", False),
+        ):
+            with self.subTest(label):
+                self.setUp()
+                self.w.index = (200, body)
+                result, bad = self.w.check().run()
+                self.assertEqual(result, "healthy" if ok else "failed")
+                if not ok:
+                    self.assertEqual(set(bad), {"ui"})
+
     def test_pid_a_missing_pid_never_passes_as_none_equals_none(self):
         # Codex r3: a unit with no MainPID and a health document with no pid used to pass
         for name, mutate in {
-            "no MainPID, no health pid": lambda w: (w.state.update(pid=None),
-                                                   setattr(w, "api", (200, json.dumps({"herdr": {"ok": True}}).encode()))),
+            "no MainPID, no health pid": lambda w: (w.state.update(pid=None), setattr(w, "api", (200, b"{}"))),
             "MainPID 0": lambda w: w.state.update(pid=0),
-            "health without pid": lambda w: setattr(w, "api", (200, json.dumps({"herdr": {"ok": True}}).encode())),
+            "health without pid": lambda w: setattr(w, "api", (200, b"{}")),
             "health pid not a number": lambda w: setattr(w, "api", (200, json.dumps({"pid": "500"}).encode())),
         }.items():
             with self.subTest(name):
@@ -127,9 +132,9 @@ class CheckTest(unittest.TestCase):
                 self.assertEqual(result, "failed")
                 self.assertIn("daemon", bad)
 
-    def test_pid_changing_between_samples_is_inconclusive_not_healthy(self):
-        # Codex r3: each sample matched its own MainPID, so two processes added up to one healthy run
-        orig_api = self.w.api
+    def test_pid_changing_between_samples_is_failed_not_unclear(self):
+        # Codex r3: each sample matched its own MainPID, so two processes added up to one healthy run. Q296: no
+        # "inconclusive" any more, a process change is a failure.
         n = {"i": 0}
         orig_unit = self.w.unit
 
@@ -138,13 +143,12 @@ class CheckTest(unittest.TestCase):
             s = orig_unit(timeout)
             if s and n["i"] > 5:
                 s["pid"] = 600
-                self.w.api = (200, json.dumps({"pid": 600, "herdr": {"ok": True}}).encode())
+                self.w.api = (200, json.dumps({"pid": 600}).encode())
             return s
-        chk = rc.Check(http=self.w.http, unit=hop, new_dir=self.w.new_dir, clock=self.clock, sleep=self.clock.sleep)
+        chk = rc.Check(http=self.w.http, unit=hop, clock=self.clock, sleep=self.clock.sleep)
         result, bad = chk.run()
-        self.assertEqual(result, "inconclusive")
+        self.assertEqual(result, "failed")
         self.assertIn("changed during the check", bad["daemon"])
-        self.assertIsNotNone(orig_api)
 
     def test_c1_missing_or_invalid_nrestarts_is_not_healthy(self):
         # An unreadable counter must not pass as "no crash"; healthy needs it proven to be 0.
@@ -155,16 +159,6 @@ class CheckTest(unittest.TestCase):
                 self.assertEqual(result, "failed")
                 self.assertIn("NRestarts", bad["daemon"])
 
-    def test_c1_spa_fallback_for_a_missing_asset_is_not_healthy(self):
-        # The SPA fallback answers a missing /assets file with index.html and 200.
-        for body in (INDEX, b"  <!DOCTYPE html><html></html>", b"<html>x</html>"):
-            with self.subTest(body):
-                self.setUp()
-                self.w.asset_body = body
-                result, bad = self.w.check(old_pid=400, herdr_ok=True).run()
-                self.assertEqual(result, "failed")
-                self.assertIn("HTML page", bad["ui"])
-
     def test_c6_crash_names_every_failure_of_that_sample(self):
         # Codex r3: the crash branch dropped the api and ui failures found in the same sample
         self.w.state.update(restarts=1)
@@ -173,6 +167,22 @@ class CheckTest(unittest.TestCase):
         result, bad = self.w.check().run()
         self.assertEqual(result, "failed")
         self.assertEqual(set(bad), {"api", "daemon", "ui"})
+        self.assertIn("crashed", bad["daemon"])
+
+    def test_c6_crash_together_with_a_process_change_is_failed_and_says_crash(self):
+        # Codex r4: a changed PID with NRestarts=1 was judged before the crash and came out unclear
+        n = {"i": 0}
+        orig_unit = self.w.unit
+
+        def crash_after_hop(timeout=5):
+            n["i"] += 1
+            s = orig_unit(timeout)
+            if n["i"] >= 2:
+                s.update(pid=600, restarts=1)
+            return s
+        chk = rc.Check(http=self.w.http, unit=crash_after_hop, clock=self.clock, sleep=self.clock.sleep)
+        result, bad = chk.run()
+        self.assertEqual(result, "failed")
         self.assertIn("crashed", bad["daemon"])
 
     def test_c6_crash_fails_at_once_even_in_grace(self):
@@ -190,7 +200,7 @@ class CheckTest(unittest.TestCase):
                 bads["n"] += 1
                 return 503, b""
             return orig(method, path, headers, body, timeout)
-        chk = rc.Check(http=flaky, unit=self.w.unit, new_dir=self.w.new_dir, clock=self.clock, sleep=self.clock.sleep)
+        chk = rc.Check(http=flaky, unit=self.w.unit, clock=self.clock, sleep=self.clock.sleep)
         self.assertEqual(chk.run()[0], "healthy")
         self.assertGreaterEqual(bads["n"], 3)
 
@@ -204,10 +214,11 @@ class CheckTest(unittest.TestCase):
                 if n["i"] == 8:
                     return 500, b""
             return orig(method, path, headers, body, timeout)
-        chk = rc.Check(http=blip, unit=self.w.unit, new_dir=self.w.new_dir, clock=self.clock, sleep=self.clock.sleep)
+        chk = rc.Check(http=blip, unit=self.w.unit, clock=self.clock, sleep=self.clock.sleep)
         self.assertEqual(chk.run()[0], "healthy")
 
-    def test_c6_alternating_samples_end_inconclusive_at_the_hard_deadline(self):
+    def test_c6_alternating_samples_end_failed_at_the_hard_deadline(self):
+        # Q296: not steadily healthy by the deadline is failed and alerts, never "unclear"
         orig = self.w.http
         n = {"i": 0}
 
@@ -217,10 +228,11 @@ class CheckTest(unittest.TestCase):
                 if n["i"] > 5 and n["i"] % 2 == 0:
                     return 500, b""
             return orig(method, path, headers, body, timeout)
-        chk = rc.Check(http=alternate, unit=self.w.unit, new_dir=self.w.new_dir, clock=self.clock, sleep=self.clock.sleep)
+        chk = rc.Check(http=alternate, unit=self.w.unit, clock=self.clock, sleep=self.clock.sleep)
         result, bad = chk.run()
-        self.assertEqual(result, "inconclusive")
-        self.assertLessEqual(self.clock.t - 1000.0, rc.GRACE_S + rc.WINDOW_S + rc.SLACK_S + 5)
+        self.assertEqual(result, "failed")
+        self.assertTrue(bad)
+        self.assertLessEqual(self.clock.t - 1000.0, rc.GRACE_S + rc.WINDOW_S + rc.SLACK_S)
 
     def test_api_and_ui_failing_are_both_named(self):
         self.w.api = (500, b"")
@@ -228,40 +240,39 @@ class CheckTest(unittest.TestCase):
         result, bad = self.w.check().run()
         self.assertEqual(result, "failed")
         self.assertEqual(set(bad), {"api", "ui"})
-        text = rc.alert_text(result, bad, "releases/x", "a" * 40, "STEPS")
-        self.assertIn("api", text)
-        self.assertIn("ui", text)
-
-    def test_herdr_not_judged_unless_it_was_up_before(self):
-        self.w.api = (200, json.dumps({"pid": 500, "herdr": {"ok": False}}).encode())
-        self.assertEqual(self.w.check(herdr_ok=None).run()[0], "healthy")
-        self.setUp()
-        self.w.api = (200, json.dumps({"pid": 500, "herdr": {"ok": False}}).encode())
-        self.assertEqual(self.w.check(herdr_ok=True).run()[0], "failed")
+        text = rc.alert_text(bad, "releases/x", "a" * 40, "c" * 40, "STEPS")
+        self.assertIn("failed api, ui", text)
 
     def test_deadline_hanging_http_and_systemctl_end_by_the_hard_deadline(self):
         self.w.hang = True
-        chk = self.w.check()
-        result, _ = chk.run()
-        self.assertIn(result, ("failed", "inconclusive"))
-        # Codex r3: no overrun at all (it used to allow 15 s); systemctl is capped like every request
-        self.assertLessEqual(self.clock.t - 1000.0, rc.GRACE_S + rc.WINDOW_S + rc.SLACK_S)
-        self.assertTrue(all(c[2] <= rc.REQ_BUDGET_S for c in self.w.calls))
+        result, _ = self.w.check().run()
+        self.assertEqual(result, "failed")
+        self.assertLessEqual(self.clock.t - 1000.0, rc.GRACE_S + rc.WINDOW_S + rc.SLACK_S)   # no overrun at all
+        self.assertTrue(all(0 < c[2] <= rc.REQ_BUDGET_S for c in self.w.calls))
+
+    def test_deadline_a_probe_never_gets_more_than_the_time_left_not_even_systemctl(self):
+        # Codex r4: systemctl had a 100 ms floor, so with 40 ms left it was still given 100 ms
+        self.w.probe_cost = 0.5
+        chk = self.w.check(grace=0, window=0, interval=0, slack=0.54)
+        chk.run()
+        systemctl = [c[2] for c in self.w.calls if c[0] == "systemctl"]
+        self.assertEqual(len(systemctl), 1)
+        self.assertAlmostEqual(systemctl[0], 0.04, places=6)   # what was left, not a 0.1 s floor
 
     def test_deadline_a_sample_running_into_it_is_never_healthy(self):
-        # Codex r3: a sample starting at 8 s with a 9 s deadline returned healthy at 13 s
-        self.w.probe_cost = 1                 # 5 probes = 5 s a sample; the 2nd sample ends past the deadline
-        chk = self.w.check(grace=0, window=0, interval=0, slack=9)
+        # Codex r3/r4: a sample whose last probe ends past the deadline must not count, even if every probe was fine
+        self.w.probe_cost = 1                 # 3 probes = 3 s a sample; slack 5.5 s: the 2nd sample's last probe ends past it
+        chk = self.w.check(grace=0, window=0, interval=0, slack=5.5)
         result, _ = chk.run()
-        self.assertEqual(result, "inconclusive")
-        self.assertLessEqual(self.clock.t - 1000.0, 9)
+        self.assertEqual(result, "failed")
+        self.assertEqual(chk.ok_streak, 1)    # only the first, complete sample counted
 
     def test_deadline_no_probe_starts_once_time_is_up(self):
         self.w.probe_cost = 1
-        chk = self.w.check(grace=0, window=0, interval=0, slack=9)
+        chk = self.w.check(grace=0, window=0, interval=0, slack=4)
         chk.run()
+        self.assertLessEqual(len(self.w.calls), 6)
         self.assertTrue(all(c[2] > 0 for c in self.w.calls))
-        self.assertLessEqual(len(self.w.calls), 10)
 
     def test_deadline_request_budget_shrinks_to_time_left(self):
         chk = self.w.check()
@@ -371,6 +382,13 @@ class HttpTest(unittest.TestCase):
         srv = self.serve(lambda c, req: c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"))
         self.assertEqual(rc.loopback_http(srv.port, "GET", "/x", {}, None, 3), (200, b"hi"))
 
+    def test_premature_eof_and_empty_body_are_not_a_complete_answer(self):
+        # Codex r4: EOF with bytes still owed under Content-Length used to return what had arrived, with status 200
+        srv = self.serve(lambda c, req: c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nshort"))
+        self.assertEqual(rc.loopback_http(srv.port, "GET", "/x", {}, None, 3), (None, b""))
+        srv2 = self.serve(lambda c, req: c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
+        self.assertEqual(rc.loopback_http(srv2.port, "GET", "/x", {}, None, 3), (200, b""))
+
     def test_header_trickle_ends_within_the_budget(self):
         def trickle(c, req):
             for b in b"HTTP/1.1 200 OK\r\nX-A: " + b"a" * 50:
@@ -409,11 +427,8 @@ class CliTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="rc-cli-", dir=os.environ.get("TMPDIR")))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
-        self.web = self.tmp / "rel"
-        self.web.mkdir()
-        (self.web / "index.html").write_bytes(INDEX)
         self.steps = self.tmp / "steps.txt"
-        self.steps.write_text("Rollback: follow docs/runbooks/tasks-db-v10-rollback.md\n")
+        self.steps.write_text("Rollback: nothing was rolled back. Runbook index: docs/runbooks/\n")
         self.token = self.tmp / "token"
         self.token.write_text("s3cret-token-value\n")
         self.log = self.tmp / "deploys" / "releases.jsonl"
@@ -427,7 +442,7 @@ class CliTest(unittest.TestCase):
         self.shim = shim
         self.posts = []
 
-    def fake_ccd(self, health_ok=True, accept_post=True, ui_ok=True, silent_post=False):
+    def fake_ccd(self, health_ok=True, accept_post=True, ui_ok=True, silent_post=False, cut_page=False):
         def behave(c, req):
             line = req.split(b"\r\n", 1)[0]
             if line.startswith(b"POST"):
@@ -438,12 +453,16 @@ class CliTest(unittest.TestCase):
                           else b"HTTP/1.1 500 X\r\nContent-Length: 0\r\n\r\n")
                 return
             if b"/api/health" in line:
-                body = json.dumps({"pid": 500, "herdr": {"ok": True}}).encode()
+                body = json.dumps({"pid": 500}).encode()
                 code = b"200 OK" if health_ok else b"500 X"
             elif line.startswith(b"GET / "):
-                body, code = (INDEX, b"200 OK") if ui_ok else (b"old", b"200 OK")
+                body, code = (PAGE, b"200 OK") if ui_ok else (b"old", b"200 OK")
             else:
                 body, code = b"x", b"200 OK"
+            if cut_page and line.startswith(b"GET / "):
+                # promises the whole page, sends half and closes: a half-sent page
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(PAGE)).encode() + b"\r\n\r\n" + PAGE[:40])
+                return
             c.sendall(b"HTTP/1.1 " + code + b"\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
         srv = Loopback(behave)
         srv.start()
@@ -454,7 +473,7 @@ class CliTest(unittest.TestCase):
         e = {"PATH": f"{self.shim}:{os.environ['PATH']}", "HOME": str(self.tmp)}
         e.update(env or {})
         return subprocess.run(
-            [sys.executable, "-I", str(MODULE), "--port", str(srv.port), "--new-dir", str(self.web),
+            [sys.executable, "-I", str(MODULE), "--port", str(srv.port),
              "--steps-file", str(self.steps), "--log-file", str(self.log), "--token-file", str(self.token),
              "--from", "a" * 40, "--to", "b" * 40, "--web", "releases/20261101-bbbbbbb",
              "--prev-web", "releases/20261001-aaaaaaa", "--grace", "0", "--window", "1", "--interval", "1",
@@ -490,13 +509,44 @@ class CliTest(unittest.TestCase):
         self.assertIn(b"X-CCD-Actor: agent:lead-commandcenter", post)
         body = json.loads(post.split(b"\r\n\r\n", 1)[1])["text"]
         self.assertIn("Release check FAILED", body)
-        self.assertIn("api", body)
+        self.assertIn("failed api", body)
         self.assertIn("bbbbbbb", body)
-        self.assertIn("docs/runbooks/tasks-db-v10-rollback.md", body)
+        self.assertIn("docs/runbooks/", body)
         self.assertNotIn("git switch", body)
         self.assertEqual(body.strip(), r.stdout.split("\n(not sent")[0].strip())   # pane and Messages say the same
         entry = json.loads(self.log.read_text())
         self.assertEqual((entry["result"], entry["check"], entry["notified"]), ("failed", "api", True))
+
+    def test_c7_api_and_ui_both_failing_make_one_message_naming_both(self):
+        # the tech review's test: one Messages post, through the checker, names every failed check
+        r = self.run_cli(self.fake_ccd(health_ok=False, ui_ok=False))
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(len(self.posts), 1)
+        body = json.loads(self.posts[0].split(b"\r\n\r\n", 1)[1])["text"]
+        self.assertIn("failed api, ui", body)
+        entry = json.loads(self.log.read_text())
+        self.assertEqual(entry["check"], "api,ui")
+
+    def test_c9_a_missing_previous_release_is_said_in_the_alert(self):
+        r = self.run_cli(self.fake_ccd(health_ok=False), ["--from", ""])
+        body = json.loads(self.posts[0].split(b"\r\n\r\n", 1)[1])["text"]
+        self.assertIn("No previous release is recorded", body)
+        self.assertIn("No previous release is recorded", r.stdout)
+        self.setUp()
+        self.run_cli(self.fake_ccd(health_ok=False))
+        self.assertNotIn("No previous release", self.posts[0].decode())
+
+    def test_c1_a_half_sent_page_fails_the_ui_check(self):
+        r = self.run_cli(self.fake_ccd(cut_page=True))
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(json.loads(self.log.read_text())["check"], "ui")
+
+    def test_c6_restart_failure_is_kept_with_what_the_samples_found(self):
+        # Codex r4: the restart failure was only applied to healthy samples
+        r = self.run_cli(self.fake_ccd(health_ok=False), ["--restart-failed"])
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(json.loads(self.log.read_text())["check"], "api,daemon")
+        self.assertIn("restart ccd failed", r.stdout)
 
     def test_c7_ccd_down_prints_in_the_pane_and_logs_notified_false(self):
         s = socket.socket()
@@ -508,7 +558,7 @@ class CliTest(unittest.TestCase):
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertLess(time.monotonic() - t0, 60)
         self.assertIn("Release check FAILED", r.stdout)
-        self.assertIn("docs/runbooks/tasks-db-v10-rollback.md", r.stdout)
+        self.assertIn("docs/runbooks/", r.stdout)
         self.assertFalse(json.loads(self.log.read_text())["notified"])
 
     def test_dup_an_unanswered_post_is_not_retried(self):
@@ -566,6 +616,7 @@ class GoLiveTemplateTest(unittest.TestCase):
         # only a runbook that says its check alerts and rollback waits for Jay changes that
         self.assertIn("EXCEPT when the runbook says its release check only alerts and rollback waits for Jay", text)
         self.assertIn("never roll back yourself", text)
+        self.assertIn("on exit 0 record each ticket pass, on exit 3 record it fail", text.replace("\n", " "))
         self.assertIn("deployed <KEY> --role coordinator", text)
 
 

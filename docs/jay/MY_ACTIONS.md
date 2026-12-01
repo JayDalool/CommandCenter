@@ -2,7 +2,7 @@
 
 Steps only Jay can do. Newest first. Delete a line when it's done.
 
-- [ ] CC-063 · After the next Go Live, read the release check result in the pane · README.md#go-live-main
+- [ ] CC-063 · After the next Go Live, read the release check line in the pane · README.md#go-live-main
 - [ ] CC-096 · Install weekly build-cache prune cron line after Jay's yes · docs/runbooks/build-cache-prune.md
 - [ ] CC-078 · Create mail.env (0600) for release email · docs/runbooks/slack-and-ntfy.md
 - [ ] CC-054 · Check PC clock and browser read Winnipeg -05 · docs/MANITOBA-TIMEZONE-AUDIT-2026.md

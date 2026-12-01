@@ -126,22 +126,19 @@ scripts/reconcile-cc-ui.py         # dry run: what the control room does to the 
 scripts/reconcile-cc-ui.py --apply
 ```
 
-main is the reviewed release line. `go-live.sh` never rolls back and prints no rollback commands (Q220): which steps
-are safe depends on the schema the old release supports and on rows written since, and a wrong rollback is worse than
-waiting. It points at the runbook, [docs/runbooks/tasks-db-v10-rollback.md](docs/runbooks/tasks-db-v10-rollback.md)
-(newer migrations add a `tasks-db-vN-rollback.md` page), and never says to copy the tasks.db backup back: that loses
-rows written since.
+main is the reviewed release line. `go-live.sh` never rolls back and prints no rollback commands (Q220, Q296): which
+steps are safe depends on the schema the old release supports and on rows written since. It points at the runbook
+index, [docs/runbooks/](docs/runbooks/) (pick the `tasks-db-vN-rollback.md` page for the schema in use), and never says
+to copy the tasks.db backup back: that loses rows written since.
 
-**Release check (CC-063).** After the restart `go-live.sh` runs `server/ccd/release_check.py` in the same pane for
-about 3 minutes (API answers, the new UI is served, ccd is the new process and has not crashed). It changes nothing
-and rolls nothing back. Healthy: one `release check: healthy` line and exit 0. Not healthy: one Messages line to Jay
-(as the project lead) and the same text in the pane, naming every failed check and linking the rollback runbook; every run
-adds a line to `~/command-center/deploys/commandcenter/releases.jsonl`. If ccd is down, Messages is too: the alert is
-only in the pane and logged `notified: false`. Run go-live with the 10-minute Bash timeout (build 2-3 min + check).
-Exit codes: 0 healthy; 3 failed: record `deployed --result fail` and wait for Jay; 4 inconclusive, 5 healthy but the
-release-log line could not be written, 2 the check could not run, 1 stopped part-way or the restart failed (the pane
-says where): record nothing, wait for Jay. Never record a pass on a non-zero exit. A Messages alert is posted once and
-never retried after a timeout, because the first post may already be stored.
+**Release check (CC-063).** After the restart `go-live.sh` runs `server/ccd/release_check.py` for up to about 3
+minutes. It looks at three things only: the API answers healthy, ccd is a new process that is running (not crashed),
+and the page loads (`GET /` returns a whole HTML page). Anything not clearly healthy counts as failed. It changes
+nothing and rolls nothing back. Healthy: `release check: healthy` and exit 0. Failed: the pane shows the alert, and the
+check also posts it to Jay in Messages when ccd is up. It names the
+release and the failed checks, links the runbook index, and says when no previous release is recorded. Run go-live
+with the 10-minute Bash timeout. Exit 0: record pass. Exit 3: record fail and wait for Jay. Exit 1, 2 or 5: record
+nothing and wait for Jay.
 
 ## Roll back
 
