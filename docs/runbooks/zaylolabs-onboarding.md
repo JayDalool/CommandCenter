@@ -23,7 +23,7 @@ ticket creation and every agent pipeline step. Jay can still create and read ZL 
 
 Limits Jay should know:
 
-1. An agent can still PATCH, comment, relate, link and add milestones on a ZL ticket.
+1. An agent can still PATCH, comment, relate and add plain links on a ZL ticket (pinning a PR with `link` is refused), and the project lead agent can add technical milestones.
 2. A request without `X-CCD-Actor` counts as Jay, so the pause on pipeline steps binds only agents that say who they
    are.
 3. Gate approvals (a live deploy too) from the card or Slack, and answers and prompts Jay types, are not paused.
@@ -31,7 +31,13 @@ Limits Jay should know:
 5. From the first restart, Workspace reads (files, search, git status and diff) of the checkout open without
    Developer Unlock, and so does git there. Writes, source-control changes and the `repo:ZL`, `codex:ZL` and
    `claude:ZL` terminals still need it. Pausing does not close this; step 1/7 is the check.
-6. If hosting deploys on a push to main, any merge in that repository is the deploy (step 2/7).
+6. Work Mode's switch can be turned on for ZL (`work_set` does not check the pause); only its tick is skipped, with
+   the note "project paused", so no reminder is typed into the lead's pane.
+7. Notify and reports: Slack posts for a project only if `channels` maps it, and `zaylolabs` is not in the defaults,
+   so nothing is posted until step 5/7; once mapped, alerts are not checked against the pause. Release email and the
+   HQ reports loop over every configured project without a pause check. A message to a paused lead is saved and not
+   delivered ("lead-paused") until it is unpaused.
+8. If hosting deploys on a push to main, any merge in that repository is the deploy (step 2/7).
 
 ## c. Unpause
 

@@ -10,6 +10,7 @@ import os
 import re
 import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -20,6 +21,7 @@ from ccd import autonomy, config, profiles, registry, security
 from ccd.config import task_projects
 from ccd.pipeline import Pipeline, policy
 from ccd.tasks import TaskError, TaskStore
+from ccd.workmode import WorkMode
 
 import tests
 from tests import ZAYLOLABS_ROOT
@@ -208,21 +210,33 @@ class DeployGate(unittest.TestCase):
             self.assertEqual(w["deploy"]["approvedBy"], "policy", env)
 
 
-class Api(ApiBase):
+class ZlBase(ApiBase):
     """Over HTTP with a ZL entry in the test config and ZL in dispatch_projects, so a 409 is the pause and not a
-    missing project. The checkout is a temp folder."""
+    missing project. The checkout is a temp folder (MISSING: a path that does not exist; TASK_ONLY: the entry is in
+    task_projects, as the runbook's config entry is, instead of projects)."""
     DEV = "d" * 43
+    MISSING = False
+    TASK_ONLY = False
 
     def setUp(self):
         self.zl_root = tempfile.mkdtemp(prefix="zl-api-")
+        if self.MISSING:
+            self.zl_root = os.path.join(self.zl_root, "nothing-here")
+            p = mock.patch.dict(registry.PROJECTS["zaylolabs"], {"root": self.zl_root})
+            p.start()
+            self.addCleanup(p.stop)
         zl = {"key": "zaylolabs", "name": "Zaylo Labs Website", "repo": "JayDalool/Zaylolabs-Web",
               "path": self.zl_root, "branch": "main", "model": "opus", "effort": "", "index": ""}
         real_cfg = ApiBase.setUp.__globals__["cfg"]
 
         def zl_cfg(**over):
             c = real_cfg(**over)
-            c["projects"].append(dict(zl, session="zaylolabs", ui_tests="docs/jay/UI_TESTS.md",
-                                      actions="docs/jay/MY_ACTIONS.md", links=[], commands=[]))
+            entry = dict(zl, session="zaylolabs", ui_tests="docs/jay/UI_TESTS.md",
+                         actions="docs/jay/MY_ACTIONS.md", links=[], commands=[])
+            if self.TASK_ONLY:
+                c["task_projects"] = list(c.get("task_projects") or []) + [{"key": "zaylolabs"}]
+            else:
+                c["projects"].append(entry)
             c["dispatch_projects"] = ["samvision", "gauzemate", "zaylolabs"]
             return c
 
@@ -243,6 +257,11 @@ class Api(ApiBase):
         from ccd import pty as pty_mod
         from ccd.files import Roots
         daemon.dev_gate = security.DeveloperGate(self.DEV)
+        from ccd import hq as hq_mod
+        hq_base = tempfile.mkdtemp(prefix="zl-hq-")
+        daemon.hq = hq_mod.HqStore(os.path.join(hq_base, "hq.db"), os.path.join(hq_base, "project-logos"))
+        self.addCleanup(daemon.hq.close)
+        daemon.work = WorkMode(os.path.join(tempfile.mkdtemp(prefix="zl-work-"), "work-mode.json"))
         # Roots() reads the registry: the zaylolabs root is the empty temp folder from tests/__init__.py.
         daemon.files = Roots(upload_max=4096)
         base = tempfile.mkdtemp(prefix="zl-att-")
@@ -270,6 +289,9 @@ class Api(ApiBase):
         self.assertEqual(r.status_code, 201, r.text)
         return r.json()["key"]
 
+
+
+class Api(ZlBase):
     def test_every_agent_action_is_refused_with_the_reason_and_nothing_is_sent(self):
         dev = self.dev()
         body = json.dumps({"project": "zaylolabs"})
@@ -315,12 +337,113 @@ class Api(ApiBase):
         self.assertNotEqual(r.status_code, 409, r.text)
         self.assertNotIn(REASON, r.text)
 
-    def test_a_work_mode_tick_and_a_night_tick_send_nothing(self):
-        self.client.portal.call(self.daemon.night_tick)
-        for name in ("work_tick", "workmode_tick"):
-            if hasattr(self.daemon, name):
-                self.client.portal.call(getattr(self.daemon, name))
+    EMPTY_PROMPT = "assistant text\n╭" + "─" * 20 + "╮\n│ > " + " " * 16 + "│\n╰" + "─" * 20 + "╯"
+
+    def work_mode_setup(self):
+        """Work Mode on for ZL, an idle lead pane at the (temp) ZL root, one open ticket, idle for an hour."""
+        self.jay_ticket()
+        self.fake.add_agent("wZ:p1", registry.root_of("zaylolabs"), name="zaylolabs", status="idle")
+        self.fake.tails["wZ:p1"] = self.EMPTY_PROMPT
+        self.client.portal.call(self.daemon.resync, "test")
+        r = self.client.put("/api/work-mode/projects/zaylolabs", content=json.dumps({"on": True}), headers=self.dev())
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["projects"]["zaylolabs"]["on"])
+        self.daemon.work.state.setdefault("zaylolabs", {})["idleSince"] = time.time() - 3600
+
+    def test_work_mode_can_be_switched_on_for_zl_but_the_tick_sends_nothing_while_paused(self):
+        # work_set does not check the pause (limit in the runbook); work_tick does. The control: the SAME setup with
+        # the pause removed does type a reminder into the ZL lead's pane, so "nothing sent" is the pause and not a
+        # setup that could never send (CC-105 user check).
+        self.work_mode_setup()
+        with mock.patch.dict(registry.PROJECTS["zaylolabs"], {"paused": None}):
+            self.client.portal.call(self.daemon.work_tick)
+            sent = self.prompts()
+            self.assertEqual([p["target"] for p in sent], ["wZ:p1"])
+            self.assertIn("ZL-001", sent[0]["text"])
+        self.fake.calls.clear()
+        self.daemon.work.state["zaylolabs"].update(idleSince=time.time() - 3600, lastReminderAt=None, remindersToday=0)
+        self.daemon.work.state["zaylolabs"].pop("nextAt", None)
+        self.client.portal.call(self.daemon.work_tick)
         self.assertEqual(self.prompts(), [])
+        self.assertEqual(self.daemon.work.get("zaylolabs")["why"], "project paused")
+        self.assertTrue(self.get("/api/work-mode").json()["projects"]["zaylolabs"]["paused"])
+
+    def test_a_night_tick_sends_nothing_and_night_shift_cannot_start(self):
+        self.work_mode_setup()
+        self.client.portal.call(self.daemon.night_tick)
+        r = self.client.post("/api/tasks/night-shift", content=json.dumps({"project": "zaylolabs"}), headers=self.dev())
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(self.prompts(), [])
+        self.assertFalse(self.get("/api/night-shift").json()["projects"]["zaylolabs"]["active"])
+
+    def test_a_merge_from_slack_is_refused_with_the_reason(self):
+        key = self.jay_ticket()
+
+        class Notifier:                        # only what _slack_ticket reads: replies set to "all", not a client
+            settings = {"replyScope": "all"}
+
+            @staticmethod
+            def client(project):
+                return None
+
+        self.daemon.notifier = Notifier()
+        from ccd.daemon import ActionError
+        for call in (lambda: self.daemon.act_merge("zaylolabs", [{"key": key, "head": "a" * 40}], via="slack"),
+                     lambda: self.daemon.slack_merge(key, "a" * 40)):
+            with self.assertRaises(ActionError) as e:
+                self.client.portal.call(call)
+            self.assertEqual(e.exception.status, 409)
+            self.assertIn(REASON, e.exception.message)
+        self.assertEqual(self.prompts(), [])
+
+    def test_link_is_refused_for_jay_too_and_relate_link_and_milestone_are_not_covered_for_an_agent(self):
+        key = self.jay_ticket()
+        other = self.client.post("/api/tasks", content=json.dumps({"project": "zaylolabs", "title": "two"}),
+                                 headers=JSON).json()["key"]
+        r = self.client.post(f"/api/tasks/{key}/work/link", content=json.dumps({"pr": "JayDalool/Zaylolabs-Web#1"}),
+                             headers=JSON)
+        # link refuses with its own sentence (Pipeline.link, ccd/pipeline.py: `if registry.paused(project)`), not the
+        # reason text; it is the registry pause that raises it, and it does so for Jay as well.
+        self.assertEqual((r.status_code, r.json()["error"]),
+                         (409, "zaylolabs is paused; nothing is pinned there, not even by Jay"), r.text)
+        agent = self.as_agent()
+        r = self.client.post(f"/api/tasks/{key}/relations", content=json.dumps({"kind": "related", "target": other}),
+                             headers=agent)
+        self.assertEqual(r.status_code, 200, r.text)
+        r = self.client.post(f"/api/tasks/{key}/links", content=json.dumps(
+            {"kind": "pr", "ref": "JayDalool/Zaylolabs-Web#1"}), headers=agent)
+        self.assertEqual(r.status_code, 200, r.text)
+        r = self.client.post("/api/milestones/zaylolabs", content=json.dumps({"track": "technical", "title": "Launch"}),
+                             headers=dict(JSON, **{"x-ccd-actor": "agent:lead-zaylolabs"}))   # the project's lead
+        self.assertIn(r.status_code, (200, 201), r.text)
+
+    def test_the_cli_says_paused_for_zl(self):
+        import contextlib
+        import io
+        from ccd import pipeline_cli
+        self.jay_ticket()
+        out = self.get("/api/tasks?project=zaylolabs").json()
+        old = pipeline_cli.call
+        pipeline_cli.call = lambda *a, **k: (0, out)
+        try:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                pipeline_cli.main(["tasks", "zaylolabs"])
+        finally:
+            pipeline_cli.call = old
+        self.assertTrue(buf.getvalue().startswith(f"PAUSED: {REASON}"))
+        self.assertNotIn("ZL-001", buf.getvalue())
+
+    def test_the_unpause_still_leaves_merge_with_jay_and_the_auto_merge_list_alone(self):
+        with mock.patch.dict(registry.PROJECTS["zaylolabs"], {"paused": None}):
+            self.assertEqual(self.daemon._auto_merge_projects(), ["commandcenter"])
+            self.assertEqual(policy({}, "zaylolabs")["merge"], "owner")
+            self.assertEqual(profiles.load().profile("zaylolabs")["target"], {})
+
+    def test_scm_changes_and_uploads_need_the_unlock_too(self):
+        for path in ("/api/scm/commit", "/api/scm/stage-all", "/api/files/upload"):
+            r = self.client.post(path, content=json.dumps({"project": "zaylolabs"}), headers=JSON)
+            self.assertEqual(r.status_code, 403, path)
 
     def test_the_route_table_has_no_way_to_lift_the_pause(self):
         paths = {getattr(r, "path", "") for r in self.app.routes}
@@ -349,7 +472,7 @@ class Api(ApiBase):
     def test_workspace_projects_lists_zaylolabs_without_running_git_anywhere_live(self):
         # Limit the registry to this one row so the listing runs git only in the empty temp folder.
         with mock.patch.dict(registry.PROJECTS, {"zaylolabs": registry.PROJECTS["zaylolabs"]}, clear=True):
-            rows = self.daemon.workspace_projects()["projects"]
+            rows = self.get("/api/workspace/projects").json()["projects"]
         row = rows[0]
         self.assertEqual((len(rows), row["key"], row["prefix"], row["exists"]), (1, "zaylolabs", "ZL", True))
         self.assertTrue(row["root"].startswith(tests._TMP + os.sep))
@@ -357,6 +480,29 @@ class Api(ApiBase):
 
 class NoConfigEntry(ApiBase):
     """Registered but not configured: ccd knows the prefix and holds no project, poll or Slack row for it."""
+    DEV = "d" * 43
+
+    def equip(self, daemon):
+        daemon.dev_gate = security.DeveloperGate(self.DEV)
+
+    def test_merge_go_live_and_the_polls_never_reach_it(self):
+        r = self.client.post("/api/developer/unlock", content=json.dumps({"token": self.DEV}), headers=JSON)
+        dev = dict(JSON, **{"x-ccd-developer": r.json()["session"]})
+        for path, body in (("/api/jay/merge", {"project": "zaylolabs", "items": [{"key": "ZL-001", "head": "a" * 40}]}),
+                           ("/api/jay/go-live", {"project": "zaylolabs"}),
+                           ("/api/tasks/night-shift", {"project": "zaylolabs"})):
+            r = self.client.post(path, content=json.dumps(body), headers=dev)
+            self.assertEqual(r.status_code, 404, (path, r.text))
+        asked = []
+        real = self.gh.__class__.__call__
+        self.gh.__class__.__call__ = lambda me, project: (asked.append(project["key"]), real(me, project))[1]
+        try:
+            self.client.portal.call(self.daemon.poll_github_once)
+        finally:
+            self.gh.__class__.__call__ = real
+        self.assertTrue(asked)
+        self.assertNotIn("zaylolabs", asked)
+        self.assertNotIn("zaylolabs", [p["key"] for p in self.daemon.cfg["projects"]])
 
     def test_nothing_acts_on_a_project_that_has_no_config_entry(self):
         r = self.client.post("/api/tasks", content=json.dumps({"project": "zaylolabs", "title": "x"}), headers=JSON)
@@ -369,6 +515,47 @@ class NoConfigEntry(ApiBase):
             self.assertNotIn("paused", r.text, path)
         self.assertNotIn("zaylolabs", [p["key"] for p in self.daemon._projects()])
         self.assertNotIn("zaylolabs", self.gh.data)
+
+
+class TaskProjectsEntry(ZlBase):
+    """The runbook's entry is read as a project, but the same pause must hold when ZL is only in task_projects."""
+    TASK_ONLY = True
+
+    def test_the_pause_still_applies(self):
+        key = self.jay_ticket()
+        r = self.client.post("/api/tasks", content=json.dumps({"project": "zaylolabs", "title": "x"}),
+                             headers=self.as_agent())
+        self.assertEqual(r.status_code, 409)
+        r = self.client.post(f"/api/tasks/{key}/work/plan", content=json.dumps({"plan": {"summary": "x"}}),
+                             headers=self.as_agent())
+        self.assertEqual(r.status_code, 409)
+        r = self.client.post("/api/tasks/check", content=json.dumps({"project": "zaylolabs"}), headers=self.dev())
+        self.assertEqual((r.status_code, REASON in r.json()["error"]), (409, True))
+        self.assertEqual(self.prompts(), [])
+
+
+class MissingCheckoutApi(ZlBase):
+    MISSING = True
+
+    def test_ccd_runs_and_every_workspace_read_is_a_404(self):
+        self.assertTrue(self.daemon.snap is not None)                       # the daemon started
+        for path in ("/api/files/list?project=zaylolabs", "/api/files/read?project=zaylolabs&path=a.txt",
+                     "/api/scm/status?project=zaylolabs"):
+            self.assertEqual(self.get(path).status_code, 404, path)
+        with mock.patch.dict(registry.PROJECTS, {"zaylolabs": registry.PROJECTS["zaylolabs"]}, clear=True):
+            row = self.get("/api/workspace/projects").json()["projects"][0]
+        self.assertEqual((row["key"], row["exists"], row["branch"]), ("zaylolabs", False, None))
+        self.assertFalse(os.path.exists(self.zl_root))
+
+    def test_the_polls_do_not_raise_and_other_projects_are_still_polled(self):
+        self.gh.fail = True
+        before = self.gh.calls
+        self.client.portal.call(self.daemon.poll_github_once)
+        self.assertGreater(self.gh.calls, before)
+        self.gh.fail = False
+        self.client.portal.call(self.daemon.poll_github_once)
+        self.client.portal.call(self.daemon.poll_git_once)
+        self.assertIsNotNone(self.daemon.git["asOf"])
 
 
 class MissingCheckout(unittest.TestCase):
@@ -401,6 +588,13 @@ class ConfigEntry(unittest.TestCase):
         cfg = self.load({"key": "zaylolabs"})
         p = cfg["task_projects"][0]
         self.assertEqual((p["prefix"], p["repo"], p["name"]), ("ZL", "JayDalool/Zaylolabs-Web", "Zaylo Labs Website"))
+
+    def test_a_project_entry_gets_an_empty_path_by_default(self):
+        path = os.path.join(tempfile.mkdtemp(prefix="zl-cfg-"), "config.json")
+        with open(path, "w") as f:
+            json.dump({"projects": [{"key": "zaylolabs"}]}, f)
+        p = config.load(path)["projects"][0]
+        self.assertEqual((p["prefix"], p["repo"], p["path"]), ("ZL", "JayDalool/Zaylolabs-Web", ""))
 
     def test_a_contradicting_prefix_or_repo_stops_start_up(self):
         for entry in ({"key": "zaylolabs", "prefix": "ZZ"}, {"key": "zaylolabs", "repo": "JayDalool/Other"}):
