@@ -121,9 +121,10 @@ def _money(value, what):
     return d.quantize(CENT, ROUND_HALF_UP)
 
 
-def clean_settings(body, apps):
+def clean_settings(body, apps, paused=()):
     """A settings body as stored: {weekUsd "250.00" (US dollars, cents, half-up), weekTokens int|None, shares {app:
-    whole %} naming every app in `apps` and summing to 100, week {weekday, hour, tz}}. BudgetError says what is wrong."""
+    whole %} naming every app in `apps` and summing to 100, week {weekday, hour, tz}}. A paused app in `paused` must be
+    at 0 (the approved plan: paused apps get no share). BudgetError says what is wrong."""
     if not isinstance(body, dict):
         raise BudgetError("body must be an object")
     usd = _money(body.get("weekUsd"), "weekUsd")
@@ -139,6 +140,9 @@ def clean_settings(body, apps):
     for app, v in shares.items():
         if not isinstance(v, int) or isinstance(v, bool) or not 0 <= v <= 100:
             raise BudgetError(f"the share of {app} must be a whole percent from 0 to 100")
+    for app in sorted(set(paused) & set(shares)):
+        if shares[app]:
+            raise BudgetError(f"{app} is paused, so its share must be 0")
     if sum(shares.values()) != 100:
         raise BudgetError(f"shares must add up to 100, not {sum(shares.values())}")
     return {"weekUsd": str(usd), "weekTokens": tokens, "shares": {a: shares[a] for a in sorted(shares)},
@@ -211,16 +215,16 @@ def week_report(db, now, settings, apps, meter_at=None, names=None):
 
 
 def alert_due(line, rec):
-    """What to post for a line, and the record to keep once it is posted. `rec` is the stored
-    {weekUsd, weekTokens, share, sent[]} of this line and week, or None. A change to the weekly amount, the token
-    limit or the app's share re-arms the line. Several levels crossed in one pass post only the highest and mark
-    the lower ones sent. Returns (level or None, new record)."""
-    sig = {"limitUsd": line["limitUsd"], "limitTokens": line["limitTokens"], "share": line["share"]}
-    sent = list(rec["sent"]) if rec and {k: rec.get(k) for k in sig} == sig else []
+    """What to post for a line, and the record to keep once it is posted. `rec` is the stored {sent[]} of this line
+    and week, or None. CC-064 c2 is strict (Jay, answer 310): a level posts once per app per week whatever changes,
+    so a new amount, token limit or share never re-arms a level already posted; only a new week (a new key) does.
+    Several levels crossed in one pass post only the highest and mark the lower ones sent. Returns (level or None,
+    new record)."""
+    sent = list(rec["sent"]) if rec else []
     level = line["level"]
     if level and level > max(sent, default=0):
-        return level, {**sig, "sent": [lv for lv in WEEK_LEVELS if lv <= level]}
-    return None, {**sig, "sent": sent}
+        return level, {"sent": [lv for lv in WEEK_LEVELS if lv <= level]}
+    return None, {"sent": sent}
 
 
 def alert_text(line, week_key_):

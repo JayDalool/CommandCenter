@@ -20,19 +20,22 @@ export function shareCents(totalCents: number, percent: number): number {
 }
 
 /** As even as whole percents allow, the first apps taking the extra points. */
-export function evenShares(keys: string[]): Record<string, number> {
+export function evenShares(keys: string[], paused: string[] = []): Record<string, number> {
   const out: Record<string, number> = {};
-  keys.forEach((k, i) => { out[k] = Math.floor(100 / keys.length) + (i < 100 % keys.length ? 1 : 0); });
+  const live = keys.filter((k) => !paused.includes(k));
+  keys.forEach((k) => { out[k] = 0; });
+  live.forEach((k, i) => { out[k] = Math.floor(100 / live.length) + (i < 100 % live.length ? 1 : 0); });
   return out;
 }
 
 /** One slider moved to `value`: the others share what is left in proportion to what they had (largest remainder, so
  *  the total stays exactly 100), or evenly when they had nothing. Moving a slider never changes it by itself. */
-export function rebalance(shares: Record<string, number>, key: string, value: number): Record<string, number> {
+export function rebalance(shares: Record<string, number>, key: string, value: number, paused: string[] = []): Record<string, number> {
   const keys = Object.keys(shares);
   const v = Math.max(0, Math.min(100, Math.round(value)));
-  const others = keys.filter((k) => k !== key);
-  if (!others.length) return { [key]: 100 };
+  // CC-064: a paused app stays at 0 and never takes points back.
+  const others = keys.filter((k) => k !== key && !paused.includes(k));
+  if (!others.length) return { ...Object.fromEntries(keys.map((k) => [k, 0])), [key]: 100 };
   const left = 100 - v;
   const had = others.reduce((n, k) => n + shares[k], 0);
   const ideal = others.map((k) => had > 0 ? shares[k] * left / had : left / others.length);
@@ -42,6 +45,6 @@ export function rebalance(shares: Record<string, number>, key: string, value: nu
   const order = ideal.map((x, i) => [x - Math.floor(x), i] as const).sort((a, b) => b[0] - a[0] || a[1] - b[1]);
   for (const [, i] of order) { if (spare <= 0) break; floors[i] += 1; spare -= 1; }
   const out: Record<string, number> = {};
-  for (const k of keys) out[k] = k === key ? v : floors[others.indexOf(k)];
+  for (const k of keys) out[k] = k === key ? v : paused.includes(k) ? 0 : floors[others.indexOf(k)];
   return out;
 }

@@ -176,11 +176,12 @@ function WeeklyBudget({ week, onSaved }: { week: BudgetWeek; onSaved: (w: Budget
   const active = useDevActive();
   const apps = week.apps ?? [];
   const keys = apps.map((a) => a.key);
+  const paused = apps.filter((a) => a.paused).map((a) => a.key);
   const reset = week.settings?.week ?? week.defaultWeek ?? { weekday: 1, hour: 0, tz: "America/Winnipeg" };
   const saved = week.settings;
   // Every field starts from what is saved and follows a newer save (another tab, the CTO later), unless Jay is editing.
-  const base = useMemo(() => ({ amount: saved?.weekUsd ?? "", shares: { ...evenShares(keys), ...(saved?.shares ?? {}) },
-    weekday: reset.weekday, hour: reset.hour }), [week.changedAt, keys.join(",")]);   // eslint-disable-line react-hooks/exhaustive-deps
+  const base = useMemo(() => ({ amount: saved?.weekUsd ?? "", shares: { ...evenShares(keys, paused), ...(saved?.shares ?? {}), ...Object.fromEntries(paused.map((k) => [k, 0])) },
+    weekday: reset.weekday, hour: reset.hour }), [week.changedAt, keys.join(","), paused.join(",")]);   // eslint-disable-line react-hooks/exhaustive-deps
   const [form, setForm] = useState(base);
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -204,6 +205,8 @@ function WeeklyBudget({ week, onSaved }: { week: BudgetWeek; onSaved: (w: Budget
     <p className="hq-note">{week.enabled
       ? "One estimated amount for all apps, split by share. You get a Messages alert at 50, 80, 95 and 100 % of each line. Nothing is held or stopped."
       : "No weekly budget is set, so there are no alerts. Set an amount and the shares below. Nothing is held or stopped."}</p>
+    <p className="hq-note" data-testid="bud-blind-spots">Estimate counts only the Claude and Codex logs on this server. Not counted: laptop and WSL
+      sessions, claude.ai chats, invoices. Codex is priced at the top rate, so it reads high.</p>
     {week.enabled && <>
       <ul className="hq-bud-lines">{lines.map((l) => <WeekLine key={`${l.scope}:${l.key}`} l={l} stale={week.stale} />)}</ul>
       {week.stale && <p className="hq-note t-warn">Meter not read in the last {Math.round(week.meter.staleAfterSeconds / 60)} minutes: spend is
@@ -226,9 +229,9 @@ function WeeklyBudget({ week, onSaved }: { week: BudgetWeek; onSaved: (w: Budget
         {apps.map((a) => {
           const pct = form.shares[a.key] ?? 0;
           return <div key={a.key} className="hq-bud-share">
-            <label htmlFor={`bud-share-${a.key}`}>{a.name}</label>
-            <input id={`bud-share-${a.key}`} type="range" min={0} max={100} step={1} value={pct}
-              aria-valuetext={`${pct} percent`} onChange={(e) => edit({ shares: rebalance(form.shares, a.key, Number(e.target.value)) })} />
+            <label htmlFor={`bud-share-${a.key}`}>{a.name}{a.paused ? " (paused)" : ""}</label>
+            <input id={`bud-share-${a.key}`} type="range" min={0} max={100} step={1} value={pct} disabled={!!a.paused}
+              aria-valuetext={`${pct} percent`} onChange={(e) => edit({ shares: rebalance(form.shares, a.key, Number(e.target.value), paused) })} />
             <output htmlFor={`bud-share-${a.key}`}>{pct}%{cents != null ? ` · about ${usd(shareCents(cents, pct) / 100)} (estimate)` : ""}</output>
           </div>;
         })}

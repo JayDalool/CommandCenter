@@ -26,9 +26,9 @@ const WEEK = (o: Partial<BudgetWeek> = {}): BudgetWeek => ({ enabled: true, curr
     line({}), line({ key: "gyst", name: "GYST", share: 30, limitUsd: 30, spentUsd: 3, pct: 10, level: 0, reached: 0 }),
     line({ key: "mfe", name: "MFE", share: 20, limitUsd: 20, spentUsd: 0, pct: 0, level: 0, reached: 0 })],
   changedAt: 1795400000, changedBy: "jay", ...o });
-const NONE = (): BudgetWeek => ({ enabled: false, currency: "USD", estimate: true, note: "Estimate, not your bill", stale: false,
+const NONE = (o: Partial<BudgetWeek> = {}): BudgetWeek => ({ enabled: false, currency: "USD", estimate: true, note: "Estimate, not your bill", stale: false,
   weekStart: 1795500000, weekEnd: 1796100000, apps: APPS, defaultWeek: { weekday: 1, hour: 0, tz: "America/Winnipeg" }, lines: [],
-  meter: { lastReadAt: null, stale: true, staleAfterSeconds: 900 } });
+  meter: { lastReadAt: null, stale: true, staleAfterSeconds: 900 }, ...o });
 const USAGE = (budgetWeek: BudgetWeek): UsageState => ({ available: true, days: 30, pricesAsOf: "2026-10-01", note: "Estimated.",
   total: { replies: 1, input: 1, output: 1, cacheRead: 0, cacheWrite: 0, costUsd: 1, unpriced: 0 }, budgets: [], budgetWeek });
 
@@ -86,6 +86,13 @@ describe("the weekly budget's arithmetic", () => {
     expect(rebalance({ a: 100, b: 0, c: 0 }, "a", 40)).toEqual({ a: 40, b: 30, c: 30 });   // nothing to share in proportion: even
     expect(rebalance({ a: 100 }, "a", 30)).toEqual({ a: 100 });
   });
+
+  it("a paused app gets 0 and never takes points back (CC-064)", () => {
+    expect(evenShares(["a", "b", "c"], ["b"])).toEqual({ a: 50, b: 0, c: 50 });
+    const s = rebalance({ a: 50, b: 0, c: 50 }, "a", 70, ["b"]);
+    expect(s).toEqual({ a: 70, b: 0, c: 30 });
+    expect(rebalance({ a: 50, b: 0, c: 50 }, "a", 40, ["b", "c"])).toEqual({ a: 100, b: 0, c: 0 });
+  });
 });
 
 describe("Budgets: the weekly budget", () => {
@@ -118,6 +125,19 @@ describe("Budgets: the weekly budget", () => {
     expect(rows[1]).toContain("Alert 80%");
     expect(rows[2]).toContain("Within budget");
     expect(values(c)).toEqual([50, 30, 20]);
+  });
+
+  it("names what the estimate does not count, in one line", async () => {
+    load();
+    const p = panel(await show(WEEK()));
+    expect(p.querySelector("[data-testid=bud-blind-spots]")).toHaveTextContent(/Not counted: laptop and WSL sessions, claude\.ai chats, invoices/);
+  });
+
+  it("a paused app starts at 0 with its slider locked", async () => {
+    load();
+    const c = await show(NONE({ apps: [...APPS.slice(0, 2), { key: "gauzemate", name: "GauzeMate", paused: true }] }));
+    expect(within(panel(c)).getAllByRole("slider").map((x) => Number((x as HTMLInputElement).value))).toEqual([50, 50, 0]);
+    expect(slider(c, "GauzeMate (paused)")).toBeDisabled();
   });
 
   it("a stale meter says alerts wait, and no line claims a level", async () => {

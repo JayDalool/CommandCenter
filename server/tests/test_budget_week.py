@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 from zoneinfo import ZoneInfo
 
-from ccd import budgets, security, tasks
+from ccd import budgets, registry, security, tasks
 from ccd import chat as chat_mod
 
 from .test_api import ApiBase, JSON
@@ -231,12 +231,19 @@ class Alerts(unittest.TestCase):
         _, rec = budgets.alert_due(self.line(95), None)
         self.assertEqual(budgets.alert_due(self.line(50), rec)[0], None)
 
-    def test_a_change_to_the_amount_the_tokens_or_the_share_re_arms(self):
+    def test_a_change_to_the_amount_the_tokens_or_the_share_never_re_arms(self):
+        # Jay, answer 310: a level posts once per app per week, whatever you change.
         _, rec = budgets.alert_due(self.line(95, share=50), None)
         self.assertEqual(budgets.alert_due(self.line(95, share=50), rec)[0], None)
-        self.assertEqual(budgets.alert_due(self.line(95, usd=200.0, share=50), rec)[0], 95)
-        self.assertEqual(budgets.alert_due(self.line(95, share=40), rec)[0], 95)
-        self.assertEqual(budgets.alert_due(self.line(95, share=50, tokens=5), rec)[0], 95)
+        self.assertEqual(budgets.alert_due(self.line(95, usd=200.0, share=50), rec)[0], None)
+        self.assertEqual(budgets.alert_due(self.line(95, share=40), rec)[0], None)
+        self.assertEqual(budgets.alert_due(self.line(95, share=50, tokens=5), rec)[0], None)
+        self.assertEqual(budgets.alert_due(self.line(100, share=40), rec)[0], 100)  # a higher level still posts
+
+    def test_a_jump_posts_only_the_highest_level(self):
+        self.assertEqual(budgets.alert_due(self.line(80), None)[0], 80)
+        self.assertEqual(budgets.alert_due(self.line(100), None)[0], 100)
+        self.assertEqual(budgets.alert_due(self.line(100), None)[1]["sent"], [50, 80, 95, 100])
 
     def test_the_text_says_estimate_and_not_your_bill_and_promises_no_hold(self):
         line = {"scope": "app", "key": "gyst", "name": "GYST", "level": 80, "spentUsd": 24.5, "limitUsd": 30.0}
@@ -430,17 +437,64 @@ class WeekApi(ApiBase):
         self.assertEqual(self.tick(now + 600), [])
         self.assertEqual(len(self.alerts()), 2)
 
-    def test_next_week_re_arms_and_a_change_of_amount_or_share_re_arms(self):
+    def test_a_change_after_95_posted_never_posts_95_again_the_same_week(self):
+        self.save()
+        self.spend(48.0)                                                          # 96% of samvision's 50.00
+        now = at(2026, 11, 25, 12)
+        self.assertEqual(self.levels(self.tick(now)), [95])
+        shares = self.body()["shares"]
+        self.assertEqual(self.save(shares=dict(shares, samvision=49, gyst=31)).status_code, 200)   # slider moved
+        self.assertEqual(self.levels(self.tick(now + 60)), [])
+        self.assertEqual(self.save(weekUsd="105.00", shares=dict(shares, samvision=49, gyst=31)).status_code, 200)
+        self.assertEqual(self.levels(self.tick(now + 120)), [])
+        self.assertEqual(self.save(weekTokens=1_000_000_000, shares=dict(shares, samvision=49, gyst=31)).status_code, 200)
+        self.assertEqual(self.levels(self.tick(now + 180)), [])
+        self.assertEqual(self.save(weekUsd="400.00").status_code, 200)            # lower: level falls to 0
+        self.assertEqual(self.levels(self.tick(now + 240)), [])
+        self.assertEqual(self.save(weekUsd="100.00").status_code, 200)            # raised again: 96% once more
+        self.assertEqual(self.levels(self.tick(now + 300)), [])
+        self.assertEqual(len([m for m in self.alerts() if "95%" in m["text"]]), 1)
+
+    def test_a_new_week_arms_every_level_again(self):
         self.save()
         self.spend(42.5)
         now = at(2026, 11, 25, 12)
-        self.tick(now)
-        self.assertEqual(self.tick(now + 60), [])
-        self.assertEqual(self.save(weekUsd="80.00").status_code, 200)             # 42.50 is now 106% of 40.00
+        self.assertEqual(self.levels(self.tick(now)), [80])
+        self.assertEqual(self.save(weekUsd="80.00").status_code, 200)             # 106%: only a higher level posts
         self.assertEqual(self.levels(self.tick(now + 120)), [100])
         next_week = at(2026, 11, 30, 1)                                           # after Monday's reset
         use(self.tickets.db, next_week - 60, 25.0)                                # 62% of the new week's 40.00
         self.assertEqual(self.levels(self.tick(next_week)), [50])
+        use(self.tickets.db, next_week - 30, 12.0)                                # 92%
+        self.assertEqual(self.levels(self.tick(next_week + 60)), [80])
+
+    def test_a_jump_from_zero_posts_only_the_highest_level_and_survives_a_restart(self):
+        self.save()
+        self.spend(42.5)                                                          # 85% of 50.00
+        now = at(2026, 11, 25, 12)
+        self.assertEqual(self.levels(self.tick(now)), [80])
+        self.daemon.meter_read_at = None                                          # restart
+        self.assertEqual(self.levels(self.tick(now + 120)), [])
+        self.assertEqual(self.save(weekUsd="120.00").status_code, 200)            # change after the restart too
+        self.assertEqual(self.levels(self.tick(now + 240)), [])
+        self.assertEqual(len(self.alerts()), 1)
+
+    def test_a_jump_from_zero_to_100_posts_only_the_100(self):
+        self.save()
+        self.spend(55.0)                                                          # 110% of 50.00
+        self.assertEqual(self.levels(self.tick(at(2026, 11, 25, 12))), [100])
+        self.assertEqual(len(self.alerts()), 1)
+
+    def test_a_paused_app_must_have_no_share_and_shows_as_paused(self):
+        with mock.patch.dict(registry.PROJECTS["gauzemate"], {"paused": "Jay paused it"}):
+            shares = self.body()["shares"]
+            r = self.save(shares=dict(shares, samvision=30, gauzemate=20))
+            self.assertEqual(r.status_code, 400)
+            self.assertIn("paused", r.text)
+            self.assertEqual(self.save().status_code, 200)
+            apps = {a["key"]: a for a in self.get("/api/usage").json()["budgetWeek"]["apps"]}
+            self.assertTrue(apps["gauzemate"]["paused"])
+            self.assertFalse(apps["samvision"]["paused"])
 
     def test_the_alert_is_an_event_not_a_lead_reply_and_names_no_amount_in_its_data(self):
         self.save()

@@ -666,7 +666,7 @@ export interface BudgetWeekLine {
 }
 export interface BudgetWeek {
   enabled: boolean; currency: "USD"; estimate: true; note: string; stale: boolean; lines: BudgetWeekLine[];
-  weekStart: number; weekEnd: number; weekKey?: string; apps?: { key: string; name: string }[]; defaultWeek?: BudgetWeekReset;
+  weekStart: number; weekEnd: number; weekKey?: string; apps?: { key: string; name: string; paused?: boolean }[]; defaultWeek?: BudgetWeekReset;
   settings?: { weekUsd: string; weekTokens: number | null; shares: Record<string, number>; week: BudgetWeekReset };
   meter: { lastReadAt: number | null; stale: boolean; staleAfterSeconds: number };
   changedAt?: number | null; changedBy?: string | null;

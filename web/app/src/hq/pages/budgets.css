@@ -25,3 +25,5 @@
   :root[data-ui="hq"] .hq-bud-share input[type="range"] { grid-column: 1 / -1; grid-row: 2; }
   :root[data-ui="hq"] .hq-bud-field { flex: 1 1 100%; }
 }
+/* CC-064 user check: at 375 px the one-line ellipsis cut "Command Center" off. A name wraps instead of truncating. */
+:root[data-ui="hq"] .hq-budgets .hq-bud-name b.hq-ellip { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }

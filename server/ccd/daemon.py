@@ -2857,6 +2857,9 @@ class Daemon(LeadChat, HqDaemon):
     def _budget_apps(self):
         return {p["key"]: p.get("name") or p["key"] for p in self._projects()}
 
+    def _budget_paused(self):
+        return [k for k in self._budget_apps() if registry.paused(k)]
+
     def _budget_settings(self):
         """The newest saved weekly budget body, or None: with none there are no weekly lines and no alerts."""
         db = getattr(self.tasks, "db", None)
@@ -2876,9 +2879,10 @@ class Daemon(LeadChat, HqDaemon):
         settings = row["body"] if row else None
         # An app added after the last save has no share yet (0); one that no longer exists drops out.
         if settings is not None:
-            settings = dict(settings, shares={a: settings["shares"].get(a, 0) for a in apps})
+            # CC-064: a paused app owns no share, even if it was paused after the save (its line reads "no budget").
+            settings = dict(settings, shares={a: 0 if registry.paused(a) else settings["shares"].get(a, 0) for a in apps})
         out = budgets_mod.week_report(db, now, settings, apps, meter_at=self.meter_read_at, names=apps)
-        out["apps"] = [{"key": k, "name": n} for k, n in apps.items()]
+        out["apps"] = [{"key": k, "name": n, "paused": bool(registry.paused(k))} for k, n in apps.items()]
         out["defaultWeek"] = dict(budgets_mod.DEFAULT_WEEK)
         out["changedAt"], out["changedBy"] = (row["at"], row["actor"]) if row else (None, None)
         return out
@@ -2890,7 +2894,7 @@ class Daemon(LeadChat, HqDaemon):
         if actor != "jay" or not developer:
             raise ActionError(403, "Developer Unlock required: the budget is Jay's")
         try:
-            clean = budgets_mod.clean_settings(body, list(self._budget_apps()))
+            clean = budgets_mod.clean_settings(body, list(self._budget_apps()), paused=self._budget_paused())
         except budgets_mod.BudgetError as e:
             raise ActionError(400, str(e))
         self.tasks.add_budget_change(actor, "hq", "settings", clean)

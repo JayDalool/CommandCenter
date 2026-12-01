@@ -44,3 +44,23 @@ for (const [name, width, height] of [["desktop", 1440, 900], ["phone", 390, 844]
     expect(await problems(page, watch)).toEqual([]);
   });
 }
+
+// CC-064 user check: at 375 px "Command Center" was cut off with an ellipsis. Every app name must be fully readable.
+for (const [width, height] of [[375, 812], [1280, 800]] as const) {
+  test(`every app name on the weekly budget is readable at ${width} px`, async ({ page, watch }) => {
+    await page.setViewportSize({ width, height });
+    const apps = [...APPS, { key: "commandcenter", name: "Command Center" }, { key: "gauzemate", name: "GauzeMate", paused: true }];
+    const week = { ...BUDGET_WEEK, apps, lines: [...BUDGET_WEEK.lines, line("commandcenter", "Command Center", 20, 20, 21, 100)] };
+    await page.route("**/api/usage*", (r) => r.fulfill({ json: { available: false, budgetWeek: week } }));
+    await open(page, "budgets");
+    const panel = page.getByRole("region", { name: "Weekly budget" });
+    await expect(panel.getByTestId("bud-blind-spots")).toContainText("Not counted");
+    const names = panel.locator(".hq-bud-line .hq-bud-name b");
+    await expect(names).toHaveCount(5);
+    const cut = await names.evaluateAll((els) => els.filter((e) => e.scrollWidth > e.clientWidth + 1).map((e) => e.textContent));
+    expect(cut).toEqual([]);
+    await expect(names.filter({ hasText: "Command Center" })).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    expect(await problems(page, watch)).toEqual([]);
+  });
+}
