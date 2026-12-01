@@ -2147,44 +2147,30 @@ class Pipeline:
             out.append(self._tx(key, "system:automation", fn))
         return out
 
-    def note_pr_head(self, key, ref, head):
-        """Record a linked PR's head the first time ccd sees it and whenever it moves, so a push counts as progress
-        for the weekly sweep (CC-085). Nothing else persists a push before review. No event when nothing moved."""
-        if not head:
-            return
-        last = self.db.execute(
-            "SELECT e.data FROM ticket_events e JOIN tickets t ON t.id=e.ticket_id WHERE t.key=? AND "
-            "e.kind='pipeline.pr_head' ORDER BY e.id DESC", (str(key).upper(),)).fetchall()
-        for (data,) in last:
-            d = json.loads(data or "{}")
-            if d.get("ref") == ref:
-                if d.get("head") == head:
-                    return
-                break
-        self._tx(key, "system:automation",
-                 lambda tid, t, w, at: ({}, {}, [("pipeline.pr_head", f"PR {ref} head {head[:7]}",
-                                                  {"ref": ref, "head": head})]))
-
-    def quiet_tickets(self, now=None):
-        """CC-085: open tickets with no recorded progress in 5 days, as [{key, title, status, days}], oldest first.
-        Read-only: it writes no question, hold, gate or event, so a reminder can never block a start or hide a gate.
-        Progress is any pipeline step, handoff, answer, status change, linked PR or PR push. A ticket already waiting
-        on a Jay question is skipped (he is already being asked). INBOX and PROPOSED are open too (c1)."""
-        now = _now() if now is None else now
+    def quiet_tickets(self, now=None, heads=None):
+        """CC-085: open tickets with no recorded progress in SWEEP_QUIET, as [{key, status, days}], oldest first. Reads
+        only and returns no title (a title is agent-written text), so a reminder can never block a start, hide a gate or
+        leak words into Slack. Progress is a pipeline step, a status move, a linked PR or, from `heads` (the daemon's
+        {'repo#n': [head, moved_at]}), a push to a linked PR. Skipped: a ticket Jay is already being asked about, one at
+        a gate, and one of a paused project."""
+        now, heads = _now() if now is None else now, heads or {}
         out = []
-        for key, tid, title, status, created in self.db.execute(
-                "SELECT key, id, title, status, created_at FROM tickets WHERE archived=0 AND status IN ('INBOX',"
-                "'PROPOSED','RESEARCHING','READY_TO_IMPLEMENT','IN_PROGRESS','IN_REVIEW','READY_TO_MERGE','VERIFYING',"
-                "'BLOCKED') ORDER BY id").fetchall():
-            if self.db.execute("SELECT 1 FROM ticket_questions WHERE ticket_id=? AND answered_at IS NULL",
-                               (tid,)).fetchone():
+        for key, tid, project, status, created, gate in self.db.execute(
+                "SELECT t.key, t.id, t.project, t.status, t.created_at, w.gate FROM tickets t LEFT JOIN ticket_work w "
+                "ON w.ticket_id=t.id WHERE t.archived=0 AND t.status NOT IN (?,?,?) ORDER BY t.id",
+                CLOSED_STATUSES).fetchall():
+            if gate or registry.paused(project) or self.db.execute(
+                    "SELECT 1 FROM ticket_questions WHERE ticket_id=? AND answered_at IS NULL", (tid,)).fetchone():
                 continue
             last = self.db.execute(
                 "SELECT MAX(at) FROM ticket_events WHERE ticket_id=? AND kind != ? AND "
                 # Only a linked PR is progress: a URL, commit or imported legacy ID says nothing about work (CC-085).
                 "(kind LIKE 'pipeline.%' OR field = 'status' OR (kind = 'linked' AND field = 'pr'))",
                 (tid, flow_mod.STALE_KIND)).fetchone()[0]
-            since = max(last or 0, created or 0)
+            # lower(): a pin may spell the repository in another letter case than the poll (CC-071).
+            pushes = [(heads.get(r.lower()) or (0, 0))[1] for (r,) in self.db.execute(
+                "SELECT ref FROM ticket_links WHERE ticket_id=? AND provider='github' AND kind='pr'", (tid,))]
+            since = max(last or 0, created or 0, *pushes)
             if now - since >= SWEEP_QUIET:
-                out.append({"key": key, "title": title, "status": status, "days": int((now - since) // 86400)})
-        return sorted(out, key=lambda t: -t["days"])
+                out.append((since, tid, {"key": key, "status": status, "days": int((now - since) // 86400)}))
+        return [t for _, _, t in sorted(out, key=lambda x: x[:2])]

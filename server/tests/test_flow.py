@@ -5,7 +5,7 @@ import json
 import unittest
 from unittest import mock
 
-from ccd import flow, pipeline, pipeline_cli
+from ccd import flow, pipeline, pipeline_cli, tasks
 from ccd.pipeline import Pipeline
 from ccd.tasks import TaskError, TaskStore
 
@@ -621,23 +621,52 @@ class StillNeeded(Base):
         self.pl.ask(k, ["Which format?"], "agent:coordinator")                    # waiting on Jay: skipped
         self.assertEqual(self.quiet(t0 + 30 * self.DAY), [])
 
-    def test_a_pr_push_and_a_jay_answer_are_progress(self):
+    def test_a_pushed_head_and_a_jay_answer_are_progress(self):
         k = self.sized()
         t0 = pipeline._now()
-        with mock.patch.object(pipeline, "_now", return_value=t0 + 4 * self.DAY):
-            self.pl.note_pr_head(k, "o/r#1", HEAD)
-            self.pl.note_pr_head(k, "o/r#1", HEAD)                                # same head: recorded once
-        with mock.patch.object(pipeline, "_now", return_value=t0 + 8 * self.DAY):
-            self.pl.note_pr_head(k, "o/r#1", HEAD2)                               # a push
-        n = self.ts.db.execute("SELECT COUNT(*) FROM ticket_events WHERE kind='pipeline.pr_head'").fetchone()[0]
-        self.assertEqual(n, 2)
-        self.assertEqual(self.quiet(t0 + 12 * self.DAY), [])
-        self.assertEqual(self.quiet(t0 + 13.5 * self.DAY), [k])
+        self.ts.link(k, "github", "pr", "O/R#1", None, None, "jay")               # the pin may spell the repository in capitals
+        heads = {"o/r#1": [HEAD, t0 + 4 * self.DAY]}                              # the daemon's record, lower-case keys
+        self.assertEqual(self.pl.quiet_tickets(now=t0 + 9 * self.DAY - 1, heads=heads), [])        # 4 d 23 h 59 m 59 s
+        self.assertEqual([t["key"] for t in self.pl.quiet_tickets(now=t0 + 9 * self.DAY, heads=heads)], [k])   # exactly 5 d
+        self.assertEqual(self.quiet(t0 + 9 * self.DAY), [k])                      # without heads: the old cutoff
         self.pl.ask(k, ["Which format?"], "agent:coordinator")
         qid = self.pl.work(k)["questions"][-1]["id"]
         with mock.patch.object(pipeline, "_now", return_value=t0 + 14 * self.DAY):
             self.pl.answer(k, [{"id": qid, "answer": "CSV"}], "jay")             # Jay's answer
         self.assertEqual(self.quiet(t0 + 18 * self.DAY), [])
+
+    def test_every_open_status_is_listed_oldest_first_without_a_title(self):
+        keys = {}
+        for st in tasks.ALL_STATUSES:
+            keys[st] = self.ticket(description="d")
+            self.ts.db.execute("UPDATE tickets SET status=? WHERE key=?", (st, keys[st]))
+        arch = self.ticket(description="d")
+        self.ts.db.execute("UPDATE tickets SET archived=1 WHERE key=?", (arch,))
+        got = self.pl.quiet_tickets(now=pipeline._now() + 30 * self.DAY)
+        self.assertEqual({t["key"] for t in got}, {k for st, k in keys.items() if st not in ("DONE", "DENIED", "CANCELLED")})
+        self.assertEqual(len(got), 9)
+        self.assertTrue(all(set(t) == {"key", "status", "days"} for t in got))     # no title
+        a, b = self.ticket(), self.ticket()
+        now = pipeline._now()
+        self.ts.db.execute("UPDATE tickets SET created_at=? WHERE key=?", (now - 5 * 86400 - 20 * 3600, b))
+        self.ts.db.execute("UPDATE tickets SET created_at=? WHERE key=?", (now - 5 * 86400 - 3600, a))
+        got = [t for t in self.pl.quiet_tickets(now=now) if t["key"] in (a, b)]
+        self.assertEqual([t["key"] for t in got], [b, a])                          # 5 d 20 h before 5 d 1 h, both "5"
+        self.assertEqual({t["days"] for t in got}, {5})
+
+    def test_a_gate_and_a_paused_project_are_skipped_and_a_ticket_without_work_is_listed(self):
+        k = self.sized()
+        tid = self.ts.db.execute("SELECT id FROM tickets WHERE key=?", (k,)).fetchone()[0]
+        far = pipeline._now() + 30 * self.DAY
+        self.assertEqual(self.quiet(far), [k])                                    # even with no ticket_work row
+        for gate in ("plan", "merge", "ui", "deploy", "failure"):
+            self.ts.db.execute("INSERT INTO ticket_work(ticket_id, gate, updated_at) VALUES (?, ?, 0) ON CONFLICT(ticket_id) "
+                               "DO UPDATE SET gate=excluded.gate", (tid, gate))
+            self.assertEqual(self.quiet(far), [], gate)
+        self.ts.db.execute("UPDATE ticket_work SET gate=NULL WHERE ticket_id=?", (tid,))
+        self.assertEqual(self.quiet(far), [k])
+        with mock.patch.object(pipeline.registry, "paused", lambda project: "paused"):
+            self.assertEqual(self.quiet(far), [])
 
     def test_backlog_tickets_are_listed_and_reading_changes_nothing(self):
         """C1 says every open ticket, so INBOX counts. Listing must write no question, hold, gate or event."""

@@ -14,6 +14,7 @@ rebuilds everything from session.snapshot, GitHub and its own SQLite log, and
 emits events for whatever changed while it was down.
 """
 import asyncio
+import datetime
 import json
 import logging
 import os
@@ -25,6 +26,8 @@ from pathlib import Path
 
 from . import __version__, autonomy, coordid, coordinators, github, ledger, merge_policy, model, profiles, registry, sources
 from . import flow as flow_mod
+from . import chat as chat_mod
+from . import notify as notify_mod
 from . import release as release_mod
 from . import pipeline as pipeline_mod
 from . import workers as workers_mod
@@ -795,6 +798,10 @@ class Daemon(LeadChat, HqDaemon):
                 self.flow_sweep()
             except Exception as e:  # noqa: BLE001 — a stale mark must never stop the git poll
                 log.warning(json.dumps({"msg": "flow stale sweep failed", "error": repr(e)[:200]}))
+            try:
+                self.weekly_quiet_list()
+            except Exception as e:  # noqa: BLE001 — class name only: the text of an error may carry a title (CC-085)
+                log.warning(json.dumps({"msg": "weekly quiet list failed", "error": type(e).__name__}))
             self._git_now.clear()
             try:
                 await asyncio.wait_for(self._git_now.wait(), float(self.cfg["git_seconds"]))
@@ -1927,37 +1934,55 @@ class Daemon(LeadChat, HqDaemon):
             return
         for r in self.pipeline.sweep_stale():
             self._pipeline_result(*r)
-        self.weekly_quiet_list()
 
-    def weekly_quiet_list(self, now=None):
-        """CC-085: at most once a week, one Messages line (and so the Slack DM, through the notifier's chat.reply relay)
-        listing every open ticket with no progress in 5 days. When it was last sent lives in the store, so a ccd restart
-        does not send it twice. Nothing is sent for an empty list, and the list is not written to any ticket: no question,
-        hold, gate or answer is created. Nothing is cancelled; "close" is the existing stale proposal."""
-        if self.pipeline is None or self.chat is None:
+    def weekly_quiet_list(self):
+        """CC-085: at most once a week, one Messages row (author ccd, ref quiet-list) naming every open ticket with no
+        progress in 5 days, and so one Slack DM. The row is its own stamp: a failed write leaves no row and is retried at
+        the next git poll, and a row is never resent after a restart. It carries no title and writes nothing to any ticket
+        (no question, hold, gate or event), so nothing can start, block or cancel because of it."""
+        chat = self.chat
+        if self.pipeline is None or chat is None:
             return None
-        now = _now() if now is None else now
-        last = self.store.get("sweep:quiet_list_at")[0]
-        if isinstance(last, (int, float)) and now - last < pipeline_mod.SWEEP_EVERY:
+        now = chat.clock()   # one clock for the row, the week and the quiet hours
+        n = self.notifier
+        if now - self.started < 900 or notify_mod.in_quiet((n.settings if n else None) or notify_mod.SETTINGS_DEFAULTS, now):
+            return None   # 15 minutes after start the first GitHub poll has answered; 22:00-07:00 sends nothing
+        last = chat.last_at("quiet-list", "ccd")
+        if last is not None and now - last < pipeline_mod.SWEEP_EVERY:
             return None
-        quiet = self.pipeline.quiet_tickets(now)
+        heads = self.store.get("sweep:pr_heads")[0]
+        quiet = self.pipeline.quiet_tickets(now, heads if isinstance(heads, dict) else {})
         if not quiet:
             return None
-        base = str(((self.notifier.conf if self.notifier is not None else {}) or {}).get("link_base")
-                   or "http://localhost:7777").rstrip("/")
-        lines = [f"Still needed? {len(quiet)} open ticket{'s' if len(quiet) != 1 else ''} with no progress in 5 days. "
-                 "On each ticket page: finish it (keep going), move it to backlog (status), or close it "
-                 "(propose it as stale; only you cancel)."]
-        lines += [f"{t['key']} ({t['status']}, {t['days']} days): {t['title']} {base}/#/tasks/{t['key']}"
-                  for t in quiet[:20]]
-        if len(quiet) > 20:
-            lines.append(f"and {len(quiet) - 20} more")
-        # Stored before sending so a failed send is not retried every minute; the next list is a week away.
-        self.store.put("sweep:quiet_list_at", now)
-        msg = self._chat_add("cto", "lead", "agent:cto", "\n".join(lines), via="cli")
-        self._event("chat", "chat.reply", f"quiet-ticket list sent in Messages ({len(quiet)} tickets)",
-                    data={"conversation": "cto", "messageId": msg["id"], "author": "agent:cto", "files": 0})
+        base = str(((n.conf if n is not None else {}) or {}).get("link_base") or "http://localhost:7777").rstrip("/")
+        old = sorted([p["key"] for p in self.cfg["projects"] if not registry.paused(p["key"]) and not self._gh_fresh(
+            self.gh.get(p["key"]), now)] + [s for s, e in self.gh_repos.items() if not self._gh_fresh(e, now)])
+        head = ["Automatic weekly list from Command Center, written by no agent. Still needed? "
+                f"{len(quiet)} open ticket{'s' if len(quiet) != 1 else ''} with no progress in 5 days, oldest first. "
+                "Open one to keep, move or cancel it; to have it closed, ask its lead to propose it as stale. Only you cancel."]
+        if old:
+            head.append(f"GitHub data is old for {', '.join(old)}: a push there may be missing.")
+
+        def build(rows):
+            out, size = list(head), len("\n".join(head))
+            for i, r in enumerate(rows):
+                if size + 1 + len(r) + (0 if i == len(rows) - 1 else 14) > chat_mod.TEXT_MAX:   # room for "+N more"
+                    return out + [f"+{len(rows) - i} more"], False
+                out.append(r)
+                size += 1 + len(r)
+            return out, True
+        url = lambda t: f"{base}/#/tasks/{t['key']}"
+        lines, whole = build([f"{t['key']} {t['status']} {t['days']}d {url(t)}" for t in quiet])
+        if not whole:   # the key ends the address, so the shorter line loses nothing
+            lines, _ = build([f"{t['days']}d {t['status']} {url(t)}" for t in quiet])
+        msg = chat.add("cto", "lead", "ccd", "\n".join(lines), via="cli", ref="quiet-list")
+        self._event("chat", "chat.quiet_list", f"weekly quiet-ticket list ({len(quiet)} tickets)",
+                    data={"conversation": "cto", "messageId": msg["id"], "count": len(quiet)})
         return msg
+
+    @staticmethod
+    def _gh_fresh(entry, now):
+        return bool((entry or {}).get("asOf")) and now - entry["asOf"] <= 900
 
     def task_session(self, key):
         """The ticket's task Claude session, from the one resolver (coordid.task_session). A pane that is any
@@ -3019,6 +3044,8 @@ class Daemon(LeadChat, HqDaemon):
             data = g["data"]
             # Stored data from before this process started never moves a pinned ticket.
             fresh = bool(g.get("asOf")) and g["asOf"] >= self.started
+            if fresh:
+                self._note_heads(p["repo"], data.get("prs"))
 
             def mine(k):
                 return prefixes.get(k.rsplit("-", 1)[0]) == p["key"] and self.tasks.exists(k)
@@ -3065,9 +3092,6 @@ class Daemon(LeadChat, HqDaemon):
                                    else f"PR #{n} new head {sha}" if self.pipeline.review_head(k)
                                    else f"PR #{n} is open")
                             self._auto(k, frm, "IN_REVIEW", why)
-                        # A push is progress for every ticket, in the pipeline or not: the weekly sweep asks
-                        # both kinds (CC-085).
-                        self.pipeline.note_pr_head(k, ref, pr_state["head"])
                         if self.pipeline.participating(k):
                             # A pipeline ticket: only its recorded review, tied to this PR's head, decides.
                             self._pipeline_result(*self.pipeline.sync_pr(k, pr_state))
@@ -3109,6 +3133,7 @@ class Daemon(LeadChat, HqDaemon):
                 continue
             self._auto_seen[("repo", slug)] = entry["asOf"]
             data = entry["data"]
+            self._note_heads(entry["slug"], data.get("prs"))
             for pr in data.get("prs") if isinstance(data.get("prs"), list) else []:
                 try:
                     ref = f"{entry['slug']}#{pr['number']}"
@@ -3124,6 +3149,36 @@ class Daemon(LeadChat, HqDaemon):
                             pins[ref.lower()], ref, m.get("headRefOid"), (m.get("mergeCommit") or {}).get("oid")))
                 except Exception as e:  # noqa: BLE001
                     log.warning(json.dumps({"msg": "ticket automation skipped a pinned merge", "error": repr(e)[:200]}))
+
+    def _note_heads(self, slug, prs):
+        """CC-085: remember each open PR's head and when it last moved, in the store and never in a ticket (a ticket
+        write would reset its 48-hour stale mark and date a cancelled ticket): the weekly list counts a push as progress.
+        A PR first seen is dated by its own updatedAt, not now, or every ticket with an open PR would drop off the
+        first list. Runs inside ticket automation, so it must never raise."""
+        if not isinstance(prs, list):
+            return   # an error answer must not wipe the record
+        try:
+            now, mine = _now(), slug.lower() + "#"
+            old = self.store.get("sweep:pr_heads")[0]
+            old = old if isinstance(old, dict) else {}
+            new = {k: v for k, v in old.items() if not k.startswith(mine)}   # closed PRs leave; other repositories stay
+            for pr in prs:
+                if not isinstance(pr, dict) or type(pr.get("number")) is not int:
+                    continue
+                k, head = f"{mine}{pr['number']}", pr.get("headRefOid") or ""
+                was = old.get(k) if isinstance(old.get(k), list) and len(old[k]) == 2 else None
+                if was and (not head or was[0] == head):
+                    new[k] = was
+                elif head:
+                    try:
+                        at = datetime.datetime.fromisoformat(pr["updatedAt"].replace("Z", "+00:00")).timestamp() \
+                            if not was else now
+                    except (KeyError, AttributeError, ValueError, TypeError):
+                        at = now
+                    new[k] = [head, min(at, now)]
+            self.store.put("sweep:pr_heads", new)
+        except Exception as e:  # noqa: BLE001
+            log.warning(json.dumps({"msg": "pr head record skipped", "error": type(e).__name__}))
 
     def _pin_open(self, owner, pr, ref):
         """CC-071: a pinned PR is open: its owner reaches review on the PR's first or a new head, and its recorded

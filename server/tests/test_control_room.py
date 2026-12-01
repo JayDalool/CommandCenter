@@ -691,7 +691,7 @@ class ControlRoomApi(PipelineApi):
 
     def _chat_on(self):
         from ccd import chat as chat_mod
-        base = tempfile.mkdtemp(prefix="quiet-list-")
+        self._base = base = tempfile.mkdtemp(prefix="quiet-list-")
         self.daemon.chat = chat_mod.Chat(os.path.join(base, "chat.db"), os.path.join(base, "files"), 1 << 20)
 
         def off():
@@ -701,55 +701,195 @@ class ControlRoomApi(PipelineApi):
             shutil.rmtree(base)
         self.addCleanup(off)
 
-    def test_the_weekly_quiet_list_is_one_messages_line_once_a_week_also_after_a_restart(self):
-        """CC-085: one Messages line per week listing quiet tickets; no question, hold or gate is written."""
+    # CC-085: a Wednesday noon in Winnipeg, far enough ahead that every ticket made now has been quiet for months.
+    T0 = __import__("datetime").datetime(2027, 6, 16, 17, 0, tzinfo=__import__("datetime").timezone.utc).timestamp()
+    MARK = "MARK-7f3a"
+
+    def _list_at(self, at, started_ago=3600):
+        self.daemon.chat.clock = lambda: at
+        self.daemon.started = at - started_ago
+        return self.daemon.weekly_quiet_list()
+
+    def _dump(self):
+        db = self.tickets.db
+        return {t: db.execute(f"SELECT * FROM {t}").fetchall() for (t,) in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()}
+
+    def test_the_weekly_quiet_list_is_one_row_that_is_its_own_stamp_also_after_a_restart(self):
+        """CC-085 c10, c12, c13: one Messages row a week from ccd (not agent:cto), no title, nothing written to tasks.db."""
+        from ccd import chat as chat_mod
         from ccd.store import Store
         self._chat_on()
-        self.ticket("IN_PROGRESS")
-        t0 = pipeline_mod._now() + 6 * 86400
-        q_before = self.tickets.db.execute("SELECT COUNT(*) FROM ticket_questions").fetchone()[0]
-        msg = self.daemon.weekly_quiet_list(now=t0)
-        self.assertIsNotNone(msg)
-        self.assertEqual((msg["conversation"], msg["side"]), ("cto", "lead"))
-        self.assertIn("SV-056", msg["text"])
+        self.tickets.create("samvision", f"{self.MARK} client token: x", number=56, status="IN_PROGRESS")
+        before = self._dump()
+        msg = self._list_at(self.T0)
+        self.assertEqual((msg["conversation"], msg["side"], msg["author"], msg["ref"]), ("cto", "lead", "ccd", "quiet-list"))
+        self.assertIn("written by no agent", msg["text"])
+        self.assertIn("SV-056 IN_PROGRESS", msg["text"])
         self.assertIn("/#/tasks/SV-056", msg["text"])
-        self.assertEqual(self.tickets.db.execute("SELECT COUNT(*) FROM ticket_questions").fetchone()[0], q_before)
-        self.assertEqual(self.daemon.pipeline.held("SV-056"), [])
-        self.assertEqual(self.daemon.pipeline.gate_counts()["open"], 0)
-        self.assertTrue(any(e["kind"] == "chat.reply" for e in self.store.since(0)))   # the notifier relays this to Slack
-        self.assertIsNone(self.daemon.weekly_quiet_list(now=t0 + 3 * 86400))           # the same week
-        self.store.close()                                                             # a ccd restart: same database
+        self.assertNotIn(self.MARK, msg["text"])                                       # no title, ever
+        self.assertEqual(self._dump(), before)                                         # c12: every table identical
+        kinds = [e["kind"] for e in self.store.since(0)]
+        self.assertIn("chat.quiet_list", kinds)
+        self.assertNotIn("chat.reply", kinds)                                          # that kind relays as the CTO
+        self.assertNotIn(self.MARK, json.dumps(self.store.since(0)))
+        self.assertIsNone(self._list_at(self.T0 + 3 * 86400))
+        self.assertIsNone(self._list_at(self.T0 + 7 * 86400 - 60))                     # 6 d 23 h 59 m
+        self.store.close()                                                             # a ccd restart: both databases reopen
         self.store = self.daemon.store = Store(self.store.path)
-        self.assertIsNone(self.daemon.weekly_quiet_list(now=t0 + 6.5 * 86400))
-        self.assertIsNotNone(self.daemon.weekly_quiet_list(now=t0 + 7.5 * 86400))
-        self.assertEqual(len(self.daemon.chat.history("cto")), 2)
+        self.daemon.chat.close()
+        self.daemon.chat = chat_mod.Chat(os.path.join(self._base, "chat.db"), os.path.join(self._base, "files"), 1 << 20)
+        self.assertIsNone(self._list_at(self.T0 + 7 * 86400 - 60))
+        self.assertIsNotNone(self._list_at(self.T0 + 7 * 86400))                       # exactly a week
+        self.assertIsNone(self._list_at(self.T0 + 7 * 86400 + 5))                      # two calls in one tick: one list
+        self.assertEqual([m["author"] for m in self.daemon.chat.history("cto")], ["ccd", "ccd"])
 
-    def test_an_empty_quiet_list_sends_nothing_and_a_ticket_waiting_on_jay_is_left_out(self):
+    def test_an_empty_list_writes_nothing_and_a_ticket_waiting_on_jay_a_gate_or_a_pause_is_left_out(self):
         self._chat_on()
-        self.assertIsNone(self.daemon.weekly_quiet_list(now=pipeline_mod._now() + 30 * 86400))   # no tickets
+        self.assertIsNone(self._list_at(self.T0))                                      # no tickets
         self.ticket("INBOX")
-        self.step("ask", {"questions": ["Which?"]})                                              # waiting on Jay
-        self.assertIsNone(self.daemon.weekly_quiet_list(now=pipeline_mod._now() + 30 * 86400))
+        self.step("ask", {"questions": ["Which?"]})                                    # waiting on Jay
+        self.assertIsNone(self._list_at(self.T0))
         self.assertEqual(self.daemon.chat.history("cto"), [])
+        q = self.tickets.db.execute("SELECT id FROM ticket_questions").fetchone()[0]
+        self.tickets.db.execute("UPDATE ticket_questions SET answered_at=1, answer='x' WHERE id=?", (q,))
+        self.assertIsNotNone(self._list_at(self.T0))                                   # an empty one did not use up the week
 
-    def test_a_push_to_the_pr_of_a_ticket_outside_the_pipeline_is_progress_for_the_quiet_list(self):
-        """CC-085 review: the GitHub poll must record PR head moves for tickets that are not in the pipeline too."""
+    def test_the_list_waits_15_minutes_after_start_and_quiet_hours_and_names_stale_github_data(self):
+        self._chat_on()
+        self.ticket("INBOX")
+        self.assertIsNone(self._list_at(self.T0, started_ago=899))                     # 14 min 59 s
+        self.assertIsNone(self._list_at(self.T0 + 10 * 3600))                          # 22:00 in Winnipeg: quiet hours
+        msg = self._list_at(self.T0, started_ago=900)
+        self.assertIsNotNone(msg)
+        line2 = msg["text"].split("\n")[1]
+        self.assertTrue(line2.startswith("GitHub data is old for "), msg["text"])      # nothing was polled
+        self.assertNotIn("gauzemate", line2)                                           # a paused project is never named
+        self.assertIn("samvision", line2)
+        week = self.T0 + 8 * 86400
+        for p in self.daemon.cfg["projects"]:
+            self.daemon.gh[p["key"]] = {"asOf": week - 10, "data": {"prs": []}}
+        self.daemon.gh_repos.clear()
+        self.assertNotIn("GitHub data is old", self._list_at(week)["text"])
+
+    def test_150_tickets_are_all_shown_and_400_end_in_whole_lines_and_a_count(self):
+        self._chat_on()
+        for n in range(1, 151):
+            self.tickets.create("gyst", "t", number=n, status="READY_TO_IMPLEMENT")
+        self.daemon.notifier = type("N", (), {"conf": {"link_base": "https://" + "h" * 40 + ".example.test"},
+                                              "settings": None})()
+        self.assertIsNotNone(self._list_at(self.T0))
+        first = self.daemon.chat.history("cto")[0]["text"].split("\n")
+        self.assertEqual(sum("/#/tasks/" in x for x in first), 150)
+        for n in range(151, 401):
+            self.tickets.create("gyst", "t", number=n, status="READY_TO_IMPLEMENT")
+        msg = self._list_at(self.T0 + 7 * 86400)
+        lines = msg["text"].split("\n")
+        self.assertLessEqual(len(msg["text"]), 16000)
+        shown = [x for x in lines if "/#/tasks/" in x]
+        self.assertRegex(lines[-1], r"^\+\d+ more$")
+        self.assertEqual(len(shown) + int(lines[-1][1:].split()[0]), 400)
+        self.assertTrue(all(x.endswith("/#/tasks/" + x.rsplit("/", 1)[1]) and x.rsplit("/", 1)[1].startswith("GYST-")
+                            for x in shown))                                           # each address whole, ends with its key
+        for extra in range(1, 16):   # the "+N more" line must fit at every base length, not only this one
+            self.daemon.notifier.conf = {"link_base": "https://" + "h" * (40 + extra) + ".example.test"}
+            text = self._list_at(self.T0 + (7 * extra + 7) * 86400)["text"]
+            self.assertLessEqual(len(text), 16000)
+            self.assertRegex(text.split("\n")[-1], r"^\+\d+ more$")
+
+    def test_a_failed_write_leaves_no_stamp_and_a_failed_event_sends_no_second_list(self):
+        self._chat_on()
+        self.ticket("INBOX")
+        real = self.daemon.chat.add
+
+        def boom(*a, **kw):
+            raise RuntimeError(self.MARK)
+        self.daemon.chat.add = boom
+        with self.assertRaises(RuntimeError):
+            self._list_at(self.T0)
+        self.daemon.chat.add = real
+        self.assertEqual(self.daemon.chat.history("cto"), [])                          # no row, no stamp
+        self.daemon._event, ev = (lambda *a, **kw: (_ for _ in ()).throw(RuntimeError(self.MARK))), self.daemon._event
+        with self.assertRaises(RuntimeError):
+            self._list_at(self.T0 + 300)                                               # the row is written, the event is not
+        self.daemon._event = ev
+        self.assertEqual(len(self.daemon.chat.history("cto")), 1)
+        self.assertIsNone(self._list_at(self.T0 + 600))                                # the row is the stamp: no second list
+
+    def test_the_git_loop_goes_on_when_the_list_raises_and_logs_only_the_class_name(self):
+        from unittest import mock
+        self.daemon.cfg["git_seconds"] = 0.01
+
+        def boom():
+            self.daemon._stopping = True
+            raise ValueError(self.MARK)
+        with mock.patch.object(self.daemon, "weekly_quiet_list", boom), self.assertLogs("ccd", "WARNING") as cm:
+            self.client.portal.call(self.daemon.git_loop)
+        self.assertTrue(any("weekly quiet list failed" in m for m in cm.output))
+        self.assertNotIn(self.MARK, "\n".join(cm.output))
+        self.assertIn("ValueError", "\n".join(cm.output))
+        self.daemon._stopping = False
+
+    def _heads(self):
+        return self.daemon.store.get("sweep:pr_heads")[0]
+
+    def test_a_polled_head_is_recorded_once_dated_by_its_first_sight_and_moves_with_a_push(self):
+        """CC-085 c11: key-led and hand-linked PRs; first sight is no push; a moved head is; nothing is written to a ticket."""
         from unittest import mock
         from .helpers import pr
-        t, _ = self.tickets.create("samvision", "plain ticket", number=91, status="IN_PROGRESS")
-        key = t["key"]
-        self.assertFalse(self.daemon.pipeline.participating(key))
-        t0 = pipeline_mod._now()
+        self.tickets.create("samvision", "plain", number=91, status="IN_PROGRESS")
+        before = self._dump()
+        self.gh.data["samvision"]["prs"] = [dict(pr(191, "SV-091: x"), headRefOid="a1" * 20)]
+        self.poll()
+        key = "jaydalool/samvisionai#191"
+        self.assertEqual(self._heads()[key], ["a1" * 20, 1790899200.0])                # updatedAt 2026-10-02, not now
+        dump = self._dump()
+        dump["ticket_events"] = [e for e in dump["ticket_events"] if e[4] != "linked"]
+        self.assertEqual({t: v for t, v in dump.items() if t not in ("tickets", "ticket_links", "ticket_events")},
+                         {t: v for t, v in before.items() if t not in ("tickets", "ticket_links", "ticket_events")})
+        self.poll()
+        self.assertEqual(self._heads()[key][1], 1790899200.0)                          # same head: unchanged
+        with mock.patch("ccd.daemon._now", return_value=1.9e9):
+            self.gh.data["samvision"]["prs"] = [dict(pr(191, "SV-091: x"), headRefOid="b2" * 20)]
+            self.poll()
+        self.assertEqual(self._heads()[key], ["b2" * 20, 1.9e9])                       # a push
+        self.gh.data["samvision"]["prs"] = [dict(pr(191, "SV-091: x"), headRefOid="")]
+        self.poll()
+        self.assertEqual(self._heads()[key], ["b2" * 20, 1.9e9])                       # no head: the entry stays
+        self.gh.data["samvision"]["prs"] = []
+        self.poll()
+        self.assertNotIn(key, self._heads())                                           # a closed PR leaves
+        q = self.daemon.pipeline.quiet_tickets
+        self.assertEqual(q(now=1.9e9 + 4.9 * 86400, heads={key: ["x", 1.9e9]}), [])
 
-        def push(head, at):
-            self.gh.data["samvision"]["prs"] = [dict(pr(191, f"{key}: x"), headRefName=f"{key}-f", headRefOid=head)]
-            with mock.patch.object(pipeline_mod, "_now", return_value=at):
-                self.poll()
-        push("a1" * 20, t0)
-        push("b2" * 20, t0 + 4 * 86400)                                               # a push on day 4
-        quiet = lambda at: [x["key"] for x in self.daemon.pipeline.quiet_tickets(now=at)]  # noqa: E731
-        self.assertEqual(quiet(t0 + 6 * 86400), [])                                    # 2 quiet days only
-        self.assertEqual(quiet(t0 + 9.5 * 86400), [key])
+    def test_the_head_record_survives_an_error_a_bad_node_and_a_failing_store_without_touching_tickets(self):
+        from unittest import mock
+        from .helpers import pr
+        self.tickets.create("samvision", "plain", number=92, status="IN_PROGRESS")
+        self.daemon.store.put("sweep:pr_heads", {"other/repo#5": ["h", 5.0]})
+        good = dict(pr(192, "SV-092: x"), headRefOid="c3" * 20, updatedAt="garbage")
+        # Malformed nodes go to the recorder directly: the rest of the snapshot refuses them before it gets this far.
+        self.daemon._note_heads("JayDalool/SamVisionAI", [None, {"number": "7"}, {"title": "no number"}, good])
+        self.gh.data["samvision"]["prs"] = [good]
+        self.poll()
+        h = self._heads()
+        self.assertEqual(h["other/repo#5"], ["h", 5.0])                                # other repositories stay
+        self.assertEqual(h["jaydalool/samvisionai#192"][0], "c3" * 20)                 # a good node beside bad ones
+        self.assertEqual(self.tickets.get("SV-092")["status"], "IN_REVIEW")
+        self.daemon._note_heads("JayDalool/SamVisionAI", {"error": "x"})              # an error answer wipes nothing
+        self.assertEqual(self._heads(), h)
+        self.tickets.create("samvision", "plain", number=93, status="IN_PROGRESS")
+        self.gh.data["samvision"]["prs"] = [good, dict(pr(193, "SV-093: x"), headRefOid="d4" * 20)]
+        put = self.daemon.store.put
+
+        def fail_for_heads(key, value):
+            if key == "sweep:pr_heads":
+                raise RuntimeError(self.MARK)
+            return put(key, value)
+        with mock.patch.object(self.daemon.store, "put", fail_for_heads), self.assertLogs("ccd", "WARNING") as cm:
+            self.poll()
+        self.assertNotIn(self.MARK, "\n".join(cm.output))
+        self.assertEqual(self.tickets.get("SV-093")["status"], "IN_REVIEW")           # automation went on as before
 
     def test_the_task_check_sends_one_fixed_message_to_the_idle_coordinator(self):
         self.ticket("INBOX")

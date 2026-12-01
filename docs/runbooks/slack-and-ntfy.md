@@ -194,3 +194,13 @@ Read the ledger: `sqlite3 ccd.db "select value from kv where key='release_mail:<
 A failed digest raises the alert `mail:<project>:<window>` until a later digest is delivered or Release email is switched
 off, and each failure is a `notify.failed` event. Changing the window within the mailed release sends nothing more; a
 window moved to a later day after the mailed one ended gets its own digest.
+
+## Weekly quiet-ticket list (CC-085)
+
+Once a week, outside quiet hours and not within 15 minutes of a ccd start, ccd sends one DM: the Messages row `quiet-list`
+(author `ccd`, event `chat.quiet_list`), written by no agent, no ticket titles, whole ticket lines up to about 3800
+characters and `+N more in Command Center, Messages`. A reply in its thread gets one fixed answer ("Nothing was done") and
+reaches no lead, ticket, gate or question; its thread root is never pruned. Limits: if Slack took a post but its answer was
+lost, a reply there goes to the CTO; a DM is lost if ccd dies right after writing the row (Messages has it); a PR comment
+can delay a first listing (updatedAt); a push made just before a PR closes goes with the PR. Rollback: revert the merge;
+the `sweep:pr_heads` key and the rows are inert.
