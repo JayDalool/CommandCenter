@@ -43,7 +43,8 @@ Limits Jay should know:
 
 A separate CC ticket and PR, after steps 1 to 6. It removes the registry `paused` line **and** sets the profile's
 `mode`, `paused = ""` and any `[target]` Jay chooses, with the pause tests and the FLOW line updated. One half alone
-fails the drift test. Codex reviews it; Jay merges and restarts. It releases messages queued for the lead.
+fails the drift test. Codex reviews it; Jay merges and restarts.
+Messages queued for the lead then become eligible for delivery.
 
 ## d. Rollback, in this order
 
@@ -52,7 +53,8 @@ fails the drift test. Codex reviews it; Jay merges and restarts. It releases mes
    can still be stepped once the row is gone. Removing the row clears the
    pause on existing ZL tickets: with no registry row, ccd has no pause to read for `zaylolabs` and does not check the
    config entry, so an agent that declares itself could still step a kept ticket (`ZL-001`) even with the entry
-   removed. A `go-live.sh` rollback does the same without a PR. Pinned by a test; this is a known limit, not a fix.
+   removed. A `go-live.sh` rollback does the same without a PR. A test pins only the pause helper (no row, no pause),
+   not a stepped ticket or a rollback; this is a known limit, not a fix.
    Stop work in ZL sessions; close open `repo:ZL`, `codex:ZL`, `claude:ZL` and ZL ticket terminals.
 2. Remove the `zaylolabs` entry from `projects` and `task_projects`, and its `dispatch_projects` and Slack channel
    keys. Restart ccd.
