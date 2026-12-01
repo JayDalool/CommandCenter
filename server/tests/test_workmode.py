@@ -129,17 +129,41 @@ class Supervisor(unittest.TestCase):
         cap = workmode.TRIAGE_SHOW
         first = self.w.triage_order("commandcenter", blocked, now=T0)
         self.assertEqual(keys(first)[:cap], [f"CC-{n}" for n in range(1, 11)])
-        self.w.triage_named("commandcenter", keys(first[:cap]), now=T0)
+        self.w.nudged("commandcenter", now=T0, triaged=keys(first[:cap]))
         second = self.w.triage_order("commandcenter", blocked, now=T0 + 600)
         self.assertEqual(keys(second), ["CC-11", "CC-12"])                       # only the ones not yet named today
         self.assertIn("triage today: CC-11, CC-12.", reminder_text("commandcenter", [], now=T0, blocked=second))
-        self.w.triage_named("commandcenter", keys(second[:cap]), now=T0 + 600)
+        self.w.nudged("commandcenter", now=T0 + 600, triaged=keys(second[:cap]))
         self.assertEqual(self.w.triage_order("commandcenter", blocked, now=T0 + 1200), [])   # no restart that day
         self.assertNotIn("triage today", reminder_text("commandcenter", [], now=T0, blocked=[]))
         self.assertEqual(keys(self.w.triage_order("commandcenter", blocked, now=T0 + 86400))[:2], ["CC-1", "CC-2"])
         self.w.set("commandcenter", False, now=T0 + 1300)                        # off: nothing is recorded
         self.w.set("commandcenter", True, now=T0 + 1300)                         # the day's record survives the switch
         self.assertEqual(self.w.triage_order("commandcenter", blocked, now=T0 + 1300), [])
+
+    def test_a_reminder_delivered_as_work_mode_goes_off_is_still_recorded_in_one_save(self):
+        # CC-076 Codex round 4, finding 1: the switch-off during the send used to drop the delivery record, and the
+        # count and the named keys were two saves a restart could split.
+        saves = []
+        real = self.w._save
+        self.w._save = lambda: (saves.append(1), real())
+        self.w.set("commandcenter", False, now=T0 + 10)
+        saves.clear()
+        self.w.nudged("commandcenter", now=T0 + 20, triaged=["CC-1"])
+        self.assertEqual(len(saves), 1)
+        reloaded = WorkMode(self.path)
+        blocked = triage([row("CC-1", status="BLOCKED", triage_=True, number=1)])
+        reloaded.set("commandcenter", True, now=T0 + 30)
+        self.assertEqual(reloaded.triage_order("commandcenter", blocked, now=T0 + 30), [])
+        self.assertEqual(reloaded.get("commandcenter").get("dayCount"), 1)
+
+    def test_triage_lists_blocked_owner_action_and_legal_tickets_the_api_marks(self):
+        # CC-076 Codex round 4, finding 2: GET /api/tasks marks them needsTriage, so the public list must too.
+        rows = [row("CC-1", status="BLOCKED", type_="OWNER_ACTION", triage_=True, number=1),
+                row("CC-2", status="BLOCKED", flags=("needs:legal",), triage_=True, number=2),
+                row("CC-3", status="BLOCKED", type_="OWNER_ACTION", number=3)]
+        self.assertEqual([r["key"] for r in triage(rows)], ["CC-1", "CC-2"])
+        self.assertEqual(movable(rows), [])                                      # still not work the lead can move
 
     def test_off_projects_are_never_reminded_and_switching_validates(self):
         self.assertIsNone(self.w.decide("samvision", "idle", None, 3, now=T0 + 3600))
@@ -356,6 +380,46 @@ class WorkModeApi(ApiBase):
         self.tick()
         self.assertEqual(len(self.prompts()), 1)                                 # nothing left to name: no reminder
         self.assertEqual(self.daemon.work.get("samvision")["why"], "nothing can move without Jay")
+
+    def test_a_reminder_delivered_as_work_mode_switches_off_is_still_recorded_and_not_named_again(self):
+        # CC-076 Codex finding on 33371fe: off while the prompt was in flight discarded the record, and a restart
+        # between two saves could too; the count and the names now go in one save, kept by set() for the day.
+        for n in range(1, 4):
+            self.tickets.create("samvision", f"stuck {n}", number=n, status="BLOCKED")
+        self.put("samvision", True, self.dev())
+        self.fake.tails["wE:p2"] = self.EMPTY_PROMPT
+        self.idle_long_ago()
+        sent = self.daemon.herdr.prompt
+
+        async def prompt_then_switch_off(*a, **kw):
+            out = await sent(*a, **kw)
+            self.daemon.work.set("samvision", False)             # Jay switches off before the caller resumes
+            return out
+        self.daemon.herdr.prompt = prompt_then_switch_off
+        self.tick()
+        self.daemon.herdr.prompt = sent
+        [p] = self.prompts()
+        self.assertIn("triage today: SV-001, SV-002, SV-003.", p["text"])
+        self.daemon.work = WorkMode(self.daemon.work.path)                # what a restart reads back
+        self.assertEqual(self.daemon.work.get("samvision")["triaged"], ["SV-001", "SV-002", "SV-003"])
+        self.put("samvision", True, self.dev())
+        self.idle_long_ago()
+        self.tick()
+        self.assertEqual(len(self.prompts()), 1)                                 # none named twice that day
+        self.assertEqual(self.get("/api/work-mode").json()["projects"]["samvision"]["triage"], [])
+        self.assertEqual(self.get("/api/work-mode").json()["projects"]["samvision"]["remindersToday"], 1)
+
+    def test_a_blocked_owner_action_ticket_with_no_owner_is_on_the_triage_line_as_in_get_api_tasks(self):
+        # CC-076 Codex finding on 33371fe: GET /api/tasks marked it needsTriage but work mode left it out.
+        self.tickets.create("samvision", "renew the domain", number=7, status="BLOCKED", type="OWNER_ACTION")
+        self.assertTrue(self.get("/api/tasks/SV-007").json()["needsTriage"])
+        self.assertEqual(self.get("/api/work-mode").json()["projects"]["samvision"]["triage"], ["SV-007"])
+        self.put("samvision", True, self.dev())
+        self.fake.tails["wE:p2"] = self.EMPTY_PROMPT
+        self.idle_long_ago()
+        self.tick()
+        [p] = self.prompts()
+        self.assertIn("triage today: SV-007.", p["text"])
 
     def test_a_lead_that_turns_busy_before_the_send_gets_nothing_and_nothing_is_counted(self):
         self.tickets.create("samvision", "feature", number=56, status="INBOX")

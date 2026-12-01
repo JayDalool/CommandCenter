@@ -1116,6 +1116,9 @@ class TeamThreads(ReplyBase):
              "No next step or owner: the lead triages it today"),
             ({"blocked": {"at": 1}, "handoff": {"next": "Old", "owner": "lead", "at": 0}},
              "No next step or owner: the lead triages it today"),
+            # Codex finding on 33371fe: an open question clears triage; a handoff older than the block is not the step.
+            ({"blocked": {"at": 5}, "openQuestions": 1, "handoff": {"next": "Old", "owner": "lead", "at": 1}},
+             "Next: Jay's answer to the open question"),
         ]
         for work, expect in cases:
             self.d.task_work = lambda key, work=work: work

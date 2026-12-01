@@ -1085,8 +1085,11 @@ class Notifier:
                     text = f"{text}\nNext: {str(blocked['action'])[:220]} (owner: {blocked['owner']})"
                 elif not still:
                     h = work.get("handoff") or {}
-                    step = (f"{str(h['next'])[:220]} (owner: {h['owner']})" if h.get("next") and h.get("owner")
-                            else "Jay's answer to the open question")
+                    # Only a handoff newer than the block names its next step (as triage_needed); an older one is
+                    # stale, and what clears triage then is the open question (CC-076 Codex finding on 33371fe).
+                    later = (h.get("at") or 0) > ((work.get("blocked") or {}).get("at") or 0)
+                    step = (f"{str(h['next'])[:220]} (owner: {h['owner']})"
+                            if later and h.get("next") and h.get("owner") else "Jay's answer to the open question")
                     text = f"{text}\nNext: {step}"
                 else:
                     text = f"{text}\nNo next step or owner: the lead triages it today"

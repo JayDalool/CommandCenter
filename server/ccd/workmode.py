@@ -122,8 +122,10 @@ def movable(rows):
 
 
 def triage(rows):
-    """Blocked tickets with no next step and owner (c20), by ticket number: the lead triages them today."""
-    return sorted((r for r in rows if _free(r) and r.get("status") == "BLOCKED" and r.get("needsTriage")),
+    """Blocked tickets with no next step and owner (c20), by ticket number: the lead triages them today. Exactly the
+    rows GET /api/tasks and `pipeline_cli tasks` mark needsTriage: Jay's own to-dos and lawyer questions included
+    (CC-076 Codex finding on 33371fe), since naming who owns the next step (`jay` among them) is the lead's job."""
+    return sorted((r for r in rows if r.get("status") == "BLOCKED" and r.get("needsTriage")),
                   key=lambda r: r.get("number") or 0)
 
 
@@ -268,16 +270,27 @@ class WorkMode:
             s.update(why=why, idleSince=None)
             self._save()
 
-    def nudged(self, project, now=None):
-        """A reminder reached the idle lead: count it."""
+    def nudged(self, project, now=None, triaged=()):
+        """A reminder reached the idle lead: count it, and record the blocked tickets it named (`triaged`) as named
+        today. CC-076 Codex finding on 33371fe: both go in one save, so a restart between two saves cannot keep the
+        count and lose the names; and a reminder delivered while Work Mode was switched off mid-send is still recorded
+        in the day's record that set() keeps, so switching back on the same day does not name its tickets again."""
         now = _now() if now is None else now
-        s = self.state.get(project)
-        if s is None or project not in self.on:
-            return
         today = _day(now)
+        s = self.state.get(project)
+        if s is None:
+            if project in self.on:
+                return
+            s = self.state[project] = {}                    # switched off while the reminder was being sent
         count = (s.get("dayCount") or 0) + 1 if s.get("day") == today else 1
-        s.update(quiet=self._quiet(s, s.get("progressAt") or 0), lastNudgeAt=now, idleSince=None, day=today,
-                 dayCount=count, why="reminded")
+        upd = {"day": today, "dayCount": count}
+        if triaged:
+            named = set(s.get("triaged") or []) if s.get("triagedDay") == today else set()
+            upd.update(triagedDay=today, triaged=sorted(named | set(triaged)))
+        if project in self.on:
+            upd.update(quiet=self._quiet(s, s.get("progressAt") or 0), lastNudgeAt=now, idleSince=None,
+                       why="reminded")
+        s.update(upd)
         self._save()
 
     def triage_order(self, project, blocked, now=None):
@@ -289,17 +302,6 @@ class WorkMode:
         s = self.state.get(project) or {}
         named = set(s.get("triaged") or []) if s.get("triagedDay") == _day(now) else set()
         return sorted((r for r in blocked if r["key"] not in named), key=lambda r: r.get("number") or 0)
-
-    def triage_named(self, project, keys, now=None):
-        """A reminder naming `keys` reached the lead: they are not named again today."""
-        now = _now() if now is None else now
-        s = self.state.get(project)
-        if s is None or project not in self.on or not keys:
-            return
-        today = _day(now)
-        named = set(s.get("triaged") or []) if s.get("triagedDay") == today else set()
-        s.update(triagedDay=today, triaged=sorted(named | set(keys)))
-        self._save()
 
     def public(self, project, now=None):
         """What the screen shows for one project."""

@@ -1201,9 +1201,9 @@ class Daemon(LeadChat, HqDaemon):
                     continue
                 self._broker("pane.input", key, f"work-mode reminder -> pane {agent['pane_id']}")
                 await self.herdr.prompt(agent["pane_id"], workmode_mod.reminder_text(key, nxt, now, tri))
-                self.work.nudged(key, now)                          # counted only once it was delivered
-                # Finding 3: only a delivered reminder marks its blocked tickets as named today.
-                self.work.triage_named(key, [t["key"] for t in tri[:workmode_mod.TRIAGE_SHOW]], now)
+                # Counted only once it was delivered; finding 3: only a delivered reminder marks its blocked
+                # tickets as named today, in the same save as the count.
+                self.work.nudged(key, now, triaged=[t["key"] for t in tri[:workmode_mod.TRIAGE_SHOW]])
                 self._event("action", "action.work_mode", f"work mode reminder → {coordinators.canonical(proj)}",
                             project=key, agent_id=agent["pane_id"],
                             data={"kind": "work_mode_nudge", "tickets": [t["key"] for t in nxt[:workmode_mod.SHOW]],
