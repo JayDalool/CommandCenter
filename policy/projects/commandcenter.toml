@@ -12,10 +12,12 @@ night = "normal"
 paused = ""
 ui_fix = "ask"
 # Approval tiers (CC-082, D-010). Tier 1: a fix, polish, tests or a small change, also in server/ccd, web/app/src and
-# scripts outside these paths. Tier 2 (Jay's plan gate): a new screen or feature, a migration, anything customers see,
+# scripts outside these paths, and only files of the tier1_exts types in folders that exist (answer 307).
+# Tier 2 (Jay's plan gate): a new screen or feature, a migration, anything customers see,
 # or a plan touching tier2_paths. Unclear = Tier 2. Must equal ccd/registry.py.
 plan_tiers = "on"
 tier2_paths = ["server/ccd/autonomy.py", "server/ccd/broker.py", "server/ccd/security.py", "server/ccd/profiles.py", "server/ccd/merge_policy.py", "policy/**", ".claude/**", ".github/**", "AGENTS.md", "CLAUDE.md"]
+tier1_exts = ["py", "ts", "tsx", "js", "jsx", "go", "sh", "md", "css"]
 
 # self_protection is folder-level (2026-10-22, L-01): every rail ccd has, including files added later.
 # The agreed policy. NOT enforced: the Autonomy Engine evaluates it in shadow mode only (D-008).

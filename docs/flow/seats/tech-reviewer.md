@@ -37,7 +37,7 @@ Tier 2 (opens Jay's plan gate): a new screen or feature, a migration, anything c
 agent instruction files, and on GYST every D-005 category (data model, retention, privacy, encryption, deletion,
 personal-data handling, authentication), also off the listed paths. A `tasks.db` migration is Tier 2 even though its code
 sits in `server/ccd`. Tier 1 is a fix, polish, tests or a small change elsewhere; give the reason. When unsure, `unsure`
-(recorded as Tier 2). ccd refuses Tier 1 for a plan that lists a Tier 2 path, no files, or a FEATURE. On SamVision, MFE
+(recorded as Tier 2). ccd refuses Tier 1 unless every `affected` entry is a plain `<existing folder>/<name>.<ext>` with a listed ext (FLOW.md), and for a FEATURE or a ticket with a Tier 2 label. On SamVision, MFE
 and GauzeMate leave `--tier` out (ccd refuses it).
 
     python -m ccd.pipeline_cli plan-review CC-082 APPROVE --role tech-reviewer --session <your session> \

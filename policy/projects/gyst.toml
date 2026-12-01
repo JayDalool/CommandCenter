@@ -10,10 +10,11 @@ merge = "owner"
 night = "normal"
 paused = ""
 ui_fix = "ask"
-# Approval tiers (CC-082, D-010). Tier 1: a fix, polish, tests or a small change outside these paths. Tier 2 (Jay's plan gate): a new screen or feature, a migration, anything customers see,
+# Approval tiers (CC-082, D-010, answer 307: Tier 1 is only tier1_exts files in existing folders). Tier 1: a fix, polish, tests or a small change outside these paths. Tier 2 (Jay's plan gate): a new screen or feature, a migration, anything customers see,
 # or a plan touching tier2_paths. Unclear = Tier 2. Must equal ccd/registry.py.
 plan_tiers = "on"
 tier2_paths = ["**/migrations/**", ".claude/**", "**/models/**", "**/schema*", "**/auth/**", "**/crypto/**"]
+tier1_exts = ["py", "ts", "tsx", "js", "jsx", "go", "sh", "md", "css"]
 
 [target]
 plan_approval = { required_for = ["risk_high"], package = "standard" }

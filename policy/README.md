@@ -28,7 +28,7 @@ or decision is a self-protection item that needs Jay's approval (D-001 follow-up
 
 ## Approval tiers (D-010)
 
-`[enforced]` may also carry `plan_tiers = "on"|"off"` and `tier2_paths` (globs). Only GYST and Command Center set them;
+`[enforced]` may also carry `plan_tiers = "on"|"off"`, `tier2_paths` (globs) and `tier1_exts` (the only file types Tier 1 allows). Only GYST and Command Center set them;
 the other profiles do not, so SamVision, MyFamilyExpenses and GauzeMate are unchanged. They must equal `ccd/registry.py`
 like every `[enforced]` key, so changing the Tier 2 list always touches `policy/**`, itself Tier 2.
 

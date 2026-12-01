@@ -23,6 +23,7 @@ import datetime
 import hashlib
 import json
 import re
+import subprocess
 import time
 import unicodedata
 import zoneinfo
@@ -150,63 +151,71 @@ def policy(ticket, project_key=None):
     }
 
 
-# CC-082: agent instruction files anywhere in the tree are agent permission rules (D-007), like merge_policy.DENY.
-AGENT_FILES = ("agents.md", "agents.override.md", "agent.md", "claude.md", "claude.local.md", "gemini.md", "skill.md")
 _TIER_TIERS = {"1": 1, "2": 2, "unsure": None}
 
-
-# CC-082 (Jay's answer, question 250): a plan.affected entry is read as a path only when it is this plain: letters,
-# digits and . _ - @ + inside slash-separated parts, no leading '/', no '..' or '.' part, no trailing '/'. No spaces,
-# braces, quotes, commas, arrows, globs, ':line' or notes in parentheses. Git rename braces, quoted operands and free
-# text cannot be told apart from a protected path by guessing, so anything else is Tier 2; ccd never repairs an entry.
-PLAIN_PATH_RE = re.compile(r"^[A-Za-z0-9._@+-]+(/[A-Za-z0-9._@+-]+)*$")
-
-
-def plain_path(entry):
-    return isinstance(entry, str) and bool(PLAIN_PATH_RE.fullmatch(entry)) and not any(
-        part in (".", "..") or ".." in part for part in entry.split("/"))
+# CC-082 (Jay's answer 307): Tier 1 is only an explicit list of file types in existing folders, read on the plan exactly
+# as it was recorded. A folder part or a file name starts with a letter, digit or _ and holds only letters, digits and
+# . _ - @ +: no space, control character, backslash, comma, glob, brace or note, so nothing needs guessing or repairing.
+_PART_RE = r"[A-Za-z0-9_][A-Za-z0-9._@+-]*"
+TIER1_ENTRY_RE = re.compile(rf"^({_PART_RE}(?:/{_PART_RE})*)/({_PART_RE})$")
+# A folder that can hold migrations is never Tier 1, whatever else the plan says (GYST keeps them in migrations/).
+MIGRATION_DIRS = frozenset({"migrations", "migration", "migrate", "alembic"})
 
 
-def tier2_hit(entry, patterns):
-    """The Tier 2 path (or reason) a plan.affected entry hits, else None. Fails closed: an entry that is not a plain
-    path (see PLAIN_PATH_RE), names a folder above a Tier 2 path, is a dot-path or an agent file counts as a hit."""
+def _folders_in_tree(project, folders):
+    """The folders that exist in the project's checkout at origin's default branch (git objects, not the working tree,
+    which a branch can change). Anything unreadable gives an empty set, so the ticket is Tier 2."""
+    root = (registry.PROJECTS.get(project) or {}).get("root")
+    if not root or not folders:
+        return set()
+    try:
+        head = subprocess.run(["git", "-C", root, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"],
+                              capture_output=True, text=True, timeout=10)
+        ref = head.stdout.strip()
+        if head.returncode or not ref:
+            return set()
+        names = sorted(folders)
+        out = subprocess.run(["git", "-C", root, "cat-file", "--batch-check"], capture_output=True, text=True,
+                             timeout=10, input="".join(f"{ref}:{f}\n" for f in names))
+        lines = out.stdout.splitlines()
+        if out.returncode or len(lines) != len(names):
+            return set()
+        return {n for n, line in zip(names, lines) if line.split()[1:2] == ["tree"]}
+    except (OSError, subprocess.SubprocessError):
+        return set()
+
+
+def tier1_refusal_paths(project, raw, exts, rails):
+    """Why the plan's recorded affected entries are not all Tier 1, else None. Tier 1 needs every entry to be a plain
+    <folder>/<name>.<ext> with an allowed ext, in a folder that exists in the project's checkout and is neither a
+    migrations folder nor a rail. Anything else (an odd entry, an unreadable tree) is Tier 2 (CC-082, answer 307)."""
     from . import merge_policy      # here: merge_policy imports pipeline
-    if not plain_path(entry):
-        return "an entry that is not a plain path" if str(entry or "").strip() else "an empty entry"
-    return _tier2_token(entry, patterns, merge_policy)
-
-
-def _tier2_token(raw, patterns, merge_policy):
-    token = raw.strip(",;()[]").rstrip(":")
-    token = re.sub(r":[\d,\-L]*$", "", token)
-    if token.startswith("./"):
-        token = token[2:]
-    token = token.rstrip("/").lower()
-    if not token:
-        return None
-    if any(c in token for c in "*?[") or not merge_policy.safe_path(token):
-        # a plain word of a note ("new", "fix") is not a path; anything path-like that is odd cannot be ruled out
-        return "a path that cannot be ruled out" if ("/" in token or "." in token or any(c in token for c in "*?[")) else None
-    if merge_policy.hidden_part(token):
-        return "CI (.github)" if token.split("/")[0] == ".github" else "a dot-path (agent or tool configuration)"
-    if token.rsplit("/", 1)[-1] in AGENT_FILES:
-        return "an agent instruction file"
-    last = token.rsplit("/", 1)[-1]
-    for pat in patterns:
-        rx = re.compile("^" + merge_policy._glob(pat.lower()) + "$")
-        head = re.split(r"[*?\[]", pat.lower(), maxsplit=1)[0]
-        # the path itself, a folder above it (its literal head starts with the folder) or a folder holding it
-        if rx.match(token) or head.startswith(token + "/") or rx.match(token + "/_"):
-            return pat
-        # A pattern that starts with ** (GYST's **/models/**) has no literal head, so a folder entry cannot be placed:
-        # a name without an extension might be a folder holding a Tier 2 path. Ambiguous = Tier 2.
-        if pat.startswith("**/") and "." not in last:
-            return f"a folder that may hold a Tier 2 path ({pat})"
+    if not isinstance(raw, list) or not raw:
+        return "the plan lists no affected files as recorded, so a Tier 2 path cannot be ruled out"
+    folders = set()
+    for e in raw:
+        shown = str(e)[:80]
+        m = TIER1_ENTRY_RE.fullmatch(e) if isinstance(e, str) else None
+        if not m or ".." in e:
+            return f"{shown!r} is not a plain <folder>/<name>.<ext> path"
+        folder, name = m.groups()
+        if "." not in name or name.rsplit(".", 1)[1] not in exts:
+            return f"{shown} is not a file type on the Tier 1 list"
+        if MIGRATION_DIRS & {part.lower() for part in folder.split("/")}:
+            return f"{shown} is in a migrations folder"
+        for pat in rails:
+            if re.match("^" + merge_policy._glob(pat.lower()) + "$", e.lower()):
+                return f"{shown} is Tier 2 ({pat})"
+        folders.add(folder)
+    missing = sorted(folders - _folders_in_tree(project, folders))
+    if missing:
+        return f"{missing[0]} is not a folder in the project's checkout at origin's default branch"
     return None
 
 
 def _small_tier2_trigger(t):
-    labels = {str(x).lower() for x in t.get("labels") or []}
+    # A label is the same label however it is spelled: customer_facing and customer-facing are one (CC-082, Codex 3).
+    labels = {str(x).lower().replace("_", "-") for x in t.get("labels") or []}
     if t.get("type") in ("FEATURE", "DESIGN"):
         return f"a {t['type'].lower()} ticket"
     hit = sorted(labels & {"feature", "new-screen", "customer-facing", "customer", "migration", "auth", "privacy"})
@@ -215,6 +224,10 @@ def _small_tier2_trigger(t):
 
 def tier2_paths_of(project):
     return tuple(registry.pipeline_of(project).get("tier2_paths") or ())
+
+
+def tier1_exts_of(project):
+    return tuple(registry.pipeline_of(project).get("tier1_exts") or ())
 
 
 CLOSED_STATUSES = ("DONE", "DENIED", "CANCELLED")
@@ -306,6 +319,9 @@ def clean_plan(raw):
             "requirements": _list(raw.get("requirements"), "requirements"),
             "approach": _text(raw.get("approach"), 4000, "approach"),
             "affected": _list(raw.get("affected"), "affected", 40, 300),
+            # The entries exactly as sent: cleaning above trims, drops blanks and stringifies, which would turn an odd
+            # entry into a plain one. Tier 1 reads only this copy (CC-082, Codex 3 finding 1).
+            "affectedRaw": raw.get("affected"),
             "risk": _text(raw.get("risk"), 1000, "risk"),
             "tests": _list(raw.get("tests"), "tests"),
             "questions": _list(raw.get("questions"), "questions"),
@@ -2111,14 +2127,11 @@ class Pipeline:
     def _tier1_refusal(t, w):
         """Why this ticket cannot be Tier 1 (CC-082), or None. The tech reviewer's judgement decides between Tier 1 and
         2; this only refuses what a path, the ticket type or its history already rules out."""
-        affected = (w.get("plan") or {}).get("affected") or []
-        if not affected:
-            return "the plan lists no affected files, so a Tier 2 path cannot be ruled out"
-        paths = tier2_paths_of(t["project"])
-        for e in affected:
-            hit = tier2_hit(e, paths)
-            if hit:
-                return f"{str(e)[:80]} is Tier 2 ({hit})"
+        plan = w.get("plan") or {}
+        raw = plan.get("affectedRaw")        # a plan recorded before this key existed has none: Tier 2
+        why = tier1_refusal_paths(t["project"], raw, tier1_exts_of(t["project"]), tier2_paths_of(t["project"]))
+        if why:
+            return why
         # The same floor that bars "small" at intake applies here: a reviewer may raise a tier, never lower it below
         # what the ticket's type or labels already make Tier 2 (CC-082, question 250).
         floor = _small_tier2_trigger(t)

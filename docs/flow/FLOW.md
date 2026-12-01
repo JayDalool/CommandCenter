@@ -61,12 +61,17 @@ On GYST and Command Center the technical reviewer records a tier with its reason
   see, the D-007 rails (`autonomy.py`, `broker.py`, `security.py`, `profiles.py`, `merge_policy.py`, `policy/**`, agent
   permissions: `.claude/**`, every dot-path and agent files such as `AGENTS.md` and `CLAUDE.md`), `.github/**` (CI) and, on
   GYST, the D-005 data, auth and crypto paths (`**/models/**`, `**/schema*`, `**/auth/**`, `**/crypto/**`). The path list is
-  `tier2_paths` in `ccd/registry.py` and the profile's `[enforced]`; ccd refuses Tier 1 when the plan's `affected` list
-  touches one, is empty, or has an entry that is not a plain path (only letters, digits and `. _ - @ +` in `/`-separated
-  parts: no spaces, braces, quotes, commas, arrows, globs, `:line`, notes, leading `/`, `..` or backslash; ccd never repairs
-  one), when the ticket's type or labels already make it Tier 2 (the same floor that bars `small`: a reviewer can raise a
-  tier, never lower it below), and when the plan needed Jay before (a re-plan stays Tier 2).
-- **Tier 1** is a fix, polish, tests or a small change elsewhere, also in the rest of `server/ccd`, `web/app/src` and
+  `tier2_paths` in `ccd/registry.py` and the profile's `[enforced]`.
+- **Tier 1 is an explicit list** (answer 307). ccd refuses it unless every entry of the plan's `affected` list, read exactly
+  as the investigator sent it, is `<folder>/<name>.<ext>`: `ext` is on `tier1_exts` (py, ts, tsx, js, jsx, go, sh, md,
+  css), the folder exists at origin's default branch (read with git; unreadable is Tier 2), and it is not a migrations
+  folder or a `tier2_paths` match. Anything else is Tier 2: a blank, non-string, padded, comma-separated, glob, `..`,
+  backslash, leading `/` or `~`, trailing `/` or noted entry (a `(comment)` too), a folder name with a dot used as a file
+  (`internal/v1.2`), an empty list, or a plan recorded before ccd kept the raw entries. ccd also refuses Tier 1 when the
+  ticket's type or labels (feature, new-screen, customer-facing, migration, auth, privacy; `_` and `-` are the same) already
+  make it Tier 2 (the same floor that bars `small`: a reviewer can raise a tier, never lower it below), and when the plan
+  needed Jay before (a re-plan stays Tier 2).
+- **Tier 1** is a fix, polish, tests or a small change in such files, also in the rest of `server/ccd`, `web/app/src` and
   `scripts`. It goes straight to Build. Jay still merges those PRs.
 - **Small tickets are Tier 1.** They skip technical review, so no tier is recorded; the Work panel shows "Tier: 1 · small ticket".
   A small ticket must exclude every Tier 2 trigger (the bundle rule already keeps protected paths out).

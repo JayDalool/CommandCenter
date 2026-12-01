@@ -103,7 +103,8 @@ ENFORCED = {
     "ui_fix": _enum("ask", "auto"),
 }
 # Optional: only the projects with approval tiers (CC-082) carry them, so SamVision, MFE and GauzeMate stay as they are.
-ENFORCED_OPTIONAL = {"plan_tiers": _enum("on", "off"), "tier2_paths": _strings(GLOB_RE)}
+ENFORCED_OPTIONAL = {"plan_tiers": _enum("on", "off"), "tier2_paths": _strings(GLOB_RE),
+                     "tier1_exts": _strings(re.compile(r"^[a-z0-9]{1,8}$"))}
 TARGET = {
     # Metering only (PR 7): ccd shows month-to-date usage against these; nothing is stopped when they are passed.
     "budget": {"monthly_usd": _money(0, 100000), "monthly_tokens": _int(0, 10 ** 12)},
@@ -278,6 +279,7 @@ def enforced_now(key):
     if "plan_tiers" in pol:     # CC-082: only a project that has tiers shows them
         now["plan_tiers"] = "on" if pol["plan_tiers"] else "off"
         now["tier2_paths"] = list(pol.get("tier2_paths") or ())
+        now["tier1_exts"] = list(pol.get("tier1_exts") or ())
     return now
 
 
