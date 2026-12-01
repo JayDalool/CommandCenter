@@ -2920,12 +2920,21 @@ class Daemon(LeadChat, HqDaemon):
         return self._with_work([ticket])[0]
 
     def task_link(self, key, body, actor="jay"):
+        kind = str(body.get("kind") or "pr")
+        # CC-073: a kind=pr link (add or remove) decides which PR moves, reviews or merges an unpinned ticket
+        # (_ticket_prs, _ticket_automation), so only the lead or Jay may write one; the lead pins with
+        # pipeline_cli link. Allow-list on LEADS, checked before any write, on the same `kind` tasks.link gets.
+        # Limit: `actor` is the self-asserted X-CCD-Actor (a caller that omits it is jay), so this stops
+        # honest or mis-scoped agents, not a hostile one; required actor tokens (Phase 2) close that.
+        if kind == "pr" and actor not in pipeline_mod.LEADS:
+            raise ActionError(403, "a PR link is the lead's or Jay's: the lead pins it "
+                                   "(pipeline_cli link KEY --pr owner/repo#N)")
         ticket, changed = self._wrap(self._need_tasks().link, key, str(body.get("provider") or "github"),
-                                     str(body.get("kind") or "pr"), body.get("ref"), body.get("url"),
+                                     kind, body.get("ref"), body.get("url"),
                                      body.get("title"), actor, None, bool(body.get("remove")))
         if changed:
             self._task_event("task.updated", ticket, f"{'unlinked' if body.get('remove') else 'linked'} "
-                             f"{body.get('kind') or 'pr'} {body.get('ref')}", {"kind": "links"})
+                             f"{kind} {body.get('ref')}", {"kind": "links"})
         return self._with_work([ticket])[0]
 
     def task_import_preview(self):

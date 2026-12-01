@@ -1048,6 +1048,87 @@ class PinnedPr(Automation):
     def approve(self, head, key=None):
         return self.step("review", {"verdict": "APPROVE", "head": head, "session": "cr-1"}, "agent:reviewer", key)
 
+    def plain_link(self, actor, body, key=None):
+        """POST /links as `actor`; actor None sends no X-CCD-Actor header (recorded as jay)."""
+        h = dict(JSON, **({"x-ccd-actor": actor} if actor else {}))
+        return self.client.post(f"/api/tasks/{key or self.key}/links", headers=h, content=json.dumps(body))
+
+    def written(self, key=None):
+        """Everything a link write would touch: links, timeline length and the ticket's event count."""
+        k = key or self.key
+        t = self.tickets.get(k)
+        n = self.tickets.db.execute("SELECT COUNT(*) FROM ticket_events e JOIN tickets t ON t.id=e.ticket_id "
+                                    "WHERE t.key=?", (k,)).fetchone()[0]
+        return json.dumps(t["links"], sort_keys=True), len(t["timeline"]), n
+
+    # CC-073
+    PRLINK = {"provider": "github", "kind": "pr", "ref": "JayDalool/SamVisionAI#300",
+              "url": "https://github.com/JayDalool/SamVisionAI/pull/300"}
+    AGENTS = ("agent:implementer", "agent:planner", "agent:reviewer", "agent:user-reviewer", "agent:lead-x",
+              "agent:cto", "agent:tech-reviewer")
+
+    def test_L1_an_agent_cannot_add_a_pr_link_and_nothing_is_written(self):
+        self.lane()
+        before = self.written()
+        for actor in self.AGENTS:
+            r = self.plain_link(actor, self.PRLINK)
+            self.assertEqual(r.status_code, 403, actor)
+            self.assertIn("lead's or Jay's", r.text)
+            self.assertEqual(self.written(), before, actor)
+        self.assertFalse([e for e in self.tickets.get(self.key)["timeline"] if e["kind"] == "linked"])
+
+    def test_L2_kind_defaults_to_pr_and_any_provider_is_refused(self):
+        self.lane()
+        before = self.written()
+        for body in ({"provider": "github", "ref": "JayDalool/SamVisionAI#300"},
+                     {"provider": "github", "kind": "", "ref": "JayDalool/SamVisionAI#300"},
+                     {"provider": "github", "kind": None, "ref": "JayDalool/SamVisionAI#300"},
+                     dict(self.PRLINK, provider="url"), dict(self.PRLINK, provider="legacy")):
+            self.assertEqual(self.plain_link("agent:planner", body).status_code, 403, body)
+            self.assertEqual(self.written(), before, body)
+        # tasks.link matches kind exactly, so another spelling is a 400 there and writes nothing
+        self.assertEqual(self.plain_link("agent:implementer", dict(self.PRLINK, kind="PR")).status_code, 400)
+        self.assertEqual(self.written(), before)
+
+    def test_L3_the_lead_and_jay_can_add_and_remove_a_pr_link(self):
+        self.lane()
+        for actor, want in (("agent:coordinator", "agent:coordinator"), (None, "jay"), ("jay", "jay")):
+            r = self.plain_link(actor, self.PRLINK)
+            self.assertEqual(r.status_code, 200, (actor, r.text))
+            link = [x for x in self.tickets.get(self.key)["links"] if x["kind"] == "pr"]
+            self.assertEqual(len(link), 1)
+            self.assertEqual(link[0]["created_by"] if "created_by" in link[0] else link[0].get("createdBy"), want)
+            self.assertEqual(self.plain_link(actor, dict(self.PRLINK, remove=True)).status_code, 200, actor)
+            self.assertEqual([x for x in self.tickets.get(self.key)["links"] if x["kind"] == "pr"], [])
+
+    def test_L4_an_agent_cannot_remove_a_pr_link(self):
+        self.lane()
+        self.assertEqual(self.plain_link("jay", self.PRLINK).status_code, 200)
+        before = self.written()
+        for actor in self.AGENTS:
+            self.assertEqual(self.plain_link(actor, dict(self.PRLINK, remove=True)).status_code, 403, actor)
+            self.assertEqual(self.written(), before, actor)
+
+    def test_L5_a_refused_agent_link_cannot_move_an_unpinned_ticket(self):
+        """The CC-073 probe: an agent links an unrelated approved PR; one poll must not move the ticket."""
+        self.tickets.create("samvision", "plain", number=56, status="IN_PROGRESS")
+        self.assertEqual(self.plain_link("agent:implementer", self.PRLINK, "SV-056").status_code, 403)
+        self.gh.data["samvision"]["prs"] = [dict(pr(300, "SV-118 other", review="APPROVED"),
+                                                 headRefName="SV-118-other", headRefOid=self.H1)]
+        self.poll()
+        self.assertEqual(self.status("SV-056"), "IN_PROGRESS")
+
+    def test_L6_other_link_kinds_still_work_for_an_agent(self):
+        self.lane()
+        for body in ({"provider": "github", "kind": "issue", "ref": "JayDalool/SamVisionAI#12"},
+                     {"provider": "url", "kind": "url", "ref": "https://example.com/doc", "url": "https://example.com/doc"},
+                     {"provider": "github", "kind": "commit", "ref": "a" * 40},
+                     {"provider": "legacy", "kind": "legacy_id", "ref": "OLD-1"}):
+            r = self.plain_link("agent:implementer", body)
+            self.assertEqual(r.status_code, 200, (body, r.text))
+        got = {x["kind"] for x in self.tickets.get(self.key)["links"]}
+        self.assertEqual(got, {"issue", "url", "commit", "legacy_id"})
+
     # P1
     def test_P1_only_the_lead_or_jay_pins_and_a_plain_link_never_does(self):
         self.lane()
@@ -1055,11 +1136,11 @@ class PinnedPr(Automation):
             self.assertEqual(self.pin(actor=actor).status_code, 403, actor)
         self.assertEqual(self.events("pipeline.linked"), [])
         # a plain links row, by an agent or by Jay, is display only: native start is still refused
-        for actor in ("agent:implementer", "jay"):
-            r = self.client.post(f"/api/tasks/{self.key}/links", headers=dict(JSON, **{"x-ccd-actor": actor}),
-                                 content=json.dumps({"provider": "github", "kind": "pr", "ref": self.SV,
-                                                     "url": "https://github.com/JayDalool/SamVisionAI/pull/249"}))
-            self.assertIn(r.status_code, (200, 201), r.text)
+        # CC-073: an agent's plain PR link is now refused (403); Jay's is display only
+        for actor, want in (("agent:implementer", 403), ("jay", 200)):
+            r = self.plain_link(actor, {"provider": "github", "kind": "pr", "ref": self.SV,
+                                        "url": "https://github.com/JayDalool/SamVisionAI/pull/249"})
+            self.assertEqual(r.status_code, want, (actor, r.text))
         r = self.step("start", {"branch": self.NATIVE, "worktree": "/srv/server/worktrees/x/SV-087"})
         self.assertEqual(r.status_code, 400, r.text)
         for actor in ("agent:coordinator", "jay"):
