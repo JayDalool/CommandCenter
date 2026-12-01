@@ -104,12 +104,18 @@ export function ScopeEditor({ t }: { t: TicketDetail }) {
   const reload = async () => {
     const key = draftKey.current;
     if (busy || key !== t.key) return;
+    // CC-100: the answer belongs to this draft only, as on the save path. Cancel, Esc, a newer draft or
+    // a second Reload (whichever answers first reopens, which bumps draftId) invalidate it, and a late answer then neither reopens the editor, nor moves focus, nor
+    // replaces what is on screen.
+    const id = draftId.current;
     try {
       const [tk, wk] = await Promise.all([app.api.task(key), app.api.taskWork(key)]);
-      if (key !== draftKey.current) return;
+      if (key !== draftKey.current || id !== draftId.current) return;
       setWork(wk);
       openWith(wk, localDay(tk.dueAt), true);
-    } catch { setNote("Could not reload the ticket. Your draft is still here."); }
+    } catch {
+      if (id === draftId.current) setNote("Could not reload the ticket. Your draft is still here.");
+    }
   };
   const close = () => { refocus.current = true; draftId.current++; queued.current = null; setEditing(false); setNote(null); };
 

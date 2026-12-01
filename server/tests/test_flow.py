@@ -319,6 +319,14 @@ class Criteria(Base):
         self.assertEqual(self.pl.work(k)["criteria"][1]["text"], "Sold dates, newest first")
         self.assertEqual(self.ts.get(k)["dueAt"], datetime.datetime(2999, 1, 1, 23, 59, tzinfo=pipeline.DUE_TZ).timestamp())     # untouched by the criteria save
 
+    def test_a_changed_field_the_base_leaves_out_is_written_uncompared(self):       # as docs/API.md says
+        k = self.sized("standard")
+        base = {"size": "standard"}                                       # names size only
+        self.pl.define(k, "agent:coordinator", criteria=["Moved underneath"])
+        self.pl.define(k, "agent:coordinator", criteria=["Mine"], requirements=["mine"], base=base)
+        w = self.pl.work(k)
+        self.assertEqual(([c["text"] for c in w["criteria"]], w["requirements"]), (["Mine"], ["mine"]))
+
     def test_two_saves_from_the_same_draft_the_second_is_refused(self):
         k = self.sized("standard")
         base = self.base_of(k)

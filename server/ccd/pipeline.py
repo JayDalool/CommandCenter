@@ -1919,8 +1919,9 @@ class Pipeline:
         no scope: the lead sets them at any stage while the ticket is open (so older tickets get them too).
 
         CC-100: `base` is what the caller's draft started from. Inside this same transaction (the write lock is held
-        from _tx's begin), every field the save changes is compared with the stored value, and one that moved since
-        the draft refuses the whole save with nothing written. Without a base nothing is compared (pipeline_cli, the
+        from _tx's begin), every field the save changes and the base names is compared with the stored value (a changed field the base
+        leaves out is written uncompared), and one that moved since the draft refuses the whole save with nothing
+        written. Without a base nothing is compared (pipeline_cli, the
         lead, older clients). Only fields the save changes are compared: saving criteria while someone moves the
         due date is fine, because the save does not touch the due date."""
         self._lead(actor, "editing the criteria")
