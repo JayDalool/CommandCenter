@@ -359,28 +359,27 @@ it("a due date changed elsewhere while the draft is open is not overwritten, als
   expect(op).not.toHaveBeenCalled();
 });
 
-it("a save ccd refuses as stale shows its line, keeps the draft, and Reload starts again from the stored values (CC-100)", async () => {
+it("a save ccd refuses as stale keeps the draft and says to close and reopen; reopening starts from the stored values (CC-100)", async () => {
   const line = "SV-056: the criteria changed since your draft; nothing was saved";
   const op = vi.spyOn(app.api, "workOp").mockRejectedValue(new ApiError(409, line));
   mount(work());
+  await act(async () => {});                                     // the pane's own first read has finished
   edit();
   type("Criterion c1", "My wording");
+  const stored = work({ criteria: [crit("c1", "First, by someone else"), crit("c2", "Second"), crit("c3", "Third")] } as never);
+  vi.spyOn(app.api, "taskWork").mockResolvedValue(stored);      // what ccd stores now; the page's copy is still the old one
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(line));
-  expect(screen.getByRole("status").textContent).toBe(line);                 // ccd's one line, not doubled
+  expect(screen.getByRole("status")).toHaveTextContent("close the editor (Cancel or Esc) and open it again");
   expect((screen.getByRole("textbox", { name: "Criterion c1" }) as HTMLInputElement).value).toBe("My wording");
-  const stored = work({ criteria: [crit("c1", "First, by someone else"), crit("c2", "Second"), crit("c3", "Third")] } as never);
-  vi.spyOn(app.api, "taskWork").mockResolvedValue(stored);
-  vi.spyOn(app.api, "task").mockResolvedValue(T);
-  fireEvent.click(screen.getByRole("button", { name: "Reload stored values" }));
-  await waitFor(() => expect((screen.getByRole("textbox", { name: "Criterion c1" }) as HTMLInputElement).value).toBe("First, by someone else"));
-  expect(screen.queryByRole("button", { name: "Reload stored values" })).toBeNull();
-  // c5: focus stays inside the editor (the first field), so Esc still closes it.
-  expect(screen.getByRole("textbox", { name: "Criterion c1" })).toHaveFocus();
-  fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
-  expect(screen.queryByRole("textbox", { name: "Criterion c1" })).toBeNull();      // Esc from there closes the editor
+  expect(screen.queryByRole("button", { name: /reload/i })).toBeNull();
+  // Esc closes, focus returns to Edit, and opening again shows what ccd stores.
+  fireEvent.keyDown(screen.getByRole("textbox", { name: "Criterion c1" }), { key: "Escape" });
+  expect(screen.getByRole("button", { name: "Edit" })).toHaveFocus();
+  await waitFor(() => expect(screen.getByRole("list", { name: "Criteria" })).toHaveTextContent("First, by someone else"));
   edit();
-  // The next save is measured against the reloaded values.
+  expect((screen.getByRole("textbox", { name: "Criterion c1" }) as HTMLInputElement).value).toBe("First, by someone else");
+  // The next save is measured against the stored values, not the old draft's.
   op.mockResolvedValue(stored);
   type("Criterion c2", "Mine now");
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
@@ -403,64 +402,4 @@ it("a resume after Unlock sends the draft's own base, not a re-read one (CC-100)
   await waitFor(() => expect(op).toHaveBeenCalledTimes(1));
   expect((op.mock.calls[0][2] as { base: unknown }).base).toEqual({
     criteria: [{ id: "c1", text: "First" }, { id: "c2", text: "Second" }, { id: "c3", text: "Third" }] });
-});
-
-// CC-100: a late "Reload stored values" answer belongs to the draft and the press that asked for it.
-describe("a pending Reload", () => {
-  const stored = () => work({ criteria: [crit("c1", "Stored now"), crit("c2", "Second"), crit("c3", "Third")] } as never);
-  function pending() {
-    vi.spyOn(app.api, "workOp").mockRejectedValue(new ApiError(409, "SV-056: the criteria changed since your draft; nothing was saved"));
-    mount(work());
-    edit();
-    type("Criterion c1", "My wording");
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    return screen.findByRole("button", { name: "Reload stored values" }).then((btn) => {
-      const answers: Array<() => void> = [];
-      vi.spyOn(app.api, "task").mockImplementation(() => new Promise((res) => { answers.push(() => res(T)); }));
-      vi.spyOn(app.api, "taskWork").mockImplementation(() => Promise.resolve(stored()));
-      return { btn, answer: async (i = 0) => { await act(async () => { answers[i](); }); } };
-    });
-  }
-  const closed = () => expect(screen.queryByRole("textbox", { name: "Criterion c1" })).toBeNull();
-
-  it("after Cancel, a late answer does not reopen the editor", async () => {
-    const { btn, answer } = await pending();
-    fireEvent.click(btn);
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    await answer();
-    closed();
-    expect(screen.getByRole("button", { name: "Edit" })).toHaveFocus();
-  });
-
-  it("after Esc, a late answer does not reopen the editor", async () => {
-    const { btn, answer } = await pending();
-    fireEvent.click(btn);
-    fireEvent.keyDown(screen.getByRole("textbox", { name: "Criterion c1" }), { key: "Escape" });
-    await answer();
-    closed();
-  });
-
-  it("a second Reload makes the first answer a no-op, even when it arrives last", async () => {
-    const { btn, answer } = await pending();
-    fireEvent.click(btn);
-    fireEvent.click(btn);
-    await answer(1);                                              // the newer press answers first and wins
-    const box = screen.getByRole("textbox", { name: "Criterion c1" }) as HTMLInputElement;
-    expect(box.value).toBe("Stored now");
-    type("Criterion c1", "Typed after the reload");
-    await answer(0);                                              // the older one must not replace this draft
-    expect((screen.getByRole("textbox", { name: "Criterion c1" }) as HTMLInputElement).value).toBe("Typed after the reload");
-  });
-
-  it("a new draft opened meanwhile is not replaced, and focus stays where Jay put it", async () => {
-    const { btn, answer } = await pending();
-    fireEvent.click(btn);
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    edit();                                                       // a newer draft
-    type("Criterion c2", "Newer draft");
-    (screen.getByRole("textbox", { name: "Criterion c2" }) as HTMLInputElement).focus();
-    await answer();
-    expect((screen.getByRole("textbox", { name: "Criterion c2" }) as HTMLInputElement).value).toBe("Newer draft");
-    expect(screen.getByRole("textbox", { name: "Criterion c2" })).toHaveFocus();
-  });
 });
