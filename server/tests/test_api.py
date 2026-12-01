@@ -19,6 +19,7 @@ from ccd.config import task_projects
 from ccd.store import Store
 from ccd.tasks import TaskStore
 
+from . import ZAYLOLABS_ROOT
 from .fake_herdr import FakeHerdr
 from .helpers import PROJECTS, WORKTREES, FakeGitHub, cfg, fake_git, fake_host, new_db, wait_sync
 
@@ -99,13 +100,19 @@ FORBIDDEN_WORDS = ("merge", "deploy", "prod", "docker", "secret", "config", "rul
 LIVE_ROOTS = tuple(sorted({os.path.realpath(p) for p in
                            [q["path"] for q in PROJECTS] + [w for ws in WORKTREES.values() for w in ws]
                            + ["/srv/server/worktrees", os.path.expanduser("~/command-center")]}))
+# CC-105: the Zaylo Labs checkout is a live root too. Kept as an unresolved string (no realpath, which would stat it)
+# and matched before any realpath, so the tripwire itself never touches that folder.
+ZL_LIVE = os.path.abspath(ZAYLOLABS_ROOT)
 _WATCH = {"on": False, "hits": []}
 _PATH_EVENTS = {"open", "os.listdir", "os.scandir", "os.mkdir", "os.remove", "os.rename"}
 
 
 def _is_live(path):
     try:
-        path = os.path.realpath(os.fsdecode(path))
+        raw = os.path.abspath(os.fsdecode(path))
+        if raw == ZL_LIVE or raw.startswith(ZL_LIVE + os.sep):
+            return True
+        path = os.path.realpath(raw)
     except (TypeError, ValueError):
         return False
     return any(path == r or path.startswith(r + os.sep) for r in LIVE_ROOTS)
@@ -601,6 +608,12 @@ class NoLiveDataTripwire(unittest.TestCase):
         for argv in (["git", "-C", live, "status"], ["git", f"--git-dir={live}/.git", "log"],
                      ["git", "--work-tree", live, "diff"], ["ls", live]):
             self.assertTrue(self.attempt(lambda _p, a=argv: subprocess.run(a, capture_output=True), live), argv)
+
+    def test_the_zaylolabs_checkout_is_caught_without_touching_it(self):
+        # sys.audit raises the event only; nothing opens, lists or stats the checkout (CC-105).
+        for event, args in (("open", (ZL_LIVE,)), ("os.listdir", (ZL_LIVE + "/src",)),
+                            ("subprocess.Popen", ("git", ["git", "-C", ZL_LIVE, "status"], None, None))):
+            self.assertTrue(self.tripwire(lambda e=event, a=args: sys.audit(e, *a)), event)
 
     def test_git_in_a_temp_root_is_not_flagged(self):
         import subprocess
