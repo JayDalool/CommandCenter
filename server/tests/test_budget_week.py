@@ -506,6 +506,19 @@ class WeekApi(ApiBase):
         self.assertEqual(len(self.events("budget.alert")), 1)
         self.assertEqual(len(self.alerts()), 1)
 
+    def test_an_event_pending_at_a_restart_is_lost_but_its_row_is_not_posted_again(self):
+        # CC-064: the restart forgets the unwritten event (Slack never gets it); the marker, already written, stops a repeat.
+        self.save()
+        self.spend(42.5)
+        now = at(2026, 11, 25, 12)
+        with mock.patch.object(self.store, "append", side_effect=sqlite3.OperationalError("full")):
+            self.tick(now)
+            self.daemon._budget_owed.clear()                                    # a restart forgets ccd's memory
+            self.assertEqual(self.tick(now + 300), [])
+        self.assertEqual(self.tick(now + 600), [])
+        self.assertEqual(len(self.alerts()), 1)
+        self.assertEqual(self.events("budget.alert"), [])
+
     def test_a_marker_that_fails_forever_posts_once_per_run_and_once_more_after_a_restart(self):
         self.save()
         self.spend(42.5)

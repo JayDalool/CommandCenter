@@ -2908,8 +2908,10 @@ class Daemon(LeadChat, HqDaemon):
         posted until the meter has read the logs lately (the spend is then unknown). Post first, then record. A failed
         post is tried again next tick. Once the Messages row exists, ccd keeps what it still owes (the event, the
         marker) in memory and retries only those every tick, so a failing event store or marker never repeats the
-        row or the Slack message; the one repeat left is after a ccd restart while the marker still cannot be written
-        (memory is gone and the marker is the only record), then bounded again. Returns the alerts posted."""
+        row or the Slack message. A ccd restart forgets that memory: an event still unwritten at the restart is lost,
+        so Slack never gets that alert, while its Messages row stays and, once the marker was written, is not posted
+        again; and each restart while the marker still cannot be written posts the row once more (the marker is then
+        the only record). Returns the alerts posted."""
         now = time.time() if now is None else now
         posted = []
         try:
