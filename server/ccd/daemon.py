@@ -173,9 +173,11 @@ MERGE_TEMPLATE = (
     "{items}\n"
     "Jay approved exactly these PRs at exactly these heads. For each one, in order:\n"
     "1. Check: the ticket is still Ready to Merge (python -m ccd.pipeline_cli work <KEY>) and still eligible to "
-    "merge: its user check passed at exactly the approved head with every criterion marked pass (a label that "
-    "puts a user check on its route, e.g. ui, or an edited criterion, requirement or size makes it owed again, "
-    "and then it is not eligible), the PR is open, its head "
+    "merge, which its user check decides by its current route (flow.route in that output): a route with no userCheck stage needs none; on a "
+    "route that has it, the check passed at exactly the approved head with every criterion marked pass, except "
+    "that a pass recorded before criteria were marked with it counts at that head as it always did. A label that "
+    "puts a user check on its route (e.g. ui), or an edited criterion, requirement or size, makes it owed again, "
+    "and then it is not eligible. Also: the PR is open, its head "
     "is still the approved head above, CI is green on that head, and GitHub "
     "can merge it into main without a new commit on the branch. If not — the head changed, CI is not green, there "
     "is a conflict, or GitHub wants the branch updated first — skip it and say why. Never rebase, update or push "
@@ -1333,23 +1335,38 @@ class Daemon(LeadChat, HqDaemon):
         queued = []
         if self.pipeline is not None and self.pipeline.settled:
             queued, self.pipeline.settled[:] = list(self.pipeline.settled), []
-        if changes:
-            self._record_soon(ticket["key"])
-        for c in changes:
-            if c["field"] == "status" and c["to"] in tasks_mod.CLOSED and c["from"] not in tasks_mod.CLOSED:
-                self._closed_soon(ticket["key"], teardown)
-            f = c["field"]
-            if f in ("description", "title"):
-                self._task_event("task.updated", ticket, f"{f} edited", {"kind": f})
-            elif f == "labels":
-                self._task_event("task.updated", ticket, "labels changed", {"kind": f})
-            else:
-                frm = c["from"] if not isinstance(c["from"], (list, dict)) else None
-                to = c["to"] if not isinstance(c["to"], (list, dict)) else None
-                self._task_event("task.updated", ticket, f"{f} {frm if frm not in (None, '') else '—'} → "
-                                 f"{to if to not in (None, '') else '—'}", {"kind": f, "from": frm, "to": to})
-        for tk, ch, ev in queued:
-            self._pipeline_result(tk, ch, ev)
+        published = False
+        try:
+            if changes:
+                self._record_soon(ticket["key"])
+            for c in changes:
+                if c["field"] == "status" and c["to"] in tasks_mod.CLOSED and c["from"] not in tasks_mod.CLOSED:
+                    self._closed_soon(ticket["key"], teardown)
+                f = c["field"]
+                if f in ("description", "title"):
+                    self._task_event("task.updated", ticket, f"{f} edited", {"kind": f})
+                elif f == "labels":
+                    self._task_event("task.updated", ticket, "labels changed", {"kind": f})
+                else:
+                    frm = c["from"] if not isinstance(c["from"], (list, dict)) else None
+                    to = c["to"] if not isinstance(c["to"], (list, dict)) else None
+                    self._task_event("task.updated", ticket, f"{f} {frm if frm not in (None, '') else '—'} → "
+                                     f"{to if to not in (None, '') else '—'}", {"kind": f, "from": frm, "to": to})
+            published = True
+        finally:
+            # The queue is already cleared, so if publishing the original change raised (the event store), these
+            # committed settlements would be lost: run them anyway, each on its own so one failing correction does
+            # not lose the rest. The original error wins; with none, the first correction's error surfaces.
+            first = None
+            for tk, ch, ev in queued:
+                try:
+                    self._pipeline_result(tk, ch, ev)
+                except Exception as e:  # noqa: BLE001
+                    log.warning(json.dumps({"msg": "settlement announce failed", "key": tk.get("key"),
+                                            "error": repr(e)[:200]}))
+                    first = first or e
+            if published and first is not None:
+                raise first
 
     def _need_tasks(self):
         if self.tasks is None:

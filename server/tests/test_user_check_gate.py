@@ -946,6 +946,83 @@ class HttpGate(ApiBase):
         self.assertEqual(moves, ["READY_TO_MERGE", "IN_REVIEW"], seen)
         self.assertEqual(self.daemon.pipeline.settled, [])
 
+    def test_the_merge_text_follows_the_route_and_the_legacy_rule_the_code_applies(self):
+        """CC-116 round 2: the coordinator instruction said every ticket needs a passed check with every criterion
+        marked, but the code lets a route without a user check through and counts a pass stored before marks existed.
+        Both tickets below are eligible by the code, so the text sent for them must not demand more."""
+        a, ha = self.lane(56, 56)                                  # small: no user check on its route, none done
+        b, hb = self.lane(57, 57, label="ui", check=True)          # ui: the check is on its route
+        tid = self.daemon.pipeline.ts._id_of(b)
+        self.daemon.pipeline._flow_set(tid, 1.0, user_check={"result": "pass", "head": hb, "pr": None})  # legacy
+        ready, skipped = self.daemon.merge_batch("samvision")
+        self.assertEqual(([r["key"] for r in ready], skipped), ([a, b], []))
+        r = self.client.post("/api/jay/merge", content=json.dumps(
+            {"project": "samvision", "items": [{"key": a, "head": ha}, {"key": b, "head": hb}]}), headers=self.dev())
+        self.assertEqual(r.status_code, 200, r.text)
+        text = [p for m, p in self.fake.calls if m == "agent.prompt"][-1]["text"]
+        for phrase in ("flow.route", "no userCheck stage needs none", "recorded before", "counts at that head",
+                       # strict for a route that has the check, and the owed-again triggers stay:
+                       "exactly the approved head", "every criterion marked pass", "label that puts a user check",
+                       "makes it owed again", "Never rebase"):
+            self.assertIn(phrase, text)
+        self.assertNotIn("its user check passed at exactly", text)    # the old unconditional wording
+
+    def test_a_failed_original_event_keeps_the_committed_settlements_and_runs_them_once(self):
+        """CC-116 round 2: a hand move Verifying -> Ready to Merge settles back to In Review in the same commit. If
+        publishing the move raises, the queue was already cleared and the corrections were lost."""
+        k, head = self.lane()
+        self.assertEqual(self.patch_status(k, "VERIFYING").status_code, 200)
+        d, real_event, real_ledger = self.daemon, self.daemon._event, self.daemon._ledger_record
+        published, ledger = [], []
+        state = {"armed": True}
+
+        def flaky(source, kind, text="", **kw):
+            data = kw.get("data") or {}
+            if state["armed"] and kind == "task.updated" and data.get("kind") == "status" \
+                    and data.get("to") == "READY_TO_MERGE":
+                state["armed"] = False
+                raise RuntimeError("event store down")
+            published.append((kind, data.get("kind"), data.get("to")))
+            return real_event(source, kind, text, **kw)
+
+        def led(ticket, events):
+            ledger.append([e[0] for e in events])
+            return real_ledger(ticket, events)
+        d._event, d._ledger_record = flaky, led
+        try:
+            with self.assertRaises(RuntimeError):
+                self.patch_status(k, "READY_TO_MERGE")                  # the error still reaches the caller
+        finally:
+            d._event, d._ledger_record = real_event, real_ledger
+        self.assertEqual(self.tickets.get(k)["status"], "IN_REVIEW")    # committed and settled back
+        self.assertEqual([p for p in published if p[1] == "status"], [("task.updated", "status", "IN_REVIEW")])
+        self.assertEqual([p for p in published if p[0] == "task.pipeline"], [("task.pipeline", "pipeline.not_ready", None)])
+        self.assertEqual(ledger, [["pipeline.not_ready"]])
+        self.assertEqual(d.pipeline.settled, [])
+
+    def test_one_failing_correction_does_not_lose_the_others(self):
+        k, head = self.lane()
+        self.assertEqual(self.patch_status(k, "VERIFYING").status_code, 200)
+        d = self.daemon
+        t = self.tickets.get(k)
+        d.pipeline.settled[:] = [(t, [{"field": "status", "from": "READY_TO_MERGE", "to": "IN_REVIEW"}], []),
+                                 (t, [], [("pipeline.not_ready", "second", {})])]
+        real, seen = d._pipeline_result, []
+
+        def boom(tk, ch, ev, actor=None):
+            seen.append(ev)
+            if len(seen) == 1:
+                raise RuntimeError("first correction fails")
+            return real(tk, ch, ev, actor)
+        d._pipeline_result = boom
+        try:
+            with self.assertRaises(RuntimeError):
+                d._announce(t, [])
+        finally:
+            d._pipeline_result = real
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(d.pipeline.settled, [])
+
     def test_merge_ready_skips_an_owed_ticket_and_sends_nothing_while_another_still_goes(self):
         a, _ = self.lane(56, 56)
         b, hb = self.lane(57, 57)
