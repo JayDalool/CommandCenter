@@ -619,11 +619,16 @@ class NoLiveDataTripwire(unittest.TestCase):
             self.assertTrue(self.tripwire(lambda e=event, a=args: sys.audit(e, *a)), event)
 
     def test_a_symlink_into_a_live_root_is_caught_even_with_dotdot_after_it(self):
-        # link -> <live>/docs, so link/../x really is <live>/x. realpath on the ORIGINAL path sees that; collapsing
-        # the ".." lexically first (abspath) lands in the temp folder and misses it (CC-105 review).
-        link = os.path.join(tempfile.mkdtemp(prefix="tripwire-link-"), "link")
-        os.symlink(os.path.join(PROJECTS[1]["path"], "docs"), link)
-        self.assertTrue(self.attempt(open, os.path.join(link, "..", "x")))
+        # Hermetic (CC-105 review): a stand-in live root in a temp folder, never a real checkout. link -> <live>/docs,
+        # so link/../x really is <live>/x. realpath on the ORIGINAL path sees that; collapsing the ".." lexically
+        # first (abspath) lands beside the stand-in, outside it, and misses. Only the audit event is raised.
+        with tempfile.TemporaryDirectory(prefix="tripwire-link-") as d:
+            live = os.path.join(os.path.realpath(d), "live")
+            os.makedirs(os.path.join(live, "docs"))
+            link = os.path.join(d, "link")
+            os.symlink(os.path.join(live, "docs"), link)
+            with mock.patch.object(sys.modules[__name__], "LIVE_ROOTS", (live,)):
+                self.assertTrue(self.tripwire(lambda: sys.audit("open", os.path.join(link, "..", "x"))))
 
     def test_git_in_a_temp_root_is_not_flagged(self):
         import subprocess

@@ -610,8 +610,10 @@ class ConfigEntry(unittest.TestCase):
 
     def test_removing_the_row_lifts_the_pause_on_kept_tickets(self):
         # The limit the runbook states: _not_paused asks only the registry (daemon.py), never the config entry, so
-        # once the row is gone an agent step on an existing ZL ticket is no longer refused. Jay cancels or archives
-        # open ZL tickets BEFORE the rollback (CC-105 review).
+        # once the row is gone an agent step on an existing ZL ticket is no longer refused. Jay cancels every open
+        # ZL ticket (archived ones too) BEFORE the rollback; archiving alone leaves the status open and pipeline steps
+        # do not refuse archived tickets (CC-105 review). This test proves only the pause helper's behaviour, not that
+        # the rollback steps stop a ticket's progress.
         from ccd.daemon import ActionError, Daemon
         with self.assertRaises(ActionError) as e:
             Daemon._not_paused("zaylolabs", "agent work")

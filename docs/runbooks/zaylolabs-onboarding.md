@@ -47,7 +47,9 @@ fails the drift test. Codex reviews it; Jay merges and restarts. It releases mes
 
 ## d. Rollback, in this order
 
-1. Cancel or archive every open ZL ticket first (Jay does this; no agent step does). Removing the row clears the
+1. Jay cancels every open ZL ticket first, archived ones too (no agent step does). Archiving alone is not enough:
+   it leaves the ticket's status open and pipeline steps do not refuse archived tickets, so an archived open ticket
+   can still be stepped once the row is gone. Removing the row clears the
    pause on existing ZL tickets: with no registry row, ccd has no pause to read for `zaylolabs` and does not check the
    config entry, so an agent that declares itself could still step a kept ticket (`ZL-001`) even with the entry
    removed. A `go-live.sh` rollback does the same without a PR. Pinned by a test; this is a known limit, not a fix.
@@ -56,6 +58,9 @@ fails the drift test. Codex reviews it; Jay merges and restarts. It releases mes
    keys. Restart ccd.
 3. If the unpause PR was merged, revert it first; then revert this PR. If a deploy went out through `go-live.sh`,
    roll back or detach it to the build before this row. Restart ccd.
+
+A source rollback reverts the complete PR, its tests included. Removing just the registry row while keeping the
+tests makes every import of the tests package fail with `KeyError` at `server/tests/__init__.py:30`.
 
 Never revert the row first: an entry without a prefix stops ccd at start (every project down), and an entry that
 names prefix `ZL` loads the project **unpaused**. The `tasks.db` rows (`task_projects` and the ZL tickets) stay, and
