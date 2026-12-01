@@ -589,7 +589,7 @@ Jay talks to the CTO and each project lead in HQ's Messages (docs/API.md, Messag
   rollback runbook `docs/runbooks/tasks-db-v15-rollback.md`). `ccd.db` events keep only 30 days and a body hash, so the table
   is the durable record of who set the budget. `X-CCD-Actor` is self-asserted until Phase 2, like every Jay-only route; the
   Developer Unlock secret is the real gate.
-- **Alerts** are Messages rows written by ccd (author `ccd`, shown as CommandCenter), one per line and level per week,
+- **Alerts** are Messages rows written by ccd (author `ccd`, shown as CommandCenter), one per line and level per week (a change of amount, tokens or share never re-arms a level; changing the reset day starts a new week, so a level may post again then),
   posted before they are recorded, so one is never lost and a failed record repeats it once. Nothing is posted while the
   meter has not read the logs for 15 minutes. The event `budget.alert` carries the conversation and message ids and the
   alert text (amounts and the app's name, no ticket content); Slack posts it as the app, never in a client project's channel.
