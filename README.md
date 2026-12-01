@@ -146,8 +146,11 @@ pass. Exit 3: record fail and wait for Jay. Any other exit (1, 2, 4, 5 or higher
 What cannot alert (the pane and the exit code are then all there is):
 
 - `python3` missing, or `release_check.py` missing or broken: no check runs; go-live prints `the release check could not
-  run (exit N)` and the runbook link, exit 2. A steps file that cannot be read: `release check cannot run: <class>`,
-  exit 2.
+  run (exit N)` and the runbook link, exit 2. go-live treats any code other than 0 and 3 (an old checker's 4 as
+  failed, 5 or a crash as could not run) as no verdict, never healthy.
+- A steps file that cannot be read is not lost: the run is failed (exit 3) as `checker error: <class>`, with a fixed
+  pointer to the runbook index in place of its text, and alerts once as usual. Only bad command-line arguments stop
+  the check with exit 2, before any output exists.
 - go-live stopped before the check ran: exit 1, and the pane names the step.
 - A kill signal, or the 10-minute Bash timeout, ending the run part-way: there is no result at all, not even a log line.
 - An unusable pane (output cannot be printed): nothing is shown; the post and the log line are still tried.

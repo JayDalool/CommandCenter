@@ -411,13 +411,11 @@ sys.exit(int(os.environ.get("STUB_EXIT", "0")))
         for banned in ("git switch", "ln -sfn", "pip install", "migration_safety rollback", "systemctl", "cp "):
             self.assertNotIn(banned, steps)
 
-    def test_exit_2_and_5_pass_through_with_the_same_warning(self):
-        for code in (2, 5):
-            with self.subTest(code=code):
-                self.setUp()
-                _, r = self.go(STUB_EXIT=code)
-                self.assertEqual(r.returncode, code, r.stdout + r.stderr)
-                self.assertIn("do not record deployed as pass", r.stderr)
+    def test_exit_2_passes_through_with_the_warning(self):
+        # Was "2 and 5": the checker no longer emits 5 (Q426), so 5 is a stray code, see the test below
+        _, r = self.go(STUB_EXIT=2)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("do not record deployed as pass", r.stderr)
 
     def test_a_stray_exit_4_is_failed_never_healthy_and_never_could_not_run(self):
         # Q296 removed "unclear"; Q415: an old checker's 4 must not read as healthy (0) or as could-not-run (2)
@@ -459,10 +457,14 @@ sys.exit(int(os.environ.get("STUB_EXIT", "0")))
         self.assertIn("docs/runbooks/", r.stderr)
         self.assertNotIn("Live is on", r.stdout)
 
-    def test_exit_5_healthy_but_not_logged_passes_through(self):
+    def test_exit_5_is_a_stray_code_like_any_other_never_healthy(self):
+        # Was "healthy but not logged passes through": the checker no longer emits 5 (Q426); an old checker's 5 is
+        # handled like every other unknown code
         _, r = self.go(STUB_EXIT=5)
-        self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("could not run (exit 5)", r.stderr)
         self.assertIn("do not record deployed as pass", r.stderr)
+        self.assertNotIn("5 healthy", SCRIPT.read_text())
 
     def test_exit_a_checker_that_cannot_start_is_cannot_run_with_the_runbook(self):
         # Codex r3: a missing or crashing checker leaked 1 or 127 and printed no recovery text

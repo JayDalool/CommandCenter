@@ -26,8 +26,8 @@
 #   8. restarts ccd (which applies any additive tasks.db migration)
 #   9. runs the release check (server/ccd/release_check.py) for about 3 minutes in this pane (CC-063): it changes
 #      nothing. Healthy: one line, exit 0. Not healthy: it alerts Jay in Messages and here, linking the rollback
-#      runbook, and go-live exits non-zero (3 failed, 5 healthy but not logged, 2 cannot run,
-#      1 stopped part-way or the restart failed): do NOT record the deploy as a pass. go-live prints no rollback
+#      runbook, and go-live exits non-zero (3 failed, 2 the check could not run or gave a code it
+#      does not use, 1 stopped part-way or the restart failed): do NOT record the deploy as a pass. go-live prints no rollback
 #      commands and never rolls back: a wrong rollback (an old release on a newer database, a step failing
 #      half-way) is worse than waiting for Jay (Q220), who follows the runbook.
 # It never deletes anything and never touches herdr or any agent.
@@ -245,16 +245,16 @@ python3 -I "$REPO/server/ccd/release_check.py" --port "$PORT" --steps-file "$STE
     --token-file "${CCD_TOKEN_FILE:-$HOME/.config/command-center/ccd.token}" \
     --from "$PREV_SHA" --to "$(git rev-parse HEAD)" --web "$(basename "$NEW_LINK")" --prev-web "$PREV_WEB_NAME" \
     --old-pid "$OLD_PID" "${RESTART_ARG[@]}" || check_rc=$?
-# 0, 3 and 5 are the checker's own verdicts (a stray 4 is an old checker's "unclear": failed, never healthy).
-# Anything else (no python3, a missing or broken file, a crash) means no verdict at all: say so and point at the runbook instead of passing a stray 1 or 127 through.
+# 0 (healthy) and 3 (failed) are the checker's only verdicts (a stray 4 is an old checker's "unclear": failed, never healthy).
+# Anything else, 5 (an old checker's "healthy but not logged") included, means no verdict: no python3, a missing or broken file, a crash. Say so and point at the runbook instead of passing a stray 1, 5 or 127 through; it is never healthy.
 case "$check_rc" in
-  0|3|5) ;;
+  0|3) ;;
   4) echo "go-live: the release check exited 4, which it no longer uses: treated as failed" >&2; check_rc=3 ;;
   *) echo "go-live: the release check could not run (exit $check_rc)" >&2; cat "$STEPS" >&2; check_rc=2 ;;
 esac
 trap - ERR
 if [ "$check_rc" -ne 0 ]; then
-  echo "go-live: release check exit $check_rc (3 failed, 5 healthy but not logged, 2 could not run): do not record deployed as pass" >&2
+  echo "go-live: release check exit $check_rc (3 failed, 2 could not run): do not record deployed as pass" >&2
   exit "$check_rc"
 fi
 if [ "$RESTART_FAILED" = 1 ]; then

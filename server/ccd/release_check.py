@@ -20,7 +20,7 @@ an ambiguous POST is never repeated. What cannot alert: the process never starti
 go-live stopping before it runs, a kill signal or the Bash timeout, and an unusable pane, log or post (the pane line
 then says which, by class).
 
-Exit: 0 healthy, 3 failed, 2 cannot run (steps file). Healthy prints one line; otherwise the alert (it links the
+Exit: 0 healthy, 3 failed (an unreadable steps file included), 2 bad command-line arguments. Healthy prints one line; otherwise the alert (it links the
 runbook index; it prints no rollback commands, Jay decides) goes to stdout and, once, to Jay's Messages as the
 project lead. A healthy run whose log line cannot be written is failed too: no log line = no pass.
 """
@@ -56,6 +56,8 @@ def loopback_http(port, method, path, headers=None, body=None, timeout=REQ_BUDGE
     def work():
         try:
             holder["r"] = _tracked_http(port, method, path, headers, body, timeout, holder)
+        except Exception as e:
+            holder["exc"] = e   # re-raised by the caller so the wrapper names its class (Q426), never printed here
         finally:
             done.set()
     t = threading.Thread(target=work, daemon=True)
@@ -68,7 +70,9 @@ def loopback_http(port, method, path, headers=None, body=None, timeout=REQ_BUDGE
         except OSError:
             pass
         return None, b""   # no extra wait: the closed socket frees the thread on its own, and the caller's deadline is hard
-    return holder.get("r", (None, b""))
+    if "exc" in holder:
+        raise holder["exc"]   # an expected OSError/HTTPException never gets here: _tracked_http turns those into no answer
+    return holder["r"]
 
 
 def _tracked_http(port, method, path, headers, body, timeout, holder):
@@ -350,22 +354,27 @@ def main(argv=None):
         with open(a.steps_file, encoding="utf-8", errors="replace") as f:
             steps = f.read()
     except Exception as e:
-        print(f"release check cannot run: {type(e).__name__} reading the steps file (runbook index: docs/runbooks/)",
-              file=sys.stderr)
-        return EXIT_CANNOT_RUN
-    return run_release_check(a, steps)
+        # No steps text, but the run is not lost: a fixed pointer, a failed verdict naming the class, and the same
+        # one-alert path (Q426). Only bad arguments, before any output exists, stay exit 2.
+        steps, setup_error = "Runbook index: docs/runbooks/", type(e).__name__
+    else:
+        setup_error = ""
+    return run_release_check(a, steps, setup_error)
 
 
-def run_release_check(a, steps):
+def run_release_check(a, steps, setup_error=""):
     """The wrapper (Q426): the first exception in setup, sampling, grace, verdict, log write, token read or post
     ends the check as failed. Order: verdict, then (healthy) the log line, or (failed) the one post, then the log
     line. Each step is tried once; a failure in a later step never repeats or undoes an earlier one."""
     http = lambda m, path, h, b, t: loopback_http(a.port, m, path, h, b, t)  # noqa: E731
     chk = None
     try:
-        chk = Check(http=http, unit=lambda t: systemctl_show(t), old_pid=a.old_pid or None,
-                    grace=a.grace, window=a.window, interval=a.interval, slack=a.slack)
-        result, bad = chk.run()
+        if setup_error:   # the steps file could not be read: failed at once, no sampling
+            result, bad = "failed", {"checker": f"checker error: {setup_error}"}
+        else:
+            chk = Check(http=http, unit=lambda t: systemctl_show(t), old_pid=a.old_pid or None,
+                        grace=a.grace, window=a.window, interval=a.interval, slack=a.slack)
+            result, bad = chk.run()
     except Exception as e:
         result, bad = "failed", {"checker": error_reason(e)}
     if a.restart_failed:

@@ -427,6 +427,17 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(rc.loopback_http(srv.port, "GET", "/x", {}, None, 1), (None, b""))
         self.assertLess(time.monotonic() - t0, 3)
 
+    def test_q426_an_unexpected_exception_in_the_worker_is_raised_but_expected_failures_stay_no_answer(self):
+        from unittest import mock
+        with mock.patch.object(rc, "_tracked_http", side_effect=KeyError("x")):
+            with self.assertRaises(KeyError):
+                rc.loopback_http(1, "GET", "/x", {}, None, 2)
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()                                        # refused: an expected OSError stays "no answer"
+        self.assertEqual(rc.loopback_http(port, "GET", "/x", {}, None, 2), (None, b""))
+
     def test_redirect_is_not_followed_and_proxy_env_is_ignored(self):
         srv = self.serve(lambda c, req: c.sendall(
             b"HTTP/1.1 302 Found\r\nLocation: http://203.0.113.1/\r\nContent-Length: 0\r\n\r\n"))
@@ -674,10 +685,16 @@ class CliTest(unittest.TestCase):
         secret = "s3cret-token-value"
         self.assertNotIn(secret, r.stdout + r.stderr + self.log.read_text())
 
-    def test_missing_steps_file_cannot_run(self):
+    def test_missing_steps_file_still_alerts(self):
+        # Was "cannot run, exit 2" (no alert): Q426 follow-up, an unreadable steps file is a checker error, so the
+        # run is failed (exit 3) with a fixed runbook pointer and the one alert
         self.steps.unlink()
-        r = self.run_cli(self.fake_ccd())
-        self.assertEqual(r.returncode, 2)
+        srv = self.fake_ccd()
+        r = self.run_cli(srv)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("checker error: FileNotFoundError", r.stdout)
+        self.assertIn("docs/runbooks/", r.stdout)
+        self.assertEqual(len(self.posts), 1)
 
     def test_c9_source_imports_no_ccd_module_and_uses_subprocess_in_one_place(self):
         src = MODULE.read_text()
@@ -885,6 +902,40 @@ class WrapperTest(unittest.TestCase):
         self.assertEqual((code, len(self.posts)), (3, 1))
         self.assertIn("not retried", out)
         self.assertFalse(self.entries()[0]["notified"])
+
+    def test_q426_an_unexpected_exception_in_the_http_worker_fails_the_run_by_class(self):
+        from unittest import mock
+        real = rc.loopback_http
+        boom = mock.patch.object(rc, "_tracked_http", side_effect=KeyError(self.SECRET))
+        code, out, err = self.run_cli([mock.patch.object(rc, "loopback_http", real), boom])
+        # the api probe raised, so the run failed at once; the post goes through the same worker and raised too:
+        # one attempt, its class in the pane and the log
+        self.assertEqual(code, 3, out + err)
+        self.assertIn("checker error: KeyError", out)
+        self.assertIn("the Messages post failed: KeyError", out)
+        (entry,) = self.entries()
+        self.assertEqual((entry["result"], entry["postError"]), ("failed", "KeyError"))
+        self.assertIn("checker error: KeyError", entry["reason"])
+        self.assertEqual(self.clock.t, 1000.0)
+        self.assertNotIn("SECRET-TEXT", out + err + self.log.read_text())
+
+    def test_q426_an_unreadable_steps_file_still_alerts_once_and_exits_3(self):
+        for label, setup, cls in (("missing", lambda: self.steps.unlink(), "FileNotFoundError"),
+                                  ("a directory", lambda: (self.steps.unlink(), self.steps.mkdir()),
+                                   "IsADirectoryError")):
+            with self.subTest(label):
+                self.setUp()
+                setup()
+                code, out, err = self.run_cli()
+                self.assert_failed(code, out, err, cls=cls)      # one post, the fixed runbook pointer, class only
+                self.assertEqual(self.clock.t, 1000.0)           # the check did not run on
+
+    def test_q426_bad_arguments_stay_exit_2(self):
+        import io
+        from contextlib import redirect_stderr
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            rc.main(["--port", "1"])
+        self.assertEqual(cm.exception.code, 2)
 
     def test_q426_a_refused_post_is_not_retried_either(self):
         self.w.api = (500, b"")
