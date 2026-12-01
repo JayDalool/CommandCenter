@@ -18,7 +18,10 @@ review) and everything else to keep waiting for him.
    `owner` (`pipeline.policy`). SamVision, GauzeMate, MyFamilyExpenses and GYST are `owner`. Only
    `commandcenter` is `low-risk`.
 2. **Agents never merge.** Not `gh pr merge`, not the button. Only ccd (a PR the classifier accepts) or Jay merges.
-   The night-shift skill says so.
+   The night-shift skill says so. *Amended 2026-11-30 (CC-057, Jay's answer 295): the lead may run the merge, but only
+   on Jay's explicit "merge it" for that PR and exact head. ccd records who allowed each merge
+   (`merge.allowedBy`) and flags any other (`pipeline.merged_without_approval`); it does not prevent one. The
+   original wording is kept above as the decision's history.*
 3. **`ccd/merge_policy.py` is a pure classifier** (plain dicts in, a decision out, no I/O). A PR is low-risk only if
    every file is added or modified and matches the project's allowlist, which names file types as well as folders
    (Command Center: `server/tests/**/*.py`, `web/app/tests/**/*.ts` and `*.tsx`, `docs/**/*.md`, `README.md`), at
@@ -79,8 +82,8 @@ or "stopped". It is switched on by Jay, per machine, and one file stops it at on
   which is why `server/ccd/**` is on the denylist and Jay merges every such PR.
 - **How strong the switches are, plainly.** Agents run as the same Linux user as Jay. They can write
   `~/command-center/board/config.json` and the state folder (`auto-merge.stop`), and their `gh` is logged in as Jay.
-  So "agents never merge" and "Jay switches auto-merge on" are written rules and review-time checks, not technical
-  blocks: an agent could run `gh pr merge` itself or edit the config, and ccd would not stop it. What does hold
+  So "agents never merge" (since 2026-11-30: the lead merges only on Jay's "merge it", see decision 2) and "Jay
+  switches auto-merge on" are written rules and review-time checks, not technical blocks: an agent could run `gh pr merge` itself or edit the config, and ccd would not stop it. What does hold
   technically is narrower: ccd reads `auto_merge` once at start (a config edit takes effect only when Jay restarts
   ccd), ccd never merges outside the allowlist, and every ccd merge is bound to the reviewed head and logged. Real
   separation would need a second GitHub identity for agents without merge rights (or branch protection), which is

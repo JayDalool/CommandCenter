@@ -607,11 +607,22 @@ class PipelineApi(Automation):
         self.assertEqual(sv["limits"], {"investigate": {"used": 0, "max": None}, "build": {"used": 0, "max": None}})
         r = self.step("review", {"verdict": "APPROVE", "head": head, "session": "cr-1"}, "agent:reviewer")
         self.assertEqual(r.json()["status"], "READY_TO_MERGE", r.text)
+        # CC-057: the security sign-off is the security engineer's, at this head, from a fresh session
+        body = {"result": "pass", "head": head, "note": "no auth change", "session": "sec-1"}
+        self.assertEqual(self.step("security-check", body, "agent:reviewer").status_code, 403)
+        self.assertEqual(self.step("security-check", dict(body, session="sv-056"), "agent:security-engineer").status_code, 409)
+        self.assertEqual(self.step("security-check", dict(body, head="1" * 40), "agent:security-engineer").status_code, 409)
+        self.assertEqual(self.step("security-check", body, "agent:security-engineer").status_code, 200)
         self.gh.data["samvision"]["prs"] = []
         self.gh.data["samvision"]["merged"] = [{"number": 156, "title": "SV-056: the feature", "url": "u",
-                                                "mergedAt": "2026-10-03T00:00:00Z", "mergeCommit": {"oid": "f" * 40}}]
+                                                "mergedAt": "2026-10-03T00:00:00Z", "headRefOid": head,
+                                                "mergeCommit": {"oid": "f" * 40}}]
         self.poll()
         self.assertEqual(self.status(), "VERIFYING")
+        # CC-057 c4: nobody said "merge it" for this head, so the merge is recorded as nobody's and flagged loudly
+        self.assertEqual(self.get("/api/tasks/SV-056/work").json()["merge"]["allowedBy"], "nobody")
+        outside = [e for e in self.get("/api/activity?limit=200").json()["events"] if e["kind"] == "merge.outside"]
+        self.assertEqual([(e["source"], e["severity"]) for e in outside], [("security", "action")])
         r = self.step("verify", {"result": "pass", "evidence": "health ok"}, "agent:verifier")
         self.assertEqual((r.json()["status"], r.json()["flow"]["waitingOn"]), ("VERIFYING", "lead"), r.text)
         r = self.step("close", {"note": "Comps fixed."})
@@ -1202,6 +1213,19 @@ class PinnedPr(Automation):
         # the PR closed: nothing to approve against
         self.sv_open()
         self.assertEqual(self.daemon._ticket_prs(self.tickets.get(self.key)), [])
+
+    def test_a_pinned_pr_merge_records_who_allowed_it_and_flags_none(self):
+        """CC-057 c4 on CC-071's pin path: pin_merged records allowedBy like merged() and flags a merge nobody allowed."""
+        self.started(87)
+        self.sv_open((249, self.NATIVE, self.H1, "SV-118 x"))
+        self.assertEqual(self.user_pass(self.H1).status_code, 200)
+        self.assertEqual(self.approve(self.H1).json()["status"], "READY_TO_MERGE")
+        self.sv_merged(249, head=self.H1)                   # nobody said "merge it" for this head
+        self.assertEqual(self.status(), "VERIFYING")
+        self.assertEqual(self.work()["merge"]["allowedBy"], "nobody")
+        self.assertEqual(len(self.events("pipeline.merged_without_approval")), 1)
+        outside = [e for e in self.get("/api/activity?limit=200").json()["events"] if e["kind"] == "merge.outside"]
+        self.assertEqual([(e["source"], e["severity"]) for e in outside], [("security", "action")])
 
     def test_data_stored_before_this_process_started_moves_and_merges_nothing(self):
         """CC-071 (Codex round 5): the open and the merged automation both refuse pre-start data; asOf is only
