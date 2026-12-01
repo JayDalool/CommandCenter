@@ -1,0 +1,52 @@
+# Zaylo Labs website: onboarding, unpause and rollback
+
+CC-105 registers the Zaylo Labs website as `zaylolabs` (ticket prefix `ZL`), **paused**: registry row and profile
+carry one identical reason, `Onboarding: Jay confirms the steps in MY_ACTIONS.md`. Merging that PR changes nothing
+until ccd restarts. Seven steps in `docs/jay/MY_ACTIONS.md` are Jay's, in order.
+
+## a. Config entry (step 3/7), only after the row is deployed
+
+Before the restart that loads the row (step 1/7), check that no `zaylolabs` entry exists in
+`~/command-center/board/config.json`, and look at the website checkout's `.git/config` for hooks, `core.fsmonitor`
+and the `origin` remote: from that restart, ccd runs `git` there and git obeys that file.
+
+After the deploy, add exactly this to `projects`, with no `prefix` and no `repo` (the registry fills both):
+
+    {"key": "zaylolabs", "path": "/srv/server/repos/Zaylolabs-Web", "branch": "main"}
+
+then restart ccd. Without the entry nothing polls, no board row, Slack channel, dispatch, merge or Go Live exists.
+
+## b. What the pause refuses, and what it does not
+
+Refused with the reason (HTTP 409): night shift, task check, UI test, dispatch, merge, Go Live, Slack merge, agent
+ticket creation and every agent pipeline step. Jay can still create and read ZL tickets.
+
+Limits Jay should know:
+
+1. An agent can still PATCH, comment, relate, link and add milestones on a ZL ticket.
+2. A request without `X-CCD-Actor` counts as Jay, so the pause on pipeline steps binds only agents that say who they
+   are.
+3. Gate approvals (a live deploy too) from the card or Slack, and answers and prompts Jay types, are not paused.
+4. Nothing stops an agent started in herdr in that folder.
+5. From the first restart, Workspace reads (files, search, git status and diff) of the checkout open without
+   Developer Unlock, and so does git there. Writes, source-control changes and the `repo:ZL`, `codex:ZL` and
+   `claude:ZL` terminals still need it. Pausing does not close this; step 1/7 is the check.
+6. If hosting deploys on a push to main, any merge in that repository is the deploy (step 2/7).
+
+## c. Unpause
+
+A separate CC ticket and PR, after steps 1 to 6. It removes the registry `paused` line **and** sets the profile's
+`mode`, `paused = ""` and any `[target]` Jay chooses, with the pause tests and the FLOW line updated. One half alone
+fails the drift test. Codex reviews it; Jay merges and restarts. It releases messages queued for the lead.
+
+## d. Rollback, in this order
+
+1. Stop work in ZL sessions; close open `repo:ZL`, `codex:ZL`, `claude:ZL` and ZL ticket terminals.
+2. Remove the `zaylolabs` entry from `projects` and `task_projects`, and its `dispatch_projects` and Slack channel
+   keys. Restart ccd.
+3. If the unpause PR was merged, revert it first; then revert this PR. If a deploy went out through `go-live.sh`,
+   roll back or detach it to the build before this row. Restart ccd.
+
+Never revert the row first: an entry without a prefix stops ccd at start (every project down), and an entry that
+names prefix `ZL` loads the project **unpaused**. The `tasks.db` rows (`task_projects` and the ZL tickets) stay, and
+`ZL` is never reused.

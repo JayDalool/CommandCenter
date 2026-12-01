@@ -124,7 +124,7 @@ class Paths(unittest.TestCase):
             self.assertTrue(fr("commandcenter", [f(path)]), repr(path))
 
     def test_a_project_without_an_allowlist_never_qualifies(self):
-        for project in ("samvision", "gauzemate", "mfe", "gyst", "nope"):
+        for project in ("samvision", "gauzemate", "mfe", "gyst", "zaylolabs", "nope"):
             self.assertEqual(fr(project, [f("docs/API.md")]), [f"{project} has no auto-merge allowlist"])
         d = mp.classify("gyst", ticket(project="gyst"), work(), view(), REF, [REF])
         self.assertFalse(d.ok)

@@ -18,7 +18,17 @@ class TheRegistry(unittest.TestCase):
     def test_project_to_prefix(self):
         self.assertEqual({r["key"]: r["prefix"] for r in registry.rows()},
                          {"samvision": "SV", "gauzemate": "GZ", "mfe": "MFE",
-                          "commandcenter": "CC", "gyst": "GYST"})
+                          "commandcenter": "CC", "gyst": "GYST", "zaylolabs": "ZL"})
+
+    def test_the_zaylolabs_row_is_pinned(self):
+        # CC-105: ZL is permanent once merged (a prefix is never recycled), so every field is written out here.
+        import tests
+        row = registry.PROJECTS["zaylolabs"]
+        self.assertEqual((row["name"], row["prefix"], row["legacy"], row["github"], row["pipeline"]),
+                         ("Zaylo Labs Website", "ZL", (), "JayDalool/Zaylolabs-Web", {"merge": "owner"}))
+        self.assertEqual(tests.ZAYLOLABS_ROOT, "/srv/server/repos/Zaylolabs-Web")   # the suite swaps the row's root
+        self.assertEqual(registry.prefixes()["ZL"], "zaylolabs")
+        self.assertEqual(registry.legacy_of("zaylolabs"), ())
 
     def test_gauzemate_is_gz_not_gm(self):
         self.assertEqual(registry.prefix_of("gauzemate"), "GZ")

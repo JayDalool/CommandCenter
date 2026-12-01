@@ -140,7 +140,7 @@ live today.
 - Change your own or another agent's permissions, or create an agent. A lead may propose staffing; Jay decides.
 - Mark a stage done that you did not do, or skip one.
 - Edit the protected rails without Jay: see the repository's `AGENTS.md`.
-- Work on a paused project (GauzeMate today).
+- Work on a paused project (GauzeMate and the Zaylo Labs website today).
 
 ## Seats and the pipeline roles
 
