@@ -64,10 +64,13 @@ export function ScopeEditor({ t }: { t: TicketDetail }) {
   const editBtn = useRef<HTMLButtonElement>(null);
   const focusRow = useRef<number | null>(null);
   const refocus = useRef(false);
+  const focusSave = useRef(false);
+  const saveBtn = useRef<HTMLButtonElement>(null);
   const inputs = useRef(new Map<number, HTMLInputElement>());
 
   useEffect(() => {
     if (focusRow.current != null) { inputs.current.get(focusRow.current)?.focus(); focusRow.current = null; }
+    if (focusSave.current) { saveBtn.current?.focus(); focusSave.current = false; }
   });
   useEffect(() => () => { draftId.current++; queued.current = null; }, []);
   useEffect(() => { if (!editing && refocus.current) { refocus.current = false; editBtn.current?.focus(); } }, [editing]);
@@ -78,9 +81,13 @@ export function ScopeEditor({ t }: { t: TicketDetail }) {
   const isEarly = early(work.status, work.flow?.stage);
   const dueNow = localDay(t.dueAt);
 
-  const openWith = (w: TicketWork, dueDay: string) => {
+  const openWith = (w: TicketWork, dueDay: string, keepFocus = false) => {
     const c = w.criteria ?? [], r = w.requirements ?? [];
-    setRows(c.map((x) => rowOf(x.id, x.text)));
+    const first = c.map((x) => rowOf(x.id, x.text));
+    // CC-100 (c5): the Reload button unmounts when the draft restarts; without this focus falls to the page body and
+    // Esc no longer reaches the editor. The first field (or Save, with no criteria) takes it.
+    if (keepFocus) { if (first.length) focusRow.current = first[0].k; else focusSave.current = true; }
+    setRows(first);
     setReqs(r.map((x) => rowOf(null, x)));
     setSize(w.size ?? "");
     setDue(dueDay);
@@ -101,7 +108,7 @@ export function ScopeEditor({ t }: { t: TicketDetail }) {
       const [tk, wk] = await Promise.all([app.api.task(key), app.api.taskWork(key)]);
       if (key !== draftKey.current) return;
       setWork(wk);
-      openWith(wk, localDay(tk.dueAt));
+      openWith(wk, localDay(tk.dueAt), true);
     } catch { setNote("Could not reload the ticket. Your draft is still here."); }
   };
   const close = () => { refocus.current = true; draftId.current++; queued.current = null; setEditing(false); setNote(null); };
@@ -268,7 +275,7 @@ export function ScopeEditor({ t }: { t: TicketDetail }) {
 
       {note && <div role="status" className="td-crit-note">{note}</div>}
       <div className="row" style={{ flexWrap: "wrap" }}>
-        <button type="submit" className="btn is-primary is-sm" disabled={busy}>Save</button>
+        <button type="submit" ref={saveBtn} className="btn is-primary is-sm" disabled={busy}>Save</button>
         <button type="button" className="btn is-sm" onClick={close}>Cancel</button>
         {stale && <button type="button" className="btn is-sm" disabled={busy} onClick={() => void reload()}>Reload stored values</button>}
         {note && !unlocked && !stale && <button type="button" className="btn is-jay is-sm" onClick={() => { if (devOr(save)) save(); }}>Developer Unlock</button>}

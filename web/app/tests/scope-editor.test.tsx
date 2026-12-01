@@ -154,12 +154,24 @@ it("small is offered only before investigation; the due date has a minimum of to
   const { unmount } = mount(work());
   edit();
   expect(within(screen.getByRole("combobox", { name: "Size" })).queryByRole("option", { name: "small" })).toBeNull();
-  expect(screen.getByLabelText("Due date")).toHaveAttribute("min", new Date().toLocaleDateString("en-CA"));
   unmount();
   mount(work({ status: "INBOX", flow: { size: "standard", stage: "intake" } } as never));
   edit();
   expect(within(screen.getByRole("combobox", { name: "Size" })).getByRole("option", { name: "small" })).toBeInTheDocument();
 });
+
+// ccd's day is America/Winnipeg (pipeline.DUE_TZ), so the minimum is Winnipeg's today whatever zone the browser or CI is
+// in. Only Date is faked, so waitFor and the rest keep real timers. 03:00 UTC is 21:00 the day before in Winnipeg (UTC
+// says the 1st, Winnipeg the 30th); 07:00 UTC is past midnight there.
+it.each([["2026-12-01T03:00:00Z", "2026-11-30"], ["2026-12-01T07:00:00Z", "2026-12-01"]])(
+  "the due date's minimum is today in Winnipeg, not the browser's zone (%s)", (now, day) => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date(now) });
+    try {
+      mount(work());
+      edit();
+      expect(screen.getByLabelText("Due date")).toHaveAttribute("min", day);
+    } finally { vi.useRealTimers(); }
+  });
 
 it("a past or cleared due date is not sent", () => {
   const op = vi.spyOn(app.api, "workOp");
@@ -205,7 +217,7 @@ it("a draft made for one ticket is never sent for another (CC-100 user check)", 
   expect(screen.queryByRole("textbox", { name: "Criterion c1" })).toBeNull();
 });
 
-const winnipegToday = () => new Date().toLocaleDateString("en-CA", { timeZone: "America/Winnipeg" });
+const winnipegToday = () => new Date().toLocaleDateString("en-CA", { timeZone: "America/Winnipeg" });   // same zone as the product
 
 it("an overdue due date Jay did not change does not block a save; the minimum is today in Winnipeg", async () => {
   const op = vi.spyOn(app.api, "workOp").mockResolvedValue(work());
@@ -363,6 +375,11 @@ it("a save ccd refuses as stale shows its line, keeps the draft, and Reload star
   fireEvent.click(screen.getByRole("button", { name: "Reload stored values" }));
   await waitFor(() => expect((screen.getByRole("textbox", { name: "Criterion c1" }) as HTMLInputElement).value).toBe("First, by someone else"));
   expect(screen.queryByRole("button", { name: "Reload stored values" })).toBeNull();
+  // c5: focus stays inside the editor (the first field), so Esc still closes it.
+  expect(screen.getByRole("textbox", { name: "Criterion c1" })).toHaveFocus();
+  fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
+  expect(screen.queryByRole("textbox", { name: "Criterion c1" })).toBeNull();      // Esc from there closes the editor
+  edit();
   // The next save is measured against the reloaded values.
   op.mockResolvedValue(stored);
   type("Criterion c2", "Mine now");
