@@ -117,6 +117,14 @@ class Schema(unittest.TestCase):
         self.assertIn("D-004", {r["ref"] for r in self.lg.decisions(project="samvision", limit=500)})
 
 
+class MergeFlagIsRelevant(unittest.TestCase):
+    def test_a_merge_without_a_matching_merge_it_is_looked_at_and_filed_under_merge(self):
+        # CC-057 c4: the flag must reach the ledger and the ticket's record, like pipeline.unreviewed_merge.
+        from ccd import records
+        self.assertIn("pipeline.merged_without_approval", ledger.Ledger.RELEVANT)
+        self.assertEqual(records._SECTION["pipeline.merged_without_approval"], "Merge")
+
+
 class InTheDaemon(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.mkdtemp(prefix="lgd-")

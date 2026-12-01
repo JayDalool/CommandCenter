@@ -152,7 +152,8 @@ class Ledger:
     RELEVANT = ("pipeline.gate_opened", "pipeline.gate_confirmed", "pipeline.blocked", "pipeline.merged",
                 "pipeline.auto_merged", "pipeline.deployed", "pipeline.deploy_requested", "pipeline.review_stale",
                 "pipeline.not_ready", "pipeline.rework", "pipeline.replan", "pipeline.answered", "pipeline.done",
-                "pipeline.auto_merge_held", "pipeline.auto_merge_failed", "pipeline.unreviewed_merge")
+                "pipeline.auto_merge_held", "pipeline.auto_merge_failed", "pipeline.unreviewed_merge",
+                "pipeline.merged_without_approval")
 
     def needs_look(self, ticket_id, events):
         """Cheap pre-check: does this step touch gates, approvals or answers at all?"""

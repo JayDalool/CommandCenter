@@ -710,6 +710,26 @@ class Replies(ReplyBase):
         self.assertIn("*Sensitive:* server/ccd/daemon.py · security sign-off: not required", dm)
         self.assertLess(dm.index("*Sensitive:*"), dm.index("Reply *merge*"))
 
+    def test_invisible_and_bidi_characters_never_reach_the_merge_dm(self):
+        # CC-057: handoff, PR title and file paths come from the PR author; an override could reorder what Jay reads.
+        rlo, zw = "\u202e", "\u200b"
+        self.n.update_settings({"replyScope": "all"})
+        self.d.work["SV-56"] = {"review": {"verdict": "APPROVE", "head": self.HEAD, "pr": "o/r#5"},
+                                "handoff": {"done": f"done{rlo}evil{zw}"}, "criteria": []}
+        self.d.pr_facts["o/r#5"] = {"head": self.HEAD, "title": f"CC-1: t{rlo}itle{zw}", "additions": 1,
+                                    "deletions": 0, "files": [f"server/ccd/da{zw}emon{rlo}.py"]}
+        self.send(need("SV-56", "gate", "merge", text="Ready to merge"))
+        dm = self.slack.posts[-1]["text"]
+        for ch in (rlo, zw):
+            self.assertNotIn(ch, dm)
+        self.assertIn("doneevil", dm)
+        self.assertIn("server/ccd/daemon.py", dm)
+        self.assertIn("CC-1: title", dm)
+
+    def test_a_merge_without_a_matching_merge_it_is_posted_to_the_tickets_thread(self):
+        self.assertIn("pipeline.merged_without_approval", notify.PIPELINE_ALERTS)
+        self.assertIn("pipeline.merged_without_approval", notify.TEAM_KINDS)
+
     def test_a_docs_only_change_says_none_of_the_sensitive_paths_and_shows_a_present_sign_off(self):
         self.d.security["SV-51"] = "required, present"
         _, dm = self.merge_dm("SV-51", files=["docs/a.md"], additions=1, deletions=0)

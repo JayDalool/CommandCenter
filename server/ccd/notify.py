@@ -146,7 +146,9 @@ SEEN_EVENTS_MAX = 500
 IDS_REFRESH_S = 60              # at most one re-read of the channel list a minute per unknown channel
 ALERT_KINDS = ("pr.opened", "pr.closed", "ci.main_changed", "pr.ci_changed", "task.pipeline")
 PIPELINE_ALERTS = {"pipeline.merged": "merged", "pipeline.auto_merged": "auto-merged", "pipeline.deployed": "deployed",
-                   "pipeline.done": "done", "pipeline.auto_merge_failed": "auto-merge failed"}
+                   "pipeline.done": "done", "pipeline.auto_merge_failed": "auto-merge failed",
+                   # CC-057 c4: a merge with no matching "merge it" must reach Jay, not only the ticket's record.
+                   "pipeline.merged_without_approval": "merged without a matching 'merge it'"}
 # Who posts a ticket's steps in its Slack thread: the seat of the actor that recorded the step (pipeline_cli
 # --role), with its icon. Anything else (Jay, ccd's own GitHub poll) posts as the app itself.
 SEATS = {"agent:coordinator": ("Lead", ":compass:"), "agent:planner": ("Investigator", ":mag:"),
@@ -603,6 +605,13 @@ def plan_lines(plan, review):
     return out
 
 
+def _visible(text):
+    """`text` without the characters a reader cannot see (bidi overrides, zero-width marks). CC-057: the handoff, PR
+    title and file paths in the merge DM come from the PR author; an override could reorder what Jay reads before he
+    replies "merge"."""
+    return "".join(ch for ch in str(text) if ch in "\n\t" or unshown(ch) is None)
+
+
 def plan_unshown(value):
     """Whether any text anywhere in a plan (every field, shown in the DM or not) has a character Slack would not
     show (pipeline.unshown). An approval covers the whole plan, so such a plan is approved in CommandCenter only."""
@@ -982,7 +991,7 @@ class Notifier:
                     facts = got
             except Exception as e:  # noqa: BLE001 — shown as "could not be read", never raised into the DM loop
                 log.warning(json.dumps({"msg": "merge summary files unread", "ref": n.get("ref"), "error": repr(e)[:160]}))
-            return [esc(x) for x in merge_summary.lines(
+            return [esc(_visible(x)) for x in merge_summary.lines(
                 title=facts and facts.get('title'), done=str((w.get("handoff") or {}).get("done") or "")[:200], criteria=w.get("criteria"),
                 head=rv["head"], pr_facts=facts, patterns=self.d.sensitive_patterns(n.get("project")),
                 security=self.d.security_state(n["ref"]))]
