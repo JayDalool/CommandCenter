@@ -38,7 +38,7 @@ Limits Jay should know:
 7. Notify and reports: channel posts for a project need `channels` to map it, and `zaylolabs` is not in the defaults,
    so no channel post exists before step 5/7; once mapped, alerts are not checked against the pause. But the Needs
    You notices do not use a channel and do not check the pause: when a ZL ticket needs Jay (a gate, a question or a
-   needs flag), ccd sends the Slack DM and the ntfy push if those switches are on, from step 3/7 on. Release email
+   needs flag), ccd sends the Slack DM and the ntfy push if those switches are on, from the restart that loads the row (step 1/7) on, with no config entry needed. Release email
    and the HQ reports loop over every configured project without a pause check. A message to a paused lead is saved
    and not delivered ("lead-paused") until it is unpaused.
 8. If hosting deploys on a push to main, any merge in that repository is the deploy (step 2/7).
