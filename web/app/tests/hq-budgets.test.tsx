@@ -110,6 +110,10 @@ describe("the status note names only roster changes and claims no share (CC-064,
   it("a paused app", () => {
     expect(changeNote({ a: 60, b: 40 }, { a: 100, b: 0 }, ["b"], names)).toBe("Beta was paused. Check the shares, then save.");
   });
+  it("a paused app that held 0% is named; one already paused at the start is not", () => {
+    expect(changeNote({ a: 100, c: 0 }, { a: 100, c: 0 }, ["c"], names)).toBe("Gamma was paused. Check the shares, then save.");
+    expect(changeNote({ a: 100, b: 0, c: 0 }, { a: 100, b: 0, c: 0 }, ["b", "c"], names, ["b"])).toBe("Gamma was paused. Check the shares, then save.");
+  });
   it("added and paused together", () => {
     expect(changeNote({ a: 100 }, { a: 0, b: 100 }, ["a"], names)).toBe("Beta was added. Alpha was paused. Check the shares, then save.");
   });
@@ -117,7 +121,7 @@ describe("the status note names only roster changes and claims no share (CC-064,
     expect(changeNote({ a: 60, b: 40 }, { a: 0, b: 0 }, ["a", "b"], names)).toBe("Alpha was paused. Beta was paused. No app is active.");
   });
   it("no roster change gives no note, whatever the shares did", () => {
-    expect(changeNote({ a: 50, b: 30, c: 0 }, { a: 63, b: 37, c: 0 }, ["c"], names)).toBe("");   // a 0% app paused changes nothing
+    expect(changeNote({ a: 50, b: 30, c: 0 }, { a: 63, b: 37, c: 0 }, ["c"], names, ["c"])).toBe("");   // c was already paused
     expect(changeNote({ a: 60, b: 40 }, { a: 10, b: 90 }, [], names)).toBe("");
     expect(changeNote({}, {}, [], names)).toBe("");
   });
@@ -355,6 +359,13 @@ describe("Budgets: the weekly budget", () => {
     await refresh();
     expect(slider(c, "MFE").value).toBe("100");
     expect(status(panel(c))).toBe("MFE was added. SamVision was paused. Check the shares, then save.");
+  });
+
+  it("a 0% app paused during an edit is named, though no share moved", async () => {
+    const { c, refresh } = await editAmountThenRefresh(withZero,
+      WEEK({ apps: [APPS[0], APPS[1], { ...APPS[2], paused: true }], settings: { ...WEEK().settings!, shares: { samvision: 60, gyst: 40, mfe: 0 } }, changedAt: 1795400001 }));
+    await refresh();
+    expect(status(panel(c))).toBe("MFE was paused. Check the shares, then save.");
   });
 
   it("no roster change during an edit shows no note", async () => {

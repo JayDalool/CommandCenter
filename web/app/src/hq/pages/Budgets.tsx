@@ -204,16 +204,27 @@ function WeeklyBudget({ week, onSaved }: { week: BudgetWeek; onSaved: (w: Budget
   const shares = rec ? rec.shares : form.shares;
   // The note lists roster changes only (Codex round 6, answer 453): `before` stays the first draft the roster changed
   // under, so a hand edit in between can never be blamed on a later removal; the text follows the latest roster.
-  const [reconciled, setReconciled] = useState<{ before: Record<string, number>; text: string } | null>(null);
+  const [reconciled, setReconciled] = useState<{ before: Record<string, number>; pausedBefore: string[]; text: string } | null>(null);
+  // Which apps were paused when the editor started (the render before the first roster change), so only a paused state
+  // that changed is named. Updated after the reconcile effect below has read it, and only while no note is pending.
+  const pausedAtStart = useRef<string[]>(paused);
   const names = Object.fromEntries(apps.map((a) => [a.key, a.name]));
   // What the saved shares went through to reach the form (only shown while the form is not edited).
-  const baseText = changeNote(saved?.shares ?? {}, base.shares, paused, names);
+  // ccd already zeroes a paused app's saved share, so a pause since the save cannot be seen here: only adds and removals.
+  const baseText = changeNote(saved?.shares ?? {}, base.shares, paused, names, paused);
+  const startPaused = pausedAtStart.current;
   useEffect(() => {
-    if (rec && !sameShares(rec.shares, form.shares)) {
-      setReconciled((r) => { const before = r?.before ?? form.shares; return { before, text: changeNote(before, rec.shares, paused, names) }; });
+    // A 0% app can be paused without any share changing, so a changed paused list also starts the note.
+    const pausedChanged = paused.join(",") !== startPaused.join(",");
+    if (rec && (!sameShares(rec.shares, form.shares) || pausedChanged)) {
+      setReconciled((r) => {
+        const before = r?.before ?? form.shares, pausedBefore = r?.pausedBefore ?? startPaused;
+        return { before, pausedBefore, text: changeNote(before, rec.shares, paused, names, pausedBefore) };
+      });
       setForm((f) => ({ ...f, shares: rec.shares }));
     }
   }, [rec]);   // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (!reconciled) pausedAtStart.current = paused; });
   const edit = (patch: Partial<typeof form>) => { setForm((f) => ({ ...f, ...patch })); setDirty(true); setNote(null); };
   const cents = amountCents(form.amount);
   const total = Object.values(shares).reduce((n, x) => n + x, 0);

@@ -58,16 +58,16 @@ export function sameShares(a: Record<string, number>, b: Record<string, number>)
 /** The status note under the sliders (CC-064, Codex round 6, answer 453): it names only which apps were added, removed
  *  or paused compared with the shares the editor started from, and claims nothing about any percent, any share moving
  *  or any total, so no share or roster combination can make it wrong. Only the keys of `before` and `after` are
- *  compared; a paused app counts only when it held a share at the start (a 0% one changes nothing). "" when the roster
- *  did not change. Save is disabled with no active app, so then the note says so instead of asking to save.
- *  `names` are the apps' display names (a removed app has none). */
+ *  compared. A paused app is named when it was not paused at the start (`pausedBefore`), whatever share it held, and not
+ *  when it was already paused. "" when nothing was added, removed or newly paused. Save is disabled with no active
+ *  app, so then the note says so instead of asking to save. `names` are the apps' display names (a removed app has none). */
 export function changeNote(before: Record<string, number>, after: Record<string, number>, paused: string[] = [],
-  names: Record<string, string> = {}): string {
+  names: Record<string, string> = {}, pausedBefore: string[] = []): string {
   const nm = (k: string) => names[k] ?? "An app";
   const parts = [
     ...Object.keys(after).filter((k) => !(k in before)).map((k) => `${nm(k)} was added.`),
     ...Object.keys(before).filter((k) => !(k in after)).map((k) => `${nm(k)} was removed.`),
-    ...Object.keys(after).filter((k) => k in before && paused.includes(k) && before[k] > 0).map((k) => `${nm(k)} was paused.`),
+    ...Object.keys(after).filter((k) => k in before && paused.includes(k) && !pausedBefore.includes(k)).map((k) => `${nm(k)} was paused.`),
   ];
   if (!parts.length) return "";
   const anyActive = Object.keys(after).some((k) => !paused.includes(k));
