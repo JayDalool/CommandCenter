@@ -274,6 +274,23 @@ class TechReview(Base):
         self.assertEqual(self.status(k), "READY_TO_IMPLEMENT")
         self.assertEqual(self.pl.start(k, f"{k}-x", WT + k, "agent:coordinator")[0]["status"], "IN_PROGRESS")
 
+    def test_a_blocked_small_ticket_is_triaged_until_it_names_a_next_step_and_unblocks_to_ready(self):
+        # CC-076 meets CC-099: the triage mark (c20) and the small-ticket unblock route work on the same ticket.
+        triage = lambda k: self.pl.needs_triage(self.ts.get(k), self.pl.work(k))  # noqa: E731
+        k = self.sized("small")
+        self.pl.block(k, "stuck", "agent:coordinator")
+        self.assertTrue(triage(k))                                               # no next step, no owner
+        self.pl.handoff(k, {"next": "Fix the fixture", "owner": "developer"}, "agent:coordinator")
+        self.assertFalse(triage(k))
+        self.pl.confirm(k, "failure", "jay")
+        self.assertEqual(self.status(k), "READY_TO_IMPLEMENT")
+        self.assertFalse(triage(k))
+        k2 = self.sized("small")
+        self.pl.block(k2, "stuck", "agent:coordinator", explain={"action": "Fix the fixture"}, owner="developer")
+        self.assertFalse(triage(k2))                                             # named on the block itself
+        self.pl.confirm(k2, "failure", "jay")
+        self.assertEqual(self.pl.start(k2, f"{k2}-x", WT + k2, "agent:coordinator")[0]["status"], "IN_PROGRESS")
+
     def test_small_blocked_before_intake_is_not_sent_to_build(self):
         # CC-099 review: a small-sized ticket still in INBOX/PROPOSED must not skip intake on unblock. It goes back
         # to where RESUME_STATUS puts a PLAN block, and can go on from there (plan, not start).
@@ -623,7 +640,7 @@ class Shapes(Base):
         t = self.ts.get(k)
         m = self.pl.compact([t["id"]])[t["id"]]
         self.assertEqual(Pipeline.list_marks(t, m), {"size": "standard", "stage": "techReview", "stale": False,
-                                                     "route": list(flow.STAGES)})
+                                                     "route": list(flow.STAGES), "needsTriage": False})
         r = self.ticket(labels=["security"])                     # risky by policy, not sized: today's route
         t = self.ts.get(r)
         m = self.pl.compact([t["id"]]).get(t["id"]) or {"gate": None, "openQuestions": 0}

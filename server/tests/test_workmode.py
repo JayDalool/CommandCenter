@@ -9,17 +9,22 @@ import time
 import unittest
 
 from ccd import workmode
-from ccd.workmode import WorkMode, movable, reminder_text
+from ccd.workmode import WorkMode, movable, reminder_text, triage
 
 from .test_api import JSON, ApiBase
 
 T0 = datetime.datetime(2026, 11, 16, 10, 0, tzinfo=workmode.TZ).timestamp()   # a Monday morning in Winnipeg
 
 
+def describe_text(r):
+    return workmode.describe(r, T0)
+
+
 def row(key, stage="investigate", status="RESEARCHING", priority="NO_PRIORITY", due=None, number=1, holder=None,
-        waiting=None, stale=False, type_="FEATURE", flags=()):
+        waiting=None, stale=False, type_="FEATURE", flags=(), reworked=False, triage_=False):
     return {"key": key, "status": status, "type": type_, "flags": list(flags), "priority": priority, "dueAt": due,
-            "number": number, "stage": stage, "holder": holder, "waitingOn": waiting, "stale": stale}
+            "number": number, "stage": stage, "holder": holder, "waitingOn": waiting, "stale": stale,
+            "reworked": reworked, "needsTriage": triage_}
 
 
 class Movable(unittest.TestCase):
@@ -39,7 +44,48 @@ class Movable(unittest.TestCase):
                 row("CC-13", stage="intake", status="INBOX", flags=["needs_jay"]),     # the board: Needs Jay
                 row("CC-14", stage="intake", status="PROPOSED", flags=["needs:jay"]),  # the label spelling
                 row("CC-15", stage="intake", status="INBOX", flags=["needs-legal"])]
-        self.assertEqual(sorted(r["key"] for r in movable(rows)), ["CC-1", "CC-12", "CC-6", "CC-7", "CC-8"])
+        # CC-7 is an intake row: new ideas wait while a started ticket can move (c17)
+        self.assertEqual(sorted(r["key"] for r in movable(rows)), ["CC-1", "CC-12", "CC-6", "CC-8"])
+        self.assertEqual([r["key"] for r in movable([r for r in rows if r["key"] in ("CC-7", "CC-13")])], ["CC-7"])
+
+    def test_a_blocker_without_a_next_step_or_owner_is_a_triage_line_outside_the_three_shown(self):
+        # c20: needs triage = BLOCKED with neither (action and owner) nor a later handoff; the line is outside SHOW.
+        blocked = row("CC-1", status="BLOCKED", waiting="jay", triage_=True)
+        named = row("CC-2", status="BLOCKED", waiting="jay")
+        self.assertEqual(movable([blocked, named]), [])
+        self.assertEqual([r["key"] for r in triage([blocked, named])], ["CC-1"])
+        busy = movable([row(f"CC-{n}", number=n) for n in range(3, 9)])
+        text = reminder_text("commandcenter", busy, now=T0, blocked=triage([blocked]))
+        self.assertIn("Blocked with no next step or owner, triage today: CC-1.", text)
+        self.assertNotIn("CC-6", text)                                   # three shown at most; triage is extra
+        only = reminder_text("commandcenter", [], now=T0, blocked=triage([blocked]))
+        self.assertNotIn("Next:", only)
+        self.assertIn("triage today: CC-1.", only)
+
+    def test_order_is_closest_to_done_then_ticket_number_and_priority_does_not_order(self):
+        # c16 (Jay, 2026-11-24): code review, user check and release first; then a build fixing review findings,
+        # other build, technical review, investigation; inside a rank the lower ticket number first.
+        rows = [row("LOWREV", priority="LOW", stage="codeReview", status="IN_REVIEW", number=30),
+                row("HIGHFIX", priority="HIGH", stage="build", status="IN_PROGRESS", number=20, reworked=True),
+                row("URGBUILD", priority="URGENT", stage="build", status="IN_PROGRESS", number=10),
+                row("URGINV", priority="URGENT", stage="investigate", number=5),
+                row("USER", stage="userCheck", status="IN_REVIEW", number=31),
+                row("REL", stage="release", status="VERIFYING", number=32),
+                row("TECH", stage="techReview", number=8),
+                row("OLDPLAIN", stage="build", status="IN_PROGRESS", number=9, due=T0 + 86400)]
+        self.assertEqual([r["key"] for r in movable(rows)],
+                         ["LOWREV", "USER", "REL", "HIGHFIX", "OLDPLAIN", "URGBUILD", "TECH", "URGINV"])
+        same = [row("B", priority="LOW", number=2, due=T0 + 5 * 86400), row("A", priority="URGENT", number=3),
+                row("C", priority="HIGH", number=1)]
+        self.assertEqual([r["key"] for r in movable(same)], ["C", "B", "A"])         # by number whatever the priority
+        self.assertIn("urgent", describe_text(same[1]))                               # …but still shown
+
+    def test_intake_waits_in_line(self):
+        # c17: an URGENT-priority intake row is left out while started work can move, named oldest first otherwise
+        idea = [row("I2", stage="intake", status="INBOX", priority="URGENT", number=2),
+                row("I1", stage="intake", status="INBOX", number=1)]
+        self.assertEqual([r["key"] for r in movable(idea + [row("BUILD", stage="build", number=3)])], ["BUILD"])
+        self.assertEqual([r["key"] for r in movable(idea)], ["I1", "I2"])
 
     def test_a_ticket_waiting_to_start_a_build_is_always_listed(self):     # no lane limit (Jay, 2026-11-26)
         rows = [row("B1", stage="build", status="READY_TO_IMPLEMENT"),
@@ -48,25 +94,14 @@ class Movable(unittest.TestCase):
                 row("I1")]
         self.assertEqual(sorted(r["key"] for r in movable(rows)), ["B1", "B2", "I1", "R1"])
 
-    def test_order_is_priority_then_due_date_then_later_stage_then_oldest(self):
-        rows = [row("A", priority="LOW", number=1),
-                row("B", priority="HIGH", due=T0 + 5 * 86400, number=2),
-                row("C", priority="HIGH", due=T0 + 86400, number=3),
-                row("D", priority="HIGH", number=4),                                  # no due date: after dated ones
-                row("E", priority="URGENT", number=9),
-                row("F", number=5),                                                   # no priority: last
-                row("G", priority="HIGH", due=T0 + 86400, stage="codeReview", status="IN_REVIEW", number=7),
-                row("H", priority="HIGH", due=T0 + 86400, stage="codeReview", status="IN_REVIEW", number=6)]
-        self.assertEqual([r["key"] for r in movable(rows)], ["E", "H", "G", "C", "B", "D", "A", "F"])
-
     def test_reminder_names_stage_priority_and_due_never_the_title(self):
         rows = movable([row("CC-053", priority="HIGH", due=T0 + 2 * 86400),
                         row("CC-054", stage="codeReview", status="IN_REVIEW", due=T0 - 86400),
                         row("CC-055"), row("CC-056")])
         text = reminder_text("commandcenter", rows, now=T0)
         self.assertTrue(text.startswith("Work mode (Command Center): commandcenter has tickets"))
-        self.assertIn("Next: CC-053 (investigate, high, due Wed 18 Nov); then CC-054 (code review, overdue since "
-                      "Sun 15 Nov); then CC-055 (investigate).", text)
+        self.assertIn("Next: CC-054 (code review, overdue since Sun 15 Nov); then CC-053 (investigate, high, due "
+                      "Wed 18 Nov); then CC-055 (investigate).", text)
         self.assertNotIn("CC-056", text)                                       # three at most
         midnight = datetime.datetime(2026, 11, 16, 0, 0, tzinfo=workmode.TZ).timestamp()   # today, stored at 00:00
         self.assertIn("CC-057 (investigate, due Mon 16 Nov)", reminder_text("commandcenter", [row("CC-057", due=midnight)],
@@ -86,6 +121,49 @@ class Supervisor(unittest.TestCase):
 
     def tick(self, at, status="idle", activity=None, can_move=1):
         return self.w.decide("commandcenter", status, activity, can_move, now=at)
+
+    def test_blocked_tickets_past_the_cap_are_named_in_the_next_reminder_and_each_once_a_day(self):
+        # CC-076 Codex final round, finding 3: blocked[:10] named the same oldest ten all day.
+        blocked = triage([row(f"CC-{n}", status="BLOCKED", waiting="jay", triage_=True, number=n) for n in range(1, 13)])
+        keys = lambda rs: [r["key"] for r in rs]                                 # noqa: E731
+        cap = workmode.TRIAGE_SHOW
+        first = self.w.triage_order("commandcenter", blocked, now=T0)
+        self.assertEqual(keys(first)[:cap], [f"CC-{n}" for n in range(1, 11)])
+        self.w.nudged("commandcenter", now=T0, triaged=keys(first[:cap]))
+        second = self.w.triage_order("commandcenter", blocked, now=T0 + 600)
+        self.assertEqual(keys(second), ["CC-11", "CC-12"])                       # only the ones not yet named today
+        self.assertIn("triage today: CC-11, CC-12.", reminder_text("commandcenter", [], now=T0, blocked=second))
+        self.w.nudged("commandcenter", now=T0 + 600, triaged=keys(second[:cap]))
+        self.assertEqual(self.w.triage_order("commandcenter", blocked, now=T0 + 1200), [])   # no restart that day
+        self.assertNotIn("triage today", reminder_text("commandcenter", [], now=T0, blocked=[]))
+        self.assertEqual(keys(self.w.triage_order("commandcenter", blocked, now=T0 + 86400))[:2], ["CC-1", "CC-2"])
+        self.w.set("commandcenter", False, now=T0 + 1300)                        # off: nothing is recorded
+        self.w.set("commandcenter", True, now=T0 + 1300)                         # the day's record survives the switch
+        self.assertEqual(self.w.triage_order("commandcenter", blocked, now=T0 + 1300), [])
+
+    def test_a_reminder_delivered_as_work_mode_goes_off_is_still_recorded_in_one_save(self):
+        # CC-076 Codex round 4, finding 1: the switch-off during the send used to drop the delivery record, and the
+        # count and the named keys were two saves a restart could split.
+        saves = []
+        real = self.w._save
+        self.w._save = lambda: (saves.append(1), real())
+        self.w.set("commandcenter", False, now=T0 + 10)
+        saves.clear()
+        self.w.nudged("commandcenter", now=T0 + 20, triaged=["CC-1"])
+        self.assertEqual(len(saves), 1)
+        reloaded = WorkMode(self.path)
+        blocked = triage([row("CC-1", status="BLOCKED", triage_=True, number=1)])
+        reloaded.set("commandcenter", True, now=T0 + 30)
+        self.assertEqual(reloaded.triage_order("commandcenter", blocked, now=T0 + 30), [])
+        self.assertEqual(reloaded.get("commandcenter").get("dayCount"), 1)
+
+    def test_triage_lists_blocked_owner_action_and_legal_tickets_the_api_marks(self):
+        # CC-076 Codex round 4, finding 2: GET /api/tasks marks them needsTriage, so the public list must too.
+        rows = [row("CC-1", status="BLOCKED", type_="OWNER_ACTION", triage_=True, number=1),
+                row("CC-2", status="BLOCKED", flags=("needs:legal",), triage_=True, number=2),
+                row("CC-3", status="BLOCKED", type_="OWNER_ACTION", number=3)]
+        self.assertEqual([r["key"] for r in triage(rows)], ["CC-1", "CC-2"])
+        self.assertEqual(movable(rows), [])                                      # still not work the lead can move
 
     def test_off_projects_are_never_reminded_and_switching_validates(self):
         self.assertIsNone(self.w.decide("samvision", "idle", None, 3, now=T0 + 3600))
@@ -240,7 +318,7 @@ class WorkModeApi(ApiBase):
         self.tickets.create("samvision", "feature", number=56, status="INBOX")
         self.tickets.create("samvision", "other", number=57, status="INBOX", priority="HIGH")
         self.put("samvision", True, self.dev())
-        self.assertEqual(self.get("/api/work-mode").json()["projects"]["samvision"]["next"], ["SV-057", "SV-056"])
+        self.assertEqual(self.get("/api/work-mode").json()["projects"]["samvision"]["next"], ["SV-056", "SV-057"])
         self.idle_long_ago()
         self.fake.tails["wE:p2"] = self.DRAFT
         self.tick()
@@ -251,12 +329,12 @@ class WorkModeApi(ApiBase):
         self.tick()
         sent = self.prompts()
         self.assertEqual([p["target"] for p in sent], ["wE:p2"])                 # samvision's lead only
-        self.assertIn("Next: SV-057 (intake, high); then SV-056 (intake).", sent[0]["text"])
+        self.assertIn("Next: SV-056 (intake); then SV-057 (intake, high).", sent[0]["text"])
         self.assertNotIn("feature", sent[0]["text"])                            # never a title
         self.assertEqual(self.get("/api/work-mode").json()["projects"]["samvision"]["remindersToday"], 1)
         nudges = [e["data"] for e in self.get("/api/activity?limit=50").json()["events"]
                   if e["kind"] == "action.work_mode" and e["data"].get("kind") == "work_mode_nudge"]
-        self.assertEqual(nudges[0]["tickets"], ["SV-057", "SV-056"])        # keys only, never titles
+        self.assertEqual(nudges[0]["tickets"], ["SV-056", "SV-057"])        # keys only, never titles
         self.idle_long_ago()
         self.tick()
         self.assertEqual(len(self.prompts()), 1)                                 # the 10-minute gap
@@ -270,6 +348,78 @@ class WorkModeApi(ApiBase):
         self.tick()
         self.assertEqual(self.prompts(), [])
         self.assertEqual(self.daemon.work.get("samvision")["why"], "budget on hold")
+
+    def test_the_next_reminder_names_the_blocked_tickets_the_last_one_left_out(self):
+        # CC-076 Codex final round, finding 3, through work_tick: the names are recorded only once the text was typed.
+        for n in range(1, 13):
+            self.tickets.create("samvision", f"stuck {n}", number=n, status="BLOCKED")
+        self.put("samvision", True, self.dev())
+        self.fake.tails["wE:p2"] = self.EMPTY_PROMPT
+        self.idle_long_ago()
+        self.tick()
+        [p] = self.prompts()
+        self.assertIn("triage today: SV-001, SV-002", p["text"])
+        self.assertNotIn("SV-011", p["text"])
+        self.daemon.work.state["samvision"].update(idleSince=time.time() - 3600, lastNudgeAt=time.time() - 3600)
+        self.tick()
+        self.assertEqual(len(self.prompts()), 2)
+        self.assertIn("triage today: SV-011, SV-012.", self.prompts()[1]["text"])
+
+    def test_eight_blocked_tickets_are_named_once_and_a_second_reminder_that_day_names_none(self):
+        # CC-076 Codex final round, finding 3 (lead, 30 Nov): within the cap nothing is named twice in a day.
+        for n in range(1, 9):
+            self.tickets.create("samvision", f"stuck {n}", number=n, status="BLOCKED")
+        self.put("samvision", True, self.dev())
+        self.fake.tails["wE:p2"] = self.EMPTY_PROMPT
+        self.idle_long_ago()
+        self.tick()
+        [p] = self.prompts()
+        self.assertIn("triage today: SV-001, SV-002, SV-003, SV-004, SV-005, SV-006, SV-007, SV-008.", p["text"])
+        self.assertEqual(self.get("/api/work-mode").json()["projects"]["samvision"]["triage"], [])
+        self.daemon.work.state["samvision"].update(idleSince=time.time() - 3600, lastNudgeAt=time.time() - 3600)
+        self.tick()
+        self.assertEqual(len(self.prompts()), 1)                                 # nothing left to name: no reminder
+        self.assertEqual(self.daemon.work.get("samvision")["why"], "nothing can move without Jay")
+
+    def test_a_reminder_delivered_as_work_mode_switches_off_is_still_recorded_and_not_named_again(self):
+        # CC-076 Codex finding on 33371fe: off while the prompt was in flight discarded the record, and a restart
+        # between two saves could too; the count and the names now go in one save, kept by set() for the day.
+        for n in range(1, 4):
+            self.tickets.create("samvision", f"stuck {n}", number=n, status="BLOCKED")
+        self.put("samvision", True, self.dev())
+        self.fake.tails["wE:p2"] = self.EMPTY_PROMPT
+        self.idle_long_ago()
+        sent = self.daemon.herdr.prompt
+
+        async def prompt_then_switch_off(*a, **kw):
+            out = await sent(*a, **kw)
+            self.daemon.work.set("samvision", False)             # Jay switches off before the caller resumes
+            return out
+        self.daemon.herdr.prompt = prompt_then_switch_off
+        self.tick()
+        self.daemon.herdr.prompt = sent
+        [p] = self.prompts()
+        self.assertIn("triage today: SV-001, SV-002, SV-003.", p["text"])
+        self.daemon.work = WorkMode(self.daemon.work.path)                # what a restart reads back
+        self.assertEqual(self.daemon.work.get("samvision")["triaged"], ["SV-001", "SV-002", "SV-003"])
+        self.put("samvision", True, self.dev())
+        self.idle_long_ago()
+        self.tick()
+        self.assertEqual(len(self.prompts()), 1)                                 # none named twice that day
+        self.assertEqual(self.get("/api/work-mode").json()["projects"]["samvision"]["triage"], [])
+        self.assertEqual(self.get("/api/work-mode").json()["projects"]["samvision"]["remindersToday"], 1)
+
+    def test_a_blocked_owner_action_ticket_with_no_owner_is_on_the_triage_line_as_in_get_api_tasks(self):
+        # CC-076 Codex finding on 33371fe: GET /api/tasks marked it needsTriage but work mode left it out.
+        self.tickets.create("samvision", "renew the domain", number=7, status="BLOCKED", type="OWNER_ACTION")
+        self.assertTrue(self.get("/api/tasks/SV-007").json()["needsTriage"])
+        self.assertEqual(self.get("/api/work-mode").json()["projects"]["samvision"]["triage"], ["SV-007"])
+        self.put("samvision", True, self.dev())
+        self.fake.tails["wE:p2"] = self.EMPTY_PROMPT
+        self.idle_long_ago()
+        self.tick()
+        [p] = self.prompts()
+        self.assertIn("triage today: SV-007.", p["text"])
 
     def test_a_lead_that_turns_busy_before_the_send_gets_nothing_and_nothing_is_counted(self):
         self.tickets.create("samvision", "feature", number=56, status="INBOX")
@@ -305,7 +455,3 @@ class WorkModeApi(ApiBase):
         self.tick()
         self.assertEqual(self.daemon.work.get("gauzemate")["why"], "project paused")
         self.assertEqual(self.prompts(), [])                                     # nothing typed anywhere
-
-
-if __name__ == "__main__":
-    unittest.main()

@@ -1292,6 +1292,22 @@ class Notifier:
         text = str(ev.get("text") or "")
         if text.startswith(key + " "):
             text = text[len(key) + 1:]
+        if data.get("kind") in ("pipeline.handoff", "pipeline.user_checked"):
+            work = self._work(key)
+            when = ev.get("at") or self.clock()
+            if data.get("kind") == "pipeline.handoff":
+                handoff = work.get("handoff") or {}
+                if (handoff.get("at") or 0) > when:
+                    handoff = {}  # A newer handoff is a different Slack update.
+                parts = [f"{label}: {str(handoff[field])[:220]}"
+                         + (f" (owner: {handoff['owner']})" if field == "next" and handoff.get("owner") else "")
+                         for field, label in
+                         (("done", "Completed"), ("next", "Next"), ("blockers", "Blocked by")) if handoff.get(field)]
+                text = "\n".join(parts) or text
+            else:
+                check = work.get("userCheck") or {}
+                if check.get("note") and (check.get("at") or 0) <= when:
+                    text += f"\nChecked: {str(check['note'])[:220]}"
         root = await self._ticket_thread(key, ev.get("project"), chan)
         if root is None:
             return
