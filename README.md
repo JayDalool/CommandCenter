@@ -138,8 +138,9 @@ One wrapper covers the whole run: the first error anywhere in it (setup, a check
 post) ends the check as failed at once. An error in setup or a check is named `checker error: <class>` (the class
 only, never the error text) in the pane, the log line and the alert. Later errors reach fewer places. A log write
 error on a healthy run is named in the alert and the pane, and no log line is written. A token or post error is named
-in the pane and, when the log write works, in the log line as `postError`, but not in the alert, which is already
-sent or tried. A log write error after a failed verdict appears only in the pane. An unusable pane ends the check
+in the pane and, when the log write works, in the log line as `postError` (except the Latin-1 token case under
+Known limits, which is named in neither). The alert text is built before the token is read and the post is made, so
+it cannot carry that error. A log write error after a failed verdict appears only in the pane. An unusable pane ends the check
 with exit 1 (go-live: 2). Nothing is retried, so at most one post is made, and an unanswered post is never
 repeated. It changes nothing and rolls nothing back. Healthy: `release check: healthy` and exit 0. Failed: exit 3, the
 alert in the pane, a line in the release log, and one post to Jay in Messages when it can be made. The alert names the
