@@ -429,7 +429,7 @@ anything and who runs a deploy does not change.
 
 | route | what |
 |---|---|
-| `GET /api/notify` | `settings.releaseMail` (bool, default false) and `mail: {configured, error, last}`. `error` names the missing key or the file rule that refused it (never a value); `last` is the newest digest over all apps, `{project, window, state, at}`, `state` one of `sending`, `delivered`, `failed`. Never the address, the SMTP host or the password |
+| `GET /api/notify` | `settings.releaseMail` (bool, default false) and `mail: {configured, error, last}`. `error` names the missing key or the file rule that refused it (never a value); `last` is the newest digest over all apps, `{project, window, state, at}`, `state` one of `sending`, `delivered`, `failed`. Never the address, the SMTP host or the password. `status.lastError` (also in `POST /api/notify/test` and `/summary`, and the `notify.failed` event's `data.error`) is `<what>: <line>` where the line is only a name from a fixed list of failure classes with a fixed number (`InvalidStatus 403`, `ConnectionRefusedError 111`; any other class is `unexpected error`), or one of ccd's own lines such as `chat.postMessage: invalid_auth`, never the error's own text (CC-106) |
 | `PUT /api/notify` | `{releaseMail: true\|false}` (anything else is 400) |
 | `POST /api/notify/test` | answers `{ok, slack, ntfy, mail, status}`; `mail` is true only when Release email is on and one test email was accepted. 409 only when Slack, ntfy and Release email are all off |
 

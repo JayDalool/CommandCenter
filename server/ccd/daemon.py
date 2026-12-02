@@ -1847,8 +1847,10 @@ class Daemon(LeadChat, HqDaemon):
                 try:
                     posted = await self.notifier.agent_reply(work["key"], self.tasks.get(work["key"])["project"],
                                                              body.get("text"))
-                except Exception:  # noqa: BLE001 — the reply is recorded; Slack being down must not lose it
-                    log.exception("notify: agent reply")
+                except Exception as e:  # noqa: BLE001 — the reply is recorded; Slack being down must not lose it
+                    # Class only, no traceback: the error can quote Slack's answer or the reply's own words (CC-106).
+                    from .notify import error_line
+                    log.warning("notify: agent reply failed: %s", error_line(e))
             return dict(work, posted=posted)
         # Jay's steps reach Claude only with Developer Unlock (typing into Claude is a developer action). The one
         # agent-initiated delivery is a writer handover WITH a checkpoint: one fixed sentence (no free text), to

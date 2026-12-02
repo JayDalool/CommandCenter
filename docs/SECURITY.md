@@ -320,6 +320,19 @@ never their names. Only a file the lead itself sent in that conversation is read
 would change is not uploaded. The upload sends the file's bytes to the signed URL Slack returns (only an https
 `*.slack.com` host, no token) and needs the bot scope `files:write`.
 
+**What a Slack failure may record (CC-106).** A failed Slack or Socket Mode call is written to `lastError`, the
+`notify.failed` event, `GET /api/notify` and `ccd.log` as a line ccd chose, never as the error's own text: that text
+can carry Slack's one-time connection URL, a signed upload path, a server file path or the words of a message. Another
+exception is recorded as a name from a fixed table of the classes Slack, websockets, urllib/http, ssl, sockets and json raise (`notify.class_name`; any other class is "unexpected error", never its own name) and, when there is one, a number from a fixed place (the refusal's HTTP status,
+the close code, errno). Slack's own `error` code is shown only when it is in `notify.SLACK_CODES`, else "unknown error".
+`SlackWeb` turns every failure into a `SlackError` worded by ccd, with its cause suppressed; the socket's own library
+logger is replaced by one that drops its records; `Retry-After` is read as a number held to 0 to 30 seconds. A test reads
+the source of `notify.py`, `releasemail.py` and `milestone_cli.py` only: in them `_fail`'s second argument must be the
+caught exception or a listed fixed line, and a `SlackError` message may interpolate only a method, an HTTP code, a
+class, a file or a channel name. It does not see an alias made in another module, a new module, a nested function or
+lambda, or a shadowed name. Known gap, own ticket: five replies in Jay's Slack thread (to a question sent back, an
+unblock, an approval, a deploy confirmation and a message to the lead) still quote the exception's own words.
+
 **Worktree removal (CC-024).** ccd deletes a directory on its own in exactly one
 case: a DONE ticket's recorded worktree, at the end of ccd's git poll, and only when
 every check holds (`ccd/worktree_cleanup.py`): the path is strictly inside
