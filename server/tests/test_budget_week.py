@@ -223,9 +223,47 @@ class Lines(unittest.TestCase):
         use(self.ts.db, self.now - 3, None, tokens=1_000_000)                     # an unpriced row adds exactly too
         for i in range(20):
             use(self.ts.db, self.now - 2, 0.1, project="gyst")
-        spent, _ = budgets._spent(self.ts.db, self.start, self.start + 7 * 86400)
+        spent, _ = budgets._line_spent(budgets.spend_by_project(self.ts.db, self.start, self.start + 7 * 86400))
         fi = budgets.fallback_prices()[0]
         self.assertEqual(spent, Decimal("2.8") + Decimal(repr(float(fi))))
+
+    @staticmethod
+    def old_spent(db, start, end, project=None):
+        """The row-by-row sum as it stood before CC-064 Codex round 2 (finding 4), kept as the oracle."""
+        fi, fo, fr, fw = budgets.fallback_prices()
+        where, args = ("project = ?", (project,)) if project else ("1", ())
+        span = f"FROM usage_records WHERE at >= ? AND at < ? AND source != 'reported' AND {where}"
+        priced = db.execute(f"SELECT cost_usd {span} AND cost_usd IS NOT NULL", (start, end, *args)).fetchall()
+        usd = sum((Decimal(repr(float(r[0]))) for r in priced), Decimal(0))
+        ti, to, tr, tw, tokens = db.execute(
+            "SELECT SUM(CASE WHEN cost_usd IS NULL THEN input END), SUM(CASE WHEN cost_usd IS NULL THEN output END), "
+            "SUM(CASE WHEN cost_usd IS NULL THEN cache_read END), SUM(CASE WHEN cost_usd IS NULL THEN cache_write END), "
+            f"SUM(input + output + cache_read + cache_write) {span}", (start, end, *args)).fetchone()
+        price = [Decimal(repr(float(x))) for x in (fi, fo, fr, fw)]
+        fallback = sum((Decimal(int(n or 0)) * p for n, p in zip((ti, to, tr, tw), price)), Decimal(0)) / 1000000
+        return usd + fallback, int(tokens or 0)
+
+    def test_the_grouped_sum_equals_the_old_row_by_row_sum_on_mixed_rows(self):
+        # Codex round 2, finding 4: SQLite now groups; the exact-Decimal result must not move by a single digit.
+        for i, (usd, project, source, tokens) in enumerate((
+                (0.1, "samvision", "claude", 5), (0.1, "samvision", "claude", 0), (0.7, "samvision", "claude", 3),
+                (0.1, "gyst", "codex", 0), (None, "gyst", "claude", 1234), (None, None, "codex", 777),
+                (19.99, None, "claude", 9), (0.1, "mfe", "claude", 0), (0.1, "mfe", "reported", 50),
+                (None, "samvision", "claude", 1_000_001), (1e-7, "gauzemate", "claude", 1)) * 7):
+            use(self.ts.db, self.start + 3600 + i, usd, project=project, source=source, tokens=tokens)
+        use(self.ts.db, self.start - 1, 50.0)                                    # outside the week
+        use(self.ts.db, self.start + 7 * 86400, 50.0)
+        end = self.start + 7 * 86400
+        spend = budgets.spend_by_project(self.ts.db, self.start, end)
+        for project in [None, "samvision", "gyst", "mfe", "gauzemate", "nobody"]:
+            self.assertEqual(budgets._line_spent(spend, project),
+                             self.old_spent(self.ts.db, self.start, end, project), str(project))
+        # ... and one scan serves every line: five lines, one SELECT over usage_records.
+        seen = []
+        self.ts.db.set_trace_callback(lambda sql: seen.append(sql) if "usage_records" in sql else None)
+        self.report()
+        self.ts.db.set_trace_callback(None)
+        self.assertEqual(len(seen), 1, seen)
 
     def test_a_token_limit_raises_the_level_when_it_is_the_tighter_one(self):
         use(self.ts.db, self.now - 5, 1.0, tokens=900)
@@ -465,6 +503,30 @@ class WeekApi(ApiBase):
         self.assertTrue(bw["stale"])
         self.assertEqual({x["level"] for x in bw["lines"]}, {0})
         self.assertEqual(self.levels(self.tick(now)), [95])               # alerts once it has read
+
+    def test_the_usage_sum_is_read_off_the_event_loop_and_gives_the_same_state(self):
+        # Codex round 2, finding 4: the sum ran on the loop (3.3 s at 1M rows). It now runs on a thread of its own.
+        import asyncio
+        import threading
+        self.save()
+        self.spend(42.5)
+        now = at(2026, 11, 25, 12)
+        self.daemon.meter_read_at = now - 30
+        threads = []
+        real = budgets.spend_by_project
+
+        def spy(db, start, end):
+            threads.append(threading.current_thread())
+            return real(db, start, end)
+
+        with mock.patch.object(budgets, "spend_by_project", spy):
+            got = asyncio.run(self.daemon.budget_week_state_async(now))
+        self.assertEqual(len(threads), 1)
+        self.assertIsNot(threads[0], threading.main_thread())
+        self.assertEqual(got, self.daemon.budget_week_state(now))
+        # the tick takes the state it was given, so the meter loop never scans on the loop
+        with mock.patch.object(budgets, "spend_by_project", side_effect=AssertionError("scanned on the loop")):
+            self.assertEqual(self.levels(self.daemon.budget_tick(now, state=got)), [80])
 
     def test_a_failed_post_is_tried_again_next_tick(self):
         self.save()

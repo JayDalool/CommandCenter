@@ -191,18 +191,27 @@ function WeeklyBudget({ week, onSaved }: { week: BudgetWeek; onSaved: (w: Budget
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<{ tone: string; text: string } | null>(null);
   useEffect(() => { if (!dirty) setForm(base); }, [base, dirty]);
+  // An app paused or removed while Jay is editing (CC-064, Codex round 2, finding 5): the draft would keep its share, so
+  // its slider showed a share the API refuses (paused) or counted a share nobody can see (removed). The draft follows the
+  // roster: gone or paused apps drop to nothing, the rest are re-normalized to 100, and the "rebalanced" note says so.
+  // Derived at render so no frame shows or sends the stale share; the effect then stores it so later edits start from it.
+  const rec = useMemo(() => dirty ? normalizeShares(form.shares, keys, paused) : null,
+    [dirty, form.shares, keys.join(","), paused.join(",")]);   // eslint-disable-line react-hooks/exhaustive-deps
+  const shares = rec?.changed ? rec.shares : form.shares;
+  const [reconciled, setReconciled] = useState(false);
+  useEffect(() => { if (rec?.changed) { setForm((f) => ({ ...f, shares: rec.shares })); setReconciled(true); } }, [rec]);
   const edit = (patch: Partial<typeof form>) => { setForm((f) => ({ ...f, ...patch })); setDirty(true); setNote(null); };
   const cents = amountCents(form.amount);
-  const total = Object.values(form.shares).reduce((n, x) => n + x, 0);
+  const total = Object.values(shares).reduce((n, x) => n + x, 0);
   const save = () => {
     if (cents == null || total !== 100) return;
     if (!devOr(save)) return;
     setBusy(true); setNote(null);
     // A token limit set through the API is kept: the route reads an omitted weekTokens as "no limit", and HQ has no
     // field for it, so an HQ edit must send the saved one back (CC-064, Codex round 1).
-    app.api.saveBudgetWeek({ weekUsd: centsText(cents), shares: form.shares, week: { weekday: form.weekday, hour: form.hour, tz: reset.tz },
+    app.api.saveBudgetWeek({ weekUsd: centsText(cents), shares, week: { weekday: form.weekday, hour: form.hour, tz: reset.tz },
       ...(saved?.weekTokens != null ? { weekTokens: saved.weekTokens } : {}) })
-      .then((w) => { onSaved(w); setDirty(false); setNote({ tone: "ok", text: "Saved. Alerts follow this budget from the next meter reading." }); })
+      .then((w) => { onSaved(w); setDirty(false); setReconciled(false); setNote({ tone: "ok", text: "Saved. Alerts follow this budget from the next meter reading." }); })
       .catch((e: unknown) => setNote({ tone: "bad", text: e instanceof Error ? e.message : String(e) }))
       .finally(() => setBusy(false));
   };
@@ -234,11 +243,11 @@ function WeeklyBudget({ week, onSaved }: { week: BudgetWeek; onSaved: (w: Budget
       <p className="hq-note">Set these to match when your Claude plan's week resets ({reset.tz.replace(/_/g, " ")} time).</p>
       <fieldset className="hq-bud-shares"><legend>Each app's share of the week</legend>
         {apps.map((a) => {
-          const pct = form.shares[a.key] ?? 0;
+          const pct = shares[a.key] ?? 0;
           return <div key={a.key} className="hq-bud-share">
             <label htmlFor={`bud-share-${a.key}`}>{a.name}{a.paused ? " (paused)" : ""}</label>
             <input id={`bud-share-${a.key}`} type="range" min={0} max={100} step={1} value={pct} disabled={!!a.paused}
-              aria-valuetext={`${pct} percent`} onChange={(e) => edit({ shares: rebalance(form.shares, a.key, Number(e.target.value), paused) })} />
+              aria-valuetext={`${pct} percent`} onChange={(e) => edit({ shares: rebalance(shares, a.key, Number(e.target.value), paused) })} />
             <output htmlFor={`bud-share-${a.key}`}>{pct}%{cents != null ? ` · about ${usd(shareCents(cents, pct) / 100)} (estimate)` : ""}</output>
           </div>;
         })}
@@ -248,7 +257,7 @@ function WeeklyBudget({ week, onSaved }: { week: BudgetWeek; onSaved: (w: Budget
         <button type="submit" className="hq-btn" disabled={busy || cents == null || total !== 100 || !(dirty || base.rebalanced)}>{busy ? "Saving…" : "Save budget"}</button>
         {!active && <span className="hq-note">Saving needs Developer Unlock. <button type="button" className="hq-link" onClick={unlockDialogOpen}>Unlock…</button></span>}
         {form.amount !== "" && cents == null && <span className="hq-note t-bad">Enter dollars and cents, for example 250 or 250.50.</span>}
-        {base.rebalanced && !dirty && !note && <span className="hq-note" role="status">Shares were rebalanced to add up to 100, because an app was
+        {((base.rebalanced && !dirty) || reconciled) && !note && <span className="hq-note" role="status">Shares were rebalanced to add up to 100, because an app was
           paused or removed. Save to keep them.</span>}
         {note && <span className={cx("hq-note", `t-${note.tone}`)} role="status">{note.text}</span>}
       </div>

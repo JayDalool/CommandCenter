@@ -228,6 +228,53 @@ describe("Budgets: the weekly budget", () => {
     expect(save.mock.calls[0][0].shares).toEqual({ samvision: 63, gyst: 37, mfe: 0 });
   });
 
+  // CC-064, Codex round 2, finding 5: the roster changes while Jay is editing (the page re-reads every minute).
+  async function editThenRefresh(next: BudgetWeek) {
+    vi.useRealTimers();
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"], now: new Date("2026-11-25T15:00:00Z") });
+    const t = tasks();
+    app.store.set({ ...initial, auth: "ok", state: state(), stateAt: Date.now(), tickets: t.tickets, ticketsLoaded: true,
+      taskProjects: t.projects, meta: t.meta });
+    developer.set({ active: true, expiresAt: Date.now() + 3600_000, error: null });
+    const save = vi.spyOn(app.api, "saveBudgetWeek").mockResolvedValue(WEEK());
+    const c = await show(WEEK());
+    fireEvent.change(within(panel(c)).getByLabelText("Weekly amount (US dollars, estimate)"), { target: { value: "120.50" } });
+    fireEvent.change(slider(c, "SamVision"), { target: { value: "60" } });
+    expect(values(c)).toEqual([60, 24, 16]);
+    vi.spyOn(app.api, "usage").mockResolvedValue(USAGE(next));
+    await act(async () => { vi.advanceTimersByTime(60_000); });
+    for (let i = 0; i < 4; i++) await act(async () => {});
+    return { c, save };
+  }
+
+  it("an app paused during an edit drops to 0, the rest add up to 100 and Save sends that", async () => {
+    const { c, save } = await editThenRefresh(WEEK({ apps: [APPS[0], APPS[1], { ...APPS[2], paused: true }],
+      settings: { ...WEEK().settings!, shares: { samvision: 50, gyst: 30, mfe: 0 } }, changedAt: 1795400001 }));
+    const p = panel(c);
+    expect(slider(c, "MFE (paused)")).toBeDisabled();
+    expect([slider(c, "SamVision").value, slider(c, "GYST").value, slider(c, "MFE (paused)").value]).toEqual(["71", "29", "0"]);
+    expect(p.querySelector(".hq-bud-total")).toHaveTextContent("Shares add up to 100%");
+    expect(p).toHaveTextContent(/rebalanced/i);
+    expect((within(p).getByLabelText("Weekly amount (US dollars, estimate)") as HTMLInputElement).value).toBe("120.50");   // the edit stays
+    fireEvent.click(within(p).getByRole("button", { name: "Save budget" }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(save.mock.calls[0][0]).toMatchObject({ weekUsd: "120.50", shares: { samvision: 71, gyst: 29, mfe: 0 } });
+  });
+
+  it("an app removed during an edit loses its share and Save sends only the apps that are left", async () => {
+    const { c, save } = await editThenRefresh(WEEK({ apps: [APPS[0], APPS[1]],
+      settings: { ...WEEK().settings!, shares: { samvision: 62, gyst: 38 } }, changedAt: 1795400001 }));
+    const p = panel(c);
+    expect(within(p).queryByRole("slider", { name: "MFE" })).toBeNull();
+    expect([slider(c, "SamVision").value, slider(c, "GYST").value]).toEqual(["71", "29"]);
+    expect(p.querySelector(".hq-bud-total")).toHaveTextContent("Shares add up to 100%");
+    expect(p).toHaveTextContent(/rebalanced/i);
+    fireEvent.change(slider(c, "SamVision"), { target: { value: "40" } });            // a move keeps no trace of the removed app
+    fireEvent.click(within(p).getByRole("button", { name: "Save budget" }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(save.mock.calls[0][0].shares).toEqual({ samvision: 40, gyst: 60 });
+  });
+
   it("an edit in HQ keeps a token limit that was set through the API", async () => {
     load();
     developer.set({ active: true, expiresAt: Date.now() + 3600_000, error: null });

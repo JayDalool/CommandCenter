@@ -591,13 +591,19 @@ Jay talks to the CTO and each project lead in HQ's Messages (docs/API.md, Messag
   Developer Unlock secret is the real gate.
 - **Alerts** are Messages rows written by ccd (author `ccd`, shown as CommandCenter), one per line and level per week
   (a change of amount, tokens or share never re-arms a level; changing the reset day starts a new week, so a level may
-  post again then), posted before they are recorded, so one is never lost: a failed post is retried next tick. Once the
+  post again then), posted before they are recorded. A failed post is tried again on the next tick, but only while the
+  same week lasts (limit, Codex round 2, finding 2): each tick works out the current week's alerts only, so if a post
+  fails at the last reading before the weekly reset, that week's alert is lost and is not posted after the reset. Once the
   row exists ccd keeps what it still owes (the `budget.alert` event, so Slack, and the once-per-week marker in `kv`) in
   memory and retries only those on every tick, so a failing event store or marker never repeats the row or the Slack
-  message. A ccd restart forgets that memory: an event still unwritten at the restart is lost, so Slack never gets that
+  message. Two limits (Codex round 2, findings 1 and 3), stated rather than fixed: if the Messages row is saved but
+  reading it back fails, ccd takes the post for failed and the next tick posts the same alert again, so Jay can see it
+  twice (and Slack send it twice); and an alert whose row is already posted but whose event is still owed is written
+  (so Slack sends it) even while the meter is stale, because owed events are settled before the staleness check.
+  A ccd restart forgets that memory: an event still unwritten at the restart is lost, so Slack never gets that
   alert, while its Messages row stays and, once the marker was written, is not posted again; and each restart while the
   marker still cannot be written posts the row once more and, when that row's event is written, sends its Slack message
-  once more. Nothing is posted while the
+  once more. No new alert is posted while the
   meter has not read the logs for 15 minutes. The event `budget.alert` carries the conversation and message ids and the
   alert text (amounts and the app's name, no ticket content); Slack posts it as the app, never in a client project's channel.
 

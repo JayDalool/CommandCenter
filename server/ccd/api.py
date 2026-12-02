@@ -835,7 +835,7 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
             days = int(request.query_params.get("days", "14"))
         except ValueError:
             raise ActionError(400, "days must be an integer") from None
-        return daemon.usage_state(max(1, min(days, 90)))
+        return daemon.usage_state(max(1, min(days, 90)), budget_week=await daemon.budget_week_state_async())
 
     async def actors_state(request, _):
         return daemon.actors_state()

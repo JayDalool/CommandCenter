@@ -171,31 +171,49 @@ def _line_limits(settings, share):
     return cap, (None if tokens is None else int(Decimal(tokens) * share / 100))
 
 
-def _spent(db, start, end, project=None):
-    """(assessed USD Decimal, tokens) of measured usage in [start, end), for one app or for everything. A reply with
-    no known price counts at the most expensive listed price, as report() does, so the estimate errs high."""
-    fi, fo, fr, fw = fallback_prices()
-    where, args = ("project = ?", (project,)) if project else ("1", ())
-    span = f"FROM usage_records WHERE at >= ? AND at < ? AND source != 'reported' AND {where}"
-    # CC-064 (Codex round 1): SQL SUM() over REAL adds binary floats (0.10 + 0.70 gave 0.7999999999999999, level 50
-    # not 80). Each stored dollar figure is read at its shortest decimal form and added as a Decimal; the unpriced
-    # rows' tokens are whole numbers, so SQL sums them exactly and the price multiplies them once, in Decimal.
-    priced = db.execute(f"SELECT cost_usd {span} AND cost_usd IS NOT NULL", (start, end, *args)).fetchall()
-    usd = sum((Decimal(repr(float(r[0]))) for r in priced), Decimal(0))
-    ti, to, tr, tw, tokens = db.execute(
-        "SELECT SUM(CASE WHEN cost_usd IS NULL THEN input END), SUM(CASE WHEN cost_usd IS NULL THEN output END), "
-        "SUM(CASE WHEN cost_usd IS NULL THEN cache_read END), SUM(CASE WHEN cost_usd IS NULL THEN cache_write END), "
-        f"SUM(input + output + cache_read + cache_write) {span}", (start, end, *args)).fetchone()
-    price = [Decimal(repr(float(x))) for x in (fi, fo, fr, fw)]
-    fallback = sum((Decimal(int(n or 0)) * p for n, p in zip((ti, to, tr, tw), price)), Decimal(0)) / 1000000
-    return usd + fallback, int(tokens or 0)
+def spend_by_project(db, start, end):
+    """{project (None = tied to no app): [priced USD Decimal, unpriced tokens (input, output, cache_read, cache_write),
+    all tokens]} of measured usage in [start, end), in ONE query. CC-064 (Codex round 2, finding 4): the old code ran
+    two scans per line (five lines) and built a Decimal per row on the event loop (3.3 s at 1M rows). Now SQLite groups
+    the rows by (project, stored dollar figure) and each distinct figure is priced once, times its row count: n copies
+    of one Decimal add up to exactly Decimal * n, so the result is the old row-by-row sum, with no rounding change.
+    Callers run it off the event loop on a read-only connection (daemon.budget_week_state_async)."""
+    out = {}
+    rows = db.execute(
+        "SELECT project, cost_usd, COUNT(*), SUM(input), SUM(output), SUM(cache_read), SUM(cache_write) "
+        "FROM usage_records WHERE at >= ? AND at < ? AND source != 'reported' GROUP BY project, cost_usd",
+        (start, end))
+    for project, cost, n, ti, to, tr, tw in rows:
+        rec = out.setdefault(project, [Decimal(0), [0, 0, 0, 0], 0])
+        if cost is None:
+            rec[1] = [a + int(b) for a, b in zip(rec[1], (ti, to, tr, tw))]
+        else:
+            # CC-064 (Codex round 1): SQL SUM() over REAL adds binary floats (0.10 + 0.70 gave 0.7999999999999999,
+            # level 50 not 80), so each stored figure is read at its shortest decimal form and added as a Decimal.
+            rec[0] += Decimal(repr(float(cost))) * n
+        rec[2] += int(ti) + int(to) + int(tr) + int(tw)
+    return out
 
 
-def week_report(db, now, settings, apps, meter_at=None, names=None):
+def _line_spent(spend, project=None):
+    """(assessed USD Decimal, tokens) for one app (`project`) or for everything (None), from spend_by_project. A reply
+    with no known price counts at the most expensive listed price, as report() does, so the estimate errs high."""
+    recs = [spend[project]] if project is not None and project in spend else \
+        ([] if project is not None else list(spend.values()))
+    usd = sum((r[0] for r in recs), Decimal(0))
+    unpriced = [sum(r[1][i] for r in recs) for i in range(4)]
+    tokens = sum(r[2] for r in recs)
+    price = [Decimal(repr(float(x))) for x in fallback_prices()]
+    fallback = sum((Decimal(n) * p for n, p in zip(unpriced, price)), Decimal(0)) / 1000000
+    return usd + fallback, tokens
+
+
+def week_report(db, now, settings, apps, meter_at=None, names=None, spend=None):
     """The weekly lines: the account (everything measured) against weekUsd, and each app against its share of it.
     `settings` is a stored settings body (clean_settings) or None, which gives no lines at all: no budget unless Jay
     sets one. Each line carries its alert level (0, 50, 80, 95, 100) and `stale` when the meter has not read the logs
-    lately: the spend is then not known, and nothing is alerted from it. Reads usage_records; writes nothing."""
+    lately: the spend is then not known, and nothing is alerted from it. Reads usage_records; writes nothing.
+    `spend` is spend_by_project's result for this week when the caller already read it off the event loop."""
     start, end = week_bounds(now, (settings or {}).get("week"))
     stale = meter_at is None or now - meter_at > STALE_METER_SECONDS
     out = {"enabled": settings is not None, "currency": "USD", "estimate": True, "note": ESTIMATE,
@@ -207,9 +225,11 @@ def week_report(db, now, settings, apps, meter_at=None, names=None):
     out["settings"] = {"weekUsd": settings["weekUsd"], "weekTokens": settings.get("weekTokens"),
                        "shares": dict(settings["shares"]), "week": dict(settings["week"])}
     scopes = [("account", "*", None)] + [("app", a, settings["shares"].get(a, 0)) for a in sorted(apps)]
+    if spend is None:
+        spend = spend_by_project(db, start, end)
     for scope, key, share in scopes:
         usd_cap, tok_cap = _line_limits(settings, share)
-        spent, tokens = _spent(db, start, end, key if scope == "app" else None)
+        spent, tokens = _line_spent(spend, key if scope == "app" else None)
         pcts = []
         if usd_cap > 0:
             pcts.append(spent * 100 / usd_cap)
