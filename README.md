@@ -130,6 +130,7 @@ main is the reviewed release line. `go-live.sh` never rolls back and prints no r
 steps are safe depends on the schema the old release supports and on rows written since. It points at the runbook
 index, [docs/runbooks/](docs/runbooks/) (pick the `tasks-db-vN-rollback.md` page for the schema in use), and never says
 to copy the tasks.db backup back: that loses rows written since.
+
 **Release check (CC-063).** After the restart, `go-live.sh` runs `server/ccd/release_check.py` for up to about 3
 minutes. It checks three things: the API answers healthy, ccd is running as the process systemd reports, and `GET /`
 returns a whole HTML page. Anything not clearly healthy counts as failed. It changes nothing and rolls nothing back. A
@@ -137,12 +138,12 @@ healthy run prints `release check: healthy` and writes a line to the release log
 pane (naming the release and the failed checks, linking the runbook index), posts it once to Jay in Messages, and
 writes a line to the release log.
 
-Exit codes of `go-live.sh`: 0 healthy; 3 failed; 2 the check could not run (a missing `python3`, a broken checker, any
-other checker exit code); 1 go-live stopped before the check, or the check looked healthy but the ccd restart had
+Exit codes of `go-live.sh`: 0 healthy; 3 failed; 2 go-live refused to start (a usage error or a branch other than main) or the
+check could not run (a missing `python3`, a broken checker, any other checker exit code); 1 go-live stopped before the check, or the check looked healthy but the ccd restart had
 failed. Record a pass only on 0.
 
 An error part way through the check (for example a failed log write, a failed post, or an interrupted run) can leave
-only some of the records (pane output, log line, alert) and no final verdict.
+only some of the records (pane output, log line, alert); an interrupted run can also leave no final verdict.
 
 ## Roll back
 
