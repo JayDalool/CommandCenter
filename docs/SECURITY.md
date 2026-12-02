@@ -601,14 +601,14 @@ Jay talks to the CTO and each project lead in HQ's Messages (docs/API.md, Messag
   limits (Codex round 2, findings 1 and 3), stated rather than fixed: if the Messages row is saved but reading it back
   fails, ccd takes the post for failed and the next tick posts the same alert again, so Jay can see it twice (and Slack
   send it twice); and ccd keeps retrying the alert record (the `budget.alert` event) of a row already posted, even while the
-  meter is stale, because owed events are settled before the staleness check; Slack gets it only where Slack gets
-  alerts for that project.
+  meter is stale, because owed events are settled before the staleness check; Slack gets it only where ccd's Slack
+  routing sends that alert.
   A ccd restart forgets that memory: an event still unwritten at the restart is lost, so Slack never gets that
   alert, while its Messages row stays and, once the marker was written, is not posted again; and each restart while the
   marker still cannot be written posts the row once more and, when that row's event is written, sends its Slack message
   once more. No new alert is posted while the meter has not read the logs for 15 minutes. The event `budget.alert`
   carries the conversation and message ids and the alert text (amounts and the app's name, no ticket content). Slack
-  gets it only where Slack gets alerts for that project, and every mention of Slack above means that.
+  gets it only where ccd's Slack routing sends that alert, and every mention of Slack above means that.
 - **Speed limit of the weekly sum** (CC-064, Codex round 3, Jay's answer 446). Once a budget is saved, ccd adds up
   the week's spend synchronously on its event loop whenever the week's report is built (usage reads, a saved change, the
   alert check); this is an accepted limit. Each priced usage row is read and added one by one
