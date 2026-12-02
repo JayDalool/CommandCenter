@@ -2905,8 +2905,9 @@ class Daemon(LeadChat, HqDaemon):
 
     def budget_tick(self, now=None):
         """After each meter pass: post one Messages alert per line and level per week (50, 80, 95, 100). Nothing is
-        posted until the meter has read the logs lately (the spend is then unknown), except that an alert already posted
-        and still owed to Slack is settled first, stale or not. Post first, then record. A failed post is tried again
+        posted until the meter has read the logs lately (the spend is then unknown), except that the alert record
+        (the event) still owed for an alert already posted is retried first, stale or not; Slack gets it only where
+        Slack gets alerts for that project. Post first, then record. A failed post is tried again
         next tick, but only in the same week (CC-064, Codex round 2, finding 2: a failure at the last reading before
         the reset loses that week's alert), and a post whose row was saved but could not be read back looks failed, so
         the next tick posts it again (finding 1). Once the Messages row exists, ccd keeps what it still owes (the event, the
