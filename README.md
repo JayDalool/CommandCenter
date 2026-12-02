@@ -130,62 +130,19 @@ main is the reviewed release line. `go-live.sh` never rolls back and prints no r
 steps are safe depends on the schema the old release supports and on rows written since. It points at the runbook
 index, [docs/runbooks/](docs/runbooks/) (pick the `tasks-db-vN-rollback.md` page for the schema in use), and never says
 to copy the tasks.db backup back: that loses rows written since.
+**Release check (CC-063).** After the restart, `go-live.sh` runs `server/ccd/release_check.py` for up to about 3
+minutes. It checks three things: the API answers healthy, ccd is running as the process systemd reports, and `GET /`
+returns a whole HTML page. Anything not clearly healthy counts as failed. It changes nothing and rolls nothing back. A
+healthy run prints `release check: healthy` and writes a line to the release log. A failed run prints an alert in the
+pane (naming the release and the failed checks, linking the runbook index), posts it once to Jay in Messages, and
+writes a line to the release log.
 
-**Release check (CC-063).** After the restart `go-live.sh` runs `server/ccd/release_check.py` for up to about 3
-minutes. It looks at three things only: the API answers healthy, ccd is running with the process systemd reports
-(not crashed), and the page loads (`GET /` returns a whole HTML page). Anything not clearly healthy counts as failed.
-One wrapper covers the whole run: the first error anywhere in it (setup, a check, the log write, the token read, the
-post) ends the check as failed at once. An error in setup or a check is named `checker error: <class>` (the class
-only, never the error text) in the pane, the log line and the alert. Later errors reach fewer places. A log write
-error on a healthy run is named in the alert and the pane, and no log line is written. A token or post error is named
-in the pane and, when the log write works, in the log line as `postError` (except the Latin-1 token case under
-Known limits, which is named in neither). The alert text is built before the token is read and the post is made, so
-it cannot carry that error. A log write error after a failed verdict appears only in the pane. An unusable pane ends the check
-with exit 1 (go-live: 2). Nothing is retried, so at most one post is made, and an unanswered post is never
-repeated. It changes nothing and rolls nothing back. Healthy: `release check: healthy` and exit 0. Failed: exit 3, the
-alert in the pane, a line in the release log, and one post to Jay in Messages when it can be made. The alert names the
-release and the failed checks, links the runbook index, and says when no previous release is recorded. A healthy run
-whose log line cannot be written is failed, not a pass. Run go-live with the 10-minute Bash timeout. Exit 0: record
-pass. Exit 3: record fail and wait for Jay. Any other exit: record nothing and wait for Jay.
+Exit codes of `go-live.sh`: 0 healthy; 3 failed; 2 the check could not run (a missing `python3`, a broken checker, any
+other checker exit code); 1 go-live stopped before the check, or the check looked healthy but the ccd restart had
+failed. Record a pass only on 0.
 
-How `go-live.sh` maps the checker's exit: 0 stays 0 (healthy) and 3 stays 3 (failed). A 4, which this checker no longer
-uses, becomes 3 (failed). Any other code (1, 2, 5, a crash, a missing `python3`) becomes 2 (the check could not run),
-with the runbook pointer printed. If the check was healthy but the ccd restart had failed earlier, go-live exits 1.
-
-What cannot alert (the pane and the exit code are then all there is):
-
-- `python3` missing, or `release_check.py` missing or broken: no check runs; go-live prints `the release check could not
-  run (exit N)` and the runbook link, exit 2. It is never healthy. The exit mapping above says which code becomes
-  which.
-- A steps file that cannot be read is not lost: the run is failed (exit 3) as `checker error: <class>`, with a fixed
-  pointer to the runbook index in place of its text, and alerts once as usual. Only bad command-line arguments stop
-  the check with exit 2, before any output exists.
-- go-live stopped before the check ran: exit 1, and the pane names the step.
-- A kill signal, or the 10-minute Bash timeout, ending the run part-way: there may be no final verdict. A post or a
-  log line already written stays (see the bullet on what the alert cannot carry).
-- An unusable pane (output cannot be printed) is a known limit. On a healthy run the log line is already written as
-  healthy, no alert is sent, and the print error ends the check with exit 1, which go-live reports as could not run
-  (exit 2). On a failed run the post and the log line were already tried, but the print error replaces exit 3 with exit
-  1, so go-live again reports exit 2. Either way the exit is non-zero.
-- An unusable post (ccd down, the token file missing, unreadable or not UTF-8, an error or no answer from ccd): the
-  pane alert and the log line remain, with `notified: false`. A token or post error also adds
-  `release check: the Messages post failed: <class>; it is not retried` to the pane and `postError` to the log line;
-  an error answer or silence adds `(not confirmed in Messages: ...)`. A post that timed out after leaving may still
-  have been stored once.
-- An unusable release log: the alert and the post are made, and the pane adds
-  `release check: the release log could not be written: <class>`. A healthy run then ends as failed (exit 3), naming
-  the class in its alert.
-- The alert cannot carry the class of its own delivery error. When the log write works, that class is in the log line
-  as `postError` and in the pane. The alert also cannot carry a log write error after a failed verdict; that one
-  appears only in the pane. A kill after the post or after the log append can leave one or both records with no
-  final verdict.
-- Known limits, each of which still ends non-zero:
-  - If building the alert text fails, nothing is posted, a fallback text (release, failed checks, runbook pointer) is
-    printed, and the pane says the Messages post failed. Exit 3.
-  - A rare timing race at a request's timeout can turn a no-answer into a checker error, so a release may be called
-    failed by mistake (a false alarm). Exit 3.
-  - A token file with characters outside Latin-1: the alert is not sent, and the pane and the log do not name the error
-    class. The verdict stays failed. Exit 3.
+An error part way through the check (for example a failed log write, a failed post, or an interrupted run) can leave
+only some of the records (pane output, log line, alert) and no final verdict.
 
 ## Roll back
 
