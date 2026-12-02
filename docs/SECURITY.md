@@ -610,8 +610,9 @@ Jay talks to the CTO and each project lead in HQ's Messages (docs/API.md, Messag
   posts it as the app, never in a client project's channel.
 - **Speed limit of the weekly sum** (CC-064, Codex round 3, Jay's answer 446). After each meter pass and on every
   `GET /api/usage`, ccd adds up the week's spend on its event loop: each priced usage row is read and added one by one
-  in Python, in exact decimals, and the tokens of unpriced rows are summed in SQL. Codex measured about 0.3 s at 100,000
-  usage rows in the week and about 3 s at 1,000,000; while it runs ccd answers nothing else. A faster grouped sum on a
+  in Python, in exact decimals, and the tokens of unpriced rows are summed in SQL; this is done once for the account
+  line and once for each app line. Codex measured about 0.3 s with 100,000 usage rows in the week and about 3 s with
+  1,000,000; while it runs ccd answers nothing else. A faster grouped sum on a
   thread was built and taken back: it could not be proven to give the same cents for every price (Decimal rounding at
   28 digits), the thread opened new ordering questions with the meter's freshness and with settling owed events, and
   Jay chose the exact old sum with this stated limit instead.
