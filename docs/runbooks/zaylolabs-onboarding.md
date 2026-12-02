@@ -19,11 +19,11 @@ then restart ccd.
 
 ## b. What the pause refuses, and what it does not
 
-Refused with the reason (HTTP 409): night shift, task check, UI test, dispatch, merge, Go Live and agent pipeline
-steps. Jay can still create and read ZL tickets.
+Refused with the reason (HTTP 409): night shift, task check, UI test, dispatch, merge, Go Live, agent ticket creation and
+agent pipeline steps. Jay can still create and read ZL tickets.
 
 The pause stops only the steps listed above. It does not stop Needs You notices (Slack DM, ntfy), PR automation,
-worktree cleanup, or agent edits of ZL tickets (comments, links, and a PATCH that can reopen a cancelled ticket).
+worktree cleanup, or agent edits of ZL tickets (comments, plain links, field changes).
 From the restart that loads the row, treat ZL tickets as live for those.
 
 Also true, and about your own actions:
