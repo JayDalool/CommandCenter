@@ -528,6 +528,32 @@ class WeekApi(ApiBase):
         with mock.patch.object(budgets, "spend_by_project", side_effect=AssertionError("scanned on the loop")):
             self.assertEqual(self.levels(self.daemon.budget_tick(now, state=got)), [80])
 
+    def test_the_read_only_connection_of_the_usage_sum_is_closed_also_when_the_query_fails(self):
+        # CC-064, Codex round 2: _budget_spend opens its own tasks.db reader per call; a leak would add up every tick.
+        self.save()
+        now = at(2026, 11, 25, 12)
+        start, end = budgets.week_bounds(now)
+        for boom in (None, sqlite3.OperationalError("locked")):
+            readers = []
+            real = self.daemon.tasks.reader
+
+            def spy_reader():
+                rd = real()
+                self.assertIsNot(rd, self.daemon.tasks)                         # a file store gives a separate reader
+                rd.close = mock.Mock(wraps=rd.close)
+                readers.append(rd)
+                return rd
+
+            with mock.patch.object(self.daemon.tasks, "reader", spy_reader), \
+                    mock.patch.object(budgets, "spend_by_project", **({"side_effect": boom} if boom else {"wraps": budgets.spend_by_project})):
+                if boom:
+                    with self.assertRaises(sqlite3.OperationalError):
+                        self.daemon._budget_spend(start, end)
+                else:
+                    self.daemon._budget_spend(start, end)
+            self.assertEqual(len(readers), 1)
+            readers[0].close.assert_called_once_with()
+
     def test_a_failed_post_is_tried_again_next_tick(self):
         self.save()
         self.spend(42.5)
