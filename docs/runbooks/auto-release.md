@@ -3,11 +3,12 @@
 `server/ccd/autorelease.py` records what each weekly release window would ship for GYST and Command Center, and why
 anything would be held. It never deploys, restarts, approves, rolls back or changes a gate. Releases stay Jay's Go
 Live press. Design and later slices: [ADR 0010](../adr/0010-automatic-release.md).
+A window is recorded unless it is skipped (see "Clock and schedule caution").
 
 ## Switch it on (Jay)
 
 1. Release email (CC-078) must be on and the project marked live (Settings). Without a delivered digest every window
-   records "no manifest emailed".
+   records "no manifest emailed" (a skipped window records nothing).
 2. In `~/command-center/board/config.json` set `"auto_release": "dry_run"`. Only that exact string turns it on;
    `"on"`, `true` or a typo reads as off, and ccd logs a warning.
 3. Restart ccd (`systemctl --user restart ccd`). It reads the value at start.
@@ -22,8 +23,9 @@ To switch off: set `"off"` (or remove the key) and restart.
 ## Drill before relying on it (c7)
 
 During a release window with the dry run on, restart ccd (`systemctl --user restart ccd`), wait two minutes, then
-read the ledger (below). There must be exactly one `decision` row for that window, and each manifest ticket's
-timeline shows one `release.dry_run` "would …" entry. The CC-078 tests cover moving the window and a failed send;
+read the ledger (below). Unless that window is skipped (see "Clock and schedule caution"), there must be exactly one
+`decision` row for it, and each manifest ticket's timeline shows one `release.dry_run` "would …" entry. If the window
+was skipped, there is no new row. The CC-078 tests cover moving the window and a failed send;
 the CC-081 tests (`server/tests/test_auto_release.py`, class `Dedup`) cover the same for the dry run.
 
 ## Read what it recorded
@@ -36,14 +38,17 @@ the CC-081 tests (`server/tests/test_auto_release.py`, class `Dedup`) cover the 
 
 Each row is the one `decision` of a window (one per project and window, also after a restart). A decision for a window
 older than the newest one recorded is refused: it adds no decision row, evicts nothing and changes no `wouldRelease`.
-The same tick can still write, though. After the refusal ccd finishes any decision row not yet marked `delivered`: it
-may write that row's pending `release.dry_run` ticket events and then save the row as `delivered: true`. That row is
-the later decision, not the refused one. It also may record a hold, as on any tick.
+The same tick can still write, though. In order, on that tick: ccd first checks for a hold, and may save one (if that
+save is refused, the tick ends there). Then the old window is skipped. Then ccd walks every retained decision row not
+yet marked `delivered`, in ledger order. For each such row it writes the row's pending `release.dry_run` ticket
+events, then saves the row as `delivered: true`. Any retained pending decision row is finished this way, not only a
+later one.
 
 Clock and schedule caution: the guard compares each window with the newest decision on record. If the server clock was
 once wrong and ahead, or Jay moves the window to an earlier time (about two hours or more) while the clock is inside
-it, real dry-run windows are skipped until the schedule passes the saved one. That can take weeks, and the 12-row
-retention does not shorten it. Only the dry-run record is affected; nothing is deployed or changed by this. The
+it, real dry-run windows are skipped. Recording resumes only at the next distinct window whose start is at least two
+hours after the saved start. A later start less than two hours after it counts as the same release and records
+nothing new. That can take weeks, and the 12-row retention does not shorten it. Only the dry-run record is affected; nothing is deployed or changed by this. The
 ledger keeps the newest 12 rows: the 13th decision pushes the oldest out. Rows hold ticket keys, fixed
 reasons and times only, never who deployed. A row stays `delivered: false` until every ticket note is written; a
 later tick finishes it after a crash or a locked database.
