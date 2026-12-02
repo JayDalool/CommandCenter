@@ -4,7 +4,7 @@
 // - GET /api/onboarding/budgets: D-033's budgets in shadow (company, project and agent; day and month) with their alert
 //   levels. Shadow means nothing is held or stopped, and the page says so on every line. The route answers 404 while
 //   the onboarding groundwork is off, and the page says Not enabled.
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import "./office.css";
 import "./decisions.css";
 import "./governance.css";
@@ -16,7 +16,7 @@ import type { BudgetLine, BudgetsState, BudgetWeek, BudgetWeekLine, UsageState }
 import { tokens, usd } from "../../components/Usage";
 import { devOr, unlockDialogOpen, useDevActive } from "../../components/DevMode";
 import { Kpi, Pill, cx, plural } from "./ui";
-import { amountCents, centsText, evenShares, normalizeShares, rebalance, shareCents } from "./budgetShares";
+import { amountCents, centsText, evenShares, normalizeShares, rebalance, sameShares, shareCents } from "./budgetShares";
 
 /** on: the last good reading, with the error of a later read that failed, if one did. */
 type Shadow = { s: "loading" } | { s: "off" } | { s: "failed"; error: string } | { s: "on"; data: BudgetsState; error?: string };
@@ -195,17 +195,25 @@ function WeeklyBudget({ week, onSaved }: { week: BudgetWeek; onSaved: (w: Budget
   // its slider showed a share the API refuses (paused) or counted a share nobody can see (removed). The draft follows the
   // roster: gone or paused apps drop to nothing, the rest are re-normalized to 100, and the "rebalanced" note says so.
   // Derived at render so no frame shows or sends the stale share; the effect then stores it so later edits start from it.
+  // CC-064 (Codex round 3, finding 4): normalizeShares reports `changed` only when the total was not 100, so removing a
+  // 0% app or adding an app (a new one starts at 0%) left the old object with a stale key set while the total stayed
+  // 100, and ccd refuses shares that do not name the roster exactly. The draft's keys are therefore compared with the
+  // roster too (sameShares), and the normalized object is always the one shown and sent.
   const rec = useMemo(() => dirty ? normalizeShares(form.shares, keys, paused) : null,
     [dirty, form.shares, keys.join(","), paused.join(",")]);   // eslint-disable-line react-hooks/exhaustive-deps
-  const shares = rec?.changed ? rec.shares : form.shares;
+  const shares = rec ? rec.shares : form.shares;
   const [reconciled, setReconciled] = useState(false);
-  useEffect(() => { if (rec?.changed) { setForm((f) => ({ ...f, shares: rec.shares })); setReconciled(true); } }, [rec]);
+  useEffect(() => { if (rec && !sameShares(rec.shares, form.shares)) { setForm((f) => ({ ...f, shares: rec.shares })); setReconciled(true); } }, [rec]);   // eslint-disable-line react-hooks/exhaustive-deps
   const edit = (patch: Partial<typeof form>) => { setForm((f) => ({ ...f, ...patch })); setDirty(true); setNote(null); };
   const cents = amountCents(form.amount);
   const total = Object.values(shares).reduce((n, x) => n + x, 0);
+  // CC-064 (Codex round 3, finding 4, answer 446): the Save that waits for Developer Unlock must send what the form
+  // holds when it is finally sent, not what it held when the dialog opened (the roster may have changed meanwhile and
+  // the form rebalanced). The queued call goes through this ref, which always points at the latest render's save.
+  const saveRef = useRef<() => void>(() => undefined);
   const save = () => {
     if (cents == null || total !== 100) return;
-    if (!devOr(save)) return;
+    if (!devOr(() => saveRef.current())) return;
     setBusy(true); setNote(null);
     // A token limit set through the API is kept: the route reads an omitted weekTokens as "no limit", and HQ has no
     // field for it, so an HQ edit must send the saved one back (CC-064, Codex round 1).
@@ -215,6 +223,7 @@ function WeeklyBudget({ week, onSaved }: { week: BudgetWeek; onSaved: (w: Budget
       .catch((e: unknown) => setNote({ tone: "bad", text: e instanceof Error ? e.message : String(e) }))
       .finally(() => setBusy(false));
   };
+  saveRef.current = save;
   const lines = week.lines;
   return <section className="hq-panel hq-bud-week" aria-labelledby="hq-bud-week">
     <header><h3 id="hq-bud-week">Weekly budget</h3><Pill tone="info" title="List-price estimate of the usage ccd can see on this server">Estimate · not your bill</Pill></header>

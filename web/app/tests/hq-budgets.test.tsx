@@ -1,7 +1,7 @@
 // CC-064 (a): the weekly budget on HQ's Budgets page. One estimated-dollar amount, a slider per app that always adds up to
 // 100 (by keyboard too), saving needs Developer Unlock, and it all works with the onboarding groundwork off (the shadow
 // budgets answer 404). Every figure says estimate. Test data is made up.
-import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { vi } from "vitest";
 import { App } from "../src/App";
 import { app, initial } from "../src/store/app";
@@ -273,6 +273,64 @@ describe("Budgets: the weekly budget", () => {
     fireEvent.click(within(p).getByRole("button", { name: "Save budget" }));
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
     expect(save.mock.calls[0][0].shares).toEqual({ samvision: 40, gyst: 60 });
+  });
+
+  // CC-064, Codex round 3, finding 4 (answer 446): the total stays 100 when a 0% app goes or a new app arrives, so the old
+  // code kept the draft's stale key set and Save was refused by ccd's exact-roster check.
+  async function editAmountThenRefresh(first: BudgetWeek, next: BudgetWeek, unlocked = true) {
+    vi.useRealTimers();
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"], now: new Date("2026-11-25T15:00:00Z") });
+    const t = tasks();
+    app.store.set({ ...initial, auth: "ok", state: state(), stateAt: Date.now(), tickets: t.tickets, ticketsLoaded: true,
+      taskProjects: t.projects, meta: t.meta });
+    developer.set({ active: unlocked, expiresAt: unlocked ? Date.now() + 3600_000 : null, error: null });
+    const save = vi.spyOn(app.api, "saveBudgetWeek").mockResolvedValue(WEEK());
+    const c = await show(first);
+    fireEvent.change(within(panel(c)).getByLabelText("Weekly amount (US dollars, estimate)"), { target: { value: "120.50" } });
+    const refresh = async () => {
+      vi.spyOn(app.api, "usage").mockResolvedValue(USAGE(next));
+      await act(async () => { vi.advanceTimersByTime(60_000); });
+      for (let i = 0; i < 4; i++) await act(async () => {});
+    };
+    return { c, save, refresh };
+  }
+  const withZero = WEEK({ settings: { ...WEEK().settings!, shares: { samvision: 60, gyst: 40, mfe: 0 } } });
+  const withoutMfe = WEEK({ apps: [APPS[0], APPS[1]], settings: { ...WEEK().settings!, shares: { samvision: 60, gyst: 40 } }, changedAt: 1795400001 });
+
+  it("a 0% app removed during an edit is gone from the saved shares, though the total stayed 100", async () => {
+    const { c, save, refresh } = await editAmountThenRefresh(withZero, withoutMfe);
+    await refresh();
+    const p = panel(c);
+    expect(within(p).queryByRole("slider", { name: "MFE" })).toBeNull();
+    expect(p).toHaveTextContent(/rebalanced/i);
+    fireEvent.click(within(p).getByRole("button", { name: "Save budget" }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(save.mock.calls[0][0].shares).toEqual({ samvision: 60, gyst: 40 });   // no "mfe" key left over
+  });
+
+  it("an app added during an edit is sent at 0%, so the shares name the whole roster", async () => {
+    const { c, save, refresh } = await editAmountThenRefresh(withoutMfe, withZero);
+    await refresh();
+    const p = panel(c);
+    expect(slider(c, "MFE").value).toBe("0");
+    expect(p).toHaveTextContent(/rebalanced/i);
+    fireEvent.click(within(p).getByRole("button", { name: "Save budget" }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(save.mock.calls[0][0].shares).toEqual({ samvision: 60, gyst: 40, mfe: 0 });
+  });
+
+  it("a Save waiting for Developer Unlock sends the shares of the moment it is finally sent", async () => {
+    const { c, save, refresh } = await editAmountThenRefresh(withZero, withoutMfe, false);
+    const p = panel(c);
+    fireEvent.click(within(p).getByRole("button", { name: "Save budget" }));          // locked: the dialog opens, nothing sent
+    await act(async () => {});
+    expect(save).not.toHaveBeenCalled();
+    await refresh();                                                                  // the roster changes while it is open
+    vi.spyOn(app.api, "unlock").mockResolvedValue({ ok: true, session: "dev-session", expiresIn: 3600 });
+    fireEvent.change(screen.getByLabelText("Developer token"), { target: { value: "made-up-token" } });
+    fireEvent.click(screen.getByRole("button", { name: "Unlock and continue" }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(save.mock.calls[0][0].shares).toEqual({ samvision: 60, gyst: 40 });         // not the shares captured at click time
   });
 
   it("an edit in HQ keeps a token limit that was set through the API", async () => {

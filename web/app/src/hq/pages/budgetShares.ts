@@ -48,6 +48,13 @@ export function normalizeShares(saved: Record<string, number>, keys: string[], p
   return { shares: { ...zero, ...Object.fromEntries(live.map((k, i) => [k, floors[i]])) }, changed: true };
 }
 
+/** The same apps with the same percents (CC-064, Codex round 3): key sets matter, so a leftover 0% app or a missing new
+ *  one counts as a difference even when both add up to 100. */
+export function sameShares(a: Record<string, number>, b: Record<string, number>): boolean {
+  const ka = Object.keys(a);
+  return ka.length === Object.keys(b).length && ka.every((k) => k in b && a[k] === b[k]);
+}
+
 /** One slider moved to `value`: the others share what is left in proportion to what they had (largest remainder, so
  *  the total stays exactly 100), or evenly when they had nothing. Moving a slider never changes it by itself. */
 export function rebalance(shares: Record<string, number>, key: string, value: number, paused: string[] = []): Record<string, number> {

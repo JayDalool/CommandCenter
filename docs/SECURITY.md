@@ -607,6 +607,12 @@ Jay talks to the CTO and each project lead in HQ's Messages (docs/API.md, Messag
   once more. No new alert is posted while the
   meter has not read the logs for 15 minutes. The event `budget.alert` carries the conversation and message ids and the
   alert text (amounts and the app's name, no ticket content); Slack posts it as the app, never in a client project's channel.
+- **Speed limit of the weekly sum** (CC-064, Codex round 3, Jay's answer 446). The week's spend is added up row by row
+  in exact decimals, on ccd's event loop, after each meter pass and on every `GET /api/usage`. Codex measured about
+  0.3 s at 100,000 usage rows in the week and about 3 s at 1,000,000; while it runs ccd answers nothing else. A faster
+  grouped sum on a thread was built and taken back: it could not be proven to give the same cents for every price
+  (Decimal rounding at 28 digits), the thread opened new ordering questions with the meter's freshness and with settling
+  owed events, and Jay chose the exact old sum with this stated limit instead.
 
 ## Audit trail, actor identity and metering (v2 Phase 1, PR 7)
 
