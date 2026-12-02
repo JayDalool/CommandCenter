@@ -1149,6 +1149,8 @@ class HttpGate(ApiBase):
                 self.gh.data["samvision"]["prs"] = []
                 self.gh.data["samvision"]["merged"] = [{"number": n, "title": f"{k}: feature", "url": "u",
                                                         "mergedAt": "2026-10-03T00:00:00Z",
+                                                        # CC-076: a merge with an unknown base waits, so the fake says it.
+                                                        "baseRefName": "main",
                                                         "mergeCommit": {"oid": "f" * 40}}]
                 for _ in range(2):
                     self.poll()

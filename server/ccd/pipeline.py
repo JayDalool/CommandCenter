@@ -73,6 +73,9 @@ def native_branch_problem(branch, base=None):
 USER_REVIEWERS = ("agent:user-reviewer", "agent:design-reviewer")
 CRITERION_ID_RE = re.compile(r"^c[0-9]{1,3}$")
 MAX_REVIEW_CYCLES = 2
+# CC-076: who can own a blocked ticket's next step (the seat names of FLOW.md, plus Jay). A fixed list, checked on
+# its own, so "owner" can never be free text that a reader mistakes for a decision.
+OWNERS = ("lead", "investigator", "tech-reviewer", "developer", "user-reviewer", "code-reviewer", "verifier", "jay")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")   # the full PR head commit: no prefix can match another head
 SLUG_RE = r"[a-z0-9][a-z0-9-]{0,60}"
 META_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._:/@+-]{0,79}$")
@@ -95,6 +98,15 @@ def _end_of(day):
 def clean_priority(v):
     if v not in PRIORITY_SET:
         raise TaskError(400, f"priority must be one of {', '.join(PRIORITY_SET)}")
+    return v
+
+
+def clean_owner(v):
+    """The seat that owns a blocked ticket's next step, or None when none is given."""
+    if v in (None, ""):
+        return None
+    if v not in OWNERS:
+        raise TaskError(400, f"owner must be one of {', '.join(OWNERS)}")
     return v
 
 
@@ -276,10 +288,14 @@ def _meta(v, field):
     return v
 
 
-def clean_criteria(raw, old=(), at=None, by=None):
+def clean_criteria(raw, old=(), at=None, by=None, floor=0):
     """The acceptance checklist after an edit. `raw` is a list of texts or {id, text}: an item with a known id keeps
     its state unless its text changed (then it is open again); an item without an id is new. Items left out are
-    removed. State is never set here: only the user check sets it."""
+    removed. A dict {"new": true, "text": ...} is always a new criterion, even when its text equals an existing one
+    (CC-100: remove a passed row and add the same words in one save must not bring its id and Passed state back; a bare
+    text keeps matching an existing criterion for older callers). State is never set here: only the user check sets it. `floor` is the highest id number ever used on the
+    ticket: without it, removing the top criterion and adding another later reuses its id, and the history (which
+    names criteria by id, CC-100) would then use one id for two criteria."""
     if raw is None:
         return list(old)
     if isinstance(raw, str):
@@ -288,9 +304,10 @@ def clean_criteria(raw, old=(), at=None, by=None):
         raise TaskError(400, f"criteria must be a list of at most {flow_mod.MAX_CRITERIA} items")
     have = {c["id"]: c for c in old}
     used = [int(c["id"][1:]) for c in old if CRITERION_ID_RE.match(c.get("id") or "")]
-    nxt = max(used, default=0) + 1
+    nxt = max(max(used, default=0), floor) + 1
     out, seen = [], set()
     for item in raw:
+        fresh = isinstance(item, dict) and item.get("new") is True and item.get("id") is None
         cid, text = (None, item) if isinstance(item, str) else \
             ((item.get("id"), item.get("text")) if isinstance(item, dict) else (None, None))
         if text is None:
@@ -298,7 +315,7 @@ def clean_criteria(raw, old=(), at=None, by=None):
         text = _text(text, 300, "criterion", multiline=False)
         if not text:
             raise TaskError(400, "a criterion needs text (1-300 characters)")
-        if cid is None:     # a bare text that is already on the list keeps that criterion (its id and state)
+        if cid is None and not fresh:     # a bare text that is already on the list keeps that criterion (its id and state)
             cid = next((c["id"] for c in old if c["text"] == _text(text, 300, "criterion", multiline=False)
                         and c["id"] not in seen), None)
         if cid is not None:
@@ -533,11 +550,12 @@ class Pipeline:
                                           f"AND ticket_id IN ({marks}) GROUP BY ticket_id", chunk):
                 out.setdefault(tid, {"gate": None, "gateReason": None, "deploy": None, "verification": None})["openQuestions"] = n
             # What the list's size / stage / stale need (flow.list_marks), without each ticket's whole history.
-            for tid, plan_state, blocked in self.db.execute(
-                    f"SELECT ticket_id, plan_state, blocked FROM ticket_work WHERE ticket_id IN ({marks})", chunk):
+            for tid, plan_state, blocked, handoff in self.db.execute(
+                    f"SELECT ticket_id, plan_state, blocked, handoff FROM ticket_work WHERE ticket_id IN ({marks})", chunk):
                 m = out.setdefault(tid, {"gate": None, "gateReason": None, "deploy": None, "verification": None,
                                          "openQuestions": 0})
-                m.update(planState=plan_state, blocked=json.loads(blocked) if blocked else None)
+                m.update(planState=plan_state, blocked=json.loads(blocked) if blocked else None,
+                         handoff=json.loads(handoff) if handoff else None)
             for tid, size, review_due, user_check, criteria, requirements in self.db.execute(
                     f"SELECT ticket_id, size, review_due, user_check, criteria, requirements FROM ticket_flow "
                     f"WHERE ticket_id IN ({marks})", chunk) if self._has_flow() else ():
@@ -568,7 +586,9 @@ class Pipeline:
         idle = m.get("idleSince") or t.get("createdAt")
         now = time.time() if now is None else now
         return {"size": flow_mod.shown_size(f.get("size"), pol), "stage": stage, "route": list(rt),
-                "stale": flow_mod.is_stale(stage, t["status"], waiting, idle, now)}
+                "stale": flow_mod.is_stale(stage, t["status"], waiting, idle, now),
+                "needsTriage": Pipeline.triage_needed(t["status"], m.get("blocked"), m.get("handoff"),
+                                                      m.get("openQuestions"))}
 
     @staticmethod
     def _stages(status, stage):
@@ -1512,12 +1532,30 @@ class Pipeline:
         h = {k: _text(body.get(k), 2000, k) for k in ("done", "decisions", "next", "blockers")}
         if not any(h.values()):
             raise TaskError(400, "a handoff says at least one of done, decisions, next, blockers")
+        owner = clean_owner(body.get("owner"))
+        if owner:
+            h["owner"] = owner      # who takes `next`; with it a blocked ticket no longer needs triage
         return self._tx(key, actor, lambda tid, t, w, at: ({}, {"handoff": dict(h, at=at, by=actor)},
                                                           [("pipeline.handoff", "handoff updated", {})]))
 
     EXPLAIN = ("what", "why", "action", "impact", "technical")
 
-    def block(self, key, reason, actor, explain=None):
+    @staticmethod
+    def triage_needed(status, blocked, handoff, open_questions):
+        """CC-076 (c20, c8): a BLOCKED ticket with no open question must name its next step AND who owns it, in the
+        block itself or in a later handoff. One check for the work-mode line, GET /api/tasks and `pipeline_cli tasks`, so
+        they never disagree. Auto-blocks (send-backs, failed checks) name neither."""
+        if status != "BLOCKED" or open_questions:
+            return False
+        b, h = blocked or {}, handoff or {}
+        if b.get("action") and b.get("owner"):
+            return False
+        return not (h.get("next") and h.get("owner") and (h.get("at") or 0) > (b.get("at") or 0))
+
+    def needs_triage(self, t, w):
+        return self.triage_needed(t["status"], w.get("blocked"), w.get("handoff"), w.get("openQuestions", 0))
+
+    def block(self, key, reason, actor, explain=None, owner=None):
         """Blocked, explained for a manager first (what happened, why it matters, recommended action,
         estimated impact) with the technical details kept underneath."""
         reason = _text(reason, 300, "reason", multiline=False)
@@ -1527,6 +1565,9 @@ class Pipeline:
             raise TaskError(400, "explain must be an object")
         more = {k: _text((explain or {}).get(k), 4000 if k == "technical" else 2000, k) for k in self.EXPLAIN}
         more = {k: v for k, v in more.items() if v}
+        owner = clean_owner(owner)
+        if owner:
+            more["owner"] = owner       # next to `action`: who takes the recommended next step
 
         def fn(tid, t, w, at):
             stage = stage_of(t["status"])
@@ -2000,20 +2041,85 @@ class Pipeline:
                       "dueAt": due_at}
             if parent:
                 fields["parent"] = parent
+            # CC-100: criteria can be edited before intake. Number from what is already there and from every id an
+            # earlier edit retired, and record the ids this intake drops, so no id ever means two criteria.
+            old = self._flow(tid)["criteria"]
+            crit = clean_criteria(criteria, old, floor=self._highest_removed(tid))
+            dropped = [c["id"] for c in old if c["id"] not in {n["id"] for n in crit}]
             self._flow_set(tid, at, size=eff, criteria=crit, requirements=reqs, review_due=None)
             said = f"intake: {eff}" + (" (the policy makes it risky)" if eff != size else "")
             return fields, {}, [("pipeline.intake", said, {"size": eff, "asked": size, "to": to,
                                                            "criteria": len(crit), "priority": prio,
-                                                           "due": due_at})]
+                                                           "due": due_at, **({"removed": dropped} if dropped else {})})]
         return self._tx(key, actor, fn)
 
+    def _highest_removed(self, tid):
+        """The highest criterion number any earlier edit removed (its event data names the removed ids): the floor for
+        new ids, so an id is never reused (CC-100). No schema change: the events already carry it."""
+        top = 0
+        for (data,) in self.db.execute("SELECT data FROM ticket_events WHERE ticket_id=? AND kind IN ('pipeline.criteria', 'pipeline.intake') "
+                                       "AND data LIKE '%\"removed\"%'", (tid,)):
+            try:
+                for cid in json.loads(data or "{}").get("removed") or []:
+                    if isinstance(cid, str) and CRITERION_ID_RE.match(cid):
+                        top = max(top, int(cid[1:]))
+            except (ValueError, TypeError, AttributeError):
+                continue
+        return top
+
+    @staticmethod
+    def _clean_base(base):
+        """CC-100: the optional values a draft started from. Anything malformed is refused before a transaction opens,
+        so a bad base can never write a thing."""
+        if base is None:
+            return None
+        if not isinstance(base, dict) or not base or set(base) - {"criteria", "requirements", "size", "due"}:
+            raise TaskError(400, "base is {criteria?, requirements?, size?, due?}")
+        out = {}
+        if "criteria" in base:
+            raw = base["criteria"]
+            if (not isinstance(raw, list) or len(raw) > flow_mod.MAX_CRITERIA
+                    or not all(isinstance(c, dict) and set(c) == {"id", "text"} and isinstance(c["text"], str)
+                               and isinstance(c["id"], str) and CRITERION_ID_RE.match(c["id"]) for c in raw)):
+                raise TaskError(400, "base.criteria is a list of {id, text}")
+            out["criteria"] = [(c["id"], c["text"]) for c in raw]
+        if "requirements" in base:
+            raw = base["requirements"]
+            if (not isinstance(raw, list) or len(raw) > flow_mod.MAX_REQUIREMENTS
+                    or not all(isinstance(r, str) for r in raw)):
+                raise TaskError(400, "base.requirements is a list of text")
+            out["requirements"] = list(raw)
+        if "size" in base:
+            if base["size"] not in (None, "", *flow_mod.SIZES):
+                raise TaskError(400, f"base.size is empty or one of {', '.join(flow_mod.SIZES)}")
+            out["size"] = base["size"] or ""
+        if "due" in base:
+            d = base["due"]
+            if d not in (None, ""):
+                if not isinstance(d, str) or not DATE_RE.match(d):
+                    raise TaskError(400, "base.due is a date, YYYY-MM-DD, or empty")
+                try:
+                    datetime.date.fromisoformat(d)
+                except ValueError:
+                    raise TaskError(400, "base.due is a date, YYYY-MM-DD, or empty")
+            out["due"] = d or ""
+        return out
+
     def define(self, key, actor, criteria=None, requirements=None, size=None, developer=False, priority=None,
-               due=None):
+               due=None, base=None):
         """Edit the acceptance criteria, requirements or size. The lead while the ticket is in intake or
         investigation; Jay at any time while it is open. An edited criterion is open again. A size goes up freely;
         only Jay lowers a risky ticket, and a ticket the policy makes risky stays risky. Priority and due date change
-        no scope: the lead sets them at any stage while the ticket is open (so older tickets get them too)."""
+        no scope: the lead sets them at any stage while the ticket is open (so older tickets get them too).
+
+        CC-100: `base` is what the caller's draft started from. Inside this same transaction (the write lock is held
+        from _tx's begin), every field the save changes and the base names is compared with the stored value (a changed field the base
+        leaves out is written uncompared), and one that moved since the draft refuses the whole save with nothing
+        written. Without a base nothing is compared (pipeline_cli, the
+        lead, older clients). Only fields the save changes are compared: saving criteria while someone moves the
+        due date is fine, because the save does not touch the due date."""
         self._lead(actor, "editing the criteria")
+        base = self._clean_base(base)
         if size is not None and size not in flow_mod.SIZES:
             raise TaskError(400, f"size must be one of {', '.join(flow_mod.SIZES)}")
         if priority is not None:
@@ -2032,7 +2138,16 @@ class Pipeline:
                 raise TaskError(409, f"{t['key']} is past investigation; only Jay edits its criteria now")
             if scope and actor == "jay" and not early and not developer:
                 raise TaskError(403, "Developer Unlock required: changing a ticket past investigation is Jay's")
-            cols, said, fields = {}, [], {}
+            if base is not None:
+                stored = {"criteria": [(c["id"], c["text"]) for c in f["criteria"]],
+                          "requirements": list(f["requirements"]), "size": f["size"] or "",
+                          "due": (datetime.datetime.fromtimestamp(t["dueAt"], DUE_TZ).date().isoformat()
+                                  if t["dueAt"] else "")}
+                for name, changing in (("criteria", criteria is not None), ("requirements", requirements is not None),
+                                       ("size", size is not None), ("due", due is not None)):
+                    if changing and name in base and base[name] != stored[name]:
+                        raise TaskError(409, f"{t['key']}: the {name} changed since your draft; nothing was saved")
+            cols, said, fields, ids_changed = {}, [], {}, {}
             if priority is not None:
                 fields["priority"] = priority
                 said.append(f"priority {priority.lower()}")
@@ -2040,11 +2155,18 @@ class Pipeline:
                 fields["dueAt"] = clean_due(due, at)
                 said.append(f"due {due}")
             if criteria is not None:
-                crit = clean_criteria(criteria, f["criteria"])
+                crit = clean_criteria(criteria, f["criteria"], floor=self._highest_removed(tid))
+                old_by = {c["id"]: c for c in f["criteria"]}
+                new_by = {c["id"]: c for c in crit}
+                ids_changed = {"added": [i for i in new_by if i not in old_by],
+                               "edited": [i for i in new_by if i in old_by and new_by[i]["text"] != old_by[i]["text"]],
+                               "removed": [i for i in old_by if i not in new_by]}
                 if not crit and t["status"] not in ("INBOX", "PROPOSED") and f["size"]:
                     raise TaskError(400, "a sized ticket keeps at least one acceptance criterion")
                 cols["criteria"] = crit
-                said.append(f"{len(crit)} criteria")
+                # CC-100: say which criteria changed, by id (never text: ticket_events is append-only, CC-066).
+                moved = [f"{i} {k}" for k in ("edited", "added", "removed") for i in ids_changed[k]]
+                said.append(", ".join(moved) if moved else f"{len(crit)} criteria")
             if requirements is not None:
                 cols["requirements"] = _list(requirements, "requirements", flow_mod.MAX_REQUIREMENTS, 500)
                 said.append(f"{len(cols['requirements'])} requirements")
@@ -2065,6 +2187,8 @@ class Pipeline:
                 self._flow_set(tid, at, **cols)
             data = {k: (len(v) if isinstance(v, list) else v) for k, v in cols.items()}
             data.update({k: v for k, v in fields.items()})
+            if ids_changed:     # new keys beside data.criteria (still the count), so existing readers do not break
+                data.update({k: v for k, v in ids_changed.items() if v})
             # A priority or due date alone is no scope change, and the activity line says what it was.
             return fields, {}, [("pipeline.criteria", ("criteria updated: " if scope else "updated: ") + ", ".join(said),
                                  data)]
