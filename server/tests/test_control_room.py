@@ -652,6 +652,65 @@ class ControlRoomApi(PipelineApi):
         self.assertNotIn("/exit", [p["text"] for m, p in self.fake.calls if m == "agent.prompt"])
         self.assertIn("left running", self.get("/api/tasks/SV-056/work").json()["released"]["claude"])
 
+    def test_the_criteria_op_past_investigation_is_jays_with_developer_unlock(self):       # CC-100 (c2, c4)
+        self.ticket("IN_PROGRESS")
+        body = {"criteria": ["First", "Second"], "requirements": ["keep the URL"], "size": "risky", "due": "2999-01-01"}
+        crit = lambda: self.get("/api/tasks/SV-056/work").json()["criteria"]
+        for actor, headers, code in (("agent:coordinator", self.dev(), 409), ("jay", None, 403)):
+            self.assertEqual(self.step("criteria", body, actor, headers).status_code, code, actor)
+            self.assertEqual(crit(), [])                                       # nothing written
+        r = self.client.post("/api/tasks/SV-056/work/criteria", content=json.dumps(body), headers=JSON)
+        self.assertEqual(r.status_code, 403)                                   # no actor header, no Unlock
+        r = self.step("criteria", body, "jay", self.dev())
+        self.assertEqual(r.status_code, 200, r.text)
+        w = r.json()
+        self.assertEqual([c["text"] for c in w["criteria"]], ["First", "Second"])
+        self.assertEqual((w["requirements"], w["size"]), (["keep the URL"], "risky"))
+        self.assertIsNotNone(self.get("/api/tasks/SV-056").json()["dueAt"])
+        # Seed checked criteria (only the user check sets them), then edit through the authenticated route.
+        self.step("criteria", {"criteria": ["First", "Second", "Third", "Fourth"]}, "jay", self.dev())
+        pl = self.daemon.pipeline
+
+        def check(tid, t, w, at):
+            pl._flow_set(tid, at, criteria=[dict(c, state="pass", by="agent:user-reviewer", at=at, head="a" * 40)
+                                            for c in pl._flow(tid)["criteria"]])
+            return {}, {}, []
+        pl._tx("SV-056", "agent:user-reviewer", check)
+        before = crit()
+        self.assertEqual([c["state"] for c in before], ["pass"] * 4)
+        r = self.client.post("/api/tasks/SV-056/work/criteria", content=json.dumps({"criteria": ["Other"]}), headers=JSON)
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(crit(), before)                                       # the refusal wrote nothing
+        # Remove c2, keep c1 as is, edit c3, keep c4, and add a row with the SAME words as the removed passed c2.
+        r = self.step("criteria", {"criteria": [{"id": "c1", "text": "First"}, {"id": "c3", "text": "Third, edited"},
+                                                {"id": "c4", "text": "Fourth"}, {"new": True, "text": "Second"}]},
+                      "jay", self.dev())
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual([(c["id"], c["text"], c["state"]) for c in r.json()["criteria"]],
+                         [("c1", "First", "pass"), ("c3", "Third, edited", "open"), ("c4", "Fourth", "pass"),
+                          ("c5", "Second", "open")])                           # c2 is gone for good, c5 starts open
+        self.assertEqual(crit(), r.json()["criteria"])
+
+    def test_the_criteria_op_refuses_a_save_whose_base_went_stale_and_writes_nothing(self):       # CC-100
+        self.ticket("IN_PROGRESS")
+        self.step("criteria", {"criteria": ["First", "Second"]}, "jay", self.dev())
+        crit = lambda: self.get("/api/tasks/SV-056/work").json()["criteria"]
+        base = {"criteria": [{"id": c["id"], "text": c["text"]} for c in crit()], "requirements": [], "size": "", "due": ""}
+        self.step("criteria", {"criteria": ["First", "Second", "Third"]}, "jay", self.dev())      # another tab
+        before = crit()
+        r = self.step("criteria", {"criteria": ["Mine"], "base": base}, "jay", self.dev())
+        self.assertEqual((r.status_code, "criteria changed since your draft" in r.text), (409, True), r.text)
+        self.assertEqual(crit(), before)
+        r = self.step("criteria", {"criteria": ["Mine"], "base": "nonsense"}, "jay", self.dev())
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertEqual(crit(), before)
+        # Past investigation an agent is still refused whatever base it sends, and Jay still needs Unlock.
+        self.assertEqual(self.step("criteria", {"criteria": ["Mine"], "base": base}, "agent:coordinator", self.dev()).status_code, 409)
+        self.assertEqual(self.step("criteria", {"criteria": ["Mine"], "base": base}, "jay", None).status_code, 403)
+        base["criteria"] = [{"id": c["id"], "text": c["text"]} for c in before]
+        r = self.step("criteria", {"criteria": ["Mine"], "base": base}, "jay", self.dev())
+        self.assertEqual(r.status_code, 200, r.text)
+
     def test_a_writer_handover_sends_one_fixed_sentence_never_the_checkpoint_text(self):
         self.ticket("IN_PROGRESS")
         self.task_agent()

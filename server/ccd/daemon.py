@@ -1803,7 +1803,8 @@ class Daemon(LeadChat, HqDaemon):
                            body.get("parent"), body.get("priority"), body.get("due"))
         elif op == "criteria":
             r = self._wrap(pl.define, key, actor, body.get("criteria"), body.get("requirements"), body.get("size"),
-                           developer=developer, priority=body.get("priority"), due=body.get("due"))
+                           developer=developer, priority=body.get("priority"), due=body.get("due"),
+                           base=body.get("base"))
         elif op == "plan-review":
             r = self._wrap(pl.plan_review, key, body.get("verdict"), actor, body.get("note"), body.get("blast"),
                            body.get("tests"), body.get("size"), **meta)
