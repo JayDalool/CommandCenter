@@ -55,39 +55,31 @@ export function sameShares(a: Record<string, number>, b: Record<string, number>)
   return ka.length === Object.keys(b).length && ka.every((k) => k in b && a[k] === b[k]);
 }
 
-/** What really happened to the shares when the roster changed under them (CC-064, Codex round 4, finding 1, answer 450):
- *  the note must not claim a pause, removal or percent change that did not happen. `before` is what the form held,
- *  `after` what it holds now. */
-export type ShareChange = { added: boolean; removed: boolean; paused: boolean; moved: boolean };
-export const NO_CHANGE: ShareChange = { added: false, removed: false, paused: false, moved: false };
-
-export function describeChange(before: Record<string, number>, after: Record<string, number>, paused: string[] = []): ShareChange {
-  const bk = Object.keys(before);
-  const ak = Object.keys(after);
-  return {
-    added: ak.some((k) => !(k in before)),
-    removed: bk.some((k) => !(k in after)),
-    paused: ak.some((k) => paused.includes(k) && (before[k] ?? 0) > 0),
-    moved: [...new Set([...bk, ...ak])].some((k) => (before[k] ?? 0) !== (after[k] ?? 0)),
-  };
-}
-
-export function mergeChange(a: ShareChange, b: ShareChange): ShareChange {
-  return { added: a.added || b.added, removed: a.removed || b.removed, paused: a.paused || b.paused, moved: a.moved || b.moved };
-}
-
-/** The status sentence for each case: an app removed or paused (its share moved to the others), an app added at 0%
- *  (the others unchanged), or both. */
-export function changeNote(c: ShareChange): string {
+/** The status note under the sliders, built from the real shares before and after the roster change (CC-064, Codex
+ *  rounds 4 and 5, answers 450 and 452): it names only what happened. An added app carries its real resulting share;
+ *  a removed or paused app's share "was moved to the others" only when it was above 0 and some active app received
+ *  it; "add up to 100" only when the active shares really total 100; with no active app, no total is claimed.
+ *  `before` is what the form held, `after` what it holds now, `names` the apps' display names (a removed app has none). */
+export function changeNote(before: Record<string, number>, after: Record<string, number>, paused: string[] = [],
+  names: Record<string, string> = {}): string {
+  const nm = (k: string) => names[k] ?? "An app";
+  const active = Object.keys(after).filter((k) => !paused.includes(k));
+  const total = active.reduce((n, k) => n + after[k], 0);
+  const gained = active.some((k) => after[k] > (before[k] ?? 0));          // some active app received share
   const parts: string[] = [];
-  if (c.added) parts.push("An app was added at 0%.");
-  if (c.removed && c.paused) parts.push("An app was removed and another was paused.");
-  else if (c.removed) parts.push("An app was removed.");
-  else if (c.paused) parts.push("An app was paused.");
-  const left = c.removed || c.paused;
-  if (c.moved) parts.push(left ? "Its share was moved to the others so the shares add up to 100." : "The shares were rebalanced to add up to 100.");
-  else parts.push("The other shares are unchanged.");
-  parts.push("Save to keep this.");
+  for (const k of Object.keys(after).filter((k) => !(k in before))) parts.push(`${nm(k)} was added at ${after[k]}%.`);
+  const left = [...Object.keys(before).filter((k) => !(k in after)).map((k) => [k, "removed"] as const),
+    ...Object.keys(after).filter((k) => k in before && paused.includes(k) && before[k] > 0).map((k) => [k, "paused"] as const)];
+  for (const [k, how] of left) {
+    const was = before[k] ?? 0;
+    parts.push(was > 0 && gained ? `${nm(k)} was ${how}, and its ${was}% was moved to the others.` : `${nm(k)} was ${how}.`);
+  }
+  const kept = active.filter((k) => k in before);
+  const unchanged = kept.length > 0 && kept.every((k) => after[k] === before[k]);
+  if (!active.length) parts.push("No app is active, so no share is set.");
+  else if (unchanged) parts.push("The other shares are unchanged.");
+  else if (total === 100) parts.push(parts.length ? "The shares add up to 100." : "The shares were rebalanced to add up to 100.");
+  if (active.length) parts.push("Save to keep this.");
   return parts.join(" ");
 }
 

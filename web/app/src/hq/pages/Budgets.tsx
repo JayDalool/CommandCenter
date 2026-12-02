@@ -16,8 +16,7 @@ import type { BudgetLine, BudgetsState, BudgetWeek, BudgetWeekLine, UsageState }
 import { tokens, usd } from "../../components/Usage";
 import { devOr, unlockDialogOpen, useDevActive } from "../../components/DevMode";
 import { Kpi, Pill, cx, plural } from "./ui";
-import { NO_CHANGE, amountCents, centsText, changeNote, describeChange, evenShares, mergeChange, normalizeShares, rebalance, sameShares, shareCents } from "./budgetShares";
-import type { ShareChange } from "./budgetShares";
+import { amountCents, centsText, changeNote, evenShares, normalizeShares, rebalance, sameShares, shareCents } from "./budgetShares";
 
 /** on: the last good reading, with the error of a later read that failed, if one did. */
 type Shadow = { s: "loading" } | { s: "off" } | { s: "failed"; error: string } | { s: "on"; data: BudgetsState; error?: string };
@@ -203,12 +202,15 @@ function WeeklyBudget({ week, onSaved }: { week: BudgetWeek; onSaved: (w: Budget
   const rec = useMemo(() => dirty ? normalizeShares(form.shares, keys, paused) : null,
     [dirty, form.shares, keys.join(","), paused.join(",")]);   // eslint-disable-line react-hooks/exhaustive-deps
   const shares = rec ? rec.shares : form.shares;
-  const [reconciled, setReconciled] = useState<ShareChange | null>(null);
+  // The note text, built from the real shares before and after (Codex round 5): `before` stays the first draft the
+  // roster changed under, the text follows the latest result.
+  const [reconciled, setReconciled] = useState<{ before: Record<string, number>; text: string } | null>(null);
+  const names = Object.fromEntries(apps.map((a) => [a.key, a.name]));
   // What the saved shares went through to reach the form (only shown while the form is not edited).
-  const baseChange = useMemo(() => describeChange(saved?.shares ?? {}, base.shares, paused), [base, saved, paused.join(",")]);   // eslint-disable-line react-hooks/exhaustive-deps
+  const baseText = changeNote(saved?.shares ?? {}, base.shares, paused, names);
   useEffect(() => {
     if (rec && !sameShares(rec.shares, form.shares)) {
-      setReconciled((r) => mergeChange(r ?? NO_CHANGE, describeChange(form.shares, rec.shares, paused)));
+      setReconciled((r) => { const before = r?.before ?? form.shares; return { before, text: changeNote(before, rec.shares, paused, names) }; });
       setForm((f) => ({ ...f, shares: rec.shares }));
     }
   }, [rec]);   // eslint-disable-line react-hooks/exhaustive-deps
@@ -274,7 +276,7 @@ function WeeklyBudget({ week, onSaved }: { week: BudgetWeek; onSaved: (w: Budget
         <button type="submit" className="hq-btn" disabled={busy || cents == null || total !== 100 || !(dirty || base.rebalanced)}>{busy ? "Saving…" : "Save budget"}</button>
         {!active && <span className="hq-note">Saving needs Developer Unlock. <button type="button" className="hq-link" onClick={unlockDialogOpen}>Unlock…</button></span>}
         {form.amount !== "" && cents == null && <span className="hq-note t-bad">Enter dollars and cents, for example 250 or 250.50.</span>}
-        {((base.rebalanced && !dirty) || reconciled) && !note && <span className="hq-note" role="status">{changeNote(reconciled ?? baseChange)}</span>}
+        {((base.rebalanced && !dirty) || reconciled) && !note && <span className="hq-note" role="status">{reconciled ? reconciled.text : baseText}</span>}
         {note && <span className={cx("hq-note", `t-${note.tone}`)} role="status">{note.text}</span>}
       </div>
     </form>
