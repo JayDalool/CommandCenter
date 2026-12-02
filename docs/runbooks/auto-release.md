@@ -3,12 +3,13 @@
 `server/ccd/autorelease.py` records what each weekly release window would ship for GYST and Command Center, and why
 anything would be held. It never deploys, restarts, approves, rolls back or changes a gate. Releases stay Jay's Go
 Live press. Design and later slices: [ADR 0010](../adr/0010-automatic-release.md).
-A window is recorded unless it is skipped (see "Clock and schedule caution").
+A window is recorded only while ccd is running during it, the flag is `dry_run`, no stop file is present, the project
+is live and not paused, and the window is not skipped (see "Clock and schedule caution").
 
 ## Switch it on (Jay)
 
 1. Release email (CC-078) must be on and the project marked live (Settings). Without a delivered digest every window
-   records "no manifest emailed" (a skipped window records nothing).
+   records "no manifest emailed" (a window that is not recorded, above, records nothing).
 2. In `~/command-center/board/config.json` set `"auto_release": "dry_run"`. Only that exact string turns it on;
    `"on"`, `true` or a typo reads as off, and ccd logs a warning.
 3. Restart ccd (`systemctl --user restart ccd`). It reads the value at start.
@@ -47,9 +48,9 @@ later one.
 Clock and schedule caution: the guard compares each window with the newest decision on record. If the server clock was
 once wrong and ahead, or Jay moves the window to an earlier time (about two hours or more) while the clock is inside
 it, real dry-run windows are skipped. Recording resumes only at the next distinct window whose start is at least two
-hours after the saved start. A later start less than two hours after it counts as the same release and records
-nothing new. That can take weeks, and the 12-row retention does not shorten it. Only the dry-run record is affected; nothing is deployed or changed by this. The
-ledger keeps the newest 12 rows: the 13th decision pushes the oldest out. Rows hold ticket keys, fixed
+hours after the saved start. A start less than two hours before or after the saved one counts as the same release and
+records nothing new. That can take weeks, and the 12-row retention does not shorten it. Only the dry-run record is
+affected; nothing is deployed or changed by this. The ledger keeps the newest 12 rows: the 13th decision pushes the oldest out. Rows hold ticket keys, fixed
 reasons and times only, never who deployed. A row stays `delivered: false` until every ticket note is written; a
 later tick finishes it after a crash or a locked database.
 
