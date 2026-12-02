@@ -16,7 +16,8 @@ import type { BudgetLine, BudgetsState, BudgetWeek, BudgetWeekLine, UsageState }
 import { tokens, usd } from "../../components/Usage";
 import { devOr, unlockDialogOpen, useDevActive } from "../../components/DevMode";
 import { Kpi, Pill, cx, plural } from "./ui";
-import { amountCents, centsText, evenShares, normalizeShares, rebalance, sameShares, shareCents } from "./budgetShares";
+import { NO_CHANGE, amountCents, centsText, changeNote, describeChange, evenShares, mergeChange, normalizeShares, rebalance, sameShares, shareCents } from "./budgetShares";
+import type { ShareChange } from "./budgetShares";
 
 /** on: the last good reading, with the error of a later read that failed, if one did. */
 type Shadow = { s: "loading" } | { s: "off" } | { s: "failed"; error: string } | { s: "on"; data: BudgetsState; error?: string };
@@ -202,8 +203,15 @@ function WeeklyBudget({ week, onSaved }: { week: BudgetWeek; onSaved: (w: Budget
   const rec = useMemo(() => dirty ? normalizeShares(form.shares, keys, paused) : null,
     [dirty, form.shares, keys.join(","), paused.join(",")]);   // eslint-disable-line react-hooks/exhaustive-deps
   const shares = rec ? rec.shares : form.shares;
-  const [reconciled, setReconciled] = useState(false);
-  useEffect(() => { if (rec && !sameShares(rec.shares, form.shares)) { setForm((f) => ({ ...f, shares: rec.shares })); setReconciled(true); } }, [rec]);   // eslint-disable-line react-hooks/exhaustive-deps
+  const [reconciled, setReconciled] = useState<ShareChange | null>(null);
+  // What the saved shares went through to reach the form (only shown while the form is not edited).
+  const baseChange = useMemo(() => describeChange(saved?.shares ?? {}, base.shares, paused), [base, saved, paused.join(",")]);   // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (rec && !sameShares(rec.shares, form.shares)) {
+      setReconciled((r) => mergeChange(r ?? NO_CHANGE, describeChange(form.shares, rec.shares, paused)));
+      setForm((f) => ({ ...f, shares: rec.shares }));
+    }
+  }, [rec]);   // eslint-disable-line react-hooks/exhaustive-deps
   const edit = (patch: Partial<typeof form>) => { setForm((f) => ({ ...f, ...patch })); setDirty(true); setNote(null); };
   const cents = amountCents(form.amount);
   const total = Object.values(shares).reduce((n, x) => n + x, 0);
@@ -219,7 +227,7 @@ function WeeklyBudget({ week, onSaved }: { week: BudgetWeek; onSaved: (w: Budget
     // field for it, so an HQ edit must send the saved one back (CC-064, Codex round 1).
     app.api.saveBudgetWeek({ weekUsd: centsText(cents), shares, week: { weekday: form.weekday, hour: form.hour, tz: reset.tz },
       ...(saved?.weekTokens != null ? { weekTokens: saved.weekTokens } : {}) })
-      .then((w) => { onSaved(w); setDirty(false); setReconciled(false); setNote({ tone: "ok", text: "Saved. Alerts follow this budget from the next meter reading." }); })
+      .then((w) => { onSaved(w); setDirty(false); setReconciled(null); setNote({ tone: "ok", text: "Saved. Alerts follow this budget from the next meter reading." }); })
       .catch((e: unknown) => setNote({ tone: "bad", text: e instanceof Error ? e.message : String(e) }))
       .finally(() => setBusy(false));
   };
@@ -266,8 +274,7 @@ function WeeklyBudget({ week, onSaved }: { week: BudgetWeek; onSaved: (w: Budget
         <button type="submit" className="hq-btn" disabled={busy || cents == null || total !== 100 || !(dirty || base.rebalanced)}>{busy ? "Saving…" : "Save budget"}</button>
         {!active && <span className="hq-note">Saving needs Developer Unlock. <button type="button" className="hq-link" onClick={unlockDialogOpen}>Unlock…</button></span>}
         {form.amount !== "" && cents == null && <span className="hq-note t-bad">Enter dollars and cents, for example 250 or 250.50.</span>}
-        {((base.rebalanced && !dirty) || reconciled) && !note && <span className="hq-note" role="status">Shares were rebalanced to add up to 100, because an app was
-          paused or removed. Save to keep them.</span>}
+        {((base.rebalanced && !dirty) || reconciled) && !note && <span className="hq-note" role="status">{changeNote(reconciled ?? baseChange)}</span>}
         {note && <span className={cx("hq-note", `t-${note.tone}`)} role="status">{note.text}</span>}
       </div>
     </form>

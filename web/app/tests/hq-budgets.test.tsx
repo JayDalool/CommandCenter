@@ -10,7 +10,7 @@ import { loadHqFrame } from "../src/components/Shell";
 import { developer, setDevSession } from "../src/api/developer";
 import { ApiError } from "../src/api/client";
 import type { BudgetWeek, BudgetWeekLine, UsageState } from "../src/api/types";
-import { amountCents, centsText, evenShares, normalizeShares, rebalance, shareCents } from "../src/hq/pages/budgetShares";
+import { changeNote, describeChange, amountCents, centsText, evenShares, normalizeShares, rebalance, shareCents } from "../src/hq/pages/budgetShares";
 import { state, tasks } from "./helpers";
 
 const APPS = [{ key: "samvision", name: "SamVision" }, { key: "gyst", name: "GYST" }, { key: "mfe", name: "MFE" }];
@@ -92,6 +92,17 @@ describe("the weekly budget's arithmetic", () => {
     const s = rebalance({ a: 50, b: 0, c: 50 }, "a", 70, ["b"]);
     expect(s).toEqual({ a: 70, b: 0, c: 30 });
     expect(rebalance({ a: 50, b: 0, c: 50 }, "a", 40, ["b", "c"])).toEqual({ a: 100, b: 0, c: 0 });
+  });
+});
+
+// The page's status line under the sliders: its exact words matter (CC-064, Codex round 4, answer 450).
+const status = (p: HTMLElement) => (p.querySelector(".hq-bud-actions [role=status]")?.textContent ?? "").trim();
+
+describe("the status note says only what happened (CC-064, Codex round 4)", () => {
+  it("an app added and another paused: both said, the paused share moved", () => {
+    const before = { a: 50, b: 50 }, after = { a: 100, b: 0, c: 0 };
+    expect(changeNote(describeChange(before, after, ["b"]))).toBe(
+      "An app was added at 0%. An app was paused. Its share was moved to the others so the shares add up to 100. Save to keep this.");
   });
 });
 
@@ -220,7 +231,7 @@ describe("Budgets: the weekly budget", () => {
     expect(Number(slider(c, "SamVision").value) + Number(slider(c, "GYST").value) + Number(slider(c, "MFE (paused)").value)).toBe(100);
     expect([slider(c, "SamVision").value, slider(c, "GYST").value, slider(c, "MFE (paused)").value]).toEqual(["63", "37", "0"]);
     expect(p.querySelector(".hq-bud-total")).toHaveTextContent("Shares add up to 100%");
-    expect(p).toHaveTextContent(/rebalanced/i);
+    expect(status(p)).toBe("The shares were rebalanced to add up to 100. Save to keep this.");
     const button = within(p).getByRole("button", { name: "Save budget" });
     expect(button).toBeEnabled();                                                   // no slider had to move first
     fireEvent.click(button);
@@ -254,7 +265,7 @@ describe("Budgets: the weekly budget", () => {
     expect(slider(c, "MFE (paused)")).toBeDisabled();
     expect([slider(c, "SamVision").value, slider(c, "GYST").value, slider(c, "MFE (paused)").value]).toEqual(["71", "29", "0"]);
     expect(p.querySelector(".hq-bud-total")).toHaveTextContent("Shares add up to 100%");
-    expect(p).toHaveTextContent(/rebalanced/i);
+    expect(status(p)).toBe("An app was paused. Its share was moved to the others so the shares add up to 100. Save to keep this.");
     expect((within(p).getByLabelText("Weekly amount (US dollars, estimate)") as HTMLInputElement).value).toBe("120.50");   // the edit stays
     fireEvent.click(within(p).getByRole("button", { name: "Save budget" }));
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
@@ -268,7 +279,7 @@ describe("Budgets: the weekly budget", () => {
     expect(within(p).queryByRole("slider", { name: "MFE" })).toBeNull();
     expect([slider(c, "SamVision").value, slider(c, "GYST").value]).toEqual(["71", "29"]);
     expect(p.querySelector(".hq-bud-total")).toHaveTextContent("Shares add up to 100%");
-    expect(p).toHaveTextContent(/rebalanced/i);
+    expect(status(p)).toBe("An app was removed. Its share was moved to the others so the shares add up to 100. Save to keep this.");
     fireEvent.change(slider(c, "SamVision"), { target: { value: "40" } });            // a move keeps no trace of the removed app
     fireEvent.click(within(p).getByRole("button", { name: "Save budget" }));
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
@@ -302,7 +313,7 @@ describe("Budgets: the weekly budget", () => {
     await refresh();
     const p = panel(c);
     expect(within(p).queryByRole("slider", { name: "MFE" })).toBeNull();
-    expect(p).toHaveTextContent(/rebalanced/i);
+    expect(status(p)).toBe("An app was removed. The other shares are unchanged. Save to keep this.");   // no percent moved
     fireEvent.click(within(p).getByRole("button", { name: "Save budget" }));
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
     expect(save.mock.calls[0][0].shares).toEqual({ samvision: 60, gyst: 40 });   // no "mfe" key left over
@@ -313,7 +324,8 @@ describe("Budgets: the weekly budget", () => {
     await refresh();
     const p = panel(c);
     expect(slider(c, "MFE").value).toBe("0");
-    expect(p).toHaveTextContent(/rebalanced/i);
+    expect(status(p)).toBe("An app was added at 0%. The other shares are unchanged. Save to keep this.");   // no pause, removal or move claimed
+    expect(p).not.toHaveTextContent(/paused|removed|rebalanced/i);
     fireEvent.click(within(p).getByRole("button", { name: "Save budget" }));
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
     expect(save.mock.calls[0][0].shares).toEqual({ samvision: 60, gyst: 40, mfe: 0 });

@@ -55,6 +55,42 @@ export function sameShares(a: Record<string, number>, b: Record<string, number>)
   return ka.length === Object.keys(b).length && ka.every((k) => k in b && a[k] === b[k]);
 }
 
+/** What really happened to the shares when the roster changed under them (CC-064, Codex round 4, finding 1, answer 450):
+ *  the note must not claim a pause, removal or percent change that did not happen. `before` is what the form held,
+ *  `after` what it holds now. */
+export type ShareChange = { added: boolean; removed: boolean; paused: boolean; moved: boolean };
+export const NO_CHANGE: ShareChange = { added: false, removed: false, paused: false, moved: false };
+
+export function describeChange(before: Record<string, number>, after: Record<string, number>, paused: string[] = []): ShareChange {
+  const bk = Object.keys(before);
+  const ak = Object.keys(after);
+  return {
+    added: ak.some((k) => !(k in before)),
+    removed: bk.some((k) => !(k in after)),
+    paused: ak.some((k) => paused.includes(k) && (before[k] ?? 0) > 0),
+    moved: [...new Set([...bk, ...ak])].some((k) => (before[k] ?? 0) !== (after[k] ?? 0)),
+  };
+}
+
+export function mergeChange(a: ShareChange, b: ShareChange): ShareChange {
+  return { added: a.added || b.added, removed: a.removed || b.removed, paused: a.paused || b.paused, moved: a.moved || b.moved };
+}
+
+/** The status sentence for each case: an app removed or paused (its share moved to the others), an app added at 0%
+ *  (the others unchanged), or both. */
+export function changeNote(c: ShareChange): string {
+  const parts: string[] = [];
+  if (c.added) parts.push("An app was added at 0%.");
+  if (c.removed && c.paused) parts.push("An app was removed and another was paused.");
+  else if (c.removed) parts.push("An app was removed.");
+  else if (c.paused) parts.push("An app was paused.");
+  const left = c.removed || c.paused;
+  if (c.moved) parts.push(left ? "Its share was moved to the others so the shares add up to 100." : "The shares were rebalanced to add up to 100.");
+  else parts.push("The other shares are unchanged.");
+  parts.push("Save to keep this.");
+  return parts.join(" ");
+}
+
 /** One slider moved to `value`: the others share what is left in proportion to what they had (largest remainder, so
  *  the total stays exactly 100), or evenly when they had nothing. Moving a slider never changes it by itself. */
 export function rebalance(shares: Record<string, number>, key: string, value: number, paused: string[] = []): Record<string, number> {

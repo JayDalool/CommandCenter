@@ -31,7 +31,9 @@ and cannot be deleted (the triggers see to that, which is why the table is only 
 Alerts do not stop when Jay stops saving. After every meter reading ccd takes the newest saved row and, for each line,
 posts the highest level that line has newly reached (a jump from 0 to 85 percent posts only 80), this week and in every
 later week (the week's start moves on by itself and each week's levels arm again), for as long as that row is the newest
-and the code that reads it is running. Nothing new is posted while the meter is stale (no reading for 15 minutes). The
+and the code that reads it is running. Once a budget is saved, the weekly sum runs synchronously on ccd's event loop
+whenever the week's report is built (usage reads, a saved change, the alert check); that cost is an accepted limit,
+stated in docs/SECURITY.md (Speed limit of the weekly sum). Nothing new is posted while the meter is stale (no reading for 15 minutes). The
 reset day and hour exceptions and the delivery limits are in docs/SECURITY.md (Alerts bullet). There is no switch to turn alerts off. What stops them: the v14 ccd or older code, which ignores the table (the third
 row above); a restore from a backup taken before the first save (**C** of the v10 runbook; the table is then empty
 again, and alerts need a row).
