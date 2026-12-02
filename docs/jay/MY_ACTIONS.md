@@ -10,6 +10,7 @@ Steps only Jay can do. Newest first. Delete a line when it's done.
 - [ ] CC-105 · 6/7 Decide the health check; capabilities stay false until rehearsed · docs/runbooks/zaylolabs-onboarding.md
 - [ ] CC-105 · 7/7 Merge the unpause PR after steps 1 to 6 · docs/runbooks/zaylolabs-onboarding.md
 - [ ] CC-089 · Install CTO deny rules in /home/jay/cto · docs/runbooks/cto-deny-rules.md
+- [ ] CC-081 · Set auto_release dry_run; restart ccd; read the record · docs/runbooks/auto-release.md
 - [ ] CC-096 · Install weekly build-cache prune cron line after Jay's yes · docs/runbooks/build-cache-prune.md
 - [ ] CC-078 · Create mail.env (0600) for release email · docs/runbooks/slack-and-ntfy.md
 - [ ] CC-054 · Check PC clock and browser read Winnipeg -05 · docs/MANITOBA-TIMEZONE-AUDIT-2026.md
