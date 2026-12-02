@@ -31,10 +31,11 @@ and cannot be deleted (the triggers see to that, which is why the table is only 
 Alerts do not stop when Jay stops saving. After every meter reading ccd takes the newest saved row and, for each line,
 posts the highest level that line has newly reached (a jump from 0 to 85 percent posts only 80), this week and in every
 later week (the week's start moves on by itself and each week's levels arm again), for as long as that row is the newest
-and the code that reads it is running. Delivery has the limits stated in docs/SECURITY.md (Alerts): a post that fails at
-the last reading before a weekly reset is lost, and a Messages row saved but not read back can be posted twice. There is no switch to turn
-alerts off. What stops them: the v14 ccd or older code, which ignores the table (the third row above); a restore from a
-backup taken before the first save (**C** of the v10 runbook; the table is then empty again, and alerts need a row).
+and the code that reads it is running. Delivery has the limits stated in docs/SECURITY.md (Alerts): a post that fails
+at the last reading before a weekly reset is lost, and a Messages row saved but not read back can be posted twice.
+There is no switch to turn alerts off. What stops them: the v14 ccd or older code, which ignores the table (the third
+row above); a restore from a backup taken before the first save (**C** of the v10 runbook; the table is then empty
+again, and alerts need a row).
 A saved row cannot be deleted, so saving a different budget changes the amounts, never the fact that alerts follow.
 Posted alerts stay in Messages (`chat.db`, unaffected by this migration); their once-per-week memory is in ccd.db's
 `kv` keys `budget:alerts:*`, which an older ccd ignores.
