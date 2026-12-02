@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 from ccd import flow, pipeline, registry, security
-from tests.helpers import pr as gh_pr
+from tests.helpers import pr as gh_pr, wait_sync
 from tests.test_api import AUTH, JSON, ApiBase
 from tests.test_flow import HEAD, HEAD2, Base
 
@@ -963,7 +963,7 @@ class HttpGate(ApiBase):
         for phrase in ("flow.route", "no userCheck stage needs none", "recorded before", "counts at that head",
                        # strict for a route that has the check, and the owed-again triggers stay:
                        "exactly the approved head", "every criterion marked pass", "label that puts a user check",
-                       "makes it owed again", "Never rebase"):
+                       "stays valid", "absent scope key", "drops the approval", "Never rebase"):
             self.assertIn(phrase, text)
         self.assertNotIn("its user check passed at exactly", text)    # the old unconditional wording
 
@@ -1163,6 +1163,11 @@ class HttpGate(ApiBase):
                 self.assertEqual(len([e for e in tl if e["kind"] == "pipeline.unreviewed_merge"]), 1)
                 r = self.step("verify", {"result": "pass", "evidence": "health ok"}, "agent:verifier", key=k)
                 self.assertEqual(r.status_code, 200, r.text)
+                # CC-116 (Codex): verifying a standard ticket closes it, and the daemon runs that close as a task
+                # on its own thread with the same database connection. The next subtest's lane() calls
+                # TaskStore.create/get directly, so without this wait the two used the connection at once (the
+                # flaky class-8 / test-121 failures). Wait, bounded, until the scheduled close has finished.
+                wait_sync(lambda: not self.daemon._closing, what="the scheduled close")
 
 
     def test_a_pinned_ticket_merge_seen_after_a_drop_through_the_real_poll(self):
