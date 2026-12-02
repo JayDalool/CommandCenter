@@ -11,8 +11,9 @@ on; any other value reads as off. ccd reads it at start, so restart ccd after ch
 
 ## Stop it
 
-Set `auto_release` back to `"off"` (or remove it) and restart ccd. To stop it at once, put anything at
-`~/command-center/state/auto-release.stop`; remove it to resume.
+Set `auto_release` back to `"off"` (or remove it) and restart ccd. To stop it without a restart, put anything at
+`~/command-center/state/auto-release.stop`; recording stops from the next tick (about a minute), and removing the
+file resumes it.
 
 ## Where the records go
 
