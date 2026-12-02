@@ -138,10 +138,10 @@ healthy run prints `release check: healthy` and writes a line to the release log
 pane (naming the release and the failed checks, linking the runbook index), posts it once to Jay in Messages, and
 writes a line to the release log.
 
-Exit codes of `go-live.sh`: 0 healthy; 3 failed; 2 go-live refused to start (a usage error, or a branch other than
-main without `--i-know`) or the check could not run (a missing `python3`, a broken checker, any other checker exit
-code); 1 go-live stopped before the check, or the check looked healthy but the ccd restart had failed. Record a pass
-only on 0.
+Exit codes of `go-live.sh`: 0 healthy; 3 failed (including checker exit 4); 2 go-live
+refused to start (a usage error, or a branch other than main without `--i-know`) or the check could not run (a
+missing `python3`, a broken checker, any other checker exit code); 1 go-live stopped before the check, or the check
+looked healthy but the ccd restart had failed. Record a pass only on 0.
 
 An error part way through the check (for example a failed log write, a failed post, or an interrupted run) can leave
 only some of the records (pane output, log line, alert); an interrupted run can also leave no final verdict.
