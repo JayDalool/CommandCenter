@@ -34,6 +34,28 @@ a code review asking for changes sends it back to Build. Two rounds at most at e
 blocks the ticket for the lead (and Jay) to decide. For the user check and code review send-backs, round 1 is run by the lead alone: record rework (code review only; a failed user check
 already moves the ticket back), send the findings to the same developer, then a fresh user check (where the route has one) and code review on the new head; Jay hears only at ready to merge or blocked after round 2.
 
+Two rules keep an old approval from outliving what it approved (CC-116, one place: `Pipeline._settle`):
+
+- **A scope edit drops the check, the approval and Jay's merge OK.** A real change of the criteria (ids or texts), the
+  requirements or the size, by anyone and at any status, clears the user check, the code approval and `merge:<head>`
+  and closes an open merge gate; a Ready to Merge ticket returns to In Review. A priority or due change, the same list
+  again or a reorder drops nothing. A pass counts only for the scope it was given for, and only when every criterion was
+  marked in that one call. Not applied once the reviewed PR's merge is recorded.
+- **A ticket that went through Verifying with no recorded merge of its reviewed PR loses its approval and merge OK
+  when it moves back to an earlier stage** (Jay's drag to Verifying and back, or a block there). The user check stays,
+  so the way on is a fresh code review at the same head, then Jay's new merge OK. Rows old code already returned are
+  left as they are by the poll, a restart or a handoff; they are settled the next time something moves their status,
+  or, for an In Review row, when a fresh APPROVE is recorded: that review consumes Jay's spent merge OK first, so the
+  ticket reaches Ready to Merge with a new gate and needs his new OK.
+  If GitHub then shows the PR merged, a ticket that was returned to Ready to Merge moves to Verifying and records the
+  merge with one `unreviewed_merge` alarm; one Jay returned to In Review by hand waits for his one move to Verifying
+  (ccd never undoes a status he set), and a pinned ticket (`pin_merged` never records in Verifying) is freed by the
+  same move; verify and close do not read the merge record.
+
+A Ready to Merge ticket that gets a `ui` label has a user check on its route and none done: Jay's merge OK, Merge ready
+and ccd's auto-merge refuse it, and the refusal names the way out: the lead's rework and a new commit, Jay moving it to
+In Review for a user check, or dropping the label; with no criteria, the lead's replan.
+
 ## Three sizes
 
 The lead sets the size at intake. The technical reviewer may raise it. Only Jay lowers a `risky`.

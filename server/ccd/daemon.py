@@ -172,7 +172,15 @@ MERGE_TEMPLATE = (
     "Merge from Jay via {via}: merge {project}'s ready PRs now, one at a time, in this order:\n"
     "{items}\n"
     "Jay approved exactly these PRs at exactly these heads. For each one, in order:\n"
-    "1. Check: the PR is open, its head is still the approved head above, CI is green on that head, and GitHub "
+    "1. Check: the ticket is still Ready to Merge (python -m ccd.pipeline_cli work <KEY>) and still eligible to "
+    "merge, which its user check decides by its current route (flow.route in that output): a route with no userCheck stage needs none; on a "
+    "route that has it, the check passed at exactly the approved head with every criterion marked pass, except "
+    "that a pass recorded before criteria were marked with it counts at that head as it always did. A label that "
+    "puts a user check on its route (e.g. ui) makes the existing pass subject to that route's check, and a pass "
+    "still eligible under the current rule stays valid (a pass from before scoping is told apart by its absent "
+    "scope key); a real edit of criteria, requirements or stored size drops the approval and Jay's merge OK, and "
+    "the replacement check is required only on a route with userCheck. Also: the PR is open, its head "
+    "is still the approved head above, CI is green on that head, and GitHub "
     "can merge it into main without a new commit on the branch. If not — the head changed, CI is not green, there "
     "is a conflict, or GitHub wants the branch updated first — skip it and say why. Never rebase, update or push "
     "to the branch: a new head needs a new review.\n"
@@ -1333,21 +1341,45 @@ class Daemon(LeadChat, HqDaemon):
         """One ops event per change, so live clients refresh the ticket. The audit trail is in tasks.db.
         `teardown`: a close ends the task's sessions (pipeline steps, Jay with Developer Unlock); a plain edit
         with the ordinary token only records that they were left running."""
-        if changes:
-            self._record_soon(ticket["key"])
-        for c in changes:
-            if c["field"] == "status" and c["to"] in tasks_mod.CLOSED and c["from"] not in tasks_mod.CLOSED:
-                self._closed_soon(ticket["key"], teardown)
-            f = c["field"]
-            if f in ("description", "title"):
-                self._task_event("task.updated", ticket, f"{f} edited", {"kind": f})
-            elif f == "labels":
-                self._task_event("task.updated", ticket, "labels changed", {"kind": f})
-            else:
-                frm = c["from"] if not isinstance(c["from"], (list, dict)) else None
-                to = c["to"] if not isinstance(c["to"], (list, dict)) else None
-                self._task_event("task.updated", ticket, f"{f} {frm if frm not in (None, '') else '—'} → "
-                                 f"{to if to not in (None, '') else '—'}", {"kind": f, "from": frm, "to": to})
+        # CC-116: what TaskStore.update settled (an approval a hand move made stale) after its commit. Popped before
+        # anything is announced: _pipeline_result calls _announce again and must not find the same entries. They
+        # are announced AFTER this call's own changes, so a Verifying → Ready to Merge hand move that settled back
+        # to In Review ends live activity with the corrective event, the true state (CC-116 finding 5).
+        queued = []
+        if self.pipeline is not None and self.pipeline.settled:
+            queued, self.pipeline.settled[:] = list(self.pipeline.settled), []
+        published = False
+        try:
+            if changes:
+                self._record_soon(ticket["key"])
+            for c in changes:
+                if c["field"] == "status" and c["to"] in tasks_mod.CLOSED and c["from"] not in tasks_mod.CLOSED:
+                    self._closed_soon(ticket["key"], teardown)
+                f = c["field"]
+                if f in ("description", "title"):
+                    self._task_event("task.updated", ticket, f"{f} edited", {"kind": f})
+                elif f == "labels":
+                    self._task_event("task.updated", ticket, "labels changed", {"kind": f})
+                else:
+                    frm = c["from"] if not isinstance(c["from"], (list, dict)) else None
+                    to = c["to"] if not isinstance(c["to"], (list, dict)) else None
+                    self._task_event("task.updated", ticket, f"{f} {frm if frm not in (None, '') else '—'} → "
+                                     f"{to if to not in (None, '') else '—'}", {"kind": f, "from": frm, "to": to})
+            published = True
+        finally:
+            # The queue is already cleared, so if publishing the original change raised (the event store), these
+            # committed settlements would be lost: run them anyway, each on its own so one failing correction does
+            # not lose the rest. The original error wins; with none, the first correction's error surfaces.
+            first = None
+            for tk, ch, ev in queued:
+                try:
+                    self._pipeline_result(tk, ch, ev)
+                except Exception as e:  # noqa: BLE001
+                    log.warning(json.dumps({"msg": "settlement announce failed", "key": tk.get("key"),
+                                            "error": repr(e)[:200]}))
+                    first = first or e
+            if published and first is not None:
+                raise first
 
     def _need_tasks(self):
         if self.tasks is None:
@@ -3703,6 +3735,19 @@ class Daemon(LeadChat, HqDaemon):
                     project=project, ref=ticket, data={"kind": "ui_finding", "run": run, "decision": decision})
         return {"ok": True, "finding": finding, **d}
 
+    def _merge_hold(self, t, w):
+        """Why a Ready to Merge ticket's user check does not count, with the way out, or None (CC-116: the one rule,
+        flow.user_check_owed, behind merge_batch, act_merge and Slack's merge)."""
+        f = {"userCheck": w.get("userCheck"), "criteria": w.get("criteria"), "requirements": w.get("requirements")}
+        code = flow_mod.user_check_owed(f, tuple(w["flow"]["route"]), head=w["review"].get("head"))
+        if not code:
+            return None
+        way = ("the lead has no criteria to pass: it replans the ticket (pipeline_cli replan) and adds one"
+               if not w.get("criteria") else
+               "the lead runs rework and a new commit is checked again, or Jay moves it to In Review in HQ, or drops "
+               "the label that put a user check on its route")
+        return f"{flow_mod.OWED[code]}; {way}"
+
     def merge_batch(self, project, keys=None):
         """The project's Ready-to-Merge tickets Jay can merge now, in merge order, and the ones that cannot.
 
@@ -3722,11 +3767,13 @@ class Daemon(LeadChat, HqDaemon):
             ref = rv.get("pr") or (next(iter(prs)) if len(prs) == 1 else None)
             pr = prs.get(ref) if ref else None
             pin = self.pipeline.pin_of(t["key"])
+            hold = self._merge_hold(t, w)
             foreign = bool(pin) and pin.rpartition("#")[0].lower() != str(registry.github_of(t["project"]) or "").lower()
             # A convenience press, never a bypass: an open gate other than the merge gate itself (plan, UI,
             # deploy, failure) keeps the ticket out, exactly as it would keep it out of a merge by hand.
             reason = ("an open " + str(w["gate"]) + " gate" if w["gate"] not in (None, "merge")
                       else "no approved review" if rv["verdict"] != "APPROVE" or not rv["head"]
+                      else hold if hold
                       else "its PR is in another repository; merge it by hand" if foreign
                       else "the review was not on its pinned PR" if pin and str(rv.get("pr") or "").lower() != pin.lower()
                       else "its PR is not open (or several are linked)" if not pr
@@ -3801,13 +3848,25 @@ class Daemon(LeadChat, HqDaemon):
         name = await self._to_coordinator(project, "merge", text, {"keys": [r["key"] for r in ready]})
         errors = []
         for r in ready:
+            # CC-116: the message went out first, so every ticket (gate or not) is read again: a scope edit or a
+            # hand move during the send leaves it not Ready to Merge or its check owed, and it is an error here
+            # (the coordinator's step 1 checks the same before merging).
+            t2 = self.tasks.get(r["key"])
+            w2 = self.pipeline.work(r["key"])
+            hold = self._merge_hold(t2, w2) if t2["status"] == "READY_TO_MERGE" else None
+            if t2["status"] != "READY_TO_MERGE" or hold:
+                errors.append({"key": r["key"], "error": f"it is no longer ready to merge: "
+                                                         f"{hold or t2['status'].replace('_', ' ').lower()}; not approved"})
+                continue
+            # CC-116 finding 2: head and approval are rechecked for BOTH gate states (a ticket with no gate used to
+            # skip this), together with the eligibility above, so a `ui` label added during the send is caught.
+            if w2["review"]["verdict"] != "APPROVE" or self.pipeline.review_head(r["key"]) != r["head"]:
+                errors.append({"key": r["key"], "error": "its reviewed head or approval changed while the message "
+                                                        "was sent; not approved"})
+                continue
             if r["gate"] != "merge":
                 continue
             # Jay's authorisation, recorded for this exact head (merge:<sha>) — only if the review still covers it.
-            if self.pipeline.review_head(r["key"]) != r["head"]:
-                errors.append({"key": r["key"], "error": "its reviewed head changed while the message was sent; "
-                                                        "not approved"})
-                continue
             try:
                 self._pipeline_result(*self._wrap(self.pipeline.confirm, r["key"], "merge", actor, via),
                                       actor=actor)

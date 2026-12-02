@@ -908,6 +908,11 @@ def assignee_str(kind, ref):
 
 
 class TaskStore:
+    # CC-116: set by Pipeline. after_update(tid, at) runs inside update()'s transaction after a status change and
+    # returns what to announce; update_settled(ticket, that) runs only after the COMMIT.
+    after_update = None
+    update_settled = None
+
     def __init__(self, path, projects=(), readonly=False):
         self.path = str(path)
         self.last_change = None
@@ -1383,16 +1388,24 @@ class TaskStore:
             raise TaskError(400, "nothing to change")
         at = _now()
         self.db.execute("BEGIN IMMEDIATE")
+        settled = None
         try:
             tid = self._id_of(key)
             changes = self._apply(tid, fields, actor, at, trigger=trigger)
+            # CC-116: a status change is settled in the same transaction (Pipeline._settle drops an approval a hand
+            # move made stale), so no caller of update can forget it and a failure rolls the move back too.
+            if changes and self.after_update is not None and any(c["field"] == "status" for c in changes):
+                settled = self.after_update(tid, at)
             if changes:
                 self._touch(tid, at)
             self.db.execute("COMMIT")
         except BaseException:
             self.db.execute("ROLLBACK")
             raise
-        return self.get(key), changes
+        ticket = self.get(key)
+        if settled and self.update_settled is not None:
+            self.update_settled(ticket, settled)
+        return ticket, changes
 
     def _apply(self, tid, fields, actor, at, trigger=None):
         cur: dict = dict(zip(("status", "priority", "type", "assignee_kind", "assignee_ref", "agent_role", "agent_pane_id",
