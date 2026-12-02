@@ -141,7 +141,11 @@ repeated. It changes nothing and rolls nothing back. Healthy: `release check: he
 alert in the pane, a line in the release log, and one post to Jay in Messages when it can be made. The alert names the
 release and the failed checks, links the runbook index, and says when no previous release is recorded. A healthy run
 whose log line cannot be written is failed, not a pass. Run go-live with the 10-minute Bash timeout. Exit 0: record
-pass. Exit 3: record fail and wait for Jay. Any other exit (1, 2, 4, 5 or higher): record nothing and wait for Jay.
+pass. Exit 3: record fail and wait for Jay. Any other exit: record nothing and wait for Jay.
+
+How `go-live.sh` maps the checker's exit: 0 stays 0 (healthy) and 3 stays 3 (failed). A 4, which this checker no longer
+uses, becomes 3 (failed). Any other code (1, 2, 5, a crash, a missing `python3`) becomes 2 (the check could not run),
+with the runbook pointer printed. If the check was healthy but the ccd restart had failed earlier, go-live exits 1.
 
 What cannot alert (the pane and the exit code are then all there is):
 
@@ -153,7 +157,10 @@ What cannot alert (the pane and the exit code are then all there is):
   the check with exit 2, before any output exists.
 - go-live stopped before the check ran: exit 1, and the pane names the step.
 - A kill signal, or the 10-minute Bash timeout, ending the run part-way: there is no result at all, not even a log line.
-- An unusable pane (output cannot be printed): nothing is shown; the post and the log line are still tried.
+- An unusable pane (output cannot be printed) is a known limit. On a healthy run the log line is already written as
+  healthy, no alert is sent, and the print error ends the check with exit 1, which go-live reports as could not run
+  (exit 2). On a failed run the post and the log line were already tried, but the print error replaces exit 3 with exit
+  1, so go-live again reports exit 2. Either way the exit is non-zero.
 - An unusable post (ccd down, the token file missing, unreadable or not UTF-8, an error or no answer from ccd): the
   pane alert and the log line remain, with `notified: false`. A token or post error also adds
   `release check: the Messages post failed: <class>; it is not retried` to the pane and `postError` to the log line;
@@ -162,6 +169,16 @@ What cannot alert (the pane and the exit code are then all there is):
 - An unusable release log: the alert and the post are made, and the pane adds
   `release check: the release log could not be written: <class>`. A healthy run then ends as failed (exit 3), naming
   the class in its alert.
+- The alert cannot carry the class of its own later delivery error, and cannot carry a log error that happens after a
+  failed verdict. Both appear only in the pane. A kill after the post or after the log append can leave one or both
+  records with no final verdict.
+- Known limits, each of which still ends non-zero:
+  - If building the alert text fails, nothing is posted, a fallback text (release, failed checks, runbook pointer) is
+    printed, and the pane says the Messages post failed. Exit 3.
+  - A rare timing race at a request's timeout can turn a no-answer into a checker error, so a release may be called
+    failed by mistake (a false alarm). Exit 3.
+  - A token file with characters outside Latin-1: the alert is not sent, and the pane and the log do not name the error
+    class. The verdict stays failed. Exit 3.
 
 ## Roll back
 
