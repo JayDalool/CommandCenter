@@ -49,9 +49,10 @@ Messages queued for the lead then become eligible for delivery.
 2. Remove the `zaylolabs` entry from `projects` and `task_projects`, and its `dispatch_projects` and Slack channel
    keys. Restart ccd.
 3. If the unpause PR was merged, revert it first; then revert this PR. If a deploy went out through `go-live.sh`,
-   roll back the code only: `git switch --detach` to the previous release, as the rollback it prints does. Restart ccd.
-   Never restore the pre-deploy `tasks.db` backup that the same printed rollback also offers: it would drop ZL tickets
-   made since and undo the step 1 cancellations.
+   run the printed rollback's first line as printed (it switches the code, reinstalls server requirements and redeploys
+   the web build), then restart ccd (`systemctl --user restart ccd`). Do NOT run its last line, which copies the
+   pre-deploy `tasks.db` backup over the database: it would drop ZL tickets made since and undo the step 1
+   cancellations.
 
 A source rollback reverts the complete PR, its tests included. Removing just the registry row while keeping the
 tests makes every import of the tests package fail with `KeyError` at `server/tests/__init__.py:30`.
