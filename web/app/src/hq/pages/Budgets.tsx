@@ -202,29 +202,20 @@ function WeeklyBudget({ week, onSaved }: { week: BudgetWeek; onSaved: (w: Budget
   const rec = useMemo(() => dirty ? normalizeShares(form.shares, keys, paused) : null,
     [dirty, form.shares, keys.join(","), paused.join(",")]);   // eslint-disable-line react-hooks/exhaustive-deps
   const shares = rec ? rec.shares : form.shares;
-  // The note lists roster changes only (Codex round 6, answer 453): `before` stays the first draft the roster changed
-  // under, so a hand edit in between can never be blamed on a later removal; the text follows the latest roster.
-  const [reconciled, setReconciled] = useState<{ before: Record<string, number>; pausedBefore: string[]; text: string } | null>(null);
-  // Which apps were paused when the editor started (the render before the first roster change), so only a paused state
-  // that changed is named. Updated after the reconcile effect below has read it, and only while no note is pending.
-  const pausedAtStart = useRef<string[]>(paused);
   const names = Object.fromEntries(apps.map((a) => [a.key, a.name]));
+  // The note lists roster changes only (Codex rounds 6 and 7, answers 453 and 455): it is derived on every render from
+  // the roster the editor started with against the current one, never stored, so it cannot go stale (a pause that was
+  // undone, a hand edit in between). The start is the last roster seen while the form was not being edited.
+  const start = useRef({ keys, paused });
+  if (!dirty) start.current = { keys, paused };
+  const editNote = dirty ? changeNote(Object.fromEntries(start.current.keys.map((k) => [k, 0])),
+    Object.fromEntries(keys.map((k) => [k, 0])), paused, names, start.current.paused) : "";
   // What the saved shares went through to reach the form (only shown while the form is not edited).
   // ccd already zeroes a paused app's saved share, so a pause since the save cannot be seen here: only adds and removals.
   const baseText = changeNote(saved?.shares ?? {}, base.shares, paused, names, paused);
-  const startPaused = pausedAtStart.current;
   useEffect(() => {
-    // A 0% app can be paused without any share changing, so a changed paused list also starts the note.
-    const pausedChanged = paused.join(",") !== startPaused.join(",");
-    if (rec && (!sameShares(rec.shares, form.shares) || pausedChanged)) {
-      setReconciled((r) => {
-        const before = r?.before ?? form.shares, pausedBefore = r?.pausedBefore ?? startPaused;
-        return { before, pausedBefore, text: changeNote(before, rec.shares, paused, names, pausedBefore) };
-      });
-      setForm((f) => ({ ...f, shares: rec.shares }));
-    }
+    if (rec && !sameShares(rec.shares, form.shares)) setForm((f) => ({ ...f, shares: rec.shares }));
   }, [rec]);   // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => { if (!reconciled) pausedAtStart.current = paused; });
   const edit = (patch: Partial<typeof form>) => { setForm((f) => ({ ...f, ...patch })); setDirty(true); setNote(null); };
   const cents = amountCents(form.amount);
   const total = Object.values(shares).reduce((n, x) => n + x, 0);
@@ -240,7 +231,7 @@ function WeeklyBudget({ week, onSaved }: { week: BudgetWeek; onSaved: (w: Budget
     // field for it, so an HQ edit must send the saved one back (CC-064, Codex round 1).
     app.api.saveBudgetWeek({ weekUsd: centsText(cents), shares, week: { weekday: form.weekday, hour: form.hour, tz: reset.tz },
       ...(saved?.weekTokens != null ? { weekTokens: saved.weekTokens } : {}) })
-      .then((w) => { onSaved(w); setDirty(false); setReconciled(null); setNote({ tone: "ok", text: "Saved. Alerts follow this budget from the next meter reading." }); })
+      .then((w) => { onSaved(w); setDirty(false); setNote({ tone: "ok", text: "Saved. Alerts follow this budget from the next meter reading." }); })
       .catch((e: unknown) => setNote({ tone: "bad", text: e instanceof Error ? e.message : String(e) }))
       .finally(() => setBusy(false));
   };
@@ -287,8 +278,8 @@ function WeeklyBudget({ week, onSaved }: { week: BudgetWeek; onSaved: (w: Budget
         <button type="submit" className="hq-btn" disabled={busy || cents == null || total !== 100 || !(dirty || base.rebalanced)}>{busy ? "Saving…" : "Save budget"}</button>
         {!active && <span className="hq-note">Saving needs Developer Unlock. <button type="button" className="hq-link" onClick={unlockDialogOpen}>Unlock…</button></span>}
         {form.amount !== "" && cents == null && <span className="hq-note t-bad">Enter dollars and cents, for example 250 or 250.50.</span>}
-        {((base.rebalanced && !dirty) || reconciled) && !note && (reconciled ? reconciled.text : baseText) &&
-          <span className="hq-note" role="status">{reconciled ? reconciled.text : baseText}</span>}
+        {!note && (dirty ? editNote : base.rebalanced ? baseText : "") &&
+          <span className="hq-note" role="status">{dirty ? editNote : baseText}</span>}
         {note && <span className={cx("hq-note", `t-${note.tone}`)} role="status">{note.text}</span>}
       </div>
     </form>

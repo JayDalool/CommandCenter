@@ -368,6 +368,25 @@ describe("Budgets: the weekly budget", () => {
     expect(status(panel(c))).toBe("MFE was paused. Check the shares, then save.");
   });
 
+  // Codex round 7 (answer 455): the note is redrawn from the current roster against the start, so an undone pause leaves
+  // no "was paused" behind while the removal is still pending.
+  it("remove, pause a 0% app, unpause it: only the removal is named", async () => {
+    const roster = (apps: BudgetWeek["apps"], shares: Record<string, number>, changedAt: number) =>
+      WEEK({ apps, settings: { ...WEEK().settings!, shares }, changedAt });
+    const { c } = await editAmountThenRefresh(withZero, withZero);
+    const step = async (w: BudgetWeek) => {
+      vi.spyOn(app.api, "usage").mockResolvedValue(USAGE(w));
+      await act(async () => { vi.advanceTimersByTime(60_000); });
+      for (let i = 0; i < 4; i++) await act(async () => {});
+    };
+    await step(roster([APPS[1], APPS[2]], { gyst: 100, mfe: 0 }, 1795400001));
+    expect(status(panel(c))).toBe("An app was removed. Check the shares, then save.");
+    await step(roster([APPS[1], { ...APPS[2], paused: true }], { gyst: 100, mfe: 0 }, 1795400002));
+    expect(status(panel(c))).toBe("An app was removed. MFE was paused. Check the shares, then save.");
+    await step(roster([APPS[1], APPS[2]], { gyst: 100, mfe: 0 }, 1795400003));
+    expect(status(panel(c))).toBe("An app was removed. Check the shares, then save.");
+  });
+
   it("no roster change during an edit shows no note", async () => {
     const { c, refresh } = await editAmountThenRefresh(withZero, WEEK({ ...withZero, changedAt: 1795400001 }));
     await refresh();
@@ -394,6 +413,7 @@ describe("Budgets: the weekly budget", () => {
     const { c, refresh } = await editAmountThenRefresh(one, next);
     await refresh();
     expect(status(panel(c))).toBe("SamVision was paused. No app is active.");
+    expect(within(panel(c)).getByRole("button", { name: "Save budget" })).toBeDisabled();   // nothing to save with no active app
   });
 
   it("a Save waiting for Developer Unlock sends the shares of the moment it is finally sent", async () => {
