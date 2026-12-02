@@ -89,8 +89,11 @@ class TaskApi(ApiBase):
         # A literal table, not coordid.canonical_name: calling it here would hide a brief that hardcodes a
         # name or uses the project key (CC-103). The bare name is not enough, the brief already prints the project.
         leads = {"samvision": "samvision", "gauzemate": "gauzemate", "mfe": "mfe",
-                 "commandcenter": "command-center", "gyst": "gyst"}
+                 "commandcenter": "command-center", "gyst": "gyst", "zaylolabs": "zaylolabs"}
         self.assertEqual(set(leads), set(registry.PROJECTS))
+        # CC-105: the helper config has no zaylolabs entry (nothing is polled or dispatched for it), so give the
+        # ticket store the project, as a config task_projects entry would.
+        self.tickets.sync_projects([{"key": "commandcenter"}, {"key": "zaylolabs"}])
         for project, lead in leads.items():
             with self.subTest(project=project):
                 key = self.create(project=project)["key"]

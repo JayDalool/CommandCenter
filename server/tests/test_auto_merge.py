@@ -57,7 +57,8 @@ def size_ticket(pl, key, size):
 class Base(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.mkdtemp(prefix="am-")
-        self.config = cfg(auto_merge=True)
+        # CC-105: zaylolabs holds tickets here, or the owner-projects loop below skips it and proves nothing.
+        self.config = cfg(auto_merge=True, task_projects=[{"key": "commandcenter"}, {"key": "zaylolabs"}])
         self.store = Store(new_db())
         self.tickets = TaskStore(os.path.join(self.tmp, "tasks.db"), task_projects(self.config))
         self.gh = FakeGh()
@@ -273,7 +274,7 @@ class Skips(Base):
 
     async def test_owner_projects_never_reach_gh(self):
         self.assertEqual(self.daemon._auto_merge_projects(), ["commandcenter"])
-        for project in ("gyst", "mfe", "gauzemate", "samvision"):
+        for project in ("gyst", "mfe", "gauzemate", "samvision", "zaylolabs"):
             if project not in {p["key"] for p in task_projects(self.config)}:
                 continue
             k = self.ready(project)
@@ -288,6 +289,10 @@ class Skips(Base):
 
     async def test_a_project_without_an_allowlist_is_not_a_candidate_even_if_low_risk(self):
         with mock.patch.dict(registry.PROJECTS["gyst"], {"pipeline": {"merge": "low-risk"}}):
+            self.assertEqual(self.daemon._auto_merge_projects(), ["commandcenter"])
+
+    async def test_zaylolabs_is_never_a_candidate_even_if_its_registry_value_says_low_risk(self):
+        with mock.patch.dict(registry.PROJECTS["zaylolabs"], {"pipeline": {"merge": "low-risk"}}):
             self.assertEqual(self.daemon._auto_merge_projects(), ["commandcenter"])
 
     async def test_a_stale_head_is_skipped_without_a_gate(self):

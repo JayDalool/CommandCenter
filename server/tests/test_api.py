@@ -19,6 +19,7 @@ from ccd.config import task_projects
 from ccd.store import Store
 from ccd.tasks import TaskStore
 
+from . import ZAYLOLABS_ROOT
 from .fake_herdr import FakeHerdr
 from .helpers import PROJECTS, WORKTREES, FakeGitHub, cfg, fake_git, fake_host, new_db, wait_sync
 
@@ -99,16 +100,25 @@ FORBIDDEN_WORDS = ("merge", "deploy", "prod", "docker", "secret", "config", "rul
 LIVE_ROOTS = tuple(sorted({os.path.realpath(p) for p in
                            [q["path"] for q in PROJECTS] + [w for ws in WORKTREES.values() for w in ws]
                            + ["/srv/server/worktrees", os.path.expanduser("~/command-center")]}))
+# CC-105: the Zaylo Labs checkout is a live root too. Kept as an unresolved string (no realpath, which would stat it)
+# and matched before any realpath, so the tripwire itself never touches that folder.
+ZL_LIVE = os.path.abspath(ZAYLOLABS_ROOT)
 _WATCH = {"on": False, "hits": []}
 _PATH_EVENTS = {"open", "os.listdir", "os.scandir", "os.mkdir", "os.remove", "os.rename"}
 
 
 def _is_live(path):
     try:
-        path = os.path.realpath(os.fsdecode(path))
+        path = os.fsdecode(path)
+        # abspath only for the early ZL match (no stat of that checkout). The realpath below runs on the ORIGINAL
+        # path: realpath(abspath(p)) would collapse link/../x lexically and miss a symlink into a live root.
+        raw = os.path.abspath(path)
+        if raw == ZL_LIVE or raw.startswith(ZL_LIVE + os.sep):
+            return True
+        path = os.path.realpath(path)
     except (TypeError, ValueError):
         return False
-    return any(path == r or path.startswith(r + os.sep) for r in LIVE_ROOTS)
+    return any(path == r or path.startswith(r + os.sep) for r in LIVE_ROOTS + (ZL_LIVE,))
 
 
 def _live_data_hook(event, args):
@@ -601,6 +611,24 @@ class NoLiveDataTripwire(unittest.TestCase):
         for argv in (["git", "-C", live, "status"], ["git", f"--git-dir={live}/.git", "log"],
                      ["git", "--work-tree", live, "diff"], ["ls", live]):
             self.assertTrue(self.attempt(lambda _p, a=argv: subprocess.run(a, capture_output=True), live), argv)
+
+    def test_the_zaylolabs_checkout_is_caught_without_touching_it(self):
+        # sys.audit raises the event only; nothing opens, lists or stats the checkout (CC-105).
+        for event, args in (("open", (ZL_LIVE,)), ("os.listdir", (ZL_LIVE + "/src",)),
+                            ("subprocess.Popen", ("git", ["git", "-C", ZL_LIVE, "status"], None, None))):
+            self.assertTrue(self.tripwire(lambda e=event, a=args: sys.audit(e, *a)), event)
+
+    def test_a_symlink_into_a_live_root_is_caught_even_with_dotdot_after_it(self):
+        # Hermetic (CC-105 review): a stand-in live root in a temp folder, never a real checkout. link -> <live>/docs,
+        # so link/../x really is <live>/x. realpath on the ORIGINAL path sees that; collapsing the ".." lexically
+        # first (abspath) lands beside the stand-in, outside it, and misses. Only the audit event is raised.
+        with tempfile.TemporaryDirectory(prefix="tripwire-link-") as d:
+            live = os.path.join(os.path.realpath(d), "live")
+            os.makedirs(os.path.join(live, "docs"))
+            link = os.path.join(d, "link")
+            os.symlink(os.path.join(live, "docs"), link)
+            with mock.patch.object(sys.modules[__name__], "LIVE_ROOTS", (live,)):
+                self.assertTrue(self.tripwire(lambda: sys.audit("open", os.path.join(link, "..", "x"))))
 
     def test_git_in_a_temp_root_is_not_flagged(self):
         import subprocess
