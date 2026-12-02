@@ -572,7 +572,18 @@ class Dedup(Base):
         self.assertEqual(len(self.rows(phase="decision")), 12)
         self.assertEqual(self.rows(phase="decision")[0]["window"], weeks[12])
         self.assertNotIn(weeks[0], [r["window"] for r in self.rows(phase="decision")])
-        self.tick(weeks[0] + 60)
+        # Without this spy the test also passes when only _decide's older-window check is removed, because _save
+        # still refuses the write. The replay must be stopped in _decide, before any decision save is attempted.
+        real_save = AutoRelease._save
+        decision_saves = []
+
+        def spy(me, db, project, led, window=None):
+            if window is not None:
+                decision_saves.append(window)
+            return real_save(me, db, project, led, window=window)
+        with mock.patch.object(AutoRelease, "_save", spy):
+            self.tick(weeks[0] + 60)
+        self.assertEqual(decision_saves, [])
         self.assertEqual((self.led(), self.events()), before)
         self.assertEqual(self.ar.public(["commandcenter"])["projects"]["commandcenter"]["wouldRelease"]["window"],
                          weeks[12])

@@ -35,8 +35,16 @@ the CC-081 tests (`server/tests/test_auto_release.py`, class `Dedup`) cover the 
 - The raw ledger: `sqlite3 ~/command-center/state/ccd.db "SELECT value FROM kv WHERE key='auto_release:commandcenter'"`.
 
 Each row is the one `decision` of a window (one per project and window, also after a restart). A decision for a window
-older than the newest one recorded is refused, so a replay writes nothing, evicts nothing and changes no `wouldRelease`.
-The ledger keeps the newest 12 rows: the 13th decision pushes the oldest out. Rows hold ticket keys, fixed
+older than the newest one recorded is refused: it adds no decision row, evicts nothing and changes no `wouldRelease`.
+The same tick can still write, though. After the refusal ccd finishes any decision row not yet marked `delivered`: it
+may write that row's pending `release.dry_run` ticket events and then save the row as `delivered: true`. That row is
+the later decision, not the refused one. It also may record a hold, as on any tick.
+
+Clock and schedule caution: the guard compares each window with the newest decision on record. If the server clock was
+once wrong and ahead, or Jay moves the window to an earlier time (about two hours or more) while the clock is inside
+it, real dry-run windows are skipped until the schedule passes the saved one. That can take weeks, and the 12-row
+retention does not shorten it. Only the dry-run record is affected; nothing is deployed or changed by this. The
+ledger keeps the newest 12 rows: the 13th decision pushes the oldest out. Rows hold ticket keys, fixed
 reasons and times only, never who deployed. A row stays `delivered: false` until every ticket note is written; a
 later tick finishes it after a crash or a locked database.
 
