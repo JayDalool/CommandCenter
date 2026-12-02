@@ -86,7 +86,7 @@ events below.)
 | `GET /api/tasks/{key}/context` | `{ticket, parent, brief, coordinator, dispatchable}` — the agent brief |
 | `POST /api/tasks/{key}/comments` | `{body}` (multi-line allowed, ≤ 20 000 chars) |
 | `POST /api/tasks/{key}/relations` | `{kind: blocks|blocked_by|related|duplicates, target, remove?}` |
-| `POST /api/tasks/{key}/links` | `{provider: github|legacy|url, kind: pr|issue|legacy_id|commit|url, ref, url?, title?, remove?}` |
+| `POST /api/tasks/{key}/links` | `{provider: github\|legacy\|url, kind: pr\|issue\|legacy_id\|commit\|url, ref, url?, title?, remove?}`. CC-073: `kind: pr` (the default when `kind` is missing or empty), added or removed, is the lead's (`agent:coordinator`) or Jay's: any other agent gets 403 (`a PR link is the lead's or Jay's: the lead pins it (pipeline_cli link KEY --pr owner/repo#N)`). A refusal leaves the ticket's links, its audit history and the `task.updated` event stream unchanged; the global request audit still records the refused request. The actor is self-asserted in `X-CCD-Actor`, so this stops an agent that names itself, not one that omits the header (recorded as jay). Other kinds are open to every actor |
 
 Assignee strings: `jay`, `role:COORDINATOR|PLANNER|IMPLEMENTER|REVIEWER|VERIFIER`,
 `agent:<name or pane id>`. Optional header `X-CCD-Actor: agent:<name>` records an
