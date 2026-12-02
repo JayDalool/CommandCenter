@@ -3,13 +3,14 @@
 `server/ccd/autorelease.py` records what each weekly release window would ship for GYST and Command Center, and why
 anything would be held. It never deploys, restarts, approves, rolls back or changes a gate. Releases stay Jay's Go
 Live press. Design and later slices: [ADR 0010](../adr/0010-automatic-release.md).
-A window is recorded only while ccd is running during it, the flag is `dry_run`, no stop file is present, the project
-is live and not paused, and the window is not skipped (see "Clock and schedule caution").
+Not every window is recorded. Nothing is recorded for a window when, among other cases, ccd does not tick inside it,
+the flag is not `dry_run`, the stop file is present, the project is paused or not live, or the window is skipped (see
+"Clock and schedule caution"); `autorelease.py` holds the full rule.
 
 ## Switch it on (Jay)
 
 1. Release email (CC-078) must be on and the project marked live (Settings). Without a delivered digest every window
-   records "no manifest emailed" (a window that is not recorded, above, records nothing).
+   records "no manifest emailed" (a window that is not recorded, see the top of this page, records nothing).
 2. In `~/command-center/board/config.json` set `"auto_release": "dry_run"`. Only that exact string turns it on;
    `"on"`, `true` or a typo reads as off, and ccd logs a warning.
 3. Restart ccd (`systemctl --user restart ccd`). It reads the value at start.
