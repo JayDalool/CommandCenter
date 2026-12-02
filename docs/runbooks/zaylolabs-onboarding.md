@@ -7,14 +7,16 @@ until ccd restarts. Seven steps in `docs/jay/MY_ACTIONS.md` are Jay's, in order.
 ## a. Config entry (step 3/7), only after the row is deployed
 
 Before the restart that loads the row (step 1/7), check that no `zaylolabs` entry exists in
-`~/command-center/board/config.json`, and look at the website checkout's `.git/config` for hooks, `core.fsmonitor`
-and the `origin` remote: from that restart, ccd runs `git` there and git obeys that file.
+`~/command-center/board/config.json`, and read the website checkout's `.git/config` in full: hooks, `core.fsmonitor`,
+filter and diff drivers, `include` and `includeIf` lines (each can pull in another file), and the `origin` remote.
+From that restart, ccd runs `git` there and git obeys that file. ccd's own diff turns off external diff tools, but
+its other git calls there do not.
 
 After the deploy, add exactly this to `projects`, with no `prefix` and no `repo` (the registry fills both):
 
     {"key": "zaylolabs", "path": "/srv/server/repos/Zaylolabs-Web", "branch": "main"}
 
-then restart ccd. Without the entry nothing polls, no board row, Slack channel, dispatch, merge or Go Live exists.
+then restart ccd. Without the entry nothing polls and there is no board row, channel post, dispatch, merge or Go Live (the DM and push in limit 7 below do not need it).
 
 ## b. What the pause refuses, and what it does not
 
@@ -33,11 +35,19 @@ Limits Jay should know:
    `claude:ZL` terminals still need it. Pausing does not close this; step 1/7 is the check.
 6. Work Mode's switch can be turned on for ZL (`work_set` does not check the pause); only its tick is skipped, with
    the note "project paused", so no reminder is typed into the lead's pane.
-7. Notify and reports: Slack posts for a project only if `channels` maps it, and `zaylolabs` is not in the defaults,
-   so nothing is posted until step 5/7; once mapped, alerts are not checked against the pause. Release email and the
-   HQ reports loop over every configured project without a pause check. A message to a paused lead is saved and not
-   delivered ("lead-paused") until it is unpaused.
+7. Notify and reports: channel posts for a project need `channels` to map it, and `zaylolabs` is not in the defaults,
+   so no channel post exists before step 5/7; once mapped, alerts are not checked against the pause. But the Needs
+   You notices do not use a channel and do not check the pause: when a ZL ticket needs Jay (a gate, a question or a
+   needs flag), ccd sends the Slack DM and the ntfy push if those switches are on, from step 3/7 on. Release email
+   and the HQ reports loop over every configured project without a pause check. A message to a paused lead is saved
+   and not delivered ("lead-paused") until it is unpaused.
 8. If hosting deploys on a push to main, any merge in that repository is the deploy (step 2/7).
+9. Still running while paused: PR automation checks ZL's GitHub pull requests on each poll and moves a ZL ticket
+   when a PR's title or branch leads with its key (to review, to ready to merge, and to verifying on a merge). It
+   runs only once the config entry exists (step 3/7) and has no pause check. Worktree cleanup, on by default, removes
+   the worktree of a finished (DONE) ZL ticket when it is clean and fully pushed, with no pause check.
+10. Cancelling is not final: an agent can PATCH a ZL ticket's status, and only a ticket with a plan, a recorded
+    review or an open gate refuses that. A cancelled ticket with no plan can be reopened this way (see d.1).
 
 ## c. Unpause
 
@@ -48,7 +58,9 @@ Messages queued for the lead then become eligible for delivery.
 
 ## d. Rollback, in this order
 
-1. Jay cancels every open ZL ticket first, archived ones too (no agent step does). Archiving alone is not enough:
+1. Jay cancels every open ZL ticket first, archived ones too (no agent step does). Cancelling is not final: an
+   agent PATCH can reopen a cancelled ticket that has no plan, so look again after the config entry is removed.
+   Archiving alone is not enough:
    it leaves the ticket's status open and pipeline steps do not refuse archived tickets, so an archived open ticket
    can still be stepped once the row is gone. Removing the row clears the
    pause on existing ZL tickets: with no registry row, ccd has no pause to read for `zaylolabs` and does not check the
