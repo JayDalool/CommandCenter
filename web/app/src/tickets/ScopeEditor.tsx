@@ -7,7 +7,7 @@ import { app } from "../store/app";
 import { ApiError } from "../api/client";
 import { developer } from "../api/developer";
 import { devOr, useDevActive } from "../components/DevMode";
-import { loadWork, useWork, works } from "./useWork";
+import { useWork, works } from "./useWork";
 import type { Criterion, TicketDetail, TicketSize, TicketWork } from "../api/types";
 
 const MAX_CRITERIA = 20;      // ccd's flow.MAX_CRITERIA and MAX_REQUIREMENTS
@@ -35,7 +35,7 @@ const early = (status: string, stage: string | null | undefined) =>
   status === "INBOX" || status === "PROPOSED" || (status === "RESEARCHING" && stage === "investigate");
 
 const PAST_LINE = "This ticket is past investigation. Only you change its scope now, with Developer Unlock. Nothing was saved.";
-const STALE_NEXT = "Copy what you need, then close the editor (Cancel or Esc) and open it again to see the stored values.";
+const STALE_NEXT = "Copy what you need, reload the page in the browser, then open the editor again.";
 const LOWER_LINE = "Lowering a risky ticket needs Developer Unlock. Nothing was saved.";
 
 export function ScopeEditor({ t }: { t: TicketDetail }) {
@@ -48,7 +48,7 @@ export function ScopeEditor({ t }: { t: TicketDetail }) {
   const [due, setDue] = useState("");
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  // CC-100: ccd refused the save because a field moved since this draft started; the draft stays, and Jay closes the editor and opens it again.
+  // CC-100: ccd refused the save because a field moved since this draft started; the draft stays, and Jay reloads the page and opens the editor again.
   const [stale, setStale] = useState(false);
   // CC-100: the ticket the draft was made for. The pane reuses this component when Jay moves to another ticket, and a
   // draft once went to the wrong ticket; the mount is keyed by ticket and every send names this key and re-checks it.
@@ -194,10 +194,9 @@ export function ScopeEditor({ t }: { t: TicketDetail }) {
       // ccd writes nothing on a refusal, and Jay's edits stay in the form so he can retry or copy them.
       const m = e instanceof Error ? e.message : String(e);
       if (e instanceof ApiError && e.status === 409 && m.includes("since your draft")) {
-        // CC-100: no Reload button; Jay closes and opens again, and that reads the page's copy. The refusal proves the
-        // copy is old, so refresh it now by the same calls a save uses (the pane may not have had the event yet).
+        // CC-100: no background read after a refusal (Codex round 6: it raced later saves and could drop the open
+        // draft). The draft and note stay as they are; Jay reloads the page, then opens the editor again.
         setStale(true); setNote(`${m}. ${STALE_NEXT}`);
-        void loadWork(key); void app.refreshTicket(key);
       }
       else setNote(e instanceof ApiError && e.status === 403 && m.startsWith("Developer Unlock") ? PAST_LINE : `${m}. Nothing was saved.`);
     } finally { sending.current = false; setBusy(false); }

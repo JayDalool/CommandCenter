@@ -359,32 +359,47 @@ it("a due date changed elsewhere while the draft is open is not overwritten, als
   expect(op).not.toHaveBeenCalled();
 });
 
-it("a save ccd refuses as stale keeps the draft and says to close and reopen; reopening starts from the stored values (CC-100)", async () => {
+it("a save ccd refuses as stale keeps the draft and says to reload the page, then open the editor again (CC-100)", async () => {
   const line = "SV-056: the criteria changed since your draft; nothing was saved";
-  const op = vi.spyOn(app.api, "workOp").mockRejectedValue(new ApiError(409, line));
+  vi.spyOn(app.api, "workOp").mockRejectedValue(new ApiError(409, line));
   mount(work());
-  await act(async () => {});                                     // the pane's own first read has finished
+  await act(async () => {});
   edit();
   type("Criterion c1", "My wording");
-  const stored = work({ criteria: [crit("c1", "First, by someone else"), crit("c2", "Second"), crit("c3", "Third")] } as never);
-  vi.spyOn(app.api, "taskWork").mockResolvedValue(stored);      // what ccd stores now; the page's copy is still the old one
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(line));
-  expect(screen.getByRole("status")).toHaveTextContent("close the editor (Cancel or Esc) and open it again");
+  expect(screen.getByRole("status")).toHaveTextContent("reload the page in the browser, then open the editor again");
   expect((screen.getByRole("textbox", { name: "Criterion c1" }) as HTMLInputElement).value).toBe("My wording");
   expect(screen.queryByRole("button", { name: /reload/i })).toBeNull();
-  // Esc closes, focus returns to Edit, and opening again shows what ccd stores.
-  fireEvent.keyDown(screen.getByRole("textbox", { name: "Criterion c1" }), { key: "Escape" });
-  expect(screen.getByRole("button", { name: "Edit" })).toHaveFocus();
-  await waitFor(() => expect(screen.getByRole("list", { name: "Criteria" })).toHaveTextContent("First, by someone else"));
+});
+
+it("a stale refusal makes no background read: no work read and no ticket refresh (CC-100)", async () => {
+  vi.spyOn(app.api, "workOp").mockRejectedValue(new ApiError(409, "SV-056: the criteria changed since your draft; nothing was saved"));
+  mount(work());
+  await act(async () => {});
+  const read = app.api.taskWork as unknown as ReturnType<typeof vi.fn>;
   edit();
-  expect((screen.getByRole("textbox", { name: "Criterion c1" }) as HTMLInputElement).value).toBe("First, by someone else");
-  // The next save is measured against the stored values, not the old draft's.
-  op.mockResolvedValue(stored);
-  type("Criterion c2", "Mine now");
+  type("Criterion c1", "My wording");
+  read.mockClear(); refresh.mockClear();
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
-  await waitFor(() => expect(op).toHaveBeenCalledTimes(2));
-  expect((op.mock.calls[1][2] as { base: { criteria: { text: string }[] } }).base.criteria[0].text).toBe("First, by someone else");
+  await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("changed since your draft"));
+  await act(async () => {});
+  expect(read).not.toHaveBeenCalled();
+  expect(refresh).not.toHaveBeenCalled();
+});
+
+it("a stale refusal keeps the form open when the work read would have failed (CC-100)", async () => {
+  vi.spyOn(app.api, "workOp").mockRejectedValue(new ApiError(409, "SV-056: the criteria changed since your draft; nothing was saved"));
+  mount(work());
+  await act(async () => {});
+  edit();
+  type("Criterion c1", "My wording");
+  vi.spyOn(app.api, "taskWork").mockRejectedValue(new ApiError(404, "gone"));
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("reload the page"));
+  await act(async () => {});
+  expect(screen.getByRole("status")).toBeInTheDocument();
+  expect((screen.getByRole("textbox", { name: "Criterion c1" }) as HTMLInputElement).value).toBe("My wording");
 });
 
 it("a resume after Unlock sends the draft's own base, not a re-read one (CC-100)", async () => {
