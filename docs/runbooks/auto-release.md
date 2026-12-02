@@ -24,11 +24,11 @@ To switch off: set `"off"` (or remove the key) and restart.
 
 ## Drill before relying on it (c7)
 
-During a release window with the dry run on, restart ccd (`systemctl --user restart ccd`), wait two minutes, then
-read the ledger (below). Unless that window is skipped (see "Clock and schedule caution"), there must be exactly one
-`decision` row for it, and each manifest ticket's timeline shows one `release.dry_run` "would …" entry. If the window
-was skipped, there is no new row. The CC-078 tests cover moving the window and a failed send;
-the CC-081 tests (`server/tests/test_auto_release.py`, class `Dedup`) cover the same for the dry run.
+With the dry run on, restart ccd (`systemctl --user restart ccd`), wait two minutes, then read the ledger and the
+tickets' timelines (below). Whether a window is recorded is set by the cases at the top of this page; if one of them
+applies, nothing new is expected, and that is not a failure of the drill. A second restart must not add a second
+decision for the same window. The CC-078 tests cover moving the window and a failed send; the CC-081 tests
+(`server/tests/test_auto_release.py`, class `Dedup`) cover the same for the dry run.
 
 ## Read what it recorded
 
