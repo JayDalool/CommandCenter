@@ -202,8 +202,8 @@ function WeeklyBudget({ week, onSaved }: { week: BudgetWeek; onSaved: (w: Budget
   const rec = useMemo(() => dirty ? normalizeShares(form.shares, keys, paused) : null,
     [dirty, form.shares, keys.join(","), paused.join(",")]);   // eslint-disable-line react-hooks/exhaustive-deps
   const shares = rec ? rec.shares : form.shares;
-  // The note text, built from the real shares before and after (Codex round 5): `before` stays the first draft the
-  // roster changed under, the text follows the latest result.
+  // The note lists roster changes only (Codex round 6, answer 453): `before` stays the first draft the roster changed
+  // under, so a hand edit in between can never be blamed on a later removal; the text follows the latest roster.
   const [reconciled, setReconciled] = useState<{ before: Record<string, number>; text: string } | null>(null);
   const names = Object.fromEntries(apps.map((a) => [a.key, a.name]));
   // What the saved shares went through to reach the form (only shown while the form is not edited).
@@ -276,7 +276,8 @@ function WeeklyBudget({ week, onSaved }: { week: BudgetWeek; onSaved: (w: Budget
         <button type="submit" className="hq-btn" disabled={busy || cents == null || total !== 100 || !(dirty || base.rebalanced)}>{busy ? "Saving…" : "Save budget"}</button>
         {!active && <span className="hq-note">Saving needs Developer Unlock. <button type="button" className="hq-link" onClick={unlockDialogOpen}>Unlock…</button></span>}
         {form.amount !== "" && cents == null && <span className="hq-note t-bad">Enter dollars and cents, for example 250 or 250.50.</span>}
-        {((base.rebalanced && !dirty) || reconciled) && !note && <span className="hq-note" role="status">{reconciled ? reconciled.text : baseText}</span>}
+        {((base.rebalanced && !dirty) || reconciled) && !note && (reconciled ? reconciled.text : baseText) &&
+          <span className="hq-note" role="status">{reconciled ? reconciled.text : baseText}</span>}
         {note && <span className={cx("hq-note", `t-${note.tone}`)} role="status">{note.text}</span>}
       </div>
     </form>

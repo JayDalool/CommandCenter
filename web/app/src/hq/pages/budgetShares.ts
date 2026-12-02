@@ -55,31 +55,23 @@ export function sameShares(a: Record<string, number>, b: Record<string, number>)
   return ka.length === Object.keys(b).length && ka.every((k) => k in b && a[k] === b[k]);
 }
 
-/** The status note under the sliders, built from the real shares before and after the roster change (CC-064, Codex
- *  rounds 4 and 5, answers 450 and 452): it names only what happened. An added app carries its real resulting share;
- *  a removed or paused app's share "was moved to the others" only when it was above 0 and some active app received
- *  it; "add up to 100" only when the active shares really total 100; with no active app, no total is claimed.
- *  `before` is what the form held, `after` what it holds now, `names` the apps' display names (a removed app has none). */
+/** The status note under the sliders (CC-064, Codex round 6, answer 453): it names only which apps were added, removed
+ *  or paused compared with the shares the editor started from, and claims nothing about any percent, any share moving
+ *  or any total, so no share or roster combination can make it wrong. Only the keys of `before` and `after` are
+ *  compared; a paused app counts only when it held a share at the start (a 0% one changes nothing). "" when the roster
+ *  did not change. Save is disabled with no active app, so then the note says so instead of asking to save.
+ *  `names` are the apps' display names (a removed app has none). */
 export function changeNote(before: Record<string, number>, after: Record<string, number>, paused: string[] = [],
   names: Record<string, string> = {}): string {
   const nm = (k: string) => names[k] ?? "An app";
-  const active = Object.keys(after).filter((k) => !paused.includes(k));
-  const total = active.reduce((n, k) => n + after[k], 0);
-  const gained = active.some((k) => after[k] > (before[k] ?? 0));          // some active app received share
-  const parts: string[] = [];
-  for (const k of Object.keys(after).filter((k) => !(k in before))) parts.push(`${nm(k)} was added at ${after[k]}%.`);
-  const left = [...Object.keys(before).filter((k) => !(k in after)).map((k) => [k, "removed"] as const),
-    ...Object.keys(after).filter((k) => k in before && paused.includes(k) && before[k] > 0).map((k) => [k, "paused"] as const)];
-  for (const [k, how] of left) {
-    const was = before[k] ?? 0;
-    parts.push(was > 0 && gained ? `${nm(k)} was ${how}, and its ${was}% was moved to the others.` : `${nm(k)} was ${how}.`);
-  }
-  const kept = active.filter((k) => k in before);
-  const unchanged = kept.length > 0 && kept.every((k) => after[k] === before[k]);
-  if (!active.length) parts.push("No app is active, so no share is set.");
-  else if (unchanged) parts.push("The other shares are unchanged.");
-  else if (total === 100) parts.push(parts.length ? "The shares add up to 100." : "The shares were rebalanced to add up to 100.");
-  if (active.length) parts.push("Save to keep this.");
+  const parts = [
+    ...Object.keys(after).filter((k) => !(k in before)).map((k) => `${nm(k)} was added.`),
+    ...Object.keys(before).filter((k) => !(k in after)).map((k) => `${nm(k)} was removed.`),
+    ...Object.keys(after).filter((k) => k in before && paused.includes(k) && before[k] > 0).map((k) => `${nm(k)} was paused.`),
+  ];
+  if (!parts.length) return "";
+  const anyActive = Object.keys(after).some((k) => !paused.includes(k));
+  parts.push(anyActive ? "Check the shares, then save." : "No app is active.");
   return parts.join(" ");
 }
 

@@ -98,23 +98,28 @@ describe("the weekly budget's arithmetic", () => {
 // The page's status line under the sliders: its exact words matter (CC-064, Codex round 4, answer 450).
 const status = (p: HTMLElement) => (p.querySelector(".hq-bud-actions [role=status]")?.textContent ?? "").trim();
 
-describe("the status note says only what happened (CC-064, Codex rounds 4 and 5)", () => {
+describe("the status note names only roster changes and claims no share (CC-064, Codex round 6, answer 453)", () => {
   const names = { a: "Alpha", b: "Beta", c: "Gamma" };
-  it("Codex's case: the only app (100%) is paused and a new app arrives, which takes the 100%", () => {
-    expect(changeNote({ a: 100 }, { a: 0, b: 100 }, ["a"], names)).toBe(
-      "Beta was added at 100%. Alpha was paused, and its 100% was moved to the others. The shares add up to 100. Save to keep this.");
+  it("an added app", () => {
+    expect(changeNote({ a: 100 }, { a: 100, b: 0 }, [], names)).toBe("Beta was added. Check the shares, then save.");
   });
-  it("every app paused: nothing received the share and no total is claimed", () => {
-    expect(changeNote({ a: 60, b: 40 }, { a: 0, b: 0 }, ["a", "b"], names)).toBe(
-      "Alpha was paused. Beta was paused. No app is active, so no share is set.");
+  it("a removed app, by display name or as 'An app' when it has none", () => {
+    expect(changeNote({ a: 60, b: 40 }, { a: 100 }, [], names)).toBe("Beta was removed. Check the shares, then save.");
+    expect(changeNote({ a: 60, zz: 40 }, { a: 100 }, [], names)).toBe("An app was removed. Check the shares, then save.");
   });
-  it("an app added next to a paused one that moved its share to an existing app", () => {
-    expect(changeNote({ a: 50, b: 50 }, { a: 100, b: 0, c: 0 }, ["b"], names)).toBe(
-      "Gamma was added at 0%. Beta was paused, and its 50% was moved to the others. The shares add up to 100. Save to keep this.");
+  it("a paused app", () => {
+    expect(changeNote({ a: 60, b: 40 }, { a: 100, b: 0 }, ["b"], names)).toBe("Beta was paused. Check the shares, then save.");
   });
-  it("a paused app that held 0% is not reported as paused; the rest were rebalanced", () => {
-    expect(changeNote({ a: 50, b: 30, c: 0 }, { a: 63, b: 37, c: 0 }, ["c"], names)).toBe(
-      "The shares were rebalanced to add up to 100. Save to keep this.");
+  it("added and paused together", () => {
+    expect(changeNote({ a: 100 }, { a: 0, b: 100 }, ["a"], names)).toBe("Beta was added. Alpha was paused. Check the shares, then save.");
+  });
+  it("every app paused: it says so and does not ask to save", () => {
+    expect(changeNote({ a: 60, b: 40 }, { a: 0, b: 0 }, ["a", "b"], names)).toBe("Alpha was paused. Beta was paused. No app is active.");
+  });
+  it("no roster change gives no note, whatever the shares did", () => {
+    expect(changeNote({ a: 50, b: 30, c: 0 }, { a: 63, b: 37, c: 0 }, ["c"], names)).toBe("");   // a 0% app paused changes nothing
+    expect(changeNote({ a: 60, b: 40 }, { a: 10, b: 90 }, [], names)).toBe("");
+    expect(changeNote({}, {}, [], names)).toBe("");
   });
 });
 
@@ -243,7 +248,7 @@ describe("Budgets: the weekly budget", () => {
     expect(Number(slider(c, "SamVision").value) + Number(slider(c, "GYST").value) + Number(slider(c, "MFE (paused)").value)).toBe(100);
     expect([slider(c, "SamVision").value, slider(c, "GYST").value, slider(c, "MFE (paused)").value]).toEqual(["63", "37", "0"]);
     expect(p.querySelector(".hq-bud-total")).toHaveTextContent("Shares add up to 100%");
-    expect(status(p)).toBe("The shares were rebalanced to add up to 100. Save to keep this.");
+    expect(status(p)).toBe("");                                                     // the roster did not change, so no note
     const button = within(p).getByRole("button", { name: "Save budget" });
     expect(button).toBeEnabled();                                                   // no slider had to move first
     fireEvent.click(button);
@@ -277,7 +282,7 @@ describe("Budgets: the weekly budget", () => {
     expect(slider(c, "MFE (paused)")).toBeDisabled();
     expect([slider(c, "SamVision").value, slider(c, "GYST").value, slider(c, "MFE (paused)").value]).toEqual(["71", "29", "0"]);
     expect(p.querySelector(".hq-bud-total")).toHaveTextContent("Shares add up to 100%");
-    expect(status(p)).toBe("MFE was paused, and its 16% was moved to the others. The shares add up to 100. Save to keep this.");
+    expect(status(p)).toBe("MFE was paused. Check the shares, then save.");
     expect((within(p).getByLabelText("Weekly amount (US dollars, estimate)") as HTMLInputElement).value).toBe("120.50");   // the edit stays
     fireEvent.click(within(p).getByRole("button", { name: "Save budget" }));
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
@@ -291,7 +296,7 @@ describe("Budgets: the weekly budget", () => {
     expect(within(p).queryByRole("slider", { name: "MFE" })).toBeNull();
     expect([slider(c, "SamVision").value, slider(c, "GYST").value]).toEqual(["71", "29"]);
     expect(p.querySelector(".hq-bud-total")).toHaveTextContent("Shares add up to 100%");
-    expect(status(p)).toBe("An app was removed, and its 16% was moved to the others. The shares add up to 100. Save to keep this.");
+    expect(status(p)).toBe("An app was removed. Check the shares, then save.");
     fireEvent.change(slider(c, "SamVision"), { target: { value: "40" } });            // a move keeps no trace of the removed app
     fireEvent.click(within(p).getByRole("button", { name: "Save budget" }));
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
@@ -325,7 +330,7 @@ describe("Budgets: the weekly budget", () => {
     await refresh();
     const p = panel(c);
     expect(within(p).queryByRole("slider", { name: "MFE" })).toBeNull();
-    expect(status(p)).toBe("An app was removed. The other shares are unchanged. Save to keep this.");   // no percent moved
+    expect(status(p)).toBe("An app was removed. Check the shares, then save.");
     fireEvent.click(within(p).getByRole("button", { name: "Save budget" }));
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
     expect(save.mock.calls[0][0].shares).toEqual({ samvision: 60, gyst: 40 });   // no "mfe" key left over
@@ -336,7 +341,7 @@ describe("Budgets: the weekly budget", () => {
     await refresh();
     const p = panel(c);
     expect(slider(c, "MFE").value).toBe("0");
-    expect(status(p)).toBe("MFE was added at 0%. The other shares are unchanged. Save to keep this.");   // no pause, removal or move claimed
+    expect(status(p)).toBe("MFE was added. Check the shares, then save.");
     expect(p).not.toHaveTextContent(/paused|removed|rebalanced/i);
     fireEvent.click(within(p).getByRole("button", { name: "Save budget" }));
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
@@ -349,16 +354,35 @@ describe("Budgets: the weekly budget", () => {
     const { c, refresh } = await editAmountThenRefresh(one, next);
     await refresh();
     expect(slider(c, "MFE").value).toBe("100");
-    expect(status(panel(c))).toBe("MFE was added at 100%. SamVision was paused, and its 100% was moved to the others. The shares add up to 100. Save to keep this.");
+    expect(status(panel(c))).toBe("MFE was added. SamVision was paused. Check the shares, then save.");
   });
 
-  it("every app paused during an edit: the note says no app is active and claims no total", async () => {
+  it("no roster change during an edit shows no note", async () => {
+    const { c, refresh } = await editAmountThenRefresh(withZero, WEEK({ ...withZero, changedAt: 1795400001 }));
+    await refresh();
+    expect(status(panel(c))).toBe("");
+  });
+
+  // Codex round 6: the first draft is reused after a hand edit, so the note may only name roster changes, never a share.
+  it("remove, hand edit, remove: both removals are named and no share is claimed", async () => {
+    const { c, refresh } = await editAmountThenRefresh(withZero,
+      WEEK({ apps: [APPS[1], APPS[2]], settings: { ...WEEK().settings!, shares: { gyst: 100, mfe: 0 } }, changedAt: 1795400001 }));
+    await refresh();
+    expect(status(panel(c))).toBe("An app was removed. Check the shares, then save.");
+    fireEvent.change(slider(c, "MFE"), { target: { value: "100" } });
+    expect(slider(c, "GYST").value).toBe("0");
+    vi.spyOn(app.api, "usage").mockResolvedValue(USAGE(WEEK({ apps: [APPS[2]], settings: { ...WEEK().settings!, shares: { mfe: 100 } }, changedAt: 1795400002 })));
+    await act(async () => { vi.advanceTimersByTime(60_000); });
+    for (let i = 0; i < 4; i++) await act(async () => {});
+    expect(status(panel(c))).toBe("An app was removed. An app was removed. Check the shares, then save.");
+  });
+
+  it("every app paused during an edit: the note says no app is active and does not ask to save", async () => {
     const one = WEEK({ apps: [APPS[0]], settings: { ...WEEK().settings!, shares: { samvision: 100 } } });
     const next = WEEK({ apps: [{ ...APPS[0], paused: true }], settings: { ...WEEK().settings!, shares: { samvision: 0 } }, changedAt: 1795400001 });
     const { c, refresh } = await editAmountThenRefresh(one, next);
     await refresh();
-    expect(status(panel(c))).toBe("SamVision was paused. No app is active, so no share is set.");
-    expect(panel(c)).not.toHaveTextContent(/add up to 100\. Save/);
+    expect(status(panel(c))).toBe("SamVision was paused. No app is active.");
   });
 
   it("a Save waiting for Developer Unlock sends the shares of the moment it is finally sent", async () => {
