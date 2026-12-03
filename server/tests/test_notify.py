@@ -684,6 +684,21 @@ class Replies(ReplyBase):
         self.assertEqual(self.reply("Merge it.", ts)["did"], "approved_merge")
         self.assertEqual(self.d.merged, [("SV-39", self.HEAD)])
 
+    def test_a_ticket_in_errors_after_the_send_is_never_reported_as_merging(self):
+        # CC-116 condition 7: the ticket was dropped (scope edit, hand move) while the message was being sent.
+        self.n.update_settings({"replyScope": "all"})
+        self.d.work["SV-43"] = {"review": {"verdict": "APPROVE", "head": self.HEAD, "pr": "o/r#8"}}
+
+        async def dropped(key, head):
+            return {"merging": [{"key": key, "head": head}], "skipped": [],
+                    "errors": [{"key": key, "error": "it is no longer ready to merge: In Review; not approved"}]}
+        self.d.slack_merge = dropped
+        ts = self.send(need("SV-43", "gate", "merge", text="Ready to merge: PR o/r#8 approved and green"))
+        r = self.reply("merge", ts)
+        self.assertEqual(r["did"], "merge_skipped")
+        self.assertIn("no longer ready to merge", r["say"])
+        self.assertNotIn("Merging", r["say"])
+
     def test_a_merge_reply_after_a_new_head_merges_nothing(self):
         self.n.update_settings({"replyScope": "all"})
         self.d.work["SV-41"] = {"review": {"verdict": "APPROVE", "head": self.HEAD, "pr": "o/r#6"}}
@@ -1085,6 +1100,27 @@ class TeamThreads(ReplyBase):
         self.assertEqual((lead["as"], lead["text"]), (("Lead", ":compass:"), "build started on SV-40-comps"))
         self.assertEqual(code["as"], ("Code reviewer", ":eyes:"))
         self.assertEqual(len([p for p in self.channel_posts() if p["thread"] is None]), 1)      # still one thread
+
+    def test_handoff_and_blocker_state_explain_the_next_action(self):
+        self.d.task_work = lambda key: {
+            "handoff": {"done": "Portion tests passed", "next": "Check the review screen", "owner": "user-reviewer"},
+            "blocked": {"action": "Check the missing fixture", "owner": "developer"},
+        }
+        self.step("SV-44", "pipeline.handoff", "handoff updated", "agent:implementer")
+        self.step("SV-44", "pipeline.blocked", "Preview data missing", "agent:coordinator")
+        _, handoff, blocker = self.channel_posts()
+        self.assertIn("Completed: Portion tests passed\nNext: Check the review screen (owner: user-reviewer)",
+                      handoff["text"])
+        # Jay's answer 422: the blocked post's Next line left #147; it reads as on main, the block text alone.
+        self.assertTrue(blocker["text"].endswith("Preview data missing"))
+        self.assertNotIn("Next:", blocker["text"])
+
+    def test_user_check_says_what_was_tested(self):
+        self.d.task_work = lambda key: {"userCheck": {"note": "Tried the export on 375px", "at": 1}}
+        self.step("SV-47", "pipeline.user_checked", "user check passed", "agent:user-reviewer")
+        post = self.channel_posts()[-1]
+        self.assertIn("user check passed\nChecked: Tried the export on 375px", post["text"])
+        self.assertIn("User reviewer", post["text"])                      # the seat label on the post
 
     def test_milestones_also_show_in_the_channel_and_small_records_stay_out(self):
         self.step("SV-41", "pipeline.criteria", "criteria updated: 3 criteria", "agent:coordinator")
