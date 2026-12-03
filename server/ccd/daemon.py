@@ -26,6 +26,7 @@ from pathlib import Path
 from . import __version__, autonomy, coordid, coordinators, github, ledger, merge_policy, model, profiles, registry, sources
 from . import chat as chat_mod
 from . import flow as flow_mod
+from . import chat as chat_mod
 from . import release as release_mod
 from . import pipeline as pipeline_mod
 from . import workers as workers_mod
@@ -43,6 +44,9 @@ from .hq import HqDaemon
 from .leadchat import LeadChat
 # A ticket key in an /api/tasks path, in any case (tasks._id_of upper-cases it), for the shadow identity record.
 TICKET_PATH_RE = re.compile(r"/api/tasks/([A-Za-z][A-Za-z0-9-]{0,20}-\d{1,6})(?:/|$)")
+# CC-085 (answer 457): the weekly list's link address is printed once; past this length it is left out. Worst case a line
+# is 86 characters, so 150 lines (12,900) plus line 1 and a 1,000-character address stay under chat's 16,000.
+BASE_SHOWN_MAX = 1000
 from . import nightshift as nightshift_mod
 from . import workmode as workmode_mod
 from . import uitests as uitests_mod
@@ -808,6 +812,10 @@ class Daemon(LeadChat, HqDaemon):
                 self.flow_sweep()
             except Exception as e:  # noqa: BLE001 — a stale mark must never stop the git poll
                 log.warning(json.dumps({"msg": "flow stale sweep failed", "error": repr(e)[:200]}))
+            try:
+                self.weekly_quiet_list()
+            except Exception as e:  # noqa: BLE001 — class name only: the text of an error may carry a title (CC-085)
+                log.warning(json.dumps({"msg": "weekly quiet list failed", "error": type(e).__name__}))
             self._git_now.clear()
             try:
                 await asyncio.wait_for(self._git_now.wait(), float(self.cfg["git_seconds"]))
@@ -1981,6 +1989,50 @@ class Daemon(LeadChat, HqDaemon):
             return
         for r in self.pipeline.sweep_stale():
             self._pipeline_result(*r)
+
+    def weekly_quiet_list(self):
+        """CC-085: at most once a week, one Messages row (author ccd, ref quiet-list) naming every open ticket with no
+        progress in 5 days. Messages only (Jay's answer 457): no Slack message, and no watching of PR pushes. The row is
+        its own stamp: a failed write leaves no row and is retried at the next git poll, and a row is never resent after
+        a restart. It carries no title and writes nothing to any ticket (no question, hold, gate or event)."""
+        chat = self.chat
+        if self.pipeline is None or chat is None:
+            return None
+        now = chat.clock()
+        if now - self.started < 900:
+            return None   # a restart's first minutes: ccd's own records are still settling
+        last = chat.last_at("quiet-list", "ccd")
+        if last is not None and now - last < pipeline_mod.SWEEP_EVERY:
+            return None
+        quiet = self.pipeline.quiet_tickets(now)
+        if not quiet:
+            return None
+        n = self.notifier
+        base = str(((n.conf if n is not None else {}) or {}).get("link_base") or "http://localhost:7777").rstrip("/")
+        # Line 2 shows the address only when it is plain: a newline or a credential in it would fail chat's text check on
+        # every poll and no list would ever be sent (CC-085, tech review C2). Over BASE_SHOWN_MAX it is left out so 150
+        # worst-case lines still fit chat_mod.TEXT_MAX for any address (answer 457: fix the line cap).
+        # It must also pass chat's own SECRET_RE: "https://token:7777" matches "token:<4+ chars>", chat.add refuses it,
+        # and no list would ever be sent (CC-085, Codex round 5).
+        plain = (1 <= len(base) <= BASE_SHOWN_MAX and all(32 < ord(c) < 127 and c != "@" for c in base)
+                 and not onboarding_mod.SECRET_RE.search(f"Ticket pages: {base}/ "))
+        head = ["Automatic weekly list from Command Center, written by no agent. Still needed? "
+                f"{len(quiet)} open ticket{'s' if len(quiet) != 1 else ''} with no progress in 5 days, oldest first. "
+                "Open one to keep, move or cancel it; to have it closed, ask its lead to propose it as stale. Only you cancel.",
+                f"Ticket pages: {base + '/ ' if plain else 'your Command Center address '}followed by each line's #/tasks/KEY"]
+        rows = [f"{t['key']} {t['status']} {t['days']}d #/tasks/{t['key']}" for t in quiet]
+        out, size = list(head), len("\n".join(head))
+        for i, r in enumerate(rows):
+            if size + 1 + len(r) + (0 if i == len(rows) - 1 else 14) > chat_mod.TEXT_MAX:   # room for "+N more"
+                out.append(f"+{len(rows) - i} more")
+                break
+            out.append(r)
+            size += 1 + len(r)
+        msg = chat.add("cto", "lead", "ccd", "\n".join(out), via="cli", ref="quiet-list")
+        # The event only makes Messages refresh; it carries no ref, project, key or address (tech review C6).
+        self._event("chat", "chat.quiet_list", f"weekly quiet-ticket list ({len(quiet)} tickets)",
+                    data={"conversation": "cto", "messageId": msg["id"], "count": len(quiet)})
+        return msg
 
     def task_session(self, key):
         """The ticket's task Claude session, from the one resolver (coordid.task_session). A pane that is any

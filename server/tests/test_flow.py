@@ -5,7 +5,7 @@ import json
 import unittest
 from unittest import mock
 
-from ccd import flow, pipeline, pipeline_cli
+from ccd import flow, pipeline, pipeline_cli, tasks
 from ccd.pipeline import Pipeline
 from ccd.tasks import TaskError, TaskStore
 
@@ -778,6 +778,132 @@ class Stale(Base):
         k = self.planned(size="risky")
         self.pl.plan_review(k, "APPROVE", "agent:tech-reviewer", "ok", session="tr-1")
         self.assertEqual(self.pl.sweep_stale(now=pipeline._now() + 49 * 3600), [])
+
+
+class StillNeeded(Base):
+    """CC-085: the weekly quiet-ticket list. The pipeline side only reads; the daemon sends it (test_control_room)."""
+    DAY = 86400
+
+    def quiet(self, at):
+        return [t["key"] for t in self.pl.quiet_tickets(now=at)]
+
+    def test_the_five_day_cutoff(self):
+        """c17: exactly 5 days is quiet, one second less is not; days says 5."""
+        k = self.sized()
+        t0 = self.ts.db.execute("SELECT MAX(at) FROM ticket_events WHERE kind LIKE 'pipeline.%'").fetchone()[0]
+        self.ts.db.execute("UPDATE tickets SET created_at=0 WHERE key=?", (k,))
+        self.assertEqual(self.quiet(t0 + 5 * self.DAY - 1), [])
+        self.assertEqual(self.quiet(t0 + 5 * self.DAY), [k])
+        self.assertEqual(self.pl.quiet_tickets(now=t0 + 5 * self.DAY)[0]["days"], 5)
+
+    def at_day(self, day, fn):
+        """Record something on the ticket as if it were `day` days from now (both stores keep their own clock)."""
+        t = pipeline._now() + day * self.DAY
+        with mock.patch.object(pipeline, "_now", return_value=t), mock.patch("ccd.tasks._now", return_value=t):
+            fn()
+
+    def test_each_ccd_record_is_progress_and_nothing_else_is(self):
+        """c17 (answer 457: progress = ccd's records): a step, a handoff, Jay's answer or a status change at day 4 keeps a
+        ticket off the list at day 8 and it is listed at day 9; a comment, a link, a title edit and a stale mark are not."""
+        t0 = pipeline._now()
+
+        def mk():
+            k = self.sized()
+            self.ts.db.execute("UPDATE tickets SET status='IN_PROGRESS' WHERE key=?", (k,))
+            return k
+        kinds = {}
+        k = kinds["step"] = mk()
+        self.at_day(4, lambda: self.pl.role(k, "planner", "agent:planner", session="i"))
+        k = kinds["handoff"] = mk()
+        self.at_day(4, lambda: self.pl.handoff(k, {"next": "x"}, "agent:coordinator"))
+        k = kinds["answer"] = mk()
+        self.pl.ask(k, ["Which format?"], "agent:coordinator")
+        qid = self.pl.work(k)["questions"][-1]["id"]
+        self.at_day(4, lambda: self.pl.answer(k, [{"id": qid, "answer": "CSV"}], "jay"))
+        k = kinds["status"] = mk()
+        self.at_day(4, lambda: self.ts.update(k, {"status": "IN_REVIEW"}, "jay"))
+        for name, k in kinds.items():
+            self.assertNotIn(k, self.quiet(t0 + 8 * self.DAY), name)
+            self.assertIn(k, self.quiet(t0 + 9 * self.DAY + 60), name)
+        nothing = {}
+        k = nothing["comment"] = mk()
+        self.at_day(4, lambda: self.ts.comment(k, "a note", "jay"))
+        k = nothing["url"] = mk()
+        self.at_day(4, lambda: self.ts.link(k, "url", "url", "https://example.com/x", "https://example.com/x", None, "jay"))
+        k = nothing["legacy"] = mk()
+        self.at_day(4, lambda: self.ts.link(k, "legacy", "legacy_id", "OLD-1", None, None, "jay"))
+        k = nothing["github pr link"] = mk()
+        self.at_day(4, lambda: self.ts.link(k, "github", "pr", "o/r#9", None, None, "jay"))
+        k = nothing["title"] = mk()
+        self.at_day(4, lambda: self.ts.update(k, {"title": "A new title"}, "jay"))
+        k = nothing["stale mark"] = mk()
+        self.pl.sweep_stale(now=t0 + 3 * self.DAY)                                # the first sweep marks without events
+        nothing["stale mark 2"] = mk()
+        self.at_day(4, lambda: self.pl.sweep_stale(now=t0 + 4 * self.DAY))
+        self.assertTrue(self.ts.db.execute("SELECT 1 FROM ticket_events WHERE kind=?", (flow.STALE_KIND,)).fetchone())
+        for name, k in nothing.items():
+            self.assertIn(k, self.quiet(t0 + 5.5 * self.DAY), name)
+
+    def test_an_open_question_skips_a_ticket_and_an_answered_one_does_not(self):
+        k = self.sized()
+        far = pipeline._now() + 30 * self.DAY
+        self.assertEqual(self.quiet(far), [k])
+        self.pl.ask(k, ["Which format?"], "agent:coordinator")                    # waiting on Jay: skipped
+        self.assertEqual(self.quiet(far), [])
+        qid = self.pl.work(k)["questions"][-1]["id"]
+        self.pl.answer(k, [{"id": qid, "answer": "CSV"}], "jay")
+        self.assertEqual(self.quiet(pipeline._now() + 30 * self.DAY), [k])
+
+    def test_every_open_status_is_listed_oldest_first_without_a_title(self):
+        keys = {}
+        for st in tasks.ALL_STATUSES:
+            keys[st] = self.ticket(description="d")
+            self.ts.db.execute("UPDATE tickets SET status=? WHERE key=?", (st, keys[st]))
+        arch = self.ticket(description="d")
+        self.ts.db.execute("UPDATE tickets SET archived=1 WHERE key=?", (arch,))
+        got = self.pl.quiet_tickets(now=pipeline._now() + 30 * self.DAY)
+        self.assertEqual({t["key"] for t in got}, {k for st, k in keys.items() if st not in ("DONE", "DENIED", "CANCELLED")})
+        self.assertEqual(len(got), 9)
+        self.assertTrue(all(set(t) == {"key", "status", "days"} for t in got))     # no title
+        a, b = self.ticket(), self.ticket()
+        now = pipeline._now()
+        self.ts.db.execute("UPDATE tickets SET created_at=? WHERE key=?", (now - 5 * 86400 - 20 * 3600, b))
+        self.ts.db.execute("UPDATE tickets SET created_at=? WHERE key=?", (now - 5 * 86400 - 3600, a))
+        got = [t for t in self.pl.quiet_tickets(now=now) if t["key"] in (a, b)]
+        self.assertEqual([t["key"] for t in got], [b, a])                          # 5 d 20 h before 5 d 1 h, both "5"
+        self.assertEqual({t["days"] for t in got}, {5})
+
+    def test_a_gate_and_a_paused_project_are_skipped_and_a_ticket_without_work_is_listed(self):
+        k = self.sized()
+        tid = self.ts.db.execute("SELECT id FROM tickets WHERE key=?", (k,)).fetchone()[0]
+        far = pipeline._now() + 30 * self.DAY
+        self.assertEqual(self.quiet(far), [k])                                    # even with no ticket_work row
+        for gate in ("plan", "merge", "ui", "deploy", "failure"):
+            self.ts.db.execute("INSERT INTO ticket_work(ticket_id, gate, updated_at) VALUES (?, ?, 0) ON CONFLICT(ticket_id) "
+                               "DO UPDATE SET gate=excluded.gate", (tid, gate))
+            self.assertEqual(self.quiet(far), [], gate)
+        self.ts.db.execute("UPDATE ticket_work SET gate=NULL WHERE ticket_id=?", (tid,))
+        self.assertEqual(self.quiet(far), [k])
+        with mock.patch.object(pipeline.registry, "paused", lambda project: "paused"):
+            self.assertEqual(self.quiet(far), [])
+
+    def test_backlog_tickets_are_listed_and_reading_changes_nothing(self):
+        """C1 says every open ticket, so INBOX counts. Listing must write no question, hold, gate or event."""
+        k = self.ticket()                                                        # INBOX
+        k2 = self.sized("small")
+        before = [self.ts.db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                  for t in ("ticket_questions", "ticket_events")]
+        self.assertEqual(set(self.quiet(pipeline._now() + 30 * self.DAY)), {k, k2})
+        after = [self.ts.db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                 for t in ("ticket_questions", "ticket_events")]
+        self.assertEqual(before, after)
+        self.assertEqual(self.pl.held(k2), [])
+        self.assertEqual(self.pl.start(k2, f"{k2}-x", WT + k2, "agent:coordinator")[0]["status"], "IN_PROGRESS")
+
+    def test_a_cancelled_ticket_is_not_listed(self):
+        k = self.sized()
+        self.ts.update(k, {"status": "CANCELLED"}, "jay")
+        self.assertEqual(self.quiet(pipeline._now() + 30 * self.DAY), [])
 
 
 class Shapes(Base):

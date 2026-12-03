@@ -378,6 +378,19 @@ ticket in stages 2-6 with no pipeline step or status move for 48 hours (and not 
 ccd records one `pipeline.flow_stale` event per quiet spell (the briefing shows it as "gone quiet for 48 hours"); the
 next step clears it. Until ccd has made its first stale mark, marks are made without events, so switching the flow on does not flood the briefing with old tickets.
 
+**Weekly "Still needed?" list (CC-085).** At most once a week, and not in the first 15 minutes after a start, ccd writes
+one Messages row (author `ccd`, ref `quiet-list`, `cto` conversation, event `chat.quiet_list`, never `chat.reply`) and
+sends nothing to Slack (Jay's answer 457). Open means not archived and not DONE, DENIED or CANCELLED. A ticket is quiet when ccd
+has recorded no pipeline step (handoffs and Jay's answers are steps) and no status change on it for 5 days, the same records
+as the 48-hour mark above. PR pushes are not watched: a push counts only through a step or status move ccd records for it.
+Skipped: a ticket with an open question, one at a gate, one of a paused project. Line 1 says the list is automatic; line 2
+gives the link base once (left out when it is over 1,000 characters or not plain printable text without a space or `@`);
+each ticket is one line, `KEY STATUS Nd #/tasks/KEY`, oldest first, at least 150 lines and then `+N more`. It holds no
+ticket title. The row is its own stamp (`Chat.last_at`): a failed write is retried at the next git poll, a row is never
+resent after a restart, and an empty list writes nothing. The `chat.quiet_list` event only refreshes Messages and carries no
+ref, project, key or address. It writes nothing to tasks.db (no question, hold, gate or ticket event) and adds no route;
+nothing is cancelled.
+
 A sized ticket is in the pipeline from the moment it is sized (even in INBOX): like a ticket with a plan, its status, labels, type, flags and archive change only through pipeline steps or by Jay with Developer Unlock, and GitHub's review decision never promotes it. Jay's `criteria` edits past investigation, and lowering a risky size, also need Developer Unlock (`X-CCD-Developer`).
 
 `GET /api/tasks/{key}/work` adds:

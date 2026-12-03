@@ -162,6 +162,10 @@ def policy(ticket, project_key=None):
 CLOSED_STATUSES = ("DONE", "DENIED", "CANCELLED")
 HOLDING_GATES = ("plan", "failure")       # jay_first: Jay's decisions that hold a ticket (questions too)
 STALE_OPTIONS = ("Cancel it", "Keep it")   # the task check's question; "Cancel it" cancels the ticket
+# CC-085: the weekly "Still needed?" list. A ticket question was tried first and rejected: it became a start gate, hid
+# real plan/failure holds and tangled with answer delivery. The list is a Messages line only and writes no question.
+SWEEP_QUIET = 5 * 86400    # no recorded progress for this long
+SWEEP_EVERY = 7 * 86400    # one list per week; the last list's Messages row is the stamp (Chat.last_at), so a restart does not resend it
 # The ten stages Jay sees (spec §24). The canonical statuses stay as they are underneath.
 VISIBLE_STAGES = ("Planning", "Implementing", "Reviewing", "UI Testing", "Verifying", "Ready to Merge", "Deploying",
                   "Needs Jay", "Blocked", "Closed")
@@ -2433,3 +2437,26 @@ class Pipeline:
                 return {}, {}, ([] if first else [(flow_mod.STALE_KIND, "no step recorded for 48 hours", {})])
             out.append(self._tx(key, "system:automation", fn))
         return out
+
+    def quiet_tickets(self, now=None):
+        """CC-085: open tickets with no recorded progress in SWEEP_QUIET, as [{key, status, days}], oldest first. Reads
+        only and returns no title (a title is agent-written text). Progress is what ccd itself records on the ticket
+        (Jay's answer 457): any pipeline step (handoffs and Jay's answers included) or a status change, the same rule as
+        the 48-hour idle clock; PR pushes are not watched. A push counts only through a step or status move ccd records
+        for it. Skipped: a ticket Jay is already being asked about, one at a gate, and one of a paused project."""
+        now = _now() if now is None else now
+        out = []
+        for key, tid, project, status, created, gate in self.db.execute(
+                "SELECT t.key, t.id, t.project, t.status, t.created_at, w.gate FROM tickets t LEFT JOIN ticket_work w "
+                "ON w.ticket_id=t.id WHERE t.archived=0 AND t.status NOT IN (?,?,?) ORDER BY t.id",
+                CLOSED_STATUSES).fetchall():
+            if gate or registry.paused(project) or self.db.execute(
+                    "SELECT 1 FROM ticket_questions WHERE ticket_id=? AND answered_at IS NULL", (tid,)).fetchone():
+                continue
+            last = self.db.execute(
+                "SELECT MAX(at) FROM ticket_events WHERE ticket_id=? AND kind != ? AND "
+                "(kind LIKE 'pipeline.%' OR field = 'status')", (tid, flow_mod.STALE_KIND)).fetchone()[0]
+            since = max(last or 0, created or 0)
+            if now - since >= SWEEP_QUIET:
+                out.append((since, tid, {"key": key, "status": status, "days": int((now - since) // 86400)}))
+        return [t for _, _, t in sorted(out, key=lambda x: x[:2])]

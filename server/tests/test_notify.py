@@ -1785,3 +1785,33 @@ class OverHttp(unittest.TestCase):
         with mock.patch.object(releasemail.smtplib, "SMTP_SSL", fake_smtp_for(server)):
             t = self.c.post("/api/notify/test", content="{}", headers=dev)
         self.assertEqual((t.status_code, t.json()["mail"], len(server.sent)), (200, True, 1))
+
+
+class QuietListNeverReachesSlack(unittest.IsolatedAsyncioTestCase):
+    """CC-085 (answer 457, tech review C3): the weekly quiet-ticket list is a Messages row only. Run through the real
+    daemon and notifier, not a hand-built event: main relays chat.reply to Slack, so the event the daemon really emits must
+    be one the notifier ignores."""
+
+    async def test_the_real_event_posts_nothing_and_dms_nobody(self):
+        from ccd import chat as chat_mod
+        base = tempfile.mkdtemp()
+        store = Store(os.path.join(base, "ccd.db"))
+        ts = TaskStore(":memory:", [{"key": "samvision", "name": "SamVision", "prefix": "SV"}])
+        d = Daemon(cfg(meter={"enabled": False}), store, None, tasks=ts)
+        d.chat = chat_mod.Chat(os.path.join(base, "chat.db"), os.path.join(base, "files"), 1 << 20)
+        self.addCleanup(d.chat.close)
+        slack = FakeSlack()
+        d.notifier = n = notify.Notifier(d, {"notify": {"slack": {"jay_member_id": JAY}}}, slack=slack,
+                                         ntfy=lambda *a, **k: None, env_path=os.path.join(base, "none.env"))
+        n.update_settings({"slack": True})
+        ts.create("samvision", "Valuation")
+        far = d.chat.clock() + 30 * 86400
+        d.chat.clock = lambda: far
+        d.started = far - 3600
+        before = len(slack.posts)                                    # the baseline comes before the sweep can post
+        self.assertIsNotNone(d.weekly_quiet_list())                  # the row is written, with an event for Messages
+        events = [e for e in store.since(0) if e["kind"].startswith("chat.")]
+        self.assertEqual([e["kind"] for e in events], ["chat.quiet_list"])
+        for e in events:
+            await n.on_event(e)
+        self.assertEqual((len(slack.posts), slack.uploads), (before, []))
