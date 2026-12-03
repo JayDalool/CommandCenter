@@ -26,7 +26,8 @@ their existing authority unchanged.
 
 ## What the recovery teams may do without Jay's individual approval
 
-1. **Plan:** pick and order existing tickets; write a short developer-written plan (criteria, files, tests) in the
+1. **Plan:** only matters this ADR reserves for Jay ("Still Jay's") need his plan approval during recovery; every
+   other plan, including risky tickets outside that list, is approved inside the team. Pick and order existing tickets; write a short developer-written plan (criteria, files, tests) in the
    ticket for ordinary work. Dedicated investigators and plan reviews are the exception, for risky or unclear work.
    Defer low-value tickets with a one-line reason. Cancelling is Jay's: duplicates and obsolete tickets go to him in
    one consolidated list. Never cancel completed work or remove a useful unfinished implementation.
@@ -64,6 +65,13 @@ their existing authority unchanged.
      deploy. CC-120 (raw error text in Slack replies, including `daemon.py` per answer 424) is a live security defect:
      it is recovery priority P0 and ships in the first deploy after it merges.
 - After every deploy, a verifier checks the live version and records the result in the ticket.
+
+## Backups (Jay, 2026-12-03)
+
+- Routine scheduled backup creation is authorized once the mechanism and target are verified (GYST-046: the
+  existing `lifeops backup`, nightly, a restore test into an isolated database, an alert on failure).
+- Deleting backups, restoring a database and pruning or applying retention stay Jay's decisions. Jay configures the
+  encryption key himself; agents never see it.
 
 ## Still Jay's
 
