@@ -784,7 +784,7 @@ class ControlRoomApi(PipelineApi):
         self.assertEqual((msg["conversation"], msg["side"], msg["author"], msg["ref"]), ("cto", "lead", "ccd", "quiet-list"))
         lines = msg["text"].split("\n")
         self.assertIn("written by no agent", lines[0])
-        self.assertIn("http://localhost:7777/", lines[1])                              # the address, once
+        self.assertEqual(lines[1], "Ticket pages: http://localhost:7777/ followed by each line's #/tasks/KEY")
         self.assertEqual(msg["text"].count("http://localhost:7777"), 1)
         self.assertRegex(lines[2], r"^SV-056 IN_PROGRESS \d+d #/tasks/SV-056$")
         self.assertNotIn(self.MARK, msg["text"])                                       # no title, ever
@@ -889,7 +889,8 @@ class ControlRoomApi(PipelineApi):
             self.daemon.notifier.conf = {"link_base": bad}
             msg = self._list_at(self.T0 + i * 7 * 86400)
             self.assertIsNotNone(msg, repr(bad))
-            self.assertIn("your Command Center address", msg["text"].split("\n")[1])
+            self.assertEqual(msg["text"].split("\n")[1],
+                             "Ticket pages: your Command Center address followed by each line's #/tasks/KEY")
             self.assertNotIn("a.test", msg["text"])
             self.assertNotIn("h.test", msg["text"])
 

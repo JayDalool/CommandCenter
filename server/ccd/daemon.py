@@ -2014,7 +2014,7 @@ class Daemon(LeadChat, HqDaemon):
         head = ["Automatic weekly list from Command Center, written by no agent. Still needed? "
                 f"{len(quiet)} open ticket{'s' if len(quiet) != 1 else ''} with no progress in 5 days, oldest first. "
                 "Open one to keep, move or cancel it; to have it closed, ask its lead to propose it as stale. Only you cancel.",
-                f"Ticket pages: {base + '/' if plain else 'your Command Center address '}followed by each line's #/tasks/KEY"]
+                f"Ticket pages: {base + '/ ' if plain else 'your Command Center address '}followed by each line's #/tasks/KEY"]
         rows = [f"{t['key']} {t['status']} {t['days']}d #/tasks/{t['key']}" for t in quiet]
         out, size = list(head), len("\n".join(head))
         for i, r in enumerate(rows):
