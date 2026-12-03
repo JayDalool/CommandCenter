@@ -2010,7 +2010,10 @@ class Daemon(LeadChat, HqDaemon):
         # Line 2 shows the address only when it is plain: a newline or a credential in it would fail chat's text check on
         # every poll and no list would ever be sent (CC-085, tech review C2). Over BASE_SHOWN_MAX it is left out so 150
         # worst-case lines still fit chat_mod.TEXT_MAX for any address (answer 457: fix the line cap).
-        plain = 1 <= len(base) <= BASE_SHOWN_MAX and all(32 < ord(c) < 127 and c != "@" for c in base)
+        # It must also pass chat's own SECRET_RE: "https://token:7777" matches "token:<4+ chars>", chat.add refuses it,
+        # and no list would ever be sent (CC-085, Codex round 5).
+        plain = (1 <= len(base) <= BASE_SHOWN_MAX and all(32 < ord(c) < 127 and c != "@" for c in base)
+                 and not onboarding_mod.SECRET_RE.search(f"Ticket pages: {base}/ "))
         head = ["Automatic weekly list from Command Center, written by no agent. Still needed? "
                 f"{len(quiet)} open ticket{'s' if len(quiet) != 1 else ''} with no progress in 5 days, oldest first. "
                 "Open one to keep, move or cancel it; to have it closed, ask its lead to propose it as stale. Only you cancel.",

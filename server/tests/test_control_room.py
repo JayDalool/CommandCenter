@@ -885,7 +885,8 @@ class ControlRoomApi(PipelineApi):
         self._chat_on()
         self.ticket("INBOX")
         self.daemon.notifier = type("N", (), {"conf": {}, "settings": None})()
-        for i, bad in enumerate(("https://a.test\nhttps://b.test", "https://a.test\u200b", "https://u:p@h.test", "https://a b.test")):
+        for i, bad in enumerate(("https://a.test\nhttps://b.test", "https://a.test\u200b", "https://u:p@h.test", "https://a b.test",
+                                     "https://token:7777", "https://secret=abcd.test")):
             self.daemon.notifier.conf = {"link_base": bad}
             msg = self._list_at(self.T0 + i * 7 * 86400)
             self.assertIsNotNone(msg, repr(bad))
@@ -916,12 +917,18 @@ class ControlRoomApi(PipelineApi):
     def test_the_git_loop_goes_on_when_the_list_raises_and_logs_only_the_class_name(self):
         from unittest import mock
         self.daemon.cfg["git_seconds"] = 0.01
+        calls = []
 
         def boom():
-            self.daemon._stopping = True
+            calls.append(1)
+            if len(calls) >= 2:
+                self.daemon._stopping = True   # stop only on the second pass
             raise ValueError(self.MARK)
+        # Codex round 5: the loop must reach the sweep a second time. With the handler removed the first ValueError ends
+        # git_loop (portal.call re-raises), so there is no second call and no log line, and this test fails.
         with mock.patch.object(self.daemon, "weekly_quiet_list", boom), self.assertLogs("ccd", "WARNING") as cm:
             self.client.portal.call(self.daemon.git_loop)
+        self.assertGreaterEqual(len(calls), 2)
         self.assertTrue(any("weekly quiet list failed" in m for m in cm.output))
         self.assertNotIn(self.MARK, "\n".join(cm.output))
         self.assertIn("ValueError", "\n".join(cm.output))

@@ -1808,10 +1808,10 @@ class QuietListNeverReachesSlack(unittest.IsolatedAsyncioTestCase):
         far = d.chat.clock() + 30 * 86400
         d.chat.clock = lambda: far
         d.started = far - 3600
+        before = len(slack.posts)                                    # the baseline comes before the sweep can post
         self.assertIsNotNone(d.weekly_quiet_list())                  # the row is written, with an event for Messages
         events = [e for e in store.since(0) if e["kind"].startswith("chat.")]
         self.assertEqual([e["kind"] for e in events], ["chat.quiet_list"])
-        before = len(slack.posts)
         for e in events:
             await n.on_event(e)
         self.assertEqual((len(slack.posts), slack.uploads), (before, []))
