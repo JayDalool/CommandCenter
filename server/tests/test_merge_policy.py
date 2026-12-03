@@ -124,7 +124,7 @@ class Paths(unittest.TestCase):
             self.assertTrue(fr("commandcenter", [f(path)]), repr(path))
 
     def test_a_project_without_an_allowlist_never_qualifies(self):
-        for project in ("samvision", "gauzemate", "mfe", "gyst", "nope"):
+        for project in ("samvision", "gauzemate", "mfe", "gyst", "zaylolabs", "nope"):
             self.assertEqual(fr(project, [f("docs/API.md")]), [f"{project} has no auto-merge allowlist"])
         d = mp.classify("gyst", ticket(project="gyst"), work(), view(), REF, [REF])
         self.assertFalse(d.ok)
@@ -412,6 +412,21 @@ class TicketSizeAndUserCheck(unittest.TestCase):
         self.assertNotIn(why, mp.ticket_reasons(t, work(userCheck={"result": "pass", "head": HEAD})))
         self.assertIn(why, mp.ticket_reasons(ticket(), work(size="standard")))
         self.assertEqual(mp.ticket_reasons(ticket(), work()), [])        # small, not UI: no user-check stage
+
+    def test_a_scoped_pass_counts_only_for_the_scope_it_was_given_for(self):
+        # CC-116: the same rule as the gate (flow.user_check_owed), so the daemon's late guard sees a scope edit.
+        from ccd import flow
+        t = ticket(labels=["ui"])
+        why = f"the user check has not passed at the reviewed head {HEAD[:7]}"
+        crit = [{"id": "c1", "text": "works", "state": "pass", "head": HEAD}]
+        scoped = {"result": "pass", "head": HEAD, "scope": flow.scope_digest({"criteria": crit, "requirements": []})}
+        self.assertNotIn(why, mp.ticket_reasons(t, work(userCheck=scoped, criteria=crit, requirements=[])))
+        self.assertIn(why, mp.ticket_reasons(t, work(userCheck=scoped, criteria=crit, requirements=["new"])))
+        self.assertIn(why, mp.ticket_reasons(t, work(userCheck=scoped, criteria=[dict(crit[0], text="edited")],
+                                                     requirements=[])))
+        self.assertIn(why, mp.ticket_reasons(t, work(userCheck=scoped)))             # no criteria: never counts
+        self.assertIn(why, mp.ticket_reasons(t, work(userCheck=dict(scoped, scope=None), criteria=crit,
+                                                     requirements=[])))
 
     def test_the_reviewed_head_must_still_be_the_prs(self):
         d = decide(pr=view(headRefOid="cd" * 20))

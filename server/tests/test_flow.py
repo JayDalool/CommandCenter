@@ -201,6 +201,172 @@ class Criteria(Base):
         crit = self.pl.work(k)["criteria"]
         self.assertEqual([(c["id"], c["state"]) for c in crit], [("c1", "pass"), ("c2", "open")])
 
+    def test_the_history_names_changed_criteria_by_id_and_ids_are_never_reused(self):      # CC-100
+        k = self.sized()                                                    # c1, c2
+        self.pl.define(k, "agent:coordinator", criteria=["Five comps show", "Sold dates are used", "Third"])   # c3
+        self.pl.role(k, "planner", "agent:planner", session="inv-1")
+        self.pl.plan(k, PLAN, "agent:planner", session="inv-1")
+        # Jay edits c1, removes c2 and c3 (the highest), adds one, and changes requirements and size.
+        _, _, events = self.pl.define(k, "jay", criteria=[{"id": "c1", "text": "Five recent comps show"}, "Fresh one"],
+                                      requirements=["keep the URL"], size="risky", developer=True)
+        kind, text, data = events[0]
+        self.assertEqual(kind, "pipeline.criteria")
+        self.assertEqual(text, "criteria updated: c1 edited, c4 added, c2 removed, c3 removed, 1 requirements, size risky")
+        self.assertEqual((data["criteria"], data["added"], data["edited"], data["removed"], data["requirements"]),
+                         (2, ["c4"], ["c1"], ["c2", "c3"], 1))                  # data.criteria stays the count
+        # Remove the highest id again; a later add must not become c4 once more.
+        crit = self.pl.work(k)["criteria"]
+        self.assertEqual([c["id"] for c in crit], ["c1", "c4"])
+        self.pl.define(k, "jay", criteria=[{"id": "c1", "text": crit[0]["text"]}], developer=True)
+        self.pl.define(k, "jay", criteria=[{"id": "c1", "text": crit[0]["text"]}, "Another"], developer=True)
+        self.assertEqual([c["id"] for c in self.pl.work(k)["criteria"]], ["c1", "c5"])
+
+    def test_a_new_row_with_the_words_of_a_removed_passed_criterion_is_a_new_criterion(self):      # CC-100
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        _, _, events = self.pl.define(k, "jay", criteria=["Five comps show", {"new": True, "text": "Sold dates are used"}],
+                                      developer=True)
+        crit = self.pl.work(k)["criteria"]
+        self.assertEqual([(c["id"], c["state"]) for c in crit], [("c1", "pass"), ("c3", "open")])
+        self.assertEqual(events[0][2]["removed"], ["c2"])
+        # a bare text keeps matching, for older callers
+        self.pl.define(k, "jay", criteria=["Five comps show", "Sold dates are used"], developer=True)
+        self.assertEqual([c["id"] for c in self.pl.work(k)["criteria"]], ["c1", "c3"])
+
+    def test_intake_after_an_early_edit_never_reuses_a_retired_id(self):                         # CC-100
+        k = self.ticket()
+        self.pl.define(k, "agent:coordinator", criteria=["A", "B", "C"])             # c1 c2 c3, still in the inbox
+        self.pl.define(k, "agent:coordinator", criteria=[{"id": "c2", "text": "B"}])          # c1 and c3 retired
+        _, _, events = self.pl.intake(k, "standard", ["B", "Z"], "agent:coordinator", priority="MEDIUM")
+        self.assertEqual([(c["id"], c["text"]) for c in self.pl.work(k)["criteria"]], [("c2", "B"), ("c4", "Z")])
+        self.assertEqual(events[0][2].get("removed"), None)                                 # nothing dropped by intake itself
+        k = self.ticket()
+        self.pl.define(k, "agent:coordinator", criteria=["A", "B"])
+        _, _, events = self.pl.intake(k, "standard", ["X"], "agent:coordinator", priority="MEDIUM")   # drops c1 and c2
+        self.assertEqual(events[0][2]["removed"], ["c1", "c2"])
+        self.assertEqual([c["id"] for c in self.pl.work(k)["criteria"]], ["c3"])
+
+    def test_a_save_that_changes_no_criterion_keeps_the_count_text(self):
+        k = self.sized()
+        _, _, events = self.pl.define(k, "agent:coordinator", criteria=["Five comps show", "Sold dates are used"])
+        self.assertEqual(events[0][1], "criteria updated: 2 criteria")
+        self.assertNotIn("added", events[0][2])
+
+    # CC-100: a save carries the values its draft started from; ccd refuses it, writing nothing, when a field the save
+    # changes has moved since.
+    def events(self, k):
+        return self.ts.db.execute("SELECT COUNT(*) FROM ticket_events WHERE ticket_id=?", (self.ts._id_of(k),)).fetchone()[0]
+
+    def snapshot(self, k):
+        return json.dumps([self.pl.work(k), self.ts.get(k)["dueAt"], self.events(k)], sort_keys=True, default=str)
+
+    def base_of(self, k):
+        w, t = self.pl.work(k), self.ts.get(k)
+        due = datetime.datetime.fromtimestamp(t["dueAt"], pipeline.DUE_TZ).date().isoformat() if t["dueAt"] else ""
+        return {"criteria": [{"id": c["id"], "text": c["text"]} for c in w["criteria"]],
+                "requirements": list(w["requirements"]), "size": w["size"] or "", "due": due}
+
+    # Each field, edited by the lead (an agent), by "someone else", and by Jay in another tab, between draft and save.
+    CHANGES = {"criteria": {"criteria": ["Moved underneath"]}, "requirements": {"requirements": ["moved"]},
+               "size": {"size": "risky"}, "due": {"due": "2999-01-01"}}
+    MINE = {"criteria": {"criteria": [{"id": "c1", "text": "My wording"}, {"id": "c2", "text": "Sold dates are used"}]},
+            "requirements": {"requirements": ["mine"]}, "size": {"size": "risky"}, "due": {"due": "2999-02-02"}}
+    EDITORS = (("agent:coordinator", False), ("jay", True))
+
+    def test_a_save_is_refused_when_a_field_it_changes_moved_since_the_draft(self):
+        for field in self.CHANGES:
+            for actor, dev in self.EDITORS:
+                with self.subTest(field=field, by=actor):
+                    k = self.sized("standard")
+                    base = self.base_of(k)
+                    mine = dict(self.MINE[field])
+                    self.pl.define(k, actor, developer=dev, **self.CHANGES[field])
+                    before = self.snapshot(k)
+                    msg = self.refused(409, self.pl.define, k, "jay", developer=True, base=base, **mine)
+                    self.assertIn(field, msg)
+                    self.assertIn("nothing was saved", msg)
+                    self.assertEqual(self.snapshot(k), before)               # no partial save, no event
+
+    def test_a_refused_save_writes_none_of_its_other_fields(self):
+        k = self.sized("standard")
+        base = self.base_of(k)
+        self.pl.define(k, "agent:coordinator", requirements=["moved"])
+        before = self.snapshot(k)
+        self.refused(409, self.pl.define, k, "agent:coordinator", criteria=["Brand new"], requirements=["mine"],
+                     size="risky", due="2999-01-01", priority="URGENT", base=base)
+        self.assertEqual(self.snapshot(k), before)
+        self.assertNotEqual(self.ts.get(k)["priority"], "URGENT")
+
+    def test_an_unchanged_base_saves_and_a_resumed_draft_with_its_old_base_is_refused(self):
+        k = self.sized("standard")
+        base = self.base_of(k)
+        self.pl.define(k, "jay", criteria=["First", "Second"], developer=True, base=base)
+        self.assertEqual([c["text"] for c in self.pl.work(k)["criteria"]], ["First", "Second"])
+        # Resume after Unlock sends the same draft and the same base, never a re-read one: an edit between is refused.
+        stale = self.base_of(k)
+        self.pl.define(k, "agent:coordinator", criteria=[{"id": c["id"], "text": c["text"]} for c in self.pl.work(k)["criteria"]]
+                       + ["Added meanwhile"])
+        before = self.snapshot(k)
+        self.refused(409, self.pl.define, k, "jay", criteria=["Overwrite"], developer=True, base=stale)
+        self.assertEqual(self.snapshot(k), before)
+
+    def test_only_the_fields_a_save_changes_are_compared(self):
+        k = self.sized("standard")
+        base = self.base_of(k)
+        self.pl.define(k, "agent:coordinator", due="2999-01-01")           # someone moves the due date
+        self.pl.define(k, "agent:coordinator", criteria=["Five comps show", "Sold dates, newest first"], base=base)
+        self.assertEqual(self.pl.work(k)["criteria"][1]["text"], "Sold dates, newest first")
+        self.assertEqual(self.ts.get(k)["dueAt"], datetime.datetime(2999, 1, 1, 23, 59, tzinfo=pipeline.DUE_TZ).timestamp())     # untouched by the criteria save
+
+    def test_a_changed_field_the_base_leaves_out_is_written_uncompared(self):       # as docs/API.md says
+        k = self.sized("standard")
+        base = {"size": "standard"}                                       # names size only
+        self.pl.define(k, "agent:coordinator", criteria=["Moved underneath"])
+        self.pl.define(k, "agent:coordinator", criteria=["Mine"], requirements=["mine"], base=base)
+        w = self.pl.work(k)
+        self.assertEqual(([c["text"] for c in w["criteria"]], w["requirements"]), (["Mine"], ["mine"]))
+
+    def test_two_saves_from_the_same_draft_the_second_is_refused(self):
+        k = self.sized("standard")
+        base = self.base_of(k)
+        self.pl.define(k, "agent:coordinator", criteria=["Winner"], base=base)
+        before = self.snapshot(k)
+        self.refused(409, self.pl.define, k, "agent:coordinator", criteria=["Loser"], base=base)
+        self.assertEqual(self.snapshot(k), before)
+        self.assertEqual([c["text"] for c in self.pl.work(k)["criteria"]], ["Winner"])
+
+    def test_a_write_landing_after_the_check_but_before_the_lock_is_still_caught(self):
+        k = self.sized("standard")
+        base = self.base_of(k)
+        real = self.pl._clean_base
+
+        def clean_then_race(b):                                           # the other writer commits just before our BEGIN
+            out = real(b)
+            self.pl._clean_base = real
+            self.pl.define(k, "agent:coordinator", criteria=["Raced in"])
+            return out
+        self.pl._clean_base = clean_then_race
+        self.refused(409, self.pl.define, k, "agent:coordinator", criteria=["Mine"], base=base)
+        self.assertEqual([c["text"] for c in self.pl.work(k)["criteria"]], ["Raced in"])
+
+    def test_no_base_behaves_as_before(self):
+        k = self.sized("standard")
+        self.pl.define(k, "agent:coordinator", criteria=["One"])
+        self.pl.define(k, "agent:coordinator", criteria=["Two"], base=None)
+        self.assertEqual([c["text"] for c in self.pl.work(k)["criteria"]], ["Two"])
+
+    def test_a_malformed_base_is_refused_and_writes_nothing(self):
+        k = self.sized("standard")
+        before = self.snapshot(k)
+        good = self.base_of(k)
+        for bad in ("c1", [], {}, {"criteria": "x"}, {"criteria": [{"id": "c1"}]}, {"criteria": [{"id": "x", "text": "t"}]},
+                    {"criteria": [{"id": "c1", "text": 5}]}, {"requirements": [1]}, {"size": "huge"},
+                    {"due": "tomorrow"}, {"due": "2026-13-45"}, {"due": 5}, dict(good, extra=1)):
+            with self.subTest(base=bad):
+                self.refused(400, self.pl.define, k, "agent:coordinator", criteria=["Mine"], base=bad)
+                self.assertEqual(self.snapshot(k), before)
+
     def test_only_jay_lowers_a_risky_ticket(self):
         k = self.sized("risky")
         self.refused(403, self.pl.define, k, "agent:coordinator", size="standard")
@@ -273,6 +439,23 @@ class TechReview(Base):
         k = self._blocked_in_plan("small")
         self.assertEqual(self.status(k), "READY_TO_IMPLEMENT")
         self.assertEqual(self.pl.start(k, f"{k}-x", WT + k, "agent:coordinator")[0]["status"], "IN_PROGRESS")
+
+    def test_a_blocked_small_ticket_is_triaged_until_it_names_a_next_step_and_unblocks_to_ready(self):
+        # CC-076 meets CC-099: the triage mark (c20) and the small-ticket unblock route work on the same ticket.
+        triage = lambda k: self.pl.needs_triage(self.ts.get(k), self.pl.work(k))  # noqa: E731
+        k = self.sized("small")
+        self.pl.block(k, "stuck", "agent:coordinator")
+        self.assertTrue(triage(k))                                               # no next step, no owner
+        self.pl.handoff(k, {"next": "Fix the fixture", "owner": "developer"}, "agent:coordinator")
+        self.assertFalse(triage(k))
+        self.pl.confirm(k, "failure", "jay")
+        self.assertEqual(self.status(k), "READY_TO_IMPLEMENT")
+        self.assertFalse(triage(k))
+        k2 = self.sized("small")
+        self.pl.block(k2, "stuck", "agent:coordinator", explain={"action": "Fix the fixture"}, owner="developer")
+        self.assertFalse(triage(k2))                                             # named on the block itself
+        self.pl.confirm(k2, "failure", "jay")
+        self.assertEqual(self.pl.start(k2, f"{k2}-x", WT + k2, "agent:coordinator")[0]["status"], "IN_PROGRESS")
 
     def test_small_blocked_before_intake_is_not_sent_to_build(self):
         # CC-099 review: a small-sized ticket still in INBOX/PROPOSED must not skip intake on unblock. It goes back
@@ -725,7 +908,7 @@ class Shapes(Base):
         t = self.ts.get(k)
         m = self.pl.compact([t["id"]])[t["id"]]
         self.assertEqual(Pipeline.list_marks(t, m), {"size": "standard", "stage": "techReview", "stale": False,
-                                                     "route": list(flow.STAGES)})
+                                                     "route": list(flow.STAGES), "needsTriage": False})
         r = self.ticket(labels=["security"])                     # risky by policy, not sized: today's route
         t = self.ts.get(r)
         m = self.pl.compact([t["id"]]).get(t["id"]) or {"gate": None, "openQuestions": 0}

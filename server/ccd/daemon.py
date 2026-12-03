@@ -122,7 +122,10 @@ GO_LIVE_TEMPLATE = (
     "4. Then stop and wait for Jay. Not authorized by this message: deploying, running migrations, restarting "
     "services, merging, force-push, changing secrets or infrastructure config, any other project. Only after Jay "
     "confirms the deploy in this pane: deploy by the runbook, run its checks, roll back by the runbook right away if "
-    "one fails, and record each ticket ({approved}): python -m ccd.pipeline_cli deployed <KEY> --role coordinator "
+    "one fails, EXCEPT when the runbook says its release check only alerts and rollback waits for Jay (Command Center's "
+    "scripts/go-live.sh does, CC-063): then never roll back yourself; on exit 0 record each ticket pass, on exit 3 record "
+    "it fail, on any other non-zero exit (1, 2, 5) record nothing, and wait for Jay, who has the alert and the runbook "
+    "link. Otherwise record each ticket ({approved}): python -m ccd.pipeline_cli deployed <KEY> --role coordinator "
     "--env live --result pass|fail --evidence \"…\" (it is refused if the approval did not go through: tell Jay).\n"
     "Report in one line when the preparation is ready: {project} go-live plan ready — <commit> — <checks> — "
     "<rollback target>."
@@ -175,7 +178,15 @@ MERGE_TEMPLATE = (
     "Merge from Jay via {via}: merge {project}'s ready PRs now, one at a time, in this order:\n"
     "{items}\n"
     "Jay approved exactly these PRs at exactly these heads. For each one, in order:\n"
-    "1. Check: the PR is open, its head is still the approved head above, CI is green on that head, and GitHub "
+    "1. Check: the ticket is still Ready to Merge (python -m ccd.pipeline_cli work <KEY>) and still eligible to "
+    "merge, which its user check decides by its current route (flow.route in that output): a route with no userCheck stage needs none; on a "
+    "route that has it, the check passed at exactly the approved head with every criterion marked pass, except "
+    "that a pass recorded before criteria were marked with it counts at that head as it always did. A label that "
+    "puts a user check on its route (e.g. ui) makes the existing pass subject to that route's check, and a pass "
+    "still eligible under the current rule stays valid (a pass from before scoping is told apart by its absent "
+    "scope key); a real edit of criteria, requirements or stored size drops the approval and Jay's merge OK, and "
+    "the replacement check is required only on a route with userCheck. Also: the PR is open, its head "
+    "is still the approved head above, CI is green on that head, and GitHub "
     "can merge it into main without a new commit on the branch. If not — the head changed, CI is not green, there "
     "is a conflict, or GitHub wants the branch updated first — skip it and say why. Never rebase, update or push "
     "to the branch: a new head needs a new review.\n"
@@ -1155,16 +1166,20 @@ class Daemon(LeadChat, HqDaemon):
         for (key,) in pl.db.execute("SELECT key FROM tickets WHERE project=? AND archived=0 AND status NOT IN "
                                     "('DONE','DENIED','CANCELLED') ORDER BY number", (project,)).fetchall():
             t = pl.ts.get(key)
-            fl, _hs = pl.flow_of(key, t)
+            w = pl.work_row(t["id"])
+            fl, _hs = pl.flow_of(key, t, w)
             out.append({"key": t["key"], "status": t["status"], "type": t.get("type"), "flags": t.get("flags") or [],
                         "priority": t.get("priority"), "dueAt": t.get("dueAt"),
                         "number": t.get("number"), "stage": fl["stage"], "holder": fl["holder"],
-                        "waitingOn": fl["waitingOn"], "stale": fl["stale"]})
+                        "waitingOn": fl["waitingOn"], "stale": fl["stale"],
+                        # CC-076: a build that is fixing review findings is closer to done than a fresh one.
+                        "reworked": pl.rework_prs(key) is not None and t["status"] in ("IN_PROGRESS", "READY_TO_IMPLEMENT"),
+                        "needsTriage": pl.needs_triage(t, w)})
         return out
 
-    def work_next(self, project):
+    def work_next(self, project, rows=None):
         """movable() for a project. No build lanes fill up any more (Jay, 2026-11-26), so every build is listed."""
-        return workmode_mod.movable(self.work_rows(project))
+        return workmode_mod.movable(self.work_rows(project) if rows is None else rows)
 
     async def work_tick(self, now=None):
         """Remind each idle lead of a project in work mode that tickets can move without Jay (workmode.decide)."""
@@ -1181,11 +1196,12 @@ class Daemon(LeadChat, HqDaemon):
             if self.chat_budget_check(key):
                 self.work.note(key, "budget on hold")
                 continue
-            nxt = self.work_next(key)
+            rows = self.work_rows(key)
+            nxt, tri = self.work_next(key, rows), self.work.triage_order(key, workmode_mod.triage(rows), now)
             # With herdr down there is no status: never a reminder.
             r = coordinators.resolution(proj, self.panes) if self.herdr_state["ok"] else {"state": "none"}
             status = r.get("status") if r["state"] == "ready" else None
-            action = self.work.decide(key, status, self._activity.get(key), len(nxt), now)
+            action = self.work.decide(key, status, self._activity.get(key), len(nxt) + len(tri), now)
             if action == "rest":
                 self._event("action", "action.work_mode", f"{key} work mode resting: no ticket moved after "
                             f"{workmode_mod.REST_AFTER} reminders", project=key,
@@ -1202,11 +1218,14 @@ class Daemon(LeadChat, HqDaemon):
                     self.work.note(key, "input line not empty or not recognised")
                     continue
                 self._broker("pane.input", key, f"work-mode reminder -> pane {agent['pane_id']}")
-                await self.herdr.prompt(agent["pane_id"], workmode_mod.reminder_text(key, nxt, now))
-                self.work.nudged(key, now)                          # counted only once it was delivered
+                await self.herdr.prompt(agent["pane_id"], workmode_mod.reminder_text(key, nxt, now, tri))
+                # Counted only once it was delivered; finding 3: only a delivered reminder marks its blocked
+                # tickets as named today, in the same save as the count.
+                self.work.nudged(key, now, triaged=[t["key"] for t in tri[:workmode_mod.TRIAGE_SHOW]])
                 self._event("action", "action.work_mode", f"work mode reminder → {coordinators.canonical(proj)}",
                             project=key, agent_id=agent["pane_id"],
-                            data={"kind": "work_mode_nudge", "tickets": [t["key"] for t in nxt[:workmode_mod.SHOW]]})
+                            data={"kind": "work_mode_nudge", "tickets": [t["key"] for t in nxt[:workmode_mod.SHOW]],
+                                  "triage": [t["key"] for t in tri[:workmode_mod.TRIAGE_SHOW]]})
             except (ActionError, OSError, herdr_mod.HerdrError, asyncio.TimeoutError) as e:
                 self.work.note(key, "reminder failed")
                 log.warning(json.dumps({"msg": "work mode reminder failed", "project": key, "error": str(e)[:160]}))
@@ -1218,7 +1237,10 @@ class Daemon(LeadChat, HqDaemon):
         for proj in self._projects():
             key = proj["key"]
             row = self.work.public(key, now)
-            row["next"] = [t["key"] for t in self.work_next(key)[:workmode_mod.SHOW]]
+            rows = self.work_rows(key)
+            row["next"] = [t["key"] for t in self.work_next(key, rows)[:workmode_mod.SHOW]]
+            # Finding 3: what the reminder still has to name today; [] once each was named.
+            row["triage"] = [t["key"] for t in self.work.triage_order(key, workmode_mod.triage(rows), now)]
             row["paused"] = bool(registry.paused(key))
             out[key] = row
         return {"projects": out, "limits": {"idleS": workmode_mod.IDLE_GRACE, "gapS": workmode_mod.NUDGE_GAP,
@@ -1329,21 +1351,45 @@ class Daemon(LeadChat, HqDaemon):
         """One ops event per change, so live clients refresh the ticket. The audit trail is in tasks.db.
         `teardown`: a close ends the task's sessions (pipeline steps, Jay with Developer Unlock); a plain edit
         with the ordinary token only records that they were left running."""
-        if changes:
-            self._record_soon(ticket["key"])
-        for c in changes:
-            if c["field"] == "status" and c["to"] in tasks_mod.CLOSED and c["from"] not in tasks_mod.CLOSED:
-                self._closed_soon(ticket["key"], teardown)
-            f = c["field"]
-            if f in ("description", "title"):
-                self._task_event("task.updated", ticket, f"{f} edited", {"kind": f})
-            elif f == "labels":
-                self._task_event("task.updated", ticket, "labels changed", {"kind": f})
-            else:
-                frm = c["from"] if not isinstance(c["from"], (list, dict)) else None
-                to = c["to"] if not isinstance(c["to"], (list, dict)) else None
-                self._task_event("task.updated", ticket, f"{f} {frm if frm not in (None, '') else '—'} → "
-                                 f"{to if to not in (None, '') else '—'}", {"kind": f, "from": frm, "to": to})
+        # CC-116: what TaskStore.update settled (an approval a hand move made stale) after its commit. Popped before
+        # anything is announced: _pipeline_result calls _announce again and must not find the same entries. They
+        # are announced AFTER this call's own changes, so a Verifying → Ready to Merge hand move that settled back
+        # to In Review ends live activity with the corrective event, the true state (CC-116 finding 5).
+        queued = []
+        if self.pipeline is not None and self.pipeline.settled:
+            queued, self.pipeline.settled[:] = list(self.pipeline.settled), []
+        published = False
+        try:
+            if changes:
+                self._record_soon(ticket["key"])
+            for c in changes:
+                if c["field"] == "status" and c["to"] in tasks_mod.CLOSED and c["from"] not in tasks_mod.CLOSED:
+                    self._closed_soon(ticket["key"], teardown)
+                f = c["field"]
+                if f in ("description", "title"):
+                    self._task_event("task.updated", ticket, f"{f} edited", {"kind": f})
+                elif f == "labels":
+                    self._task_event("task.updated", ticket, "labels changed", {"kind": f})
+                else:
+                    frm = c["from"] if not isinstance(c["from"], (list, dict)) else None
+                    to = c["to"] if not isinstance(c["to"], (list, dict)) else None
+                    self._task_event("task.updated", ticket, f"{f} {frm if frm not in (None, '') else '—'} → "
+                                     f"{to if to not in (None, '') else '—'}", {"kind": f, "from": frm, "to": to})
+            published = True
+        finally:
+            # The queue is already cleared, so if publishing the original change raised (the event store), these
+            # committed settlements would be lost: run them anyway, each on its own so one failing correction does
+            # not lose the rest. The original error wins; with none, the first correction's error surfaces.
+            first = None
+            for tk, ch, ev in queued:
+                try:
+                    self._pipeline_result(tk, ch, ev)
+                except Exception as e:  # noqa: BLE001
+                    log.warning(json.dumps({"msg": "settlement announce failed", "key": tk.get("key"),
+                                            "error": repr(e)[:200]}))
+                    first = first or e
+            if published and first is not None:
+                raise first
 
     def _need_tasks(self):
         if self.tasks is None:
@@ -1708,7 +1754,10 @@ class Daemon(LeadChat, HqDaemon):
             or registry.github_of(ticket["project"])
         owned = self.pipeline.pins() if self.pipeline is not None else {}
         out = []
+        target = (self._project(ticket["project"]) or {}).get("branch") or "main"
         for pr in g.get("prs") if isinstance(g.get("prs"), list) else []:
+            if pr.get("baseRefName") and pr["baseRefName"] != target:
+                continue
             ref = f"{repo}#{pr.get('number')}"
             if ref in refs and ref.lower() not in owned:
                 out.append(self._pr_of(ref, pr))
@@ -1773,7 +1822,7 @@ class Daemon(LeadChat, HqDaemon):
         elif op == "block":
             explain = body.get("explain") if isinstance(body.get("explain"), dict) else \
                 {k: body.get(k) for k in pl.EXPLAIN if body.get(k)}
-            r = self._wrap(pl.block, key, body.get("reason"), actor, explain or None)
+            r = self._wrap(pl.block, key, body.get("reason"), actor, explain or None, body.get("owner"))
         elif op == "role":
             r = self._wrap(pl.role, key, body.get("role"), actor, **meta)
         elif op == "finding":
@@ -1796,7 +1845,8 @@ class Daemon(LeadChat, HqDaemon):
                            body.get("parent"), body.get("priority"), body.get("due"))
         elif op == "criteria":
             r = self._wrap(pl.define, key, actor, body.get("criteria"), body.get("requirements"), body.get("size"),
-                           developer=developer, priority=body.get("priority"), due=body.get("due"))
+                           developer=developer, priority=body.get("priority"), due=body.get("due"),
+                           base=body.get("base"))
         elif op == "plan-review":
             r = self._wrap(pl.plan_review, key, body.get("verdict"), actor, body.get("note"), body.get("blast"),
                            body.get("tests"), body.get("size"), **meta)
@@ -1854,8 +1904,10 @@ class Daemon(LeadChat, HqDaemon):
                 try:
                     posted = await self.notifier.agent_reply(work["key"], self.tasks.get(work["key"])["project"],
                                                              body.get("text"))
-                except Exception:  # noqa: BLE001 — the reply is recorded; Slack being down must not lose it
-                    log.exception("notify: agent reply")
+                except Exception as e:  # noqa: BLE001 — the reply is recorded; Slack being down must not lose it
+                    # Class only, no traceback: the error can quote Slack's answer or the reply's own words (CC-106).
+                    from .notify import error_line
+                    log.warning("notify: agent reply failed: %s", error_line(e))
             return dict(work, posted=posted)
         # Jay's steps reach Claude only with Developer Unlock (typing into Claude is a developer action). The one
         # agent-initiated delivery is a writer handover WITH a checkpoint: one fixed sentence (no free text), to
@@ -2976,12 +3028,21 @@ class Daemon(LeadChat, HqDaemon):
         return self._with_work([ticket])[0]
 
     def task_link(self, key, body, actor="jay"):
+        kind = str(body.get("kind") or "pr")
+        # CC-073: a kind=pr link (add or remove) decides which PR moves, reviews or merges an unpinned ticket
+        # (_ticket_prs, _ticket_automation), so only the lead or Jay may write one; the lead pins with
+        # pipeline_cli link. Allow-list on LEADS, checked before any write, on the same `kind` tasks.link gets.
+        # Limit: `actor` is the self-asserted X-CCD-Actor (a caller that omits it is jay), so this stops
+        # honest or mis-scoped agents, not a hostile one; required actor tokens (Phase 2) close that.
+        if kind == "pr" and actor not in pipeline_mod.LEADS:
+            raise ActionError(403, "a PR link is the lead's or Jay's: the lead pins it "
+                                   "(pipeline_cli link KEY --pr owner/repo#N)")
         ticket, changed = self._wrap(self._need_tasks().link, key, str(body.get("provider") or "github"),
-                                     str(body.get("kind") or "pr"), body.get("ref"), body.get("url"),
+                                     kind, body.get("ref"), body.get("url"),
                                      body.get("title"), actor, None, bool(body.get("remove")))
         if changed:
             self._task_event("task.updated", ticket, f"{'unlinked' if body.get('remove') else 'linked'} "
-                             f"{body.get('kind') or 'pr'} {body.get('ref')}", {"kind": "links"})
+                             f"{kind} {body.get('ref')}", {"kind": "links"})
         return self._with_work([ticket])[0]
 
     def task_import_preview(self):
@@ -3019,7 +3080,8 @@ class Daemon(LeadChat, HqDaemon):
           linked PR approved, no failing or pending check ("–": no checks at all, said as such), not draft,
           ticket IN_REVIEW                                                 → READY_TO_MERGE
           linked PR no longer ready, ticket READY_TO_MERGE                 → IN_REVIEW
-          linked PR merged (found by link, not title), IN_REVIEW/READY_TO_MERGE → VERIFYING
+          linked PR merged into the project's delivery branch, IN_REVIEW/READY_TO_MERGE → VERIFYING
+          (a PR merged into another branch is linked as related work and moves nothing)
 
         A merge moves a ticket once; a reopened ticket waits for a new merge. GitHub keeps listing a merged PR,
         so the move is skipped when automation already made it for that PR (a status event with trigger
@@ -3042,6 +3104,8 @@ class Daemon(LeadChat, HqDaemon):
                 continue
             self._auto_seen[p["key"]] = g.get("asOf")
             data = g["data"]
+            # CC-076: only a merge into the delivery branch is delivery; a stacked PR's merge is related work.
+            target = p.get("branch") or "main"
             # Stored data from before this process started never moves a pinned ticket.
             fresh = bool(g.get("asOf")) and g["asOf"] >= self.started
             if fresh:
@@ -3074,6 +3138,8 @@ class Daemon(LeadChat, HqDaemon):
                             t, _ = self.tasks.link(k, "github", "pr", ref, github.pr_ref_url(ref), pr.get("title"),
                                                    "system:automation", trigger=f"PR #{n} title or branch leads with {k}")
                             self._task_event("task.updated", t, f"linked PR #{n}", {"kind": "links"})
+                        if pr.get("baseRefName") and pr["baseRefName"] != target:
+                            continue  # linked for context; a stacked PR is not this ticket's delivery
                         t = self.tasks.get(k)
                         if not t["branch"] and pr.get("headRefName"):
                             t, ch = self.tasks.update(k, {"branch": pr["headRefName"]}, "system:automation",
@@ -3107,11 +3173,26 @@ class Daemon(LeadChat, HqDaemon):
                 try:
                     ref = f"{p['repo']}#{m['number']}"
                     why = f"PR #{m['number']} merged"
+                    # CC-071's pin is checked before CC-076's delivery-branch rule: the lead named this PR as the
+                    # ticket's delivery, and pin_merged still needs an approval at the merged head.
                     if ref.lower() in pins:
                         if fresh:
                             self._pipeline_result(*self.pipeline.pin_merged(
                                 pins[ref.lower()], ref, m.get("headRefOid"), (m.get("mergeCommit") or {}).get("oid")))
                         continue
+                    base = m.get("baseRefName")
+                    if base != target:
+                        if base:
+                            # Merged into a feature branch (a stacked PR) before it was ever seen open: keep it as
+                            # related work, once (has_link makes a later poll a no-op), and move nothing.
+                            for k in self.tasks.pr_keys(m.get("title", ""), m.get("headRefName") or ""):
+                                if mine(k) and k not in pinned and not self.tasks.has_link(k, "github", "pr", ref):
+                                    t, _ = self.tasks.link(k, "github", "pr", ref, github.pr_ref_url(ref),
+                                                           m.get("title"), "system:automation",
+                                                           trigger=f"PR #{m['number']} merged into {base}")
+                                    self._task_event("task.updated", t, f"linked PR #{m['number']} (merged into {base})",
+                                                     {"kind": "links"})
+                        continue  # an unknown base (null) waits for a poll that knows it
                     for k in self.tasks.keys_linked("github", "pr", ref):
                         if k in pinned or not mine(k):
                             continue
@@ -3746,6 +3827,19 @@ class Daemon(LeadChat, HqDaemon):
                     project=project, ref=ticket, data={"kind": "ui_finding", "run": run, "decision": decision})
         return {"ok": True, "finding": finding, **d}
 
+    def _merge_hold(self, t, w):
+        """Why a Ready to Merge ticket's user check does not count, with the way out, or None (CC-116: the one rule,
+        flow.user_check_owed, behind merge_batch, act_merge and Slack's merge)."""
+        f = {"userCheck": w.get("userCheck"), "criteria": w.get("criteria"), "requirements": w.get("requirements")}
+        code = flow_mod.user_check_owed(f, tuple(w["flow"]["route"]), head=w["review"].get("head"))
+        if not code:
+            return None
+        way = ("the lead has no criteria to pass: it replans the ticket (pipeline_cli replan) and adds one"
+               if not w.get("criteria") else
+               "the lead runs rework and a new commit is checked again, or Jay moves it to In Review in HQ, or drops "
+               "the label that put a user check on its route")
+        return f"{flow_mod.OWED[code]}; {way}"
+
     def merge_batch(self, project, keys=None):
         """The project's Ready-to-Merge tickets Jay can merge now, in merge order, and the ones that cannot.
 
@@ -3765,11 +3859,13 @@ class Daemon(LeadChat, HqDaemon):
             ref = rv.get("pr") or (next(iter(prs)) if len(prs) == 1 else None)
             pr = prs.get(ref) if ref else None
             pin = self.pipeline.pin_of(t["key"])
+            hold = self._merge_hold(t, w)
             foreign = bool(pin) and pin.rpartition("#")[0].lower() != str(registry.github_of(t["project"]) or "").lower()
             # A convenience press, never a bypass: an open gate other than the merge gate itself (plan, UI,
             # deploy, failure) keeps the ticket out, exactly as it would keep it out of a merge by hand.
             reason = ("an open " + str(w["gate"]) + " gate" if w["gate"] not in (None, "merge")
                       else "no approved review" if rv["verdict"] != "APPROVE" or not rv["head"]
+                      else hold if hold
                       else "its PR is in another repository; merge it by hand" if foreign
                       else "the review was not on its pinned PR" if pin and str(rv.get("pr") or "").lower() != pin.lower()
                       else "its PR is not open (or several are linked)" if not pr
@@ -3844,13 +3940,25 @@ class Daemon(LeadChat, HqDaemon):
         name = await self._to_coordinator(project, "merge", text, {"keys": [r["key"] for r in ready]})
         errors = []
         for r in ready:
+            # CC-116: the message went out first, so every ticket (gate or not) is read again: a scope edit or a
+            # hand move during the send leaves it not Ready to Merge or its check owed, and it is an error here
+            # (the coordinator's step 1 checks the same before merging).
+            t2 = self.tasks.get(r["key"])
+            w2 = self.pipeline.work(r["key"])
+            hold = self._merge_hold(t2, w2) if t2["status"] == "READY_TO_MERGE" else None
+            if t2["status"] != "READY_TO_MERGE" or hold:
+                errors.append({"key": r["key"], "error": f"it is no longer ready to merge: "
+                                                         f"{hold or t2['status'].replace('_', ' ').lower()}; not approved"})
+                continue
+            # CC-116 finding 2: head and approval are rechecked for BOTH gate states (a ticket with no gate used to
+            # skip this), together with the eligibility above, so a `ui` label added during the send is caught.
+            if w2["review"]["verdict"] != "APPROVE" or self.pipeline.review_head(r["key"]) != r["head"]:
+                errors.append({"key": r["key"], "error": "its reviewed head or approval changed while the message "
+                                                        "was sent; not approved"})
+                continue
             if r["gate"] != "merge":
                 continue
             # Jay's authorisation, recorded for this exact head (merge:<sha>) — only if the review still covers it.
-            if self.pipeline.review_head(r["key"]) != r["head"]:
-                errors.append({"key": r["key"], "error": "its reviewed head changed while the message was sent; "
-                                                        "not approved"})
-                continue
             try:
                 self._pipeline_result(*self._wrap(self.pipeline.confirm, r["key"], "merge", actor, via),
                                       actor=actor)
