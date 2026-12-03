@@ -593,6 +593,49 @@ Jay talks to the CTO and each project lead in HQ's Messages (docs/API.md, Messag
   --kind claude` in its root pane. It splits, moves, closes and stops nothing; a failed start leaves the workspace
   for Jay to see.
 
+## The weekly budget (CC-064 a, Jay 2026-11-23)
+
+- **Estimates only.** One weekly dollar amount for all apps, split into per-app shares. Every figure is a list-price
+  estimate of the usage ccd can see on this server, labelled "Estimate" and "Not your bill" in the API, the page and every
+  alert. No card data, no payment action, nothing bought or cancelled. Amounts are exact decimals in US dollars (cents,
+  half up); a share is a whole percent.
+- **No budget by default.** With no saved row there is no weekly line and no alert. A level (50, 80, 95, 100) holds and
+  stops nothing in this release; the holds are a later part behind their own switch.
+- **Who sets it.** `POST /api/budgets/week` is Jay with Developer Unlock; an agent actor is refused. Every save is one
+  row of the append-only `budget_changes` table (tasks.db v15: actor, route, time, body; triggers refuse update and delete;
+  rollback runbook `docs/runbooks/tasks-db-v15-rollback.md`). `ccd.db` events keep only 30 days and a body hash, so the table
+  is the durable record of who set the budget. `X-CCD-Actor` is self-asserted until Phase 2, like every Jay-only route; the
+  Developer Unlock secret is the real gate.
+- **Alerts** are Messages rows written by ccd (author `ccd`, shown as CommandCenter), one per line and level per week
+  (a change of amount, tokens or share never re-arms a level; changing the reset day starts a new week, so a level may
+  post again then; changing the reset hour on the reset day, between the old and the new hour, may post a level once
+  more for that week, Jay's answers 414 and 431), posted before they are recorded. A failed post is tried again on the
+  next tick, but only while the same week lasts (limit, Codex round 2, finding 2): each tick works out the current
+  week's alerts only, so if a post fails at the last reading before the weekly reset, that week's alert is lost and is
+  not posted after the reset. Once the row exists ccd keeps what it still owes (the `budget.alert` event, so Slack, and
+  the once-per-week marker in `kv`) in memory and retries only those on every tick, so while ccd keeps running a
+  failing event store or marker never repeats the row or the Slack message (a restart is the exception, below). Two
+  limits (Codex round 2, findings 1 and 3), stated rather than fixed: if the Messages row is saved but reading it back
+  fails, ccd takes the post for failed and the next tick posts the same alert again, so Jay can see it twice (and Slack
+  send it twice); and ccd keeps retrying the alert record (the `budget.alert` event) of a row already posted, even while the
+  meter is stale, because owed events are settled before the staleness check; Slack gets it only where ccd's Slack
+  routing sends that alert.
+  A ccd restart forgets that memory: an event still unwritten at the restart is lost, so Slack never gets that
+  alert, while its Messages row stays and, once the marker was written, is not posted again; and each restart while the
+  marker still cannot be written posts the row once more and, when that row's event is written, sends its Slack message
+  once more. No new alert is posted while the meter has not read the logs for 15 minutes. The event `budget.alert`
+  carries the conversation and message ids and the alert text (amounts and the app's name, no ticket content). Slack
+  gets it only where ccd's Slack routing sends that alert, and every mention of Slack above means that.
+- **Speed limit of the weekly sum** (CC-064, Codex round 3, Jay's answer 446). Once a budget is saved, ccd adds up
+  the week's spend synchronously on its event loop whenever the week's report is built (usage reads, a saved change, the
+  alert check); this is an accepted limit. Each priced usage row is read and added one by one
+  in Python, in exact decimals, and the tokens of unpriced rows are summed in SQL; this is done once for the account
+  line and once for each app line. Codex measured about 0.3 s with 100,000 usage rows in the week and about 3 s with
+  1,000,000; while it runs ccd answers nothing else. A faster grouped sum on a
+  thread was built and taken back: it could not be proven to give the same cents for every price (Decimal rounding at
+  28 digits), the thread opened new ordering questions with the meter's freshness and with settling owed events, and
+  Jay chose the exact old sum with this stated limit instead.
+
 ## Audit trail, actor identity and metering (v2 Phase 1, PR 7)
 
 **Audit trail** (`ccd/audit.py`, tasks.db v9 `audit_events`). One row for every write (`POST/PATCH/PUT/DELETE`)
