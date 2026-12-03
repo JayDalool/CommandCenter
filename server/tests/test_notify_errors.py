@@ -1547,7 +1547,9 @@ def slack_error_violations(src):
 # The five replies in Jay's own Slack thread that still quote an exception: ask_back, unblock, approve, deploy and lead.
 # A KNOWN GAP with its own ticket, not fixed by CC-106 (_record, the sixth, now says a fixed class line). Listed by exact
 # text, and counted below so a sixth is noticed.
-THREAD_REPLY = "esc(getattr(e, 'message', None) or e)"
+# CC-120: the five thread replies now write error_line(e) (a fixed line, ActionError as its HTTP status), not the
+# exception; this text is kept only to count those five sites.
+THREAD_REPLY = "esc(error_line(e))"
 
 
 def _in_thread_reply(node, parents, filename):
@@ -1654,7 +1656,7 @@ class Guards(unittest.TestCase):
     made in another module, a new module that is not listed here (add it to KNOWN_FILES), a nested function or lambda
     (the caught name is followed across them, and a parameter that shadows it is not noticed), a name that shadows
     another, or text sent anywhere but `_fail`, `SlackError` and `log`. The five Slack thread replies in THREAD_REPLY
-    are a known gap. A pass here is not proof that no exception text can reach Slack, the status or the log."""
+    now write error_line(e) (CC-120). A pass here is not proof that no exception text can reach Slack, the status or the log."""
     CCD = pathlib.Path(__file__).resolve().parent.parent / "ccd"
     KNOWN_FILES = ("notify.py", "releasemail.py", "milestone_cli.py")
 
@@ -1668,7 +1670,8 @@ class Guards(unittest.TestCase):
 
     def test_the_notifier_and_the_agent_reply_handler_have_no_alias_rebinding_or_text_in_a_log(self):
         self.assertEqual(binding_violations((self.CCD / "notify.py").read_text(), "notify.py"), [])
-        self.assertEqual((self.CCD / "notify.py").read_text().count(THREAD_REPLY), 5)
+        # Six: the five CC-120 replies plus _record (CC-106), which already wrote the class line.
+        self.assertEqual((self.CCD / "notify.py").read_text().count(THREAD_REPLY), 6)
         self.assertEqual(binding_violations((self.CCD / "daemon.py").read_text(), "daemon.py",
                                             funcs={"task_work_op_async"}), [])
 
@@ -1725,6 +1728,83 @@ class Guards(unittest.TestCase):
             with self.subTest(src):
                 self.assertTrue(slack_error_violations(src), src)
         self.assertEqual(slack_error_violations('raise SlackError(f"{method}: {class_name(e)}")'), [])
+
+
+class ThreadReplyLines(Base):
+    """CC-120: the five Slack thread replies (ask_back, unblock, approve, deploy, lead) say a fixed line, never an
+    exception's own words. A daemon ActionError can carry herdr or OS text ("herdr refused: ..."), so it is written as
+    its HTTP status only. Each reply is driven through the real method with the daemon call made to raise."""
+
+    def setUp(self):
+        super().setUp()
+        self.n.allows = lambda *a, **k: True            # the Slack-reply setting is not what these tests cover
+        self.n._same = lambda *a, **k: True             # the DM shown is the one being answered
+
+    @staticmethod
+    def _raisers():
+        from ccd.daemon import ActionError
+
+        class Rich(Exception):
+            message = f"{WORDS} {URL}"
+        return [RuntimeError(WORDS), Rich(WORDS), OSError(13, WORDS, f"/srv/{MARK}/x"), ValueError(URL),
+                ActionError(502, f"herdr refused: {WORDS} {URL}"), ActionError(403, WORDS)]
+
+    @staticmethod
+    def _boom(exc):
+        async def boom(*a, **k):
+            raise exc
+        return boom
+
+    def _check(self, logs, r, did, prefix, exc):
+        self.assertEqual(r["did"], did)
+        self.assertTrue(r["say"].startswith(prefix), r["say"])
+        self.assertIn(notify.error_line(exc), r["say"])
+        self.assertNotIn(MARK, r["say"])
+        self.assertNotIn("wss://", r["say"])
+        self.assertNotIn("Evergreen", r["say"])
+        self.assertClean(logs, r["say"])
+
+    def test_ask_back_says_a_fixed_line(self):
+        for exc in self._raisers():
+            with self.subTest(type(exc).__name__), Logs() as logs:
+                self.d.slack_ask_back = self._boom(exc)
+                r = run(self.n.ask_back("CC-104", "is it ready?", "commandcenter"))
+                self._check(logs, r, "ask_back_failed", "Could not send that: ", exc)
+
+    def test_unblock_says_a_fixed_line(self):
+        for exc in self._raisers():
+            with self.subTest(type(exc).__name__), Logs() as logs:
+                self.d.slack_unblock = self._boom(exc)
+                r = run(self.n.unblock("CC-104", "rework", "fix the test", {"textHash": "x", "since": 1}))
+                self._check(logs, r, "unblock_failed", "Could not do that: ", exc)
+
+    def test_approve_says_a_fixed_line(self):
+        for exc in self._raisers():
+            with self.subTest(type(exc).__name__), Logs() as logs:
+                self.d.slack_confirm = self._boom(exc)
+                r = run(self.n.approve("CC-104", "failure", {"project": "commandcenter", "textHash": "x", "since": 1}))
+                self._check(logs, r, "approve_failed", "Could not approve: ", exc)
+
+    def test_deploy_says_a_fixed_line(self):
+        for exc in self._raisers():
+            with self.subTest(type(exc).__name__), Logs() as logs:
+                self.d.slack_deploy = self._boom(exc)
+                self.n._deploy = lambda key: {"plan": {"steps": []}}      # the plan Jay's "deploy" answers
+                with mock.patch.object(notify, "plan_digest", lambda plan: "abc"):
+                    r = run(self.n.deploy_go("CC-104", {"planHash": "abc", "project": "commandcenter"}))
+                self._check(logs, r, "deploy_failed", "Could not confirm: ", exc)
+
+    def test_lead_says_a_fixed_line(self):
+        for exc in self._raisers():
+            with self.subTest(type(exc).__name__), Logs() as logs:
+                self.d.deliver_to_lead = self._boom(exc)
+                r = run(self.n.to_lead("commandcenter", "hello", "CC-104"))
+                self._check(logs, r, "lead_failed", "Could not pass that on: ", exc)
+
+    def test_error_line_for_an_action_error_is_its_status_only(self):
+        from ccd.daemon import ActionError
+        self.assertEqual(notify.error_line(ActionError(409, f"herdr refused: {WORDS}")), "refused, HTTP 409")
+        self.assertEqual(notify.error_line(ActionError(900, WORDS)), notify.UNEXPECTED)     # not a status: no number
 
 
 if __name__ == "__main__":
