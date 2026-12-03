@@ -1024,10 +1024,8 @@ class Notifier:
             self.store.put("notify:last_dm", self.last_dm)
         if item is not None and ts:
             self.threads[f"{cid}:{ts}"] = dict(item, at=self.clock())
-            # A quiet list's root is never pruned (CC-085): once gone, a reply there would reach the CTO as Jay's words.
-            old = [k for k, v in self.threads.items() if v.get("type") != "quiet_list"]
-            if len(old) > THREADS_MAX:
-                for k in sorted(old, key=lambda k: self.threads[k].get("at") or 0)[:len(old) - THREADS_MAX]:
+            if len(self.threads) > THREADS_MAX:
+                for k in sorted(self.threads, key=lambda k: self.threads[k].get("at") or 0)[:len(self.threads) - THREADS_MAX]:
                     del self.threads[k]
             self.store.put("notify:threads", self.threads)
         return ts
@@ -1266,9 +1264,6 @@ class Notifier:
         if kind == "chat.reply":
             await self.relay_reply(ev)
             return
-        if kind == "chat.quiet_list":
-            await self.quiet_list_dm(ev)
-            return
         if kind == "alert.raised" and ev.get("source") == "alerts" and not ev.get("project"):
             await self.post(self.conf["cto_channel"], f":warning: {esc(ev.get('text'))}")
             return
@@ -1288,26 +1283,6 @@ class Notifier:
         text = self.alert_text(ev)
         if text:
             await self.post(chan, text)
-
-    async def quiet_list_dm(self, ev):
-        """CC-085: the weekly quiet-ticket list as one DM. Not a chat.reply: that relays as the CTO into Jay's last CTO
-        thread. Only ccd's own row counts (never an agent's), and whole ticket lines only, so Slack never cuts one."""
-        chat, data = getattr(self.d, "chat", None), ev.get("data") or {}
-        row = chat.db.execute("SELECT author, ref, text FROM messages WHERE id=?", (data.get("messageId"),)).fetchone() \
-            if chat is not None and self.settings["slack"] else None
-        if not row or row[:2] != ("ccd", "quiet-list"):
-            return
-        lines = esc(row[2]).split("\n")
-        first = next((i for i, x in enumerate(lines) if "/#/tasks/" in x), len(lines))
-        out, rows = lines[:first], [x for x in lines[first:] if "/#/tasks/" in x]
-        for x in rows:
-            if len("\n".join(out + [x])) > 3800:
-                break
-            out.append(x)
-        shown = len(out) - first
-        total = data["count"] if type(data.get("count")) is int else len(rows)
-        await self.post("dm", "\n".join(out + ([f"+{total - shown} more in Command Center, Messages"]
-                                               if total > shown else [])), item={"type": "quiet_list"})
 
     async def team_step(self, ev, chan):
         """One step of a ticket, in the ticket's own thread in its project's channel, under the seat that recorded
@@ -1536,10 +1511,6 @@ class Notifier:
     async def _handle_reply(self, cid, item, text):
         if not text:
             return {"did": "empty"}
-        if item and item.get("type") == "quiet_list":
-            # Automatic and from no agent: nothing in a reply may close, approve, answer or reach a lead from here.
-            return {"did": "quiet_list", "say": "Nothing was done: this list is automatic. Open a ticket from it, or "
-                                                "write to its lead."}
         if item and item.get("type") == "test":
             # The test DM's own thread: say the reply arrived and pass it to no one (it used to reach the CTO).
             return {"did": "test_reply", "say": "Got it: your Slack replies reach CommandCenter. This reply went to "

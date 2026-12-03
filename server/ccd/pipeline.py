@@ -165,7 +165,7 @@ STALE_OPTIONS = ("Cancel it", "Keep it")   # the task check's question; "Cancel 
 # CC-085: the weekly "Still needed?" list. A ticket question was tried first and rejected: it became a start gate, hid
 # real plan/failure holds and tangled with answer delivery. The list is a Messages line only and writes no question.
 SWEEP_QUIET = 5 * 86400    # no recorded progress for this long
-SWEEP_EVERY = 7 * 86400    # one list per week, kept in the daemon's store so a restart does not resend it
+SWEEP_EVERY = 7 * 86400    # one list per week; the last list's Messages row is the stamp (Chat.last_at), so a restart does not resend it
 # The ten stages Jay sees (spec §24). The canonical statuses stay as they are underneath.
 VISIBLE_STAGES = ("Planning", "Implementing", "Reviewing", "UI Testing", "Verifying", "Ready to Merge", "Deploying",
                   "Needs Jay", "Blocked", "Closed")
@@ -2438,13 +2438,13 @@ class Pipeline:
             out.append(self._tx(key, "system:automation", fn))
         return out
 
-    def quiet_tickets(self, now=None, heads=None):
+    def quiet_tickets(self, now=None):
         """CC-085: open tickets with no recorded progress in SWEEP_QUIET, as [{key, status, days}], oldest first. Reads
-        only and returns no title (a title is agent-written text), so a reminder can never block a start, hide a gate or
-        leak words into Slack. Progress is a pipeline step, a status move, a linked PR or, from `heads` (the daemon's
-        {'repo#n': [head, moved_at]}), a push to a linked PR. Skipped: a ticket Jay is already being asked about, one at
-        a gate, and one of a paused project."""
-        now, heads = _now() if now is None else now, heads or {}
+        only and returns no title (a title is agent-written text). Progress is what ccd itself records on the ticket
+        (Jay's answer 457): any pipeline step (handoffs and Jay's answers included) or a status change, the same rule as
+        the 48-hour idle clock; PR pushes are not watched. A push counts only through a step or status move ccd records
+        for it. Skipped: a ticket Jay is already being asked about, one at a gate, and one of a paused project."""
+        now = _now() if now is None else now
         out = []
         for key, tid, project, status, created, gate in self.db.execute(
                 "SELECT t.key, t.id, t.project, t.status, t.created_at, w.gate FROM tickets t LEFT JOIN ticket_work w "
@@ -2455,13 +2455,8 @@ class Pipeline:
                 continue
             last = self.db.execute(
                 "SELECT MAX(at) FROM ticket_events WHERE ticket_id=? AND kind != ? AND "
-                # Only a linked PR is progress: a URL, commit or imported legacy ID says nothing about work (CC-085).
-                "(kind LIKE 'pipeline.%' OR field = 'status' OR (kind = 'linked' AND field = 'pr'))",
-                (tid, flow_mod.STALE_KIND)).fetchone()[0]
-            # lower(): a pin may spell the repository in another letter case than the poll (CC-071).
-            pushes = [(heads.get(r.lower()) or (0, 0))[1] for (r,) in self.db.execute(
-                "SELECT ref FROM ticket_links WHERE ticket_id=? AND provider='github' AND kind='pr'", (tid,))]
-            since = max(last or 0, created or 0, *pushes)
+                "(kind LIKE 'pipeline.%' OR field = 'status')", (tid, flow_mod.STALE_KIND)).fetchone()[0]
+            since = max(last or 0, created or 0)
             if now - since >= SWEEP_QUIET:
                 out.append((since, tid, {"key": key, "status": status, "days": int((now - since) // 86400)}))
         return [t for _, _, t in sorted(out, key=lambda x: x[:2])]

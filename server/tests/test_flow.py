@@ -788,35 +788,71 @@ class StillNeeded(Base):
         return [t["key"] for t in self.pl.quiet_tickets(now=at)]
 
     def test_the_five_day_cutoff(self):
+        """c17: exactly 5 days is quiet, one second less is not; days says 5."""
         k = self.sized()
-        t0 = pipeline._now()
-        self.assertEqual(self.quiet(t0 + 4.9 * self.DAY), [])
-        self.assertEqual(self.quiet(t0 + 5.1 * self.DAY), [k])
-        self.assertEqual(self.pl.quiet_tickets(now=t0 + 5.1 * self.DAY)[0]["days"], 5)
+        t0 = self.ts.db.execute("SELECT MAX(at) FROM ticket_events WHERE kind LIKE 'pipeline.%'").fetchone()[0]
+        self.ts.db.execute("UPDATE tickets SET created_at=0 WHERE key=?", (k,))
+        self.assertEqual(self.quiet(t0 + 5 * self.DAY - 1), [])
+        self.assertEqual(self.quiet(t0 + 5 * self.DAY), [k])
+        self.assertEqual(self.pl.quiet_tickets(now=t0 + 5 * self.DAY)[0]["days"], 5)
 
-    def test_a_step_is_progress_and_a_ticket_waiting_on_jay_is_skipped(self):
-        k = self.sized()
-        t0 = pipeline._now()
-        with mock.patch.object(pipeline, "_now", return_value=t0 + 4 * self.DAY):
-            self.pl.role(k, "planner", "agent:planner", session="i")             # a pipeline step at day 4
-        self.assertEqual(self.quiet(t0 + 8 * self.DAY), [])                       # only 4 quiet days since
-        self.assertEqual(self.quiet(t0 + 9.5 * self.DAY), [k])
-        self.pl.ask(k, ["Which format?"], "agent:coordinator")                    # waiting on Jay: skipped
-        self.assertEqual(self.quiet(t0 + 30 * self.DAY), [])
+    def at_day(self, day, fn):
+        """Record something on the ticket as if it were `day` days from now (both stores keep their own clock)."""
+        t = pipeline._now() + day * self.DAY
+        with mock.patch.object(pipeline, "_now", return_value=t), mock.patch("ccd.tasks._now", return_value=t):
+            fn()
 
-    def test_a_pushed_head_and_a_jay_answer_are_progress(self):
-        k = self.sized()
+    def test_each_ccd_record_is_progress_and_nothing_else_is(self):
+        """c17 (answer 457: progress = ccd's records): a step, a handoff, Jay's answer or a status change at day 4 keeps a
+        ticket off the list at day 8 and it is listed at day 9; a comment, a link, a title edit and a stale mark are not."""
         t0 = pipeline._now()
-        self.ts.link(k, "github", "pr", "O/R#1", None, None, "jay")               # the pin may spell the repository in capitals
-        heads = {"o/r#1": [HEAD, t0 + 4 * self.DAY]}                              # the daemon's record, lower-case keys
-        self.assertEqual(self.pl.quiet_tickets(now=t0 + 9 * self.DAY - 1, heads=heads), [])        # 4 d 23 h 59 m 59 s
-        self.assertEqual([t["key"] for t in self.pl.quiet_tickets(now=t0 + 9 * self.DAY, heads=heads)], [k])   # exactly 5 d
-        self.assertEqual(self.quiet(t0 + 9 * self.DAY), [k])                      # without heads: the old cutoff
+
+        def mk():
+            k = self.sized()
+            self.ts.db.execute("UPDATE tickets SET status='IN_PROGRESS' WHERE key=?", (k,))
+            return k
+        kinds = {}
+        k = kinds["step"] = mk()
+        self.at_day(4, lambda: self.pl.role(k, "planner", "agent:planner", session="i"))
+        k = kinds["handoff"] = mk()
+        self.at_day(4, lambda: self.pl.handoff(k, {"next": "x"}, "agent:coordinator"))
+        k = kinds["answer"] = mk()
         self.pl.ask(k, ["Which format?"], "agent:coordinator")
         qid = self.pl.work(k)["questions"][-1]["id"]
-        with mock.patch.object(pipeline, "_now", return_value=t0 + 14 * self.DAY):
-            self.pl.answer(k, [{"id": qid, "answer": "CSV"}], "jay")             # Jay's answer
-        self.assertEqual(self.quiet(t0 + 18 * self.DAY), [])
+        self.at_day(4, lambda: self.pl.answer(k, [{"id": qid, "answer": "CSV"}], "jay"))
+        k = kinds["status"] = mk()
+        self.at_day(4, lambda: self.ts.update(k, {"status": "IN_REVIEW"}, "jay"))
+        for name, k in kinds.items():
+            self.assertNotIn(k, self.quiet(t0 + 8 * self.DAY), name)
+            self.assertIn(k, self.quiet(t0 + 9 * self.DAY + 60), name)
+        nothing = {}
+        k = nothing["comment"] = mk()
+        self.at_day(4, lambda: self.ts.comment(k, "a note", "jay"))
+        k = nothing["url"] = mk()
+        self.at_day(4, lambda: self.ts.link(k, "url", "url", "https://example.com/x", "https://example.com/x", None, "jay"))
+        k = nothing["legacy"] = mk()
+        self.at_day(4, lambda: self.ts.link(k, "legacy", "legacy_id", "OLD-1", None, None, "jay"))
+        k = nothing["github pr link"] = mk()
+        self.at_day(4, lambda: self.ts.link(k, "github", "pr", "o/r#9", None, None, "jay"))
+        k = nothing["title"] = mk()
+        self.at_day(4, lambda: self.ts.update(k, {"title": "A new title"}, "jay"))
+        k = nothing["stale mark"] = mk()
+        self.pl.sweep_stale(now=t0 + 3 * self.DAY)                                # the first sweep marks without events
+        nothing["stale mark 2"] = mk()
+        self.at_day(4, lambda: self.pl.sweep_stale(now=t0 + 4 * self.DAY))
+        self.assertTrue(self.ts.db.execute("SELECT 1 FROM ticket_events WHERE kind=?", (flow.STALE_KIND,)).fetchone())
+        for name, k in nothing.items():
+            self.assertIn(k, self.quiet(t0 + 5.5 * self.DAY), name)
+
+    def test_an_open_question_skips_a_ticket_and_an_answered_one_does_not(self):
+        k = self.sized()
+        far = pipeline._now() + 30 * self.DAY
+        self.assertEqual(self.quiet(far), [k])
+        self.pl.ask(k, ["Which format?"], "agent:coordinator")                    # waiting on Jay: skipped
+        self.assertEqual(self.quiet(far), [])
+        qid = self.pl.work(k)["questions"][-1]["id"]
+        self.pl.answer(k, [{"id": qid, "answer": "CSV"}], "jay")
+        self.assertEqual(self.quiet(pipeline._now() + 30 * self.DAY), [k])
 
     def test_every_open_status_is_listed_oldest_first_without_a_title(self):
         keys = {}
@@ -868,18 +904,6 @@ class StillNeeded(Base):
         k = self.sized()
         self.ts.update(k, {"status": "CANCELLED"}, "jay")
         self.assertEqual(self.quiet(pipeline._now() + 30 * self.DAY), [])
-
-    def test_only_a_linked_pr_is_progress_not_a_url_or_legacy_id(self):
-        k = self.sized()
-        t0 = pipeline._now()
-        with mock.patch("ccd.tasks._now", return_value=t0 + 4 * self.DAY):
-            self.ts.link(k, "url", "url", "https://example.com/x", "https://example.com/x", None, "jay")
-            self.ts.link(k, "legacy", "legacy_id", "OLD-1", None, None, "jay")
-        self.assertEqual(self.quiet(t0 + 5.5 * self.DAY), [k])                    # still quiet
-        k2 = self.sized()
-        with mock.patch("ccd.tasks._now", return_value=t0 + 4 * self.DAY):
-            self.ts.link(k2, "github", "pr", "o/r#9", None, None, "jay")
-        self.assertNotIn(k2, self.quiet(t0 + 5.5 * self.DAY))                     # a PR link counts
 
 
 class Shapes(Base):

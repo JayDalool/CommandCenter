@@ -9,7 +9,6 @@ import unittest
 from pathlib import Path
 
 from ccd import coordid, pty, records, registry
-from ccd import pipeline as pipeline_mod
 from ccd.pipeline import Pipeline, needs_acceptance, visible_stage  # noqa: F401
 from ccd.tasks import TaskError
 
@@ -775,7 +774,7 @@ class ControlRoomApi(PipelineApi):
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()}
 
     def test_the_weekly_quiet_list_is_one_row_that_is_its_own_stamp_also_after_a_restart(self):
-        """CC-085 c10, c12, c13: one Messages row a week from ccd (not agent:cto), no title, nothing written to tasks.db."""
+        """CC-085 c16, c18, c19: one Messages row a week from ccd (not agent:cto), no title, nothing written to tasks.db."""
         from ccd import chat as chat_mod
         from ccd.store import Store
         self._chat_on()
@@ -783,15 +782,21 @@ class ControlRoomApi(PipelineApi):
         before = self._dump()
         msg = self._list_at(self.T0)
         self.assertEqual((msg["conversation"], msg["side"], msg["author"], msg["ref"]), ("cto", "lead", "ccd", "quiet-list"))
-        self.assertIn("written by no agent", msg["text"])
-        self.assertIn("SV-056 IN_PROGRESS", msg["text"])
-        self.assertIn("/#/tasks/SV-056", msg["text"])
+        lines = msg["text"].split("\n")
+        self.assertIn("written by no agent", lines[0])
+        self.assertIn("http://localhost:7777/", lines[1])                              # the address, once
+        self.assertEqual(msg["text"].count("http://localhost:7777"), 1)
+        self.assertRegex(lines[2], r"^SV-056 IN_PROGRESS \d+d #/tasks/SV-056$")
         self.assertNotIn(self.MARK, msg["text"])                                       # no title, ever
-        self.assertEqual(self._dump(), before)                                         # c12: every table identical
-        kinds = [e["kind"] for e in self.store.since(0)]
-        self.assertIn("chat.quiet_list", kinds)
-        self.assertNotIn("chat.reply", kinds)                                          # that kind relays as the CTO
-        self.assertNotIn(self.MARK, json.dumps(self.store.since(0)))
+        self.assertEqual(self._dump(), before)                                         # c18: every table identical
+        events = self.store.since(0)
+        self.assertIn("chat.quiet_list", [e["kind"] for e in events])
+        self.assertNotIn("chat.reply", [e["kind"] for e in events])                    # that kind relays as the CTO
+        ev = next(e for e in events if e["kind"] == "chat.quiet_list")
+        self.assertEqual((ev["ref"], ev["project"]), (None, None))                     # tech review C6: no ref, project, key
+        self.assertNotIn("SV-056", json.dumps(ev))
+        self.assertNotIn("localhost", json.dumps(ev))
+        self.assertNotIn(self.MARK, json.dumps(events))
         self.assertIsNone(self._list_at(self.T0 + 3 * 86400))
         self.assertIsNone(self._list_at(self.T0 + 7 * 86400 - 60))                     # 6 d 23 h 59 m
         self.store.close()                                                             # a ccd restart: both databases reopen
@@ -814,47 +819,79 @@ class ControlRoomApi(PipelineApi):
         self.tickets.db.execute("UPDATE ticket_questions SET answered_at=1, answer='x' WHERE id=?", (q,))
         self.assertIsNotNone(self._list_at(self.T0))                                   # an empty one did not use up the week
 
-    def test_the_list_waits_15_minutes_after_start_and_quiet_hours_and_names_stale_github_data(self):
+    def test_the_list_waits_15_minutes_after_start_and_has_no_quiet_hours(self):
+        """c19: no GitHub or quiet-hours conditions any more (answer 457), only the start hold."""
         self._chat_on()
         self.ticket("INBOX")
         self.assertIsNone(self._list_at(self.T0, started_ago=899))                     # 14 min 59 s
-        self.assertIsNone(self._list_at(self.T0 + 10 * 3600))                          # 22:00 in Winnipeg: quiet hours
-        msg = self._list_at(self.T0, started_ago=900)
+        msg = self._list_at(self.T0 + 10 * 3600, started_ago=900)                      # exactly 15 min, 23:00 in Winnipeg
         self.assertIsNotNone(msg)
-        line2 = msg["text"].split("\n")[1]
-        self.assertTrue(line2.startswith("GitHub data is old for "), msg["text"])      # nothing was polled
-        self.assertNotIn("gauzemate", line2)                                           # a paused project is never named
-        self.assertIn("samvision", line2)
-        week = self.T0 + 8 * 86400
-        for p in self.daemon.cfg["projects"]:
-            self.daemon.gh[p["key"]] = {"asOf": week - 10, "data": {"prs": []}}
-        self.daemon.gh_repos.clear()
-        self.assertNotIn("GitHub data is old", self._list_at(week)["text"])
+        self.assertNotIn("GitHub", msg["text"])
 
-    def test_150_tickets_are_all_shown_and_400_end_in_whole_lines_and_a_count(self):
+    def _bases(self):
+        return [n for n in (21, 100, 1000, 1001, 50000)]
+
+    def _addr(self, n):
+        return "https://" + "h" * (n - 8)
+
+    def _tickets(self, count, start=100000):
+        for n in range(start, start + count):
+            self.tickets.create("gyst", "t", number=n, status="READY_TO_IMPLEMENT")
+        self.tickets.db.execute("UPDATE tickets SET created_at=1 WHERE project='gyst'")   # 5-digit days
+
+    def test_150_worst_case_tickets_fit_for_any_link_base(self):
+        """CC-085 c16 (answer 457: fix the line cap): the address is printed once, so 150 whole lines fit at any length."""
+        import re
+        from ccd import chat as chat_mod
         self._chat_on()
-        for n in range(1, 151):
-            self.tickets.create("gyst", "t", number=n, status="READY_TO_IMPLEMENT")
-        self.daemon.notifier = type("N", (), {"conf": {"link_base": "https://" + "h" * 40 + ".example.test"},
-                                              "settings": None})()
-        self.assertIsNotNone(self._list_at(self.T0))
-        first = self.daemon.chat.history("cto")[0]["text"].split("\n")
-        self.assertEqual(sum("/#/tasks/" in x for x in first), 150)
-        for n in range(151, 401):
-            self.tickets.create("gyst", "t", number=n, status="READY_TO_IMPLEMENT")
-        msg = self._list_at(self.T0 + 7 * 86400)
-        lines = msg["text"].split("\n")
-        self.assertLessEqual(len(msg["text"]), 16000)
-        shown = [x for x in lines if "/#/tasks/" in x]
-        self.assertRegex(lines[-1], r"^\+\d+ more$")
-        self.assertEqual(len(shown) + int(lines[-1][1:].split()[0]), 400)
-        self.assertTrue(all(x.endswith("/#/tasks/" + x.rsplit("/", 1)[1]) and x.rsplit("/", 1)[1].startswith("GYST-")
-                            for x in shown))                                           # each address whole, ends with its key
-        for extra in range(1, 16):   # the "+N more" line must fit at every base length, not only this one
-            self.daemon.notifier.conf = {"link_base": "https://" + "h" * (40 + extra) + ".example.test"}
-            text = self._list_at(self.T0 + (7 * extra + 7) * 86400)["text"]
-            self.assertLessEqual(len(text), 16000)
-            self.assertRegex(text.split("\n")[-1], r"^\+\d+ more$")
+        self._tickets(150)
+        self.daemon.notifier = type("N", (), {"conf": {}, "settings": None})()
+        for i, n in enumerate(self._bases()):
+            self.daemon.notifier.conf = {"link_base": self._addr(n)}
+            text = self._list_at(self.T0 + i * 7 * 86400)["text"]
+            lines = text.split("\n")
+            self.assertLessEqual(len(text), chat_mod.TEXT_MAX, n)
+            self.assertEqual(self.daemon.chat.history("cto")[-1]["text"], text)
+            for k in range(100000, 100150):
+                self.assertEqual(sum(1 for x in lines if re.fullmatch(rf"GYST-{k} READY_TO_IMPLEMENT \d{{5}}d #/tasks/GYST-{k}", x)), 1)
+            self.assertFalse(any(x.startswith("+") for x in lines), n)
+            self.assertEqual(self._addr(n) in lines[1], n <= 1000, n)                  # shown at 1,000, left out at 1,001
+            self.assertEqual(text.count(self._addr(n)), 1 if n <= 1000 else 0)
+
+    def test_400_tickets_end_in_whole_lines_and_a_count_at_every_link_base(self):
+        import re
+        from ccd import chat as chat_mod, tasks
+        self._chat_on()
+        self._tickets(400)
+        self.daemon.notifier = type("N", (), {"conf": {}, "settings": None})()
+        for i, n in enumerate(self._bases()):
+            self.daemon.notifier.conf = {"link_base": self._addr(n)}
+            text = self._list_at(self.T0 + i * 7 * 86400)["text"]
+            lines = text.split("\n")
+            self.assertLessEqual(len(text), chat_mod.TEXT_MAX, n)
+            shown = [x for x in lines if "/#/tasks/" in x or re.search(r" #/tasks/", x)]
+            shown = [x for x in shown if x.startswith("GYST-")]
+            self.assertTrue(all(re.fullmatch(r"(GYST-\d+) \S+ \d+d #/tasks/\1", x) for x in shown), n)   # never cut
+            self.assertRegex(lines[-1], r"^\+\d+ more$")
+            self.assertEqual(len(shown) + int(lines[-1][1:].split()[0]), 400, n)
+        # The arithmetic behind it, from the real limits: key 25, longest status, 5-digit days.
+        line = 25 + 1 + max(map(len, tasks.ALL_STATUSES)) + 1 + 6 + 1 + len("#/tasks/") + 25
+        head = 400 + len("Ticket pages: ") + 1000 + len("/ followed by each line's #/tasks/KEY")
+        self.assertLess(head + 150 * (line + 1) + 20, chat_mod.TEXT_MAX)
+
+    def test_an_odd_link_address_is_left_out_and_the_list_is_still_sent(self):
+        """Tech review C2: a newline, an invisible character or a credential in link_base would fail chat's text check at
+        every poll and no list would ever be sent."""
+        self._chat_on()
+        self.ticket("INBOX")
+        self.daemon.notifier = type("N", (), {"conf": {}, "settings": None})()
+        for i, bad in enumerate(("https://a.test\nhttps://b.test", "https://a.test\u200b", "https://u:p@h.test", "https://a b.test")):
+            self.daemon.notifier.conf = {"link_base": bad}
+            msg = self._list_at(self.T0 + i * 7 * 86400)
+            self.assertIsNotNone(msg, repr(bad))
+            self.assertIn("your Command Center address", msg["text"].split("\n")[1])
+            self.assertNotIn("a.test", msg["text"])
+            self.assertNotIn("h.test", msg["text"])
 
     def test_a_failed_write_leaves_no_stamp_and_a_failed_event_sends_no_second_list(self):
         self._chat_on()
@@ -888,67 +925,6 @@ class ControlRoomApi(PipelineApi):
         self.assertNotIn(self.MARK, "\n".join(cm.output))
         self.assertIn("ValueError", "\n".join(cm.output))
         self.daemon._stopping = False
-
-    def _heads(self):
-        return self.daemon.store.get("sweep:pr_heads")[0]
-
-    def test_a_polled_head_is_recorded_once_dated_by_its_first_sight_and_moves_with_a_push(self):
-        """CC-085 c11: key-led and hand-linked PRs; first sight is no push; a moved head is; nothing is written to a ticket."""
-        from unittest import mock
-        from .helpers import pr
-        self.tickets.create("samvision", "plain", number=91, status="IN_PROGRESS")
-        before = self._dump()
-        self.gh.data["samvision"]["prs"] = [dict(pr(191, "SV-091: x"), headRefOid="a1" * 20)]
-        self.poll()
-        key = "jaydalool/samvisionai#191"
-        self.assertEqual(self._heads()[key], ["a1" * 20, 1790899200.0])                # updatedAt 2026-10-02, not now
-        dump = self._dump()
-        dump["ticket_events"] = [e for e in dump["ticket_events"] if e[4] != "linked"]
-        self.assertEqual({t: v for t, v in dump.items() if t not in ("tickets", "ticket_links", "ticket_events")},
-                         {t: v for t, v in before.items() if t not in ("tickets", "ticket_links", "ticket_events")})
-        self.poll()
-        self.assertEqual(self._heads()[key][1], 1790899200.0)                          # same head: unchanged
-        with mock.patch("ccd.daemon._now", return_value=1.9e9):
-            self.gh.data["samvision"]["prs"] = [dict(pr(191, "SV-091: x"), headRefOid="b2" * 20)]
-            self.poll()
-        self.assertEqual(self._heads()[key], ["b2" * 20, 1.9e9])                       # a push
-        self.gh.data["samvision"]["prs"] = [dict(pr(191, "SV-091: x"), headRefOid="")]
-        self.poll()
-        self.assertEqual(self._heads()[key], ["b2" * 20, 1.9e9])                       # no head: the entry stays
-        self.gh.data["samvision"]["prs"] = []
-        self.poll()
-        self.assertNotIn(key, self._heads())                                           # a closed PR leaves
-        q = self.daemon.pipeline.quiet_tickets
-        self.assertEqual(q(now=1.9e9 + 4.9 * 86400, heads={key: ["x", 1.9e9]}), [])
-
-    def test_the_head_record_survives_an_error_a_bad_node_and_a_failing_store_without_touching_tickets(self):
-        from unittest import mock
-        from .helpers import pr
-        self.tickets.create("samvision", "plain", number=92, status="IN_PROGRESS")
-        self.daemon.store.put("sweep:pr_heads", {"other/repo#5": ["h", 5.0]})
-        good = dict(pr(192, "SV-092: x"), headRefOid="c3" * 20, updatedAt="garbage")
-        # Malformed nodes go to the recorder directly: the rest of the snapshot refuses them before it gets this far.
-        self.daemon._note_heads("JayDalool/SamVisionAI", [None, {"number": "7"}, {"title": "no number"}, good])
-        self.gh.data["samvision"]["prs"] = [good]
-        self.poll()
-        h = self._heads()
-        self.assertEqual(h["other/repo#5"], ["h", 5.0])                                # other repositories stay
-        self.assertEqual(h["jaydalool/samvisionai#192"][0], "c3" * 20)                 # a good node beside bad ones
-        self.assertEqual(self.tickets.get("SV-092")["status"], "IN_REVIEW")
-        self.daemon._note_heads("JayDalool/SamVisionAI", {"error": "x"})              # an error answer wipes nothing
-        self.assertEqual(self._heads(), h)
-        self.tickets.create("samvision", "plain", number=93, status="IN_PROGRESS")
-        self.gh.data["samvision"]["prs"] = [good, dict(pr(193, "SV-093: x"), headRefOid="d4" * 20)]
-        put = self.daemon.store.put
-
-        def fail_for_heads(key, value):
-            if key == "sweep:pr_heads":
-                raise RuntimeError(self.MARK)
-            return put(key, value)
-        with mock.patch.object(self.daemon.store, "put", fail_for_heads), self.assertLogs("ccd", "WARNING") as cm:
-            self.poll()
-        self.assertNotIn(self.MARK, "\n".join(cm.output))
-        self.assertEqual(self.tickets.get("SV-093")["status"], "IN_REVIEW")           # automation went on as before
 
     def test_the_task_check_sends_one_fixed_message_to_the_idle_coordinator(self):
         self.ticket("INBOX")

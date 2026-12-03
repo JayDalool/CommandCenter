@@ -1787,118 +1787,31 @@ class OverHttp(unittest.TestCase):
         self.assertEqual((t.status_code, t.json()["mail"], len(server.sent)), (200, True, 1))
 
 
-class QuietListSlack(unittest.TestCase):
-    """CC-085: the weekly quiet-ticket list reaches Slack as one DM from ccd, and a reply in its thread does nothing."""
+class QuietListNeverReachesSlack(unittest.IsolatedAsyncioTestCase):
+    """CC-085 (answer 457, tech review C3): the weekly quiet-ticket list is a Messages row only. Run through the real
+    daemon and notifier, not a hand-built event: main relays chat.reply to Slack, so the event the daemon really emits must
+    be one the notifier ignores."""
 
-    def setUp(self):
+    async def test_the_real_event_posts_nothing_and_dms_nobody(self):
         from ccd import chat as chat_mod
         base = tempfile.mkdtemp()
-        self.chat = chat_mod.Chat(os.path.join(base, "chat.db"), os.path.join(base, "files"), 1 << 20)
-        self.addCleanup(self.chat.close)
-        self.now = [at(12)]
-        self.n, self.d, self.slack, _ = make(clock=lambda: self.now[0], settings={"slack": True})
-        self.d.chat = self.chat
-
-    def row(self, text, author="ccd", ref="quiet-list"):
-        return self.chat.add("cto", "lead", author, text, via="cli", ref=ref)
-
-    def event(self, msg, count=None, kind="chat.quiet_list"):
-        data = {"conversation": "cto", "messageId": msg["id"]}
-        if count is not None:
-            data["count"] = count
-        run(self.n.on_event({"source": "chat", "kind": kind, "data": data}))
-
-    def lines(self, tickets, base="http://localhost:7777"):
-        return "\n".join(["Automatic weekly list from Command Center, written by no agent.", "GitHub data is old for gyst: x"]
-                         + [f"GYST-{i} IN_PROGRESS 9d {base}/#/tasks/GYST-{i}" for i in range(1, tickets + 1)])
-
-    def test_one_dm_from_ccd_with_no_name_or_icon_and_whole_lines_also_after_jay_wrote_in_cto(self):
-        self.n.threads["msg:5"] = {"type": "origin", "channel": "CCTO", "ts": "9.0", "conversation": "cto",
-                                   "at": self.now[0] - 60}              # Jay wrote in #cto a minute ago
-        self.event(self.row(self.lines(3)), count=3)
-        self.assertEqual(len(self.slack.posts), 1)
-        p = self.slack.posts[0]
-        self.assertEqual((p["channel"], p["thread"], p["as"]), ("DJAY", None, None))
-        self.assertNotIn("*", p["text"].split("\n")[0][:2])
-        self.assertIn("GYST-3 IN_PROGRESS 9d http://localhost:7777/#/tasks/GYST-3", p["text"])
-        self.assertIn("GitHub data is old for gyst", p["text"])
-
-    def test_400_tickets_fit_one_post_after_escaping_and_the_count_adds_up(self):
-        base = "http://a&b.example.test/" + "p" * 40
-        self.event(self.row(self.lines(120, base) + "\n+280 more"), count=400)   # Messages holds what fits 16,000 characters
-        text = self.slack.posts[0]["text"]
-        self.assertLessEqual(len(text), notify.POST_LIMIT)
-        self.assertIn("&amp;", text)
-        shown = text.count("/#/tasks/GYST-")
-        last = text.split("\n")[-1]
-        self.assertEqual(last, f"+{400 - shown} more in Command Center, Messages")
-        self.assertTrue(all(x.endswith(x.rsplit("/", 1)[1]) and "GYST-" in x.rsplit("/", 1)[1]
-                            for x in text.split("\n") if "/#/tasks/" in x))        # no line cut in the middle
-
-    def test_only_ccds_own_row_is_posted_and_slack_off_makes_no_call(self):
-        self.event(self.row(self.lines(2), author="agent:cto"), count=2)
-        self.event(self.row(self.lines(2), ref="other"), count=2)
-        self.event({"id": 999}, count=2)                                           # no such message
-        self.assertEqual([p for p in self.slack.posts if "Automatic weekly" in p["text"]], [])
-        self.n.update_settings({"slack": False})
-        before = len(self.slack.posts)
-        self.event(self.row(self.lines(2)), count=2)
-        self.assertEqual(len(self.slack.posts), before)
-
-    def test_a_failing_post_is_not_tried_twice(self):
-        calls = []
-
-        def fail(*a, **kw):
-            calls.append(a)
-            raise notify.SlackError("down")
-        self.slack.post = fail
-        self.event(self.row(self.lines(2)), count=2)
-        self.assertEqual(len(calls), 1)
-
-    def reply_in_thread(self, text, thread=None):
-        return self.reply_n(text, thread)
-
-    def reply_n(self, text, thread):
-        self.k = getattr(self, "k", 0) + 1
-        return run(self.n.on_slack({"event": {"type": "message", "user": JAY, "text": text, "channel": "DJAY",
-                                              "ts": f"77.{self.k}", "thread_ts": thread}}))
-
-    def test_nothing_in_the_lists_thread_closes_approves_answers_or_reaches_a_lead(self):
-        self.event(self.row(self.lines(2)), count=2)
-        ts = self.slack.posts[0]["ts"]
-        self.d.questions["GYST-1"] = [{"id": 305, "text": "A?", "kind": "choice", "options": ["x", "y"], "answer": None}]
-        self.d.needs_list = [need("GYST-1", "questions", None, "gyst", "Claude needs 1 answer: x")]
-        for text in ("close 3 and 5", "approve", "merge", "deploy", "fix it", "yes", "305 1", "recommended", "which one?",
-                     "1"):
-            before = len(self.slack.posts)
-            r = self.reply_n(text, ts)
-            self.assertEqual(r["did"], "quiet_list", text)
-            self.assertEqual(len(self.slack.posts), before + 1)
-            self.assertEqual(self.slack.posts[-1]["text"], r["say"])
-            self.assertEqual(self.slack.posts[-1]["thread"], ts)
-        self.assertEqual((self.d.delivered, self.d.answered, self.d.confirmed, self.d.merged, self.d.deploys), ([], [], [], [], []))
-        self.assertFalse(hasattr(self.d, "asked_back") or hasattr(self.d, "unblocked"))
-        self.assertEqual(self.reply_n("   ", ts)["did"], "empty")                  # empty text stays what it was
-
-    def test_the_lists_thread_root_is_never_pruned_but_ordinary_ones_still_are(self):
-        self.event(self.row(self.lines(2)), count=2)
-        ts = self.slack.posts[0]["ts"]
-        for i in range(1100):
-            self.now[0] += 1
-            run(self.n.post("dm", f"x{i}", item={"type": "test"}))
-            self.n.threads[f"msg:{i}"] = {"type": "origin", "channel": "DJAY", "ts": "1.0", "at": self.now[0]}
-        run(self.n.post("dm", "last", item={"type": "test"}))
-        ordinary = [k for k, v in self.n.threads.items() if v.get("type") != "quiet_list"]
-        self.assertEqual(len(ordinary), notify.THREADS_MAX)
-        self.assertNotIn("DJAY:2.0", self.n.threads)                                 # the oldest ordinary root went first
-        again = notify.Notifier(self.d, {"ntfy_url": "https://ntfy.sh/topic-abcdef",
-                                         "notify": {"slack": {"jay_member_id": JAY}}}, slack=self.slack,
-                                clock=lambda: self.now[0], env_path=os.path.join(tempfile.mkdtemp(), "none.env"))
-        again.settings["slack"] = True
-        for notifier in (self.n, again):
-            self.n = notifier
-            r = self.reply_n("close it", ts)
-            self.assertEqual(r["did"], "quiet_list")
-        self.assertEqual(self.d.delivered, [])
-        newest = self.slack.posts[-3]
-        self.assertEqual(self.reply_n("hello", newest["ts"])["did"], "test_reply")   # a newer ordinary root still answers
+        store = Store(os.path.join(base, "ccd.db"))
+        ts = TaskStore(":memory:", [{"key": "samvision", "name": "SamVision", "prefix": "SV"}])
+        d = Daemon(cfg(meter={"enabled": False}), store, None, tasks=ts)
+        d.chat = chat_mod.Chat(os.path.join(base, "chat.db"), os.path.join(base, "files"), 1 << 20)
+        self.addCleanup(d.chat.close)
+        slack = FakeSlack()
+        d.notifier = n = notify.Notifier(d, {"notify": {"slack": {"jay_member_id": JAY}}}, slack=slack,
+                                         ntfy=lambda *a, **k: None, env_path=os.path.join(base, "none.env"))
+        n.update_settings({"slack": True})
+        ts.create("samvision", "Valuation")
+        far = d.chat.clock() + 30 * 86400
+        d.chat.clock = lambda: far
+        d.started = far - 3600
+        self.assertIsNotNone(d.weekly_quiet_list())                  # the row is written, with an event for Messages
+        events = [e for e in store.since(0) if e["kind"].startswith("chat.")]
+        self.assertEqual([e["kind"] for e in events], ["chat.quiet_list"])
+        before = len(slack.posts)
+        for e in events:
+            await n.on_event(e)
+        self.assertEqual((len(slack.posts), slack.uploads), (before, []))
