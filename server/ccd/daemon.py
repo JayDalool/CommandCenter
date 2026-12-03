@@ -2051,7 +2051,9 @@ class Daemon(LeadChat, HqDaemon):
         try:
             await self.act_prompt(r["paneId"], text)
         except ActionError as e:
-            return False, e.message
+            # CC-120: a 502 is "herdr refused: <herdr or OS text>", so only its status is returned. The other refusals
+            # are ccd's own wording (e.g. "the agent is working ..."), which is kept for the UI.
+            return False, f"refused, HTTP {e.status}" if e.status == 502 else e.message
         return True, None
 
     async def task_answers(self, key, body, actor="jay", developer=False, via=None):

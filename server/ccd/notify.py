@@ -317,6 +317,15 @@ def error_line(e):
         # The text ccd put in it (args[0], a plain str), never str(e): a subclass could override __str__.
         text = e.args[0] if e.args else ""
         return text if type(text) is str else UNEXPECTED
+    try:
+        from .daemon import ActionError
+    except Exception:  # noqa: BLE001 — daemon is always loaded in the running process; without it no ActionError exists
+        ActionError = ()
+    if ActionError and issubclass(type(e), ActionError):
+        # CC-120: a daemon ActionError's message can carry herdr or OS text ("herdr refused: ..."), and the Slack thread
+        # replies that quote this line go out to Slack, so only its HTTP status is written.
+        code = _small_int(getattr(e, "status", None), 100, 599)
+        return f"refused, HTTP {code}" if code is not None else UNEXPECTED
     name = class_name(e)
     if name == UNEXPECTED:
         return name
@@ -1634,15 +1643,15 @@ class Notifier:
         try:
             r = await self.d.slack_ask_back(key, text)
         except Exception as e:  # noqa: BLE001
-            return {"did": "ask_back_failed", "say": f"Could not send that: {esc(getattr(e, 'message', None) or e)}"}
+            return {"did": "ask_back_failed", "say": f"Could not send that: {esc(error_line(e))}"}
         if r.get("delivered"):
             return {"did": "asked_back",
                     "say": "Sent to the agent. Its answer comes back in this thread; your answers still go here too."}
         if r.get("noSession"):
             return await self.to_lead(project, text, key)
         return {"did": "ask_back_undelivered",
-                "say": "Not delivered: " + esc(str(r.get("reason") or "the task session was not reached"))
-                + ". Try again in a minute."}
+                # CC-120: the daemon's reason is not written here; a fixed line, as the other failure replies are.
+                "say": "Not delivered: the task session was not reached. Try again in a minute."}
 
     def _questions_thread(self, key):
         """(channel id, ts) of the latest questions DM for this ticket, or None."""
@@ -1717,7 +1726,8 @@ class Notifier:
             elif to == "lead":
                 said = "Answered. Saved for the project's lead in Messages; it reads it when it runs."
             else:
-                said = "Answered. Not delivered yet: " + esc(str(r.get("reason") or "no session was reached")) + "."
+                # CC-120: the reason is not written (see ask_back); a fixed line.
+                said = "Answered. Not delivered yet: no session was reached."
         return {"did": "answered", "say": said}
 
     # ----- answering from anywhere in Slack (Jay, 2026-11-30) -----
@@ -1891,7 +1901,7 @@ class Notifier:
         try:
             r = await self.d.slack_unblock(key, op, reason[:300])
         except Exception as e:  # noqa: BLE001
-            return {"did": "unblock_failed", "say": f"Could not do that: {esc(getattr(e, 'message', None) or e)}"}
+            return {"did": "unblock_failed", "say": f"Could not do that: {esc(error_line(e))}"}
         said = ("Back to implementation: Claude fixes it in the same worktree and it returns to review on the new head."
                 if op == "rework" else "Back to planning: Claude re-plans it.")
         return {"did": f"unblocked_{op}",
@@ -1935,7 +1945,7 @@ class Notifier:
             r = await (self.d.slack_confirm(key, gate, plan_hash=item.get("planHash")) if gate in PLAN_GATES
                        else self.d.slack_confirm(key, gate))
         except Exception as e:  # noqa: BLE001
-            return {"did": "approve_failed", "say": f"Could not approve: {esc(getattr(e, 'message', None) or e)}"}
+            return {"did": "approve_failed", "say": f"Could not approve: {esc(error_line(e))}"}
         said = {"failure": "Blocker cleared; the task resumes.", "ui": "UI accepted.",
                 "plan": "Plan approved; implementation starts."}.get(gate, "Approved.")
         d = ((r or {}).get("work") or {}).get("deploy") or {}
@@ -1966,7 +1976,7 @@ class Notifier:
         try:
             r = await self.d.slack_deploy(key, item["planHash"])
         except Exception as e:  # noqa: BLE001
-            return {"did": "deploy_failed", "say": f"Could not confirm: {esc(getattr(e, 'message', None) or e)}"}
+            return {"did": "deploy_failed", "say": f"Could not confirm: {esc(error_line(e))}"}
         return {"did": "deploy_confirmed",
                 "say": "Deploying by this plan. The result comes in the ticket's thread."
                 + ("" if (r or {}).get("delivered", True) else " The task session was not running to hear it: open "
@@ -1982,7 +1992,7 @@ class Notifier:
             r = await deliver(conversation, text, via="slack", ref=ref, author="jay")
         except Exception as e:  # noqa: BLE001
             return {"did": "lead_failed", "project": conversation,
-                    "say": f"Could not pass that on: {esc(getattr(e, 'message', None) or e)}"}
+                    "say": f"Could not pass that on: {esc(error_line(e))}"}
         delivery = (r or {}).get("delivery")
         say = {"nudged": f"Sent to {who}.", "queued": f"Sent; {who} sees it when it finishes what it is doing.",
                "lead-offline": f"Saved, but {who} is not running. Open Messages in CommandCenter to start it.",
