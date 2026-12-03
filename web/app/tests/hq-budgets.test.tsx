@@ -387,6 +387,29 @@ describe("Budgets: the weekly budget", () => {
     expect(status(panel(c))).toBe("An app was removed. Check the shares, then save.");
   });
 
+  // Codex round 8 (answer 456): the two cases the undo test above did not pin.
+  it("pause an active app, then unpause it: the note clears", async () => {
+    const roster = (apps: BudgetWeek["apps"], shares: Record<string, number>, changedAt: number) =>
+      WEEK({ apps, settings: { ...WEEK().settings!, shares }, changedAt });
+    const { c } = await editAmountThenRefresh(withZero, withZero);
+    const step = async (w: BudgetWeek) => {
+      vi.spyOn(app.api, "usage").mockResolvedValue(USAGE(w));
+      await act(async () => { vi.advanceTimersByTime(60_000); });
+      for (let i = 0; i < 4; i++) await act(async () => {});
+    };
+    await step(roster([APPS[0], { ...APPS[1], paused: true }, APPS[2]], { samvision: 100, gyst: 0, mfe: 0 }, 1795400001));
+    expect(status(panel(c))).toBe("GYST was paused. Check the shares, then save.");
+    await step(roster([APPS[0], APPS[1], APPS[2]], { samvision: 60, gyst: 40, mfe: 0 }, 1795400002));
+    expect(status(panel(c))).toBe("");
+  });
+
+  it("unpausing an app that started paused shows no note", async () => {
+    const startPaused = WEEK({ apps: [APPS[0], APPS[1], { ...APPS[2], paused: true }], settings: { ...WEEK().settings!, shares: { samvision: 60, gyst: 40, mfe: 0 } } });
+    const { c, refresh } = await editAmountThenRefresh(startPaused, WEEK({ ...withZero, changedAt: 1795400001 }));
+    await refresh();
+    expect(status(panel(c))).toBe("");
+  });
+
   it("no roster change during an edit shows no note", async () => {
     const { c, refresh } = await editAmountThenRefresh(withZero, WEEK({ ...withZero, changedAt: 1795400001 }));
     await refresh();
