@@ -24,6 +24,7 @@ import time
 from pathlib import Path
 
 from . import __version__, autonomy, coordid, coordinators, github, ledger, merge_policy, model, profiles, registry, sources
+from . import chat as chat_mod
 from . import flow as flow_mod
 from . import release as release_mod
 from . import pipeline as pipeline_mod
@@ -383,6 +384,7 @@ class Daemon(LeadChat, HqDaemon):
         meter_cfg = (cfg.get("meter") or {}) if isinstance(cfg, dict) else {}
         self.meter = meter_mod.Meter(tasks.db, roots=meter_cfg.get("roots"), attribute=self._meter_attribute) \
             if has_db and meter_cfg.get("enabled", True) else None
+        self._budget_owed = {}      # weekly alerts posted but not fully written yet (event, marker); see budget_tick
         self.meter_read_at = None   # last successful meter pass (time.time()); None until the first one
         # Onboarding groundwork (D-024 proposed; Jay 2026-10-23): agent registration records, drafts, validation,
         # reads and the shadow budget report (D-033). Off unless config.json says "onboarding_groundwork": true; read
@@ -2889,6 +2891,7 @@ class Daemon(LeadChat, HqDaemon):
                 self.meter_read_at = time.time()          # budgets treat spend as Unknown when this is old (D-024 cl. 17)
                 if n:
                     log.info(json.dumps({"msg": "usage metered", "rows": n}))
+                self.budget_tick()
             except Exception as e:  # noqa: BLE001 — metering is a record; it never affects anything else
                 log.warning(json.dumps({"msg": "usage scan failed", "error": repr(e)[:200]}))
             await asyncio.sleep(self.METER_EVERY)
@@ -2902,11 +2905,137 @@ class Daemon(LeadChat, HqDaemon):
                 budgets[key] = b
         return budgets
 
+    # ---------- the weekly budget (CC-064 a) ----------
+
+    def _budget_apps(self):
+        return {p["key"]: p.get("name") or p["key"] for p in self._projects()}
+
+    def _budget_paused(self):
+        return [k for k in self._budget_apps() if registry.paused(k)]
+
+    def _budget_settings(self):
+        """The newest saved weekly budget body, or None: with none there are no weekly lines and no alerts."""
+        db = getattr(self.tasks, "db", None)
+        row = self.tasks.latest_budget_change("settings") if db is not None else None
+        return row["body"] if row else None
+
+    def budget_week_state(self, now=None):
+        """The weekly budget for /api/usage: lines with levels, the settings, who last saved them. Works with the
+        onboarding groundwork off. Every dollar figure is an estimate and says so."""
+        now = time.time() if now is None else now
+        db = getattr(self.tasks, "db", None)
+        apps = self._budget_apps()
+        if db is None:
+            return {"enabled": False, "lines": [], "apps": [], "currency": "USD", "estimate": True,
+                    "note": budgets_mod.ESTIMATE}
+        row = self.tasks.latest_budget_change("settings")
+        settings = row["body"] if row else None
+        # An app added after the last save has no share yet (0); one that no longer exists drops out.
+        if settings is not None:
+            # CC-064: a paused app owns no share, even if it was paused after the save (its line reads "no budget").
+            settings = dict(settings, shares={a: 0 if registry.paused(a) else settings["shares"].get(a, 0) for a in apps})
+        out = budgets_mod.week_report(db, now, settings, apps, meter_at=self.meter_read_at, names=apps)
+        out["apps"] = [{"key": k, "name": n, "paused": bool(registry.paused(k))} for k, n in apps.items()]
+        out["defaultWeek"] = dict(budgets_mod.DEFAULT_WEEK)
+        out["changedAt"], out["changedBy"] = (row["at"], row["actor"]) if row else (None, None)
+        return out
+
+    def budget_settings_set(self, body, actor="jay", developer=False):
+        """POST /api/budgets/week {weekUsd, weekTokens?, shares, week?}: Jay with Developer Unlock saves the
+        weekly estimated-dollar budget and each app's share (whole percent, summing to 100). Appends a
+        budget_changes row; changes no work and holds nothing."""
+        if actor != "jay" or not developer:
+            raise ActionError(403, "Developer Unlock required: the budget is Jay's")
+        ts = self._need_tasks()          # CC-064: task system off is a controlled 503 like every task route, not a 500
+        try:
+            clean = budgets_mod.clean_settings(body, list(self._budget_apps()), paused=self._budget_paused())
+        except budgets_mod.BudgetError as e:
+            raise ActionError(400, str(e))
+        ts.add_budget_change(actor, "hq", "settings", clean)
+        self._event("action", "action.budget_settings", "weekly budget saved", data={"kind": "budget_settings"})
+        return self.budget_week_state()
+
+    def budget_tick(self, now=None):
+        """After each meter pass: post one Messages alert per line and level per week (50, 80, 95, 100). Nothing is
+        posted until the meter has read the logs lately (the spend is then unknown), except that the alert record
+        (the event) still owed for an alert already posted is retried first, stale or not; Slack gets it only where
+        ccd's Slack routing sends that alert. Post first, then record. A failed post is tried again
+        next tick, but only in the same week (CC-064, Codex round 2, finding 2: a failure at the last reading before
+        the reset loses that week's alert), and a post whose row was saved but could not be read back looks failed, so
+        the next tick posts it again (finding 1). Once the Messages row exists, ccd keeps what it still owes (the event, the
+        marker) in memory and retries only those every tick, so a failing event store or marker never repeats the
+        row or the Slack message. A ccd restart forgets that memory: an event still unwritten at the restart is lost,
+        so Slack never gets that alert, while its Messages row stays and, once the marker was written, is not posted
+        again; and each restart while the marker still cannot be written posts the row once more and, when that
+        row's event is written, sends its Slack message once more (the marker is then the only record). Returns the
+        alerts posted."""
+        now = time.time() if now is None else now
+        posted = []
+        try:
+            if self.chat is None or getattr(self.tasks, "db", None) is None or self._budget_settings() is None:
+                return posted
+            for k, o in list(self._budget_owed.items()):   # what an earlier tick posted but could not write yet
+                self._budget_settle(k, o)
+            state = self.budget_week_state(now)
+            if state["stale"]:
+                return posted
+            for line in state["lines"]:
+                conv = chat_mod.CTO if line["scope"] == "account" else line["key"]
+                if conv not in self.chat_ids():
+                    continue
+                key = f"budget:alerts:{line['scope']}:{line['key']}:{state['weekKey']}"
+                owed = self._budget_owed.get(key)
+                rec = self.store.get(key)[0]
+                if owed:                                    # still unwritten: memory is the record, not the store
+                    rec = {"sent": sorted(set((rec or {}).get("sent", [])) | set(owed["rec"]["sent"]))}
+                level, rec = budgets_mod.alert_due(line, rec)
+                if level is None:
+                    continue
+                text = budgets_mod.alert_text(line, state["weekKey"])
+                try:
+                    msg = self.chat.add(conv, "lead", "ccd", text, via="cli")
+                except Exception as e:  # noqa: BLE001 — not recorded, so the next tick tries again
+                    log.warning(json.dumps({"msg": "budget alert not posted", "line": key, "error": repr(e)[:160]}))
+                    continue
+                posted.append({"line": key, "level": level, "conversation": conv, "messageId": msg["id"]})
+                # budget.alert, not chat.reply: no lead wrote it, and Slack posts it as the app (notify.py).
+                ev = (("budget", "budget.alert", text), {
+                    "severity": "warn" if level >= 95 else "info", "project": None if conv == chat_mod.CTO else conv,
+                    "data": {"kind": "budget_alert", "conversation": conv, "messageId": msg["id"]}})
+                # A later level keeps an earlier level's unwritten event (it is a different message).
+                owed = {"rec": rec, "wrote": False, "events": (owed["events"] if owed else []) + [ev]}
+                self._budget_owed[key] = owed
+                self._budget_settle(key, owed)
+        except Exception as e:  # noqa: BLE001 — an alert is a notice; it never affects the meter loop
+            log.warning(json.dumps({"msg": "budget tick failed", "error": repr(e)[:200]}))
+        return posted
+
+    def _budget_settle(self, key, owed):
+        """Write what a posted alert still owes: its event (Slack follows it) and its once-per-week marker. Each is
+        tried on its own and again on every tick until it lands, and nothing here posts a Messages row, so a failing
+        event store or marker can never repeat the alert (CC-064, Codex round 1). Done: the entry is dropped."""
+        while owed["events"]:
+            args, kw = owed["events"][0]
+            try:
+                self._event(*args, **kw)
+                owed["events"].pop(0)
+            except Exception as e:  # noqa: BLE001
+                log.warning(json.dumps({"msg": "budget alert event not recorded", "line": key, "error": repr(e)[:160]}))
+                break
+        if not owed["wrote"]:
+            try:
+                self.store.put(key, owed["rec"])
+                owed["wrote"] = True
+            except Exception as e:  # noqa: BLE001
+                log.warning(json.dumps({"msg": "budget alert not recorded", "line": key, "error": repr(e)[:160]}))
+        if owed["wrote"] and not owed["events"]:
+            self._budget_owed.pop(key, None)
+
     def usage_state(self, days=14):
         if self.meter is None:
-            return {"available": False}
+            return {"available": False, "budgetWeek": self.budget_week_state()}
         budgets = self._profile_budgets()
-        return dict(self.meter.summary(days, budgets), available=True,
+        return dict(self.meter.summary(days, budgets), available=True, budgetWeek=self.budget_week_state(),
                     note="Estimate at Anthropic list prices; subscription plans are not billed per token. "
                          "Codex usage is counted in tokens only. Budgets are shown, not enforced.")
 
