@@ -1801,6 +1801,27 @@ class ThreadReplyLines(Base):
                 r = run(self.n.to_lead("commandcenter", "hello", "CC-104"))
                 self._check(logs, r, "lead_failed", "Could not pass that on: ", exc)
 
+    def test_a_reason_the_daemon_returns_never_reaches_slack(self):
+        """CC-120 review: _nudge_task's reason (from an ActionError the daemon built out of herdr text) comes back as a
+        return value, not an exception, so the reply must not write it. Fed through both 'Not delivered' replies."""
+        raw = {"delivered": False, "reason": f"herdr refused: {WORDS} {URL}"}
+        with Logs() as logs:
+            async def undelivered(*a, **k):
+                return dict(raw)
+            self.d.slack_ask_back = undelivered
+            r = run(self.n.ask_back("CC-104", "is it ready?", "commandcenter"))
+            self.assertEqual(r["did"], "ask_back_undelivered")
+            self.assertTrue(r["say"].startswith("Not delivered: "), r["say"])
+            self.assertClean(logs, r["say"])
+        with Logs() as logs:
+            async def saved(*a, **k):
+                return dict(raw, complete=True)
+            self.d.task_answers = saved
+            r = run(self.n._record("CC-104", [{"id": 305, "answer": "1"}]))
+            self.assertEqual(r["did"], "answered")
+            self.assertIn("Not delivered yet: no session was reached.", r["say"])
+            self.assertClean(logs, r["say"])
+
     def test_error_line_for_an_action_error_is_its_status_only(self):
         from ccd.daemon import ActionError
         self.assertEqual(notify.error_line(ActionError(409, f"herdr refused: {WORDS}")), "refused, HTTP 409")

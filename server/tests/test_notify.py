@@ -581,7 +581,8 @@ class Replies(ReplyBase):
         self.d.ask_back_result = {"delivered": False, "reason": "the agent is working"}
         r = self.reply("why not both?", ts)
         self.assertEqual(r["did"], "ask_back_undelivered")
-        self.assertIn("the agent is working", self.slack.posts[-1]["text"])
+        # CC-120: the daemon's reason is not written to Slack (it can carry herdr text); the reply says a fixed line.
+        self.assertIn("Not delivered: the task session was not reached", self.slack.posts[-1]["text"])
         self.assertEqual(self.d.answered, [])
 
     def test_an_agent_reply_for_a_client_project_or_with_no_thread(self):

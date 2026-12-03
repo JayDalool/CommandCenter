@@ -1650,8 +1650,8 @@ class Notifier:
         if r.get("noSession"):
             return await self.to_lead(project, text, key)
         return {"did": "ask_back_undelivered",
-                "say": "Not delivered: " + esc(str(r.get("reason") or "the task session was not reached"))
-                + ". Try again in a minute."}
+                # CC-120: the daemon's reason is not written here; a fixed line, as the other failure replies are.
+                "say": "Not delivered: the task session was not reached. Try again in a minute."}
 
     def _questions_thread(self, key):
         """(channel id, ts) of the latest questions DM for this ticket, or None."""
@@ -1726,7 +1726,8 @@ class Notifier:
             elif to == "lead":
                 said = "Answered. Saved for the project's lead in Messages; it reads it when it runs."
             else:
-                said = "Answered. Not delivered yet: " + esc(str(r.get("reason") or "no session was reached")) + "."
+                # CC-120: the reason is not written (see ask_back); a fixed line.
+                said = "Answered. Not delivered yet: no session was reached."
         return {"did": "answered", "say": said}
 
     # ----- answering from anywhere in Slack (Jay, 2026-11-30) -----
