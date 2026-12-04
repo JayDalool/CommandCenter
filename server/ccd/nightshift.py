@@ -62,7 +62,6 @@ def _now():
 
 TOP_BORDER_RE = re.compile(r"\s*(?:[╭┌][─━]+[╮┐]|[─━]+)\s*")
 BOTTOM_BORDER_RE = re.compile(r"\s*(?:[╰└][─━]+[╯┘]|[─━]+)\s*")
-EMPTY_BOX_RE = re.compile(r"[╭┌][─━]+[╮┐]\n(?:[│┃][ \t]*[│┃]\n)*[╰└][─━]+[╯┘]\Z")
 PROMPT_RE = re.compile(r"^\s*(?:[│┃]\s*)?(?:>|❯)(?:\s+(.*?))?\s*(?:[│┃])?\s*$")
 
 
@@ -71,7 +70,7 @@ def input_is_empty(text):
     lines = str(text or "").splitlines()[-60:]
     at = next((i for i in range(len(lines) - 1, -1, -1) if PROMPT_RE.match(lines[i])), None)
     if at is None:
-        return True if EMPTY_BOX_RE.search("\n".join(lines).rstrip()) else None
+        return None
     typed = (PROMPT_RE.match(lines[at]).group(1) or "").strip()
     if typed:
         # CC-113: the pane's plain text loses the dim styling that distinguishes a suggestion from a typed quote.

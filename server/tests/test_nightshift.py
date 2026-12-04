@@ -211,7 +211,7 @@ class InputLine(unittest.TestCase):
         self.assertTrue(input_is_empty(f"done.\n{self.RULE}\n\u276f \n{self.RULE}\n  ? for shortcuts"))
         self.assertTrue(input_is_empty(f"{self.RULE}\n> \n{self.RULE}"))
         self.assertTrue(input_is_empty(f">\n{self.RULE}"))
-        self.assertTrue(input_is_empty("done.\n" + self.BOX.format("").replace("> ", "")))
+        self.assertIsNone(input_is_empty("done.\n" + self.BOX.format("").replace("> ", "")))
 
     def test_a_draft_is_not_empty(self):
         self.assertFalse(input_is_empty("done.\n" + self.BOX.format("fix the thing, then".ljust(14))))
