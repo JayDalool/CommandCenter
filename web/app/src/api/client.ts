@@ -1,4 +1,4 @@
-import type { ReleaseState, WorkModeState } from "./types";
+import type { QcState, ReleaseState, WorkModeState } from "./types";
 import { getToken } from "./auth";
 import { askReenter, devExpired, devSession } from "./developer";
 import type { AnswersResult, CoordinatorState, GoLiveResult, MergeReady, MergeResult, NightShiftState, UiTestsState, TaskCheckResult, TaskRecord, TicketWork,
@@ -127,6 +127,14 @@ export class Api {
   /** Every project's latest UI test run and Jay's decisions. */
   uiTests() {
     return this.req<UiTestsState>("GET", "/api/ui-tests");
+  }
+  /** HQ QC cards (CC-122): what shipped to live, newest release first, with Jay's latest pass or fail. */
+  qcCards() {
+    return this.req<QcState>("GET", "/api/qc/cards");
+  }
+  /** Jay's pass or fail on one QC card (Developer Unlock). A fail (with a note) goes to the project's lead once. */
+  qcDecide(key: string, result: "pass" | "fail", note: string) {
+    return this.req<{ ok: boolean; key: string; result: string; lead?: string }>("POST", "/api/qc/decide", { key, result, note });
   }
   /** Project Operating Profiles and Jay's decisions (policy/): read-only. */
   profiles() {

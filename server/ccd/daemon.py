@@ -3870,6 +3870,82 @@ class Daemon(LeadChat, HqDaemon):
         name = await self._to_coordinator(project, "ui-test", text, {})
         return {"ok": True, "project": project, "coordinator": name}
 
+    def qc_state(self):
+        """The HQ QC cards (CC-122): tickets shipped to live, newest release first, each with Jay's latest pass or
+        fail. Read only; the live release is what web/current serves, the UI test lines are docs/jay/UI_TESTS.md."""
+        from . import qc as qc_mod
+        if self.tasks is None:
+            raise ActionError(503, "the task system is off")
+        db = self.tasks.db
+        share = Path(os.environ.get("CCD_SHARE_DIR", Path.home() / ".local" / "share" / "command-center"))
+        stamp, live_sha = qc_mod.live_release(share / "web" / "current")
+        repo = Path(__file__).resolve().parents[2]
+        merges = []
+        for key, title, project, merge in db.execute(
+                "SELECT t.key, t.title, t.project, w.merge FROM tickets t JOIN ticket_work w ON w.ticket_id=t.id "
+                "WHERE w.merge IS NOT NULL ORDER BY t.id DESC LIMIT 400").fetchall():
+            m = json.loads(merge or "{}")
+            if m.get("sha"):
+                merges.append({"key": key, "title": title, "project": project, "sha": m["sha"],
+                               "link": f"#/tasks/{key}"})
+        shipped = []
+        if live_sha:
+            releases = qc_mod.release_names(share / "web" / "releases")
+            shipped = qc_mod.shipped_records(repo, merges, releases, live_sha)
+            # version: the short sha of the earliest release that has the ticket (its release time is shippedAt).
+            by_stamp = dict(releases)
+            for s_ in shipped:
+                s_["version"] = by_stamp.get(s_.get("shippedAt") or "", "")
+        verdicts = {}
+        for key, kind, data, at in db.execute(
+                "SELECT t.key, e.kind, e.data, e.at FROM ticket_events e JOIN tickets t ON t.id=e.ticket_id "
+                "WHERE e.kind IN ('qc.pass','qc.fail') ORDER BY e.id"):
+            verdicts[key] = {"result": "pass" if kind == "qc.pass" else "fail",
+                             "note": json.loads(data or "{}").get("note", ""), "at": at}
+        try:
+            ui_text = (repo / "docs" / "jay" / "UI_TESTS.md").read_text(encoding="utf-8")
+        except OSError:
+            ui_text = ""
+        cards = qc_mod.build_cards(shipped, qc_mod.ui_test_lines(ui_text), verdicts)
+        return {"live": {"stamp": stamp, "sha": live_sha}, "cards": cards}
+
+    def act_qc(self, key, result, note, actor="jay", developer=False):
+        """Jay's pass or fail on one QC card (CC-122). Recorded as a ticket event, so it survives a restart. A fail
+        needs a note, and a second fail on a card that is still failed is refused: the lead gets it once."""
+        from . import qc as qc_mod
+        if actor != "jay" or not developer:
+            raise ActionError(403, "Developer Unlock required: deciding a QC card")
+        if self.tasks is None:
+            raise ActionError(503, "the task system is off")
+        if result not in ("pass", "fail"):
+            raise ActionError(400, "result must be pass or fail")
+        try:
+            text = qc_mod.check_note(note)
+        except ValueError as e:
+            raise ActionError(400, str(e))
+        if result == "fail" and not text:
+            raise ActionError(400, "a fail needs a note")
+        key = str(key or "").upper()
+        db = self.tasks.db
+        row = db.execute("SELECT id, project FROM tickets WHERE key=?", (key,)).fetchone()
+        if row is None:
+            raise ActionError(404, "no such ticket")
+        tid, project = row
+        last = db.execute("SELECT kind FROM ticket_events WHERE ticket_id=? AND kind IN ('qc.pass','qc.fail') "
+                          "ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
+        if result == "fail" and last and last[0] == "qc.fail":
+            raise ActionError(409, "this card already failed; the lead has the note")
+        at = tasks_mod._now()
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            self.tasks._audit(tid, actor, f"qc.{result}", data={"note": text}, at=at)
+            self.tasks._touch(tid, at)
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+        return {"ok": True, "key": key, "result": result, "project": project}
+
     def ui_tests_state(self):
         """Every project's latest UI test run (report, findings with Jay's decisions), its fix mode, recent runs."""
         out = {}
