@@ -3905,11 +3905,15 @@ class Daemon(LeadChat, HqDaemon):
                 "WHERE e.kind IN ('screenshot','image','link') ORDER BY e.id"):
             shots.setdefault(key, []).append(ref)
         merges = []
-        for key, title, plan, merge in db.execute(
-                "SELECT t.key, t.title, w.plan, w.merge FROM tickets t JOIN ticket_work w ON w.ticket_id=t.id "
+        for tid, key, title, plan, merge in db.execute(
+                "SELECT t.id, t.key, t.title, w.plan, w.merge FROM tickets t JOIN ticket_work w ON w.ticket_id=t.id "
                 "WHERE w.merge IS NOT NULL AND t.project='commandcenter' ORDER BY t.id DESC LIMIT 2000").fetchall():
             if key not in wanted:
                 continue
+            # The expected result: the ticket's acceptance criteria, as written (the first 400 characters).
+            criteria = [str(c.get("text") or "").strip() for c in (self.pipeline._flow(tid).get("criteria") or [])
+                        if isinstance(c, dict)] if has_flow else []
+            expected = "; ".join(x for x in criteria if x)[:400]
             m = json.loads(merge or "{}")
             if not m.get("sha"):
                 continue
@@ -3918,7 +3922,7 @@ class Daemon(LeadChat, HqDaemon):
                           f" by {uc['by']} on {str(uc['head'] or '')[:7]}" if uc else "")
             merges.append({"key": key, "title": title, "sha": m["sha"],
                            "changed": (json.loads(plan or "{}") or {}).get("summary") or "",
-                           "userCheck": user_check, "screenshots": shots.get(key, [])[-10:]})
+                           "expected": expected, "userCheck": user_check, "screenshots": shots.get(key, [])[-10:]})
         shipped = []
         if live_sha:
             releases = qc_mod.release_names(share / "web" / "releases")

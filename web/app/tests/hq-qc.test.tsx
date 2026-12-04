@@ -7,7 +7,7 @@ import type { QcCard } from "../src/api/types";
 const card = (o: Partial<QcCard> = {}): QcCard => ({
   key: "CC-1", title: "Synthetic card", version: "c061d90", link: "#/budgets", ticketLink: "#/tasks/CC-1",
   changed: "", shippedAt: "20261204T020958Z", releaseNote: "", uiLink: "#/budgets",
-  steps: "Open the page and press Pass", expected: "", evidence: { userCheck: "no user check recorded", screenshots: [] },
+  steps: "Open the page and press Pass", expected: "No acceptance criteria recorded on the ticket.", evidence: { userCheck: "no user check recorded", screenshots: [] },
   result: "open", note: "", sent: false, closed: false, ...o,
 });
 
@@ -81,6 +81,20 @@ describe("the cards on screen", () => {
   it("a card's link opens this app's own address", () => {
     expect(hrefOf("#/tasks/CC-1")).toBe(`${window.location.origin}${window.location.pathname}#/tasks/CC-1`);
     expect(hrefOf("")).toBe(`${window.location.origin}${window.location.pathname}#/`);
+  });
+
+  it("a UI_TESTS line's absolute link is opened as written, not turned into the ticket page", () => {
+    expect(hrefOf("https://example.invalid/budgets")).toBe("https://example.invalid/budgets");
+    expect(hrefOf(`${window.location.origin}/#/budgets`)).toBe(`${window.location.origin}/#/budgets`);
+    render(<QcCards cards={[card({ link: "https://example.invalid/budgets" })]} active={true} decide={vi.fn()} />);
+    expect(screen.getByRole("link", { name: "Open the screen" }).getAttribute("href")).toBe("https://example.invalid/budgets");
+  });
+
+  it("the expected result and the user check on a card, the user check linked to its ticket", () => {
+    render(<QcCards cards={[card({ expected: "Weekly budget saves", evidence: { userCheck: "user check counts by jay on 515946f", screenshots: [] } })]}
+      active={true} decide={vi.fn()} />);
+    expect(screen.getByText(/Weekly budget saves/)).toBeTruthy();
+    expect(screen.getByRole("link", { name: "user check counts by jay on 515946f" }).getAttribute("href")).toContain("#/tasks/CC-1");
   });
 
   it("the note box closes once the fail is sent", () => {

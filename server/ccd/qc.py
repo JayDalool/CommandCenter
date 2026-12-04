@@ -53,7 +53,8 @@ def build_cards(shipped, ui_lines, verdicts):
     for line in ui_lines or []:
         by_ticket.setdefault(line["ticket"], line)
     cards = []
-    for s in sorted(shipped or [], key=lambda x: x.get("shippedAt") or "", reverse=True):
+    # Newest release first; a stable tiebreak on the key, so cards in one release keep their order between loads.
+    for s in sorted(shipped or [], key=lambda x: (x.get("shippedAt") or "", x.get("key") or ""), reverse=True):
         key = s.get("key")
         ui = by_ticket.get(key)
         verdict = (verdicts or {}).get(key) or {}
@@ -71,8 +72,8 @@ def build_cards(shipped, ui_lines, verdicts):
             # The card still renders without its UI_TESTS line: the gap is said, not hidden.
             "steps": (ui or {}).get("what") or "No UI_TESTS line for this ticket yet.",
             "uiLink": (ui or {}).get("link") or "",
-            # docs/jay/UI_TESTS.md lines carry one text (what to check), so there is no separate expected result.
-            "expected": "",
+            # The expected result: the ticket's acceptance criteria (qc_state reads them); none recorded is said plainly.
+            "expected": s.get("expected") or "No acceptance criteria recorded on the ticket.",
             "evidence": {"userCheck": s.get("userCheck") or USER_CHECK_NONE, "screenshots": s.get("screenshots") or []},
             "result": verdict.get("result") or "open",
             "note": verdict.get("note") or "",

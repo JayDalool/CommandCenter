@@ -73,3 +73,16 @@ class PassAndFail(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StableOrder(unittest.TestCase):
+    def test_cards_in_one_release_keep_one_order_between_loads(self):
+        same = [{"key": k, "shippedAt": "20261204T020958Z"} for k in ("CC-9", "CC-1", "CC-5")]
+        first = [c["key"] for c in qc.build_cards(same, [], {})]
+        self.assertEqual(first, ["CC-9", "CC-5", "CC-1"])
+        self.assertEqual([c["key"] for c in qc.build_cards(list(reversed(same)), [], {})], first)
+
+    def test_a_ticket_with_no_criteria_says_so(self):
+        c = qc.build_cards([{"key": "CC-2", "shippedAt": "x"}], [], {})[0]
+        self.assertEqual(c["expected"], "No acceptance criteria recorded on the ticket.")
+

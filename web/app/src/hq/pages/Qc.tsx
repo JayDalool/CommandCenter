@@ -30,8 +30,12 @@ export function cardState(c: QcCard): { label: string; tone: string } {
   return { label: "Open", tone: "info" };
 }
 
-/** A card's link as an address Jay can open: the server gives "#/..." paths, which belong to this app's own address. */
+/** A card's link as an address Jay can open. UI_TESTS lines carry absolute URLs: an https link is kept as it is, and an
+ *  http(s) link is kept when it is this app's own origin. "#/..." paths (the ticket) belong to this app's address. */
 export function hrefOf(link: string): string {
+  if (/^https:\/\//.test(link)) return link;
+  if (link.startsWith(`${window.location.origin}/`) || link === window.location.origin) return link;
+  if (/^http:\/\//.test(link)) return link;   // another http(s) address: as the UI_TESTS line wrote it
   const path = link && link.startsWith("#") ? link : "#/";
   return `${window.location.origin}${window.location.pathname}${path}`;
 }
@@ -59,10 +63,11 @@ export function QcCards({ cards, active, decide }: {
             <p className="qc-card__meta">
               {c.version ? `Live ${c.version}` : "Live release unknown"}
               {c.shippedAt ? ` · released ${c.shippedAt}` : c.releaseNote ? ` · ${c.releaseNote}` : ""}
-              {" · "}{c.evidence.userCheck}
+              {" · "}<a className="hq-link" href={hrefOf(c.ticketLink || `#/tasks/${c.key}`)}>{c.evidence.userCheck}</a>
             </p>
             {c.changed && <p className="qc-card__changed">{c.changed}</p>}
             {c.steps && <p className="qc-card__steps"><b>Check:</b> {c.steps}</p>}
+            {c.expected && <p className="qc-card__changed"><b>Expected:</b> {c.expected}</p>}
             {c.link && <p className="qc-card__meta"><a className="hq-link" href={hrefOf(c.link)}>Open the screen</a></p>}
             {c.evidence.screenshots.length > 0 && (
               <ul className="qc-card__shots" aria-label="Evidence">

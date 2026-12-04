@@ -184,7 +184,7 @@ class ShowsWhatShipped(unittest.TestCase):
         store.db.execute("INSERT INTO ticket_evidence(ticket_id, at, actor, stage, kind, ref, note) "
                          "VALUES (?,0,'jay','ui','screenshot','https://example.invalid/budgets.png','')", (tid,))
         store.db.commit()
-        flow_row = {"userCheck": check, "criteria": [], "requirements": []}
+        flow_row = {"userCheck": check, "criteria": [{"id": "c1", "text": "Weekly budget saves"}], "requirements": []}
         pipe = type("P", (), {"_has_flow": lambda self: True, "_flow": lambda self, _tid: flow_row})()
         fake = type("D", (), {"tasks": store, "pipeline": pipe, "_qc_ui_text": lambda self_: UI_LINE.format(key=key)})()
         old = os.environ.get("CCD_SHARE_DIR")
@@ -203,7 +203,7 @@ class ShowsWhatShipped(unittest.TestCase):
         self.assertEqual(card["evidence"]["userCheck"], f"user check {says} by jay on {b[:7]}")
         self.assertEqual(card["evidence"]["screenshots"], ["https://example.invalid/budgets.png"])
         self.assertEqual(card["version"], b[:7])
-        self.assertEqual(card["expected"], "")
+        self.assertEqual(card["expected"], "Weekly budget saves")   # the ticket's acceptance criteria
 
 
 if __name__ == "__main__":
