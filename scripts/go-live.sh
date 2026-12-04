@@ -64,7 +64,9 @@ fi
 
 REPO="${CC_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 DB="${CCD_DATA_DIR:-$HOME/command-center/data}/tasks.db"
-BACKUPS="$HOME/command-center/backups"
+# CC-063: the backup folder is overridable like the other paths, so a rehearsal on a throwaway copy never writes
+# into the live one. The default is unchanged.
+BACKUPS="${CCD_BACKUP_DIR:-$HOME/command-center/backups}"
 PORT="${CCD_PORT:-7777}"
 cd "$REPO"
 

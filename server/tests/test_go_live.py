@@ -133,6 +133,20 @@ class GoLiveTest(GoLiveBase):
         self.assertIn("(already at target)", r.stdout)
         self.assert_untouched(before)
 
+    def test_e_backup_dir_override_is_used_and_default_is_unchanged(self):
+        # CC-063: a rehearsal names its own backup folder; with nothing set, the live default is kept.
+        before = self.head()
+        custom = self.tmp / "rehearsal-backups"
+        self.extra_env = {"CCD_BACKUP_DIR": str(custom)}
+        r = self.run_script("--dry-run")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(str(custom), r.stdout)
+        self.assertNotIn(str(self.home / "command-center" / "backups"), r.stdout)
+        self.extra_env = {}
+        r = self.run_script("--dry-run")
+        self.assertIn(str(self.home / "command-center" / "backups"), r.stdout)
+        self.assert_untouched(before)
+
     def test_b_bare_word_is_usage_error(self):
         before = self.head()
         r = self.run_script("feature")
