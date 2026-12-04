@@ -206,5 +206,41 @@ class ShowsWhatShipped(unittest.TestCase):
         self.assertEqual(card["expected"], "Weekly budget saves")   # the ticket's acceptance criteria
 
 
+class CardLinksAndOrder(unittest.TestCase):
+    """Through qc_state, not the builder alone: an absolute UI_TESTS URL reaches the card as written, and two cards in
+    one release keep the same order across loads."""
+
+    def test_absolute_ui_link_and_a_stable_order_across_loads(self):
+        repo, a, b, _c = make_repo()
+        share = tempfile.mkdtemp(prefix="qc-order-")
+        os.makedirs(os.path.join(share, "web", "releases", "20261204T020958Z-" + b[:7]))
+        os.symlink("releases/20261204T020958Z-" + b[:7], os.path.join(share, "web", "current"))
+        store = TaskStore(os.path.join(tempfile.mkdtemp(prefix="qc-order-db-"), "tasks.db"), PROJECTS)
+        ui = ""
+        keys = []
+        for n, url in enumerate(["https://example.invalid/budgets", "https://example.invalid/settings"]):
+            t, _ = store.create("commandcenter", f"Card {n}")
+            keys.append(t["key"])
+            ship(store, t["key"], a)
+            ui += f"- [ ] {t['key']} · Check card {n} · {url}\n"
+        pipe = type("P", (), {"_has_flow": lambda self: False})()
+        fake = type("D", (), {"tasks": store, "pipeline": pipe, "_qc_ui_text": lambda self_: ui})()
+        old = os.environ.get("CCD_SHARE_DIR")
+        os.environ["CCD_SHARE_DIR"] = share
+        try:
+            first = Daemon.qc_state(fake, repo=repo)
+            second = Daemon.qc_state(fake, repo=repo)
+        finally:
+            if old is None:
+                os.environ.pop("CCD_SHARE_DIR", None)
+            else:
+                os.environ["CCD_SHARE_DIR"] = old
+        self.assertEqual([c["key"] for c in first["cards"]], [c["key"] for c in second["cards"]])
+        self.assertEqual(sorted(c["key"] for c in first["cards"]), sorted(keys))
+        by_key = {c["key"]: c for c in first["cards"]}
+        self.assertEqual(by_key[keys[0]]["link"], "https://example.invalid/budgets")
+        self.assertEqual(by_key[keys[1]]["link"], "https://example.invalid/settings")
+
+
 if __name__ == "__main__":
     unittest.main()
