@@ -1,7 +1,7 @@
 // QC (CC-122): the cards on screen, the fail note's limit, and Developer Unlock on each write. Synthetic cards only.
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { QC_NOTE_MAX, QcCards, canFail, cardState, hrefOf, noteLeft } from "../src/hq/pages/Qc";
+import { QC_NOTE_MAX, QcCards, canFail, cardState, noteLeft, safeHref } from "../src/hq/pages/Qc";
 import type { QcCard } from "../src/api/types";
 
 const card = (o: Partial<QcCard> = {}): QcCard => ({
@@ -79,15 +79,28 @@ describe("the cards on screen", () => {
   });
 
   it("a card's link opens this app's own address", () => {
-    expect(hrefOf("#/tasks/CC-1")).toBe(`${window.location.origin}${window.location.pathname}#/tasks/CC-1`);
-    expect(hrefOf("")).toBe(`${window.location.origin}${window.location.pathname}#/`);
+    expect(safeHref("#/tasks/CC-1")).toBe(`${window.location.origin}${window.location.pathname}#/tasks/CC-1`);
+    expect(safeHref("")).toBeNull();
   });
 
-  it("a UI_TESTS line's absolute link is opened as written, not turned into the ticket page", () => {
-    expect(hrefOf("https://example.invalid/budgets")).toBe("https://example.invalid/budgets");
-    expect(hrefOf(`${window.location.origin}/#/budgets`)).toBe(`${window.location.origin}/#/budgets`);
+  it("a UI_TESTS line's https link and this app's own origin are opened as written", () => {
+    expect(safeHref("https://example.invalid/budgets")).toBe("https://example.invalid/budgets");
+    expect(safeHref(`${window.location.origin}/#/budgets`)).toBe(`${window.location.origin}/#/budgets`);
     render(<QcCards cards={[card({ link: "https://example.invalid/budgets" })]} active={true} decide={vi.fn()} />);
     expect(screen.getByRole("link", { name: "Open the screen" }).getAttribute("href")).toBe("https://example.invalid/budgets");
+  });
+
+  it("a local ccd address is rewritten to this origin; another host, javascript: and a file path are not links", () => {
+    expect(safeHref("http://127.0.0.1:7777/#/budgets")).toBe(`${window.location.origin}${window.location.pathname}#/budgets`);
+    expect(safeHref("http://other-host.invalid/budgets")).toBeNull();
+    expect(safeHref("javascript:alert(1)")).toBeNull();
+    expect(safeHref("/var/tmp/cc064-uc-shots/all-paused-dark-375.png")).toBeNull();
+    render(<QcCards cards={[card({ link: "http://other-host.invalid/budgets",
+      evidence: { userCheck: "user check", screenshots: ["/var/tmp/cc064-uc-shots/all-paused-dark-375.png", "https://example.invalid/shot.png"] } })]}
+      active={true} decide={vi.fn()} />);
+    expect(screen.queryByRole("link", { name: "Open the screen" })).toBeNull();
+    expect(screen.getByText("/var/tmp/cc064-uc-shots/all-paused-dark-375.png")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "https://example.invalid/shot.png" }).getAttribute("href")).toBe("https://example.invalid/shot.png");
   });
 
   it("the expected result and the user check on a card, the user check linked to its ticket", () => {
@@ -97,13 +110,23 @@ describe("the cards on screen", () => {
     expect(screen.getByRole("link", { name: "user check counts by jay on 515946f" }).getAttribute("href")).toContain("#/tasks/CC-1");
   });
 
-  it("the note box closes once the fail is sent", () => {
-    const decide = vi.fn();
+  it("the note box closes once the fail is taken", async () => {
+    const decide = vi.fn().mockResolvedValue(true);
     render(<QcCards cards={[card()]} active={true} decide={decide} />);
     fireEvent.click(screen.getByRole("button", { name: "Fail…" }));
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "it crashes" } });
     fireEvent.click(screen.getByRole("button", { name: "Send to lead" }));
     expect(decide).toHaveBeenCalledWith("CC-1", "fail", "it crashes");
-    expect(screen.queryByRole("textbox")).toBeNull();
+    await waitFor(() => expect(screen.queryByRole("textbox")).toBeNull());
+  });
+
+  it("a fail the server refuses keeps what Jay typed in the box", async () => {
+    const decide = vi.fn().mockResolvedValue(false);
+    render(<QcCards cards={[card()]} active={true} decide={decide} />);
+    fireEvent.click(screen.getByRole("button", { name: "Fail…" }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "it crashes" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send to lead" }));
+    await waitFor(() => expect(decide).toHaveBeenCalled());
+    expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("it crashes");
   });
 });

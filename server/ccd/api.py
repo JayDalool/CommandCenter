@@ -236,6 +236,8 @@ import re
 from pathlib import Path
 from urllib.parse import parse_qs
 
+_QC_LOCKS: dict = {}   # one asyncio lock per QC card key; see qc_decide
+
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse, PlainTextResponse
@@ -709,9 +711,15 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
     async def qc_decide(request, body):
         # Jay AND Developer Unlock (act_qc checks both). A fail goes to the project's lead, and is recorded as sent only
         # when the lead got it (lead-offline and lead-paused do not count): a second fail is refused only after that.
+        # The lock spans the check, the delivery and the record: two fails on one card must not both pass the check
+        # while the first is still on its way to the lead (CC-122 review).
+        key_in = str(body.get("key") or "")
+        async with _QC_LOCKS.setdefault(key_in.upper(), asyncio.Lock()):
+            return await _qc_decide(request, body, key_in)
+
+    async def _qc_decide(request, body, key_in):
         from . import qc as qc_mod
         dev = gate is not None and gate.check(request.headers.get(DEV_HEADER) or "")
-        key_in = str(body.get("key") or "")
         out = daemon.act_qc(key_in, str(body.get("result") or ""), body.get("note"),
                             request.state.actor, developer=dev)
         out["sent"] = False

@@ -2,7 +2,7 @@
 // with a note of up to 500 characters; a fail goes once to the project's lead, and is shown as not delivered until the
 // lead has it (a fail that did not reach the lead can be sent again). Both writes need Developer Unlock (ccd checks it
 // too). Cards come from GET /api/qc/cards: Command Center tickets that have a line in docs/jay/UI_TESTS.md and a merged PR.
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import "./qc.css";
 import { app } from "../../store/app";
 import { ApiError } from "../../api/client";
@@ -32,18 +32,31 @@ export function cardState(c: QcCard): { label: string; tone: string } {
 
 /** A card's link as an address Jay can open. UI_TESTS lines carry absolute URLs: an https link is kept as it is, and an
  *  http(s) link is kept when it is this app's own origin. "#/..." paths (the ticket) belong to this app's address. */
-export function hrefOf(link: string): string {
-  if (/^https:\/\//.test(link)) return link;
-  if (link.startsWith(`${window.location.origin}/`) || link === window.location.origin) return link;
-  if (/^http:\/\//.test(link)) return link;   // another http(s) address: as the UI_TESTS line wrote it
-  const path = link && link.startsWith("#") ? link : "#/";
-  return `${window.location.origin}${window.location.pathname}${path}`;
+/** One rule for every link on a card. https, this app's own origin, and "#/" hashes are followed; a local ccd address
+ *  (127.0.0.1 or localhost with a "#/" path, which is how UI_TESTS lines write one) is rewritten to this origin. Anything
+ *  else (another host, javascript:, a file path or a test name written as a ref) is not a link: null, shown as text. */
+export function safeHref(link: string): string | null {
+  const here = window.location.origin;
+  const t = (link || "").trim();
+  if (/^https:\/\//i.test(t)) return t;
+  if (t === here || t.startsWith(`${here}/`)) return t;
+  const local = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/#(\/.*)?$/i.exec(t);
+  if (local) return `${here}${window.location.pathname}#${local[1] ?? "/"}`;
+  if (t.startsWith("#/")) return `${here}${window.location.pathname}${t}`;
+  return null;
+}
+
+/** A card's link, or its plain text when no safe address can be made of it (see safeHref). */
+function Link({ href, fallback, newTab, children }: { href: string; fallback?: string; newTab?: boolean; children: ReactNode }) {
+  const to = safeHref(href) ?? (fallback ? safeHref(fallback) : null);
+  if (!to) return <span className="qc-card__ref">{children}</span>;
+  return <a className="hq-link" href={to} {...(newTab ? { target: "_blank", rel: "noreferrer" } : {})}>{children}</a>;
 }
 
 /** Cards as the server gives them (already newest first), with one card's pass or fail on screen at a time. */
 export function QcCards({ cards, active, decide }: {
   cards: QcCard[]; active: boolean;
-  decide: (key: string, result: "pass" | "fail", note: string) => void;
+  decide: (key: string, result: "pass" | "fail", note: string) => Promise<boolean>;
 }) {
   const [failing, setFailing] = useState<string | null>(null);
   const [note, setNote] = useState("");
@@ -56,22 +69,22 @@ export function QcCards({ cards, active, decide }: {
         return (
           <li key={c.key} className={cx("qc-card", c.closed && "qc-card--closed")} data-key={c.key}>
             <header className="qc-card__head">
-              <a className="hq-link" href={hrefOf(c.ticketLink || `#/tasks/${c.key}`)}>{c.key}</a>
+              <Link href={c.ticketLink || `#/tasks/${c.key}`} fallback={`#/tasks/${c.key}`}>{c.key}</Link>
               <span className="qc-card__title">{c.title}</span>
               <Pill tone={st.tone}>{st.label}</Pill>
             </header>
             <p className="qc-card__meta">
               {c.version ? `Live ${c.version}` : "Live release unknown"}
               {c.shippedAt ? ` · released ${c.shippedAt}` : c.releaseNote ? ` · ${c.releaseNote}` : ""}
-              {" · "}<a className="hq-link" href={hrefOf(c.ticketLink || `#/tasks/${c.key}`)}>{c.evidence.userCheck}</a>
+              {" · "}<Link href={c.ticketLink || `#/tasks/${c.key}`} fallback={`#/tasks/${c.key}`}>{c.evidence.userCheck}</Link>
             </p>
             {c.changed && <p className="qc-card__changed">{c.changed}</p>}
             {c.steps && <p className="qc-card__steps"><b>Check:</b> {c.steps}</p>}
             {c.expected && <p className="qc-card__changed"><b>Expected:</b> {c.expected}</p>}
-            {c.link && <p className="qc-card__meta"><a className="hq-link" href={hrefOf(c.link)}>Open the screen</a></p>}
+            {c.link && <p className="qc-card__meta"><Link href={c.link}>Open the screen</Link></p>}
             {c.evidence.screenshots.length > 0 && (
               <ul className="qc-card__shots" aria-label="Evidence">
-                {c.evidence.screenshots.map((s) => <li key={s}><a className="hq-link" href={s} target="_blank" rel="noreferrer">{s}</a></li>)}
+                {c.evidence.screenshots.map((s) => <li key={s}><Link href={s} newTab>{s}</Link></li>)}
               </ul>
             )}
             {c.note && <p className="qc-card__note">Feedback: {c.note}</p>}
@@ -85,12 +98,11 @@ export function QcCards({ cards, active, decide }: {
               </div>
             )}
             {open && failing === c.key && (
-              <form className="qc-card__fail" onSubmit={(e) => {
+              <form className="qc-card__fail" onSubmit={async (e) => {
                 e.preventDefault();
                 if (!canFail(note)) return;
-                decide(c.key, "fail", note.trim());
-                setFailing(null);
-                setNote("");
+                // The note stays in the box until the server has taken the fail: an error keeps what Jay typed.
+                if (await decide(c.key, "fail", note.trim())) { setFailing(null); setNote(""); }
               }}>
                 <label className="qc-label" htmlFor={`qc-note-${c.key}`}>What is wrong</label>
                 <textarea id={`qc-note-${c.key}`} className="qc-input" value={note} onChange={(e) => setNote(e.target.value)} rows={3} />
@@ -123,14 +135,17 @@ export function Qc() {
     const t = window.setInterval(load, 60_000);
     return () => window.clearInterval(t);
   }, []);
-  const decide = (key: string, result: "pass" | "fail", note: string) => {
-    if (!devOr(() => decide(key, result, note))) return;
-    app.api.qcDecide(key, result, note)
-      .then((r) => {
-        setMessage(result === "pass" ? `${key} passed.` : r.sent ? `${key} failed; the lead has it.` : `${key} failed; the lead did not get it (${r.lead ?? "not reported"}). Send it again.`);
-        load();
-      })
-      .catch((e) => setMessage(e instanceof ApiError ? e.message : `${key}: not recorded`));
+  const decide = async (key: string, result: "pass" | "fail", note: string): Promise<boolean> => {
+    if (!devOr(() => void decide(key, result, note))) return false;
+    try {
+      const r = await app.api.qcDecide(key, result, note);
+      setMessage(result === "pass" ? `${key} passed.` : r.sent ? `${key} failed; the lead has it.` : `${key} failed; the lead did not get it (${r.lead ?? "not reported"}). Send it again.`);
+      load();
+      return true;
+    } catch (e) {
+      setMessage(e instanceof ApiError ? e.message : `${key}: not recorded`);
+      return false;
+    }
   };
   const cards = state?.cards ?? [];
   const open = cards.filter((c) => !c.closed).length;

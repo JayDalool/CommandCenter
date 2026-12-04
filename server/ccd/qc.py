@@ -9,6 +9,7 @@ result kept so a fail that did not reach the lead can be sent again.
 import os
 import re
 import subprocess
+import threading
 from collections import OrderedDict
 from pathlib import Path
 
@@ -20,6 +21,8 @@ USER_CHECK_NONE = "no user check recorded"
 DELIVERED = ("nudged", "queued")
 _REACH_MAX = 64
 _reach = OrderedDict()   # commit -> frozenset of every commit it contains; a commit's history never changes
+# qc_state runs on worker threads (api.py), so two reads can touch the cache at once; the lock keeps the LRU order intact.
+_reach_lock = threading.Lock()
 
 
 def ui_test_lines(text):
@@ -133,9 +136,10 @@ def reachable(repo, sha):
     history never changes). None if the commit is not a hex commit or git cannot read it."""
     if not SHA_RE.match(sha or ""):
         return None
-    if sha in _reach:
-        _reach.move_to_end(sha)
-        return _reach[sha]
+    with _reach_lock:
+        if sha in _reach:
+            _reach.move_to_end(sha)
+            return _reach[sha]
     try:
         r = subprocess.run(["git", "-C", str(repo), "rev-list", sha], capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.SubprocessError):
@@ -143,9 +147,10 @@ def reachable(repo, sha):
     if r.returncode != 0:
         return None
     full = frozenset(r.stdout.split())
-    _reach[sha] = full
-    if len(_reach) > _REACH_MAX:
-        _reach.popitem(last=False)
+    with _reach_lock:
+        _reach[sha] = full
+        if len(_reach) > _REACH_MAX:
+            _reach.popitem(last=False)
     return full
 
 

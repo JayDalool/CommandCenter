@@ -5,6 +5,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from ccd import flow, qc
 from ccd.daemon import ActionError, Daemon
@@ -72,6 +73,14 @@ class LiveRelease(unittest.TestCase):
 UI_LINE = "- [ ] {key} · Check the thing · http://127.0.0.1:7777/#/budgets\n"
 
 
+def live_release_fake():
+    """The release check, faked: every merged ticket is in the live release. The real check is tested on a throw-away
+    repo (ShowsWhatShipped, LiveRelease); these tests are about the decision that follows it."""
+    return [mock.patch.object(qc, "live_release", return_value=("20261204T020958Z", "b" * 40)),
+            mock.patch.object(qc, "shipped_records",
+                              side_effect=lambda repo, merges, releases, live: [{"key": m["key"]} for m in merges])]
+
+
 def ship(store, key, sha="0" * 40):
     """Make a ticket a shipped card: a merged PR in the store (the release check is tested separately)."""
     tid = store._id_of(key)
@@ -89,6 +98,22 @@ class Verdicts(unittest.TestCase):
         self.key = self.t["key"]
         ship(self.store, self.key)
         self.fake = type("D", (), {"tasks": self.store, "_qc_ui_text": lambda self_: UI_LINE.format(key=self.key)})()
+        for p in live_release_fake():
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_a_merged_change_not_yet_in_the_live_release_is_not_decided(self):
+        with mock.patch.object(qc, "shipped_records", return_value=[]):
+            with self.assertRaises(ActionError) as ctx:
+                self.decide("pass")
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertIn("not live yet", ctx.exception.message)
+
+    def test_a_note_that_is_not_text_is_refused(self):
+        for bad in (["it crashes"], {"note": "x"}, 7):
+            with self.assertRaises(ActionError) as ctx:
+                self.decide("fail", note=bad)
+            self.assertEqual(ctx.exception.status, 400)
 
     def decide(self, result, note="", developer=True, actor="jay"):
         return Daemon.act_qc(self.fake, self.key, result, note, actor, developer=developer)

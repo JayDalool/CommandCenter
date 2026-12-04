@@ -17,3 +17,7 @@
 .qc-card__count { font-size: var(--hq-fs-sm); color: var(--hq-muted); }
 .qc-card__count--over { color: var(--hq-warn); font-weight: 600; }
 .qc-card__shots { margin: 0; padding-left: 18px; font-size: var(--hq-fs-sm); overflow-wrap: anywhere; }
+
+/* CC-122 review: "Cancel" and "Unlock…" are button.hq-link; without this reset the browser draws its grey button chip
+   (budgets.css has the same reset for its own link buttons). */
+:root[data-ui="hq"] .qc-page button.hq-link { padding: 0; border: 0; background: none; font: inherit; font-weight: 600; cursor: pointer; }

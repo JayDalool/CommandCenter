@@ -106,7 +106,8 @@ describe("both modes", () => {
     expect(keyed.map((n) => n.id).sort()).toEqual(NAV.map((n) => n.id).sort());
     for (const n of keyed) expect(`${n.id}:${n.key}`).toBe(`${n.id}:${classic[n.id]}`);
     // Teams and Company: Classic screens with no sidebar entry or key of their own. Messages and Revenue: HQ pages only.
-    expect(hq.filter((n) => !n.key).map((n) => n.id)).toEqual(["messages", "agents", "projects", "revenue", "qc"]);
+    // QC is not in the sidebar (CC-122: a sixth row pushed Settings out of a 440 px window): it opens from More and #/qc.
+    expect(hq.filter((n) => !n.key).map((n) => n.id)).toEqual(["messages", "agents", "projects", "revenue"]);
     for (const n of hq) expect(SCREENS).toContain(n.id);
   });
 });

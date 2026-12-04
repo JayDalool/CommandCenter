@@ -10,7 +10,7 @@ from unittest import mock
 from ccd import chat as chat_mod
 from ccd import security
 from tests.test_api import ApiBase, JSON, PORT
-from tests.test_qc_store import UI_LINE, ship
+from tests.test_qc_store import UI_LINE, live_release_fake, ship
 
 DEV = "d" * 43
 
@@ -29,6 +29,9 @@ class QcApi(ApiBase):
 
     def setUp(self):
         super().setUp()
+        for p in live_release_fake():
+            p.start()
+            self.addCleanup(p.stop)
         t, _ = self.tickets.create("commandcenter", "Synthetic QC card")
         self.key = t["key"]
         ship(self.tickets, self.key)
