@@ -3888,9 +3888,17 @@ class Daemon(LeadChat, HqDaemon):
         if only:
             wanted &= {str(only).upper()}
         has_flow = self.pipeline is not None and self.pipeline._has_flow()
-        checks = {k: json.loads(v) for k, v in db.execute(
-            "SELECT t.key, f.user_check FROM ticket_flow f JOIN tickets t ON t.id=f.ticket_id "
-            "WHERE f.user_check IS NOT NULL").fetchall()} if has_flow else {}
+        # Whether a recorded check counts is flow.user_check_owed's answer (CC-116), on the ticket's own flow; the card
+        # shows that answer and who checked on which head, and never reads the check's result itself.
+        checks = {}
+        if has_flow:
+            for tid, key in db.execute("SELECT t.id, t.key FROM ticket_flow f JOIN tickets t ON t.id=f.ticket_id "
+                                       "WHERE f.user_check IS NOT NULL").fetchall():
+                f = self.pipeline._flow(tid)
+                uc = f.get("userCheck") or {}
+                if uc:
+                    owed = flow_mod.user_check_owed(f, head=uc.get("head"))
+                    checks[key] = {"by": uc.get("by"), "head": uc.get("head"), "owed": owed}
         shots = {}
         for key, ref in db.execute(
                 "SELECT t.key, e.ref FROM ticket_evidence e JOIN tickets t ON t.id=e.ticket_id "
@@ -3906,8 +3914,8 @@ class Daemon(LeadChat, HqDaemon):
             if not m.get("sha"):
                 continue
             uc = checks.get(key)
-            user_check = (f"user check {uc.get('result')} by {uc.get('by')} on {str(uc.get('head') or '')[:7]}"
-                          if uc else "")
+            user_check = (f"user check {'counts' if uc['owed'] is None else 'does not count yet (' + uc['owed'] + ')'}"
+                          f" by {uc['by']} on {str(uc['head'] or '')[:7]}" if uc else "")
             merges.append({"key": key, "title": title, "sha": m["sha"],
                            "changed": (json.loads(plan or "{}") or {}).get("summary") or "",
                            "userCheck": user_check, "screenshots": shots.get(key, [])[-10:]})

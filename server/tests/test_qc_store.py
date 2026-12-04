@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import unittest
 
-from ccd import qc
+from ccd import flow, qc
 from ccd.daemon import ActionError, Daemon
 from ccd.tasks import TaskStore
 
@@ -178,13 +178,14 @@ class ShowsWhatShipped(unittest.TestCase):
         store.db.execute("UPDATE ticket_work SET merge=?, plan=? WHERE ticket_id=?",
                          (json.dumps({"pr": "JayDalool/CommandCenter#999", "sha": a}),
                           json.dumps({"summary": "Weekly budget saves with a Developer Unlock check"}), tid))
+        check = {"result": "pass", "by": "jay", "head": b}
         store.db.execute("INSERT OR IGNORE INTO ticket_flow(ticket_id, updated_at) VALUES (?, 0)", (tid,))
-        store.db.execute("UPDATE ticket_flow SET user_check=? WHERE ticket_id=?",
-                         (json.dumps({"result": "pass", "by": "jay", "head": b}), tid))
+        store.db.execute("UPDATE ticket_flow SET user_check=? WHERE ticket_id=?", (json.dumps(check), tid))
         store.db.execute("INSERT INTO ticket_evidence(ticket_id, at, actor, stage, kind, ref, note) "
                          "VALUES (?,0,'jay','ui','screenshot','https://example.invalid/budgets.png','')", (tid,))
         store.db.commit()
-        pipe = type("P", (), {"_has_flow": lambda self: True})()
+        flow_row = {"userCheck": check, "criteria": [], "requirements": []}
+        pipe = type("P", (), {"_has_flow": lambda self: True, "_flow": lambda self, _tid: flow_row})()
         fake = type("D", (), {"tasks": store, "pipeline": pipe, "_qc_ui_text": lambda self_: UI_LINE.format(key=key)})()
         old = os.environ.get("CCD_SHARE_DIR")
         os.environ["CCD_SHARE_DIR"] = share
@@ -197,7 +198,9 @@ class ShowsWhatShipped(unittest.TestCase):
                 os.environ["CCD_SHARE_DIR"] = old
         card = next(c for c in out["cards"] if c["key"] == key)
         self.assertEqual(card["changed"], "Weekly budget saves with a Developer Unlock check")
-        self.assertEqual(card["evidence"]["userCheck"], f"user check pass by jay on {b[:7]}")
+        owed = flow.user_check_owed(flow_row, head=b)     # the verdict is flow's; the card shows it
+        says = "counts" if owed is None else f"does not count yet ({owed})"
+        self.assertEqual(card["evidence"]["userCheck"], f"user check {says} by jay on {b[:7]}")
         self.assertEqual(card["evidence"]["screenshots"], ["https://example.invalid/budgets.png"])
         self.assertEqual(card["version"], b[:7])
         self.assertEqual(card["expected"], "")
