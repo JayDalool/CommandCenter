@@ -215,7 +215,10 @@ describe("HQ Settings", () => {
     const line = (value: string) => expect(within(page).getByText(`Connection: ok · Your replies: ${value}`)).toBeInTheDocument();
     const tick = () => act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
     line("reconnecting");
-    poll.mockResolvedValueOnce(st("reconnecting", true, "failed"));
+    poll.mockResolvedValueOnce(st("reconnecting", true, "slack reply: failed"));
+    await tick();
+    line("reconnecting");   // a reply error is not the socket's: no pointer to it from the connection line
+    poll.mockResolvedValueOnce(st("reconnecting", true, "slack socket: failed"));
     await tick();
     line("reconnecting (see Last error below)");
     poll.mockResolvedValueOnce(st("connected"));

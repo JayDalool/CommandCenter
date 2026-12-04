@@ -245,7 +245,8 @@ function SlackAndPhone() {
   const writing = useRef(false);
   useEffect(() => {
     const poll = () => {
-      if (writing.current) return;
+      // A hidden tab does not poll; it reads again as soon as it is shown (below).
+      if (writing.current || document.hidden) return;
       const current = ++turn.current;
       app.api.notify().then((d) => {
         if (current !== turn.current) return;
@@ -259,7 +260,9 @@ function SlackAndPhone() {
     };
     poll();
     const timer = window.setInterval(poll, 15_000);
-    return () => { window.clearInterval(timer); ++turn.current; };
+    const onShown = () => { if (!document.hidden) poll(); };
+    document.addEventListener("visibilitychange", onShown);
+    return () => { window.clearInterval(timer); document.removeEventListener("visibilitychange", onShown); ++turn.current; };
   }, []);
   if (st.s !== "ok") {
     return <Group title="Slack and phone">
@@ -310,7 +313,7 @@ function SlackAndPhone() {
   const clientRule = clients.length ? ` ${clients.join(" and ")} ${clients.length > 1 ? "are client projects" : "is a client project"}: replies there are passed on as text and never answer or approve.` : "";
   const replyState = readFailed ? "unknown (could not read ccd)" : !v.slack ? "off"
     : status.socket === "connected" || status.socket === "off" ? status.socket
-      : status.socket === "reconnecting" ? `reconnecting${status.lastError ? " (see Last error below)" : ""}` : "unknown";
+      : status.socket === "reconnecting" ? `reconnecting${status.lastError?.startsWith("slack socket:") ? " (see Last error below)" : ""}` : "unknown";
   const slackConnection = !c.slackTokens ? (c.slackTokensError ?? "Tokens not set up on jay-server (slack.env)")
     : !c.jayMemberId ? "Your Slack member ID is not in config.json" : `Connection: ${status.slack}`;
   // Outbound posts and inbound Socket Mode can fail independently.
