@@ -170,12 +170,13 @@ class GoLiveTest(GoLiveBase):
 
     def test_g_empty_or_relative_backup_dir_is_refused(self):
         before = self.head()
-        for value in ("", "relative/backups"):
-            with self.subTest(value=value):
-                self.extra_env = {"CCD_BACKUP_DIR": value}
-                r = self.run_script("--dry-run")
-                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-                self.assertIn("CCD_BACKUP_DIR must be an absolute path", r.stderr)
+        for name in ("CCD_BACKUP_DIR", "CCD_DEPLOY_DIR"):
+            for value in ("", "relative/dir"):
+                with self.subTest(name=name, value=value):
+                    self.extra_env = {name: value}
+                    r = self.run_script("--dry-run")
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                    self.assertIn(f"{name} must be an absolute path", r.stderr)
         self.extra_env = {}
         self.assert_untouched(before)
 

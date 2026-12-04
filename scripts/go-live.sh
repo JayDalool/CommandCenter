@@ -73,6 +73,13 @@ case "$BACKUPS" in
   /*) ;;
   *) echo "go-live: CCD_BACKUP_DIR must be an absolute path (got '$BACKUPS'); nothing was changed" >&2; exit 2 ;;
 esac
+# CC-123: the release log folder is overridable too (default unchanged). Same rule as the backup folder: empty or
+# relative is refused, because it would write into the live folder or under the checkout.
+DEPLOY_DIR="${CCD_DEPLOY_DIR-$HOME/command-center/deploys/commandcenter}"
+case "$DEPLOY_DIR" in
+  /*) ;;
+  *) echo "go-live: CCD_DEPLOY_DIR must be an absolute path (got '$DEPLOY_DIR'); nothing was changed" >&2; exit 2 ;;
+esac
 PORT="${CCD_PORT:-7777}"
 cd "$REPO"
 
@@ -249,7 +256,7 @@ STEP="release check"
 echo "== release check (about 3 minutes; it changes nothing)"
 check_rc=0
 python3 -I "$REPO/server/ccd/release_check.py" --port "$PORT" --steps-file "$STEPS" \
-    --log-file "$HOME/command-center/deploys/commandcenter/releases.jsonl" \
+    --log-file "$DEPLOY_DIR/releases.jsonl" \
     --token-file "${CCD_TOKEN_FILE:-$HOME/.config/command-center/ccd.token}" \
     --from "$PREV_SHA" --to "$(git rev-parse HEAD)" --web "$(basename "$NEW_LINK")" --prev-web "$PREV_WEB_NAME" \
     --old-pid "$OLD_PID" "${RESTART_ARG[@]}" || check_rc=$?
