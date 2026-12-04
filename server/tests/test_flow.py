@@ -4,6 +4,7 @@ import datetime
 import json
 import unittest
 from unittest import mock
+from zoneinfo import ZoneInfo
 
 from ccd import flow, pipeline, pipeline_cli, tasks
 from ccd.pipeline import Pipeline
@@ -156,6 +157,13 @@ class PriorityAndDue(Base):
         for bad in ("next week", "2026-13-01", "2026-11-20T10:00", 1795000000):
             self.refused(400, self.pl.intake, k, "small", ["works"], "agent:coordinator", priority="LOW", due=bad)
         self.assertEqual(self.status(k), "INBOX")
+
+    def test_leap_day_saves_at_2359_in_winnipeg(self):
+        key = self.ticket()
+        self.pl.define(key, "agent:coordinator", due="2028-02-29")
+        timezone = ZoneInfo("America/Winnipeg")
+        saved = datetime.datetime.fromtimestamp(self.ts.get(key)["dueAt"], timezone)
+        self.assertEqual(saved, datetime.datetime(2028, 2, 29, 23, 59, tzinfo=timezone))
 
     def test_the_lead_sets_priority_and_due_at_any_open_stage_but_not_the_criteria(self):
         k = self.sized("small")
@@ -386,6 +394,133 @@ class Criteria(Base):
     def test_twenty_criteria_at_most(self):
         k = self.ticket()
         self.refused(400, self.pl.intake, k, "small", [f"c{i}" for i in range(21)], "agent:coordinator")
+
+
+class CriteriaSaveLimits(Base):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(self.ts.close)
+
+    def seed_criteria(self, key, *criteria):
+        self.pl._flow_set(self.ts._id_of(key), 1, criteria=[
+            {"id": cid, "text": text, "state": "open", "by": None, "at": None, "head": None}
+            for cid, text in criteria
+        ])
+
+    def assert_refuses_before_writing(self, status, key, fn, *args, **kwargs):
+        before = list(self.ts.db.iterdump())
+        statements = []
+        self.ts.db.set_trace_callback(statements.append)
+        try:
+            message = self.refused(status, fn, key, *args, **kwargs)
+        finally:
+            self.ts.db.set_trace_callback(None)
+        writes = [sql.split(None, 2)[:2] for sql in statements
+                  if sql.lstrip().upper().startswith(("INSERT ", "UPDATE ", "DELETE ", "REPLACE "))]
+        self.assertEqual(writes, [], f"Refusal executed DML: {writes}")
+        self.assertEqual(list(self.ts.db.iterdump()), before)
+        return message
+
+    def test_c999_is_usable_but_additions_cannot_cross_it(self):
+        lead = "agent:coordinator"
+        key = self.ticket()
+        self.seed_criteria(key, ("c998", "Existing"))
+        keep = {"id": "c998", "text": "Existing"}
+        message = self.assert_refuses_before_writing(400, key, self.pl.define, lead,
+                                                     criteria=[keep, "Fits", "Overflows"])
+        self.assertIn("c999", message)
+        self.pl.define(key, lead, criteria=[keep, "Fits"])
+        self.assertEqual([c["id"] for c in self.pl.work(key)["criteria"]], ["c998", "c999"])
+        self.pl.define(key, lead, criteria=[dict(keep, text="Edited")])
+        self.assertEqual([c["text"] for c in self.pl.work(key)["criteria"]], ["Edited"])
+        self.assert_refuses_before_writing(400, key, self.pl.define, lead, criteria=["Edited", "Another"])
+        self.assert_refuses_before_writing(400, key, self.pl.intake, "standard", ["Edited", "Another"], lead,
+                                           priority="HIGH")
+
+    def test_retaining_c999_and_adding_one_refuses_before_writing(self):
+        key = self.ticket()
+        self.seed_criteria(key, ("c999", "Existing"))
+        message = self.assert_refuses_before_writing(
+            400, key, self.pl.define, "agent:coordinator", criteria=[{"id": "c999", "text": "Existing"}, "Extra"])
+        self.assertEqual(message, "This ticket cannot add criteria with IDs above c999.")
+
+    def test_a_legacy_id_can_be_removed_with_its_base_and_is_never_reused(self):
+        lead = "agent:coordinator"
+        key = self.ticket()
+        self.seed_criteria(key, ("c1", "Keep"), ("c1000", "Legacy"))
+        base = {"criteria": [{"id": "c1", "text": "Keep"}, {"id": "c1000", "text": "Legacy"}]}
+        self.assertIn("c999", self.assert_refuses_before_writing(
+            400, key, self.pl.define, lead, criteria=["Keep", "Legacy"], base=base))
+        self.pl.define(key, lead, criteria=["Keep"], base=base)
+        self.assertEqual([c["id"] for c in self.pl.work(key)["criteria"]], ["c1"])
+        self.assert_refuses_before_writing(400, key, self.pl.define, lead, criteria=["Keep", "New"])
+        key = self.ticket()
+        self.seed_criteria(key, ("c1000", "Legacy"))
+        self.assert_refuses_before_writing(400, key, self.pl.define, lead, criteria=["Replacement"])
+
+    def test_nonexistent_dates_refuse_the_whole_save_before_dml(self):
+        lead = "agent:coordinator"
+        now = datetime.datetime(2026, 12, 4, 10, tzinfo=pipeline.DUE_TZ)
+        with mock.patch.object(pipeline, "_now", return_value=now.timestamp()):
+            for bad in ("2027-02-29", "2028-04-31"):
+                for op in ("define-due", "define-mixed", "intake"):
+                    with self.subTest(due=bad, op=op):
+                        key = self.ticket()
+                        if op == "intake":
+                            msg = self.assert_refuses_before_writing(400, key, self.pl.intake, "standard",
+                                                                    ["New"], lead, due=bad, priority="HIGH")
+                        else:
+                            fields = {"criteria": ["New"], "priority": "HIGH"} if op == "define-mixed" else {}
+                            msg = self.assert_refuses_before_writing(400, key, self.pl.define, lead, due=bad, **fields)
+                        self.assertIn("calendar date", msg)
+            key = self.ticket()
+            past = self.assert_refuses_before_writing(400, key, self.pl.define, lead, due="2026-12-03")
+            self.assertIn("already past", past)
+            for date in (datetime.date(2028, 2, 29), datetime.date(2028, 3, 1)):
+                self.pl.define(key, lead, due=date.isoformat(), criteria=["New"], priority="HIGH")
+                due = datetime.datetime.combine(date, datetime.time(23, 59), tzinfo=pipeline.DUE_TZ)
+                self.assertEqual(self.ts.get(key)["dueAt"], due.timestamp())
+
+    def test_stale_base_without_a_work_row_is_refused_before_dml(self):
+        lead = "agent:coordinator"
+        key = self.ticket()
+        self.seed_criteria(key, ("c1", "Newer"))
+        msg = self.assert_refuses_before_writing(
+            409, key, self.pl.define, lead, criteria=["Mine"], requirements=["Mine"], priority="URGENT",
+            due="2999-02-28", base={"criteria": [{"id": "c1", "text": "Original"}]})
+        self.assertIn("criteria changed since your draft", msg)
+        self.pl.define(key, lead, criteria=["Newer"], base={"criteria": [{"id": "c1", "text": "Newer"}]})
+        self.pl.define(key, lead, due="2999-01-01")
+        self.pl.define(key, lead, criteria=[{"id": "c1", "text": "Mine"}],
+                       base={"criteria": [{"id": "c1", "text": "Newer"}], "due": ""})
+        self.assertEqual(self.pl.work(key)["criteria"][0]["text"], "Mine")
+        self.assertIsNotNone(self.ts.get(key)["dueAt"])
+
+
+    def test_success_creates_one_work_row_before_settlement(self):
+        lead = "agent:coordinator"
+        settle = self.pl._settle
+        for op in ("define", "intake", "role"):
+            with self.subTest(op=op):
+                key = self.ticket()
+                tid = self.ts._id_of(key)
+                self.assertIsNone(self.pl._row(tid))
+
+                def settle_with_work(row_id, *args):
+                    self.assertEqual(row_id, tid)
+                    self.assertIsNotNone(self.pl._row(tid))
+                    return settle(row_id, *args)
+
+                with mock.patch.object(self.pl, "_settle", side_effect=settle_with_work) as called:
+                    if op == "define":
+                        self.pl.define(key, lead, criteria=["New"])
+                    elif op == "intake":
+                        self.pl.intake(key, "standard", ["New"], lead, priority="HIGH")
+                    else:
+                        self.pl.role(key, "planner", "agent:planner", session="investigator")
+                    called.assert_called_once()
+                count = self.ts.db.execute("SELECT count(*) FROM ticket_work WHERE ticket_id=?", (tid,)).fetchone()[0]
+                self.assertEqual(count, 1)
 
 
 class TechReview(Base):
