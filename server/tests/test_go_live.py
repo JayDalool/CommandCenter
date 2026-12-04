@@ -170,7 +170,8 @@ class GoLiveTest(GoLiveBase):
 
     def test_f_real_run_writes_the_backup_only_to_the_override(self):
         # CC-063 review: a real run reaches the backup step and writes it to CCD_BACKUP_DIR; the default folder must
-        # not appear. The run then stops at the restart (the systemctl shim fails), so it exits non-zero.
+        # not appear. The run goes on past the backup to the release-check shim (python3), then exits 1 because the
+        # restart failed (the systemctl shim fails); the test checks that exit, not the restart.
         self._real_run_setup()
         custom = self.tmp / "rehearsal-backups"
         self.extra_env = {"CCD_BACKUP_DIR": str(custom)}

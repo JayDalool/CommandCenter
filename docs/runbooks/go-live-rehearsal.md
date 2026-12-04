@@ -16,8 +16,10 @@ clone at a **rehearsal remote** whose `main` is the commit under test (step 2).
    `git clone --no-hardlinks <live repo> /var/tmp/<name>/clone`.
 2. **A rehearsal remote**: `git init --bare /var/tmp/<name>/origin.git`, push the commit under test to its `main`, then
    `git -C /var/tmp/<name>/clone remote set-url origin /var/tmp/<name>/origin.git`. Check with `git ls-remote`.
-3. **A venv in the clone**: `ln -s <a venv that has server/requirements.txt> /var/tmp/<name>/clone/server/.venv`
-   (go-live runs `server/.venv/bin/python` and `pip`; the clone's own `.venv` is not in git).
+3. **A fresh venv for the rehearsal**: `python3 -m venv /var/tmp/<name>/venv` and install `server/requirements.txt`
+   into it, then `ln -s /var/tmp/<name>/venv /var/tmp/<name>/clone/server/.venv` (go-live runs
+   `server/.venv/bin/python` and `pip install -r`). **Never link the live `server/.venv`**: go-live would change the
+   packages the live ccd runs with.
 4. **A throwaway HOME and data**: `HOME=/var/tmp/<name>/home`, `CCD_DATA_DIR=/var/tmp/<name>/data` (a copy of tasks.db).
 5. **Its own port**: `CCD_PORT=<not 7777>`.
 6. **Its own folders, all absolute** (empty or relative exits 2):
@@ -32,9 +34,13 @@ clone at a **rehearsal remote** whose `main` is the commit under test (step 2).
    - `systemctl --user show ccd -p ActiveState -p MainPID -p NRestarts` prints the rehearsal process's state;
    - `systemctl --user restart ccd` stops that process and starts the rehearsal ccd (step 8);
    - anything else exits 1.
-8. **Start the rehearsal ccd** as a plain process (never a unit): from the clone's `server/`, with the same env as steps
-   4 to 7 and `CCD_HERDR_SOCKET=/var/tmp/<name>/no-herdr.sock`: `python -m ccd > /var/tmp/<name>/ccd.log 2>&1 &`.
-   Record its pid in the file the stub reads.
+8. **Start the rehearsal ccd** as a plain process (never a unit), with `env -i` so nothing inherited (a CCD_* variable,
+   CCBOARD_HOME, GH_TOKEN) can point it at live state or real PRs. Only the listed variables are set:
+   `env -i PATH=/usr/bin:/bin HOME=/var/tmp/<name>/home CCD_PORT=<port> CCD_DATA_DIR=/var/tmp/<name>/data
+   CCD_STATE_DIR=/var/tmp/<name>/state CCD_CONFIG=/var/tmp/<name>/config.json CCD_TOKEN_FILE=/var/tmp/<name>/ccd.token
+   CCD_SHARE_DIR=/var/tmp/<name>/share CCD_HANDOFF=/var/tmp/<name>/handoff CCD_HERDR_SOCKET=/var/tmp/<name>/no-herdr.sock
+   CCD_UI_DIR=/var/tmp/<name>/share/web/current PYTHONUNBUFFERED=1 <venv>/bin/python -m ccd > /var/tmp/<name>/ccd.log 2>&1 &`,
+   run from the clone's `server/`. Record its pid in the file the stub reads.
 9. **Run**: from the clone, `--dry-run` first, then `bash scripts/go-live.sh` with the env above and
    `PATH=/var/tmp/<name>/bin:$PATH`.
 
