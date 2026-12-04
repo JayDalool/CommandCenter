@@ -158,3 +158,5 @@ for (const theme of ["dark", "light"] as Theme[]) {
     }
   });
 }
+
+// e2e probe on main (CC-064-e2e-probe): comment only, never merged.
