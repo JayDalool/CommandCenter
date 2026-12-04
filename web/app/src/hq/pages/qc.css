@@ -1,14 +1,19 @@
-/* QC (CC-122): cards in one column; phone first, the same at desktop width. Colours come from the HQ tokens. */
+/* QC (CC-122): cards in one column, phone first; the same at desktop width. Colours and type come from HQ's tokens, so
+   light, dark and system themes follow HQ's own setting (data-theme), not the operating system's. */
 .qc-page { display: grid; gap: 12px; padding: 16px; max-width: 720px; }
+.qc-title { font-size: var(--hq-fs-md); font-weight: 650; color: var(--hq-text-strong); margin: 0; }
 .qc-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
-.qc-card { border: 1px solid var(--line, #d0d4da); border-radius: 10px; padding: 12px; display: grid; gap: 6px; }
+.qc-card { border: 1px solid var(--hq-line); border-radius: 10px; padding: 12px; display: grid; gap: 6px; }
 .qc-card--closed { opacity: 0.6; }
 .qc-card__head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .qc-card__title { flex: 1 1 200px; font-weight: 600; }
-.qc-card__meta, .qc-card__steps, .qc-card__expected, .qc-card__note { margin: 0; overflow-wrap: anywhere; }
+.qc-card__meta, .qc-card__steps, .qc-card__changed, .qc-card__note { margin: 0; overflow-wrap: anywhere; }
+.qc-card__meta { color: var(--hq-muted); font-size: var(--hq-fs-sm); }
 .qc-card__actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .qc-card__fail { display: grid; gap: 6px; }
-.qc-card__fail textarea { width: 100%; box-sizing: border-box; }
-.qc-card__count { font-size: 12px; }
-.qc-card__count--over { color: var(--warn, #b45309); font-weight: 600; }
-@media (prefers-color-scheme: dark) { .qc-card { border-color: #3b4149; } }
+.qc-label { font-size: var(--hq-fs-sm); color: var(--hq-muted); }
+.qc-input { width: 100%; box-sizing: border-box; font: inherit; color: inherit; background: transparent;
+  border: 1px solid var(--hq-line); border-radius: 6px; padding: 6px 8px; }
+.qc-card__count { font-size: var(--hq-fs-sm); color: var(--hq-muted); }
+.qc-card__count--over { color: var(--hq-warn); font-weight: 600; }
+.qc-card__shots { margin: 0; padding-left: 18px; font-size: var(--hq-fs-sm); overflow-wrap: anywhere; }

@@ -15,6 +15,7 @@ export const HQ_NAV: HqNavItem[] = [
   { id: "projects", label: "Company", icon: "cube" },
   { id: "tasks", label: "Engineering", icon: "wrench", key: "3" },
   { id: "revenue", label: "Revenue", icon: "chart" },
+  { id: "qc", label: "QC", icon: "check" },
   { id: "workspace", label: "Workspace", icon: "terminal", key: "2" },
   { id: "activity", label: "Activity", icon: "pulse", key: "4" },
   { id: "files", label: "Files", icon: "folder", key: "5" },

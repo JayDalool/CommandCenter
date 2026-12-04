@@ -1,13 +1,14 @@
 // QC (CC-122): the cards on screen, the fail note's limit, and Developer Unlock on each write. Synthetic cards only.
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { QC_NOTE_MAX, QcCards, canFail, cardState, noteLeft } from "../src/hq/pages/Qc";
+import { QC_NOTE_MAX, QcCards, canFail, cardState, hrefOf, noteLeft } from "../src/hq/pages/Qc";
 import type { QcCard } from "../src/api/types";
 
 const card = (o: Partial<QcCard> = {}): QcCard => ({
-  key: "CC-1", title: "Synthetic card", version: "c061d90", link: "#/tasks/CC-1", changed: "", shippedAt: "20261204T020958Z",
-  steps: "Open the page and press Pass", expected: "See the steps.", evidence: { userCheck: "no user check recorded", screenshots: [] },
-  result: "open", note: "", closed: false, ...o,
+  key: "CC-1", title: "Synthetic card", version: "c061d90", link: "#/budgets", ticketLink: "#/tasks/CC-1",
+  changed: "", shippedAt: "20261204T020958Z", releaseNote: "", uiLink: "#/budgets",
+  steps: "Open the page and press Pass", expected: "", evidence: { userCheck: "no user check recorded", screenshots: [] },
+  result: "open", note: "", sent: false, closed: false, ...o,
 });
 
 afterEach(() => cleanup());
@@ -28,7 +29,8 @@ describe("the fail note", () => {
 describe("card state", () => {
   it("says passed, failed or open", () => {
     expect(cardState(card({ closed: true, result: "pass" })).label).toBe("Passed");
-    expect(cardState(card({ result: "fail", note: "x" })).label).toBe("Failed, sent to lead");
+    expect(cardState(card({ result: "fail", note: "x", sent: true })).label).toBe("Failed, sent to lead");
+    expect(cardState(card({ result: "fail", note: "x", sent: false })).label).toBe("Failed, not delivered");
     expect(cardState(card()).label).toBe("Open");
   });
 });
@@ -63,5 +65,31 @@ describe("the cards on screen", () => {
   it("without Developer Unlock the card says so, with a way to unlock", () => {
     render(<QcCards cards={[card()]} active={false} decide={vi.fn()} />);
     expect(screen.getByText(/Needs Developer Unlock/)).toBeTruthy();
+  });
+
+  it("a ticket with a recorded user check shows it, with its screenshots, on its card", () => {
+    const shot = "https://example.invalid/budgets-saved.png";
+    render(<QcCards cards={[card({ changed: "Weekly budget saves with a check",
+      evidence: { userCheck: "user check pass by jay on 82bd2c2", screenshots: [shot] } })]}
+      active={true} decide={vi.fn()} />);
+    expect(screen.getByText("Weekly budget saves with a check")).toBeTruthy();
+    expect(screen.getByText(/user check pass by jay on 82bd2c2/)).toBeTruthy();
+    expect(screen.getByRole("link", { name: shot }).getAttribute("href")).toBe(shot);
+    expect(screen.queryByText(/no user check recorded/)).toBeNull();
+  });
+
+  it("a card's link opens this app's own address", () => {
+    expect(hrefOf("#/tasks/CC-1")).toBe(`${window.location.origin}${window.location.pathname}#/tasks/CC-1`);
+    expect(hrefOf("")).toBe(`${window.location.origin}${window.location.pathname}#/`);
+  });
+
+  it("the note box closes once the fail is sent", () => {
+    const decide = vi.fn();
+    render(<QcCards cards={[card()]} active={true} decide={decide} />);
+    fireEvent.click(screen.getByRole("button", { name: "Fail…" }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "it crashes" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send to lead" }));
+    expect(decide).toHaveBeenCalledWith("CC-1", "fail", "it crashes");
+    expect(screen.queryByRole("textbox")).toBeNull();
   });
 });

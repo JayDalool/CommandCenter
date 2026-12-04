@@ -134,7 +134,7 @@ export class Api {
   }
   /** Jay's pass or fail on one QC card (Developer Unlock). A fail (with a note) goes to the project's lead once. */
   qcDecide(key: string, result: "pass" | "fail", note: string) {
-    return this.req<{ ok: boolean; key: string; result: string; lead?: string }>("POST", "/api/qc/decide", { key, result, note });
+    return this.req<{ ok: boolean; key: string; result: string; lead?: string; sent?: boolean }>("POST", "/api/qc/decide", { key, result, note });
   }
   /** Project Operating Profiles and Jay's decisions (policy/): read-only. */
   profiles() {

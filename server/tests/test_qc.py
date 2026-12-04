@@ -61,7 +61,8 @@ class PassAndFail(unittest.TestCase):
         verdicts = {"CC-100": {"result": "fail", "note": "sliders do not save", "at": "x"}}
         card = {c["key"]: c for c in qc.build_cards(SHIPPED, qc.ui_test_lines(UI), verdicts)}["CC-100"]
         msg = qc.fail_message(card)
-        for part in ("CC-100", "1.4.0", "sliders do not save", "https://example.invalid/t/CC-100"):
+        # The ticket link and the feature link are both in the message; the lead can open either.
+        for part in ("CC-100", "1.4.0", "sliders do not save", "#/tasks/CC-100", card["link"]):
             self.assertIn(part, msg)
 
     def test_an_overlong_note_is_refused_not_cut(self):

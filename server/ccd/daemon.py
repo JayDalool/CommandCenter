@@ -3870,48 +3870,85 @@ class Daemon(LeadChat, HqDaemon):
         name = await self._to_coordinator(project, "ui-test", text, {})
         return {"ok": True, "project": project, "coordinator": name}
 
-    def qc_state(self):
-        """The HQ QC cards (CC-122): tickets shipped to live, newest release first, each with Jay's latest pass or
-        fail. Read only; the live release is what web/current serves, the UI test lines are docs/jay/UI_TESTS.md."""
+    def qc_state(self, repo=None, only=None):
+        """The HQ QC cards (CC-122). A card is a Command Center ticket that has a line in docs/jay/UI_TESTS.md (what Jay
+        must check) and whose PR merge commit is in the release web/current serves (cto's rule; release time: the
+        earliest kept release that has it). Each card carries the plan's summary, the recorded user check, its
+        screenshots and links, and Jay's latest pass or fail (sent or not). Read only; runs on a thread (api.py), never
+        on the event loop. only: one ticket key, for the one card a fail needs."""
         from . import qc as qc_mod
         if self.tasks is None:
             raise ActionError(503, "the task system is off")
         db = self.tasks.db
         share = Path(os.environ.get("CCD_SHARE_DIR", Path.home() / ".local" / "share" / "command-center"))
         stamp, live_sha = qc_mod.live_release(share / "web" / "current")
-        repo = Path(__file__).resolve().parents[2]
+        repo = Path(repo) if repo else Path(__file__).resolve().parents[2]
+        ui_lines = qc_mod.ui_test_lines(self._qc_ui_text())
+        wanted = {line["ticket"] for line in ui_lines}
+        if only:
+            wanted &= {str(only).upper()}
+        has_flow = self.pipeline is not None and self.pipeline._has_flow()
+        checks = {k: json.loads(v) for k, v in db.execute(
+            "SELECT t.key, f.user_check FROM ticket_flow f JOIN tickets t ON t.id=f.ticket_id "
+            "WHERE f.user_check IS NOT NULL").fetchall()} if has_flow else {}
+        shots = {}
+        for key, ref in db.execute(
+                "SELECT t.key, e.ref FROM ticket_evidence e JOIN tickets t ON t.id=e.ticket_id "
+                "WHERE e.kind IN ('screenshot','image','link') ORDER BY e.id"):
+            shots.setdefault(key, []).append(ref)
         merges = []
-        for key, title, project, merge in db.execute(
-                "SELECT t.key, t.title, t.project, w.merge FROM tickets t JOIN ticket_work w ON w.ticket_id=t.id "
-                "WHERE w.merge IS NOT NULL ORDER BY t.id DESC LIMIT 400").fetchall():
+        for key, title, plan, merge in db.execute(
+                "SELECT t.key, t.title, w.plan, w.merge FROM tickets t JOIN ticket_work w ON w.ticket_id=t.id "
+                "WHERE w.merge IS NOT NULL AND t.project='commandcenter' ORDER BY t.id DESC LIMIT 2000").fetchall():
+            if key not in wanted:
+                continue
             m = json.loads(merge or "{}")
-            if m.get("sha"):
-                merges.append({"key": key, "title": title, "project": project, "sha": m["sha"],
-                               "link": f"#/tasks/{key}"})
+            if not m.get("sha"):
+                continue
+            uc = checks.get(key)
+            user_check = (f"user check {uc.get('result')} by {uc.get('by')} on {str(uc.get('head') or '')[:7]}"
+                          if uc else "")
+            merges.append({"key": key, "title": title, "sha": m["sha"],
+                           "changed": (json.loads(plan or "{}") or {}).get("summary") or "",
+                           "userCheck": user_check, "screenshots": shots.get(key, [])[-10:]})
         shipped = []
         if live_sha:
             releases = qc_mod.release_names(share / "web" / "releases")
             shipped = qc_mod.shipped_records(repo, merges, releases, live_sha)
-            # version: the short sha of the earliest release that has the ticket (its release time is shippedAt).
-            by_stamp = dict(releases)
             for s_ in shipped:
-                s_["version"] = by_stamp.get(s_.get("shippedAt") or "", "")
+                s_["version"] = live_sha
         verdicts = {}
-        for key, kind, data, at in db.execute(
-                "SELECT t.key, e.kind, e.data, e.at FROM ticket_events e JOIN tickets t ON t.id=e.ticket_id "
-                "WHERE e.kind IN ('qc.pass','qc.fail') ORDER BY e.id"):
-            verdicts[key] = {"result": "pass" if kind == "qc.pass" else "fail",
-                             "note": json.loads(data or "{}").get("note", ""), "at": at}
-        try:
-            ui_text = (repo / "docs" / "jay" / "UI_TESTS.md").read_text(encoding="utf-8")
-        except OSError:
-            ui_text = ""
-        cards = qc_mod.build_cards(shipped, qc_mod.ui_test_lines(ui_text), verdicts)
+        for key, kind, data in db.execute(
+                "SELECT t.key, e.kind, e.data FROM ticket_events e JOIN tickets t ON t.id=e.ticket_id "
+                "WHERE e.kind IN ('qc.pass','qc.fail','qc.sent') ORDER BY e.id"):
+            v = verdicts.setdefault(key, {"result": None, "note": "", "sent": False})
+            if kind == "qc.sent":
+                v["sent"] = v["result"] == "fail" and json.loads(data or "{}").get("delivery") in qc_mod.DELIVERED
+                continue
+            v.update(result="pass" if kind == "qc.pass" else "fail", note=json.loads(data or "{}").get("note", ""),
+                     sent=False)
+        cards = qc_mod.build_cards(shipped, [l for l in ui_lines if l["ticket"] in wanted], verdicts)
         return {"live": {"stamp": stamp, "sha": live_sha}, "cards": cards}
 
+    def qc_sent(self, key, delivery, actor="jay"):
+        """Records where a fail went (qc.sent): only a delivery the lead received counts, so a fail that did not reach
+        the lead can be sent again (act_qc allows it)."""
+        tid = self.tasks._id_of(str(key).upper())
+        at = tasks_mod._now()
+        db = self.tasks.db
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            self.tasks._audit(tid, actor, "qc.sent", data={"delivery": delivery}, at=at)
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+
     def act_qc(self, key, result, note, actor="jay", developer=False):
-        """Jay's pass or fail on one QC card (CC-122). Recorded as a ticket event, so it survives a restart. A fail
-        needs a note, and a second fail on a card that is still failed is refused: the lead gets it once."""
+        """Jay's pass or fail on one QC card (CC-122). Recorded as a ticket event, so it survives a restart. Only a card
+        can be decided (a Command Center ticket with a UI_TESTS line and a merged PR). A fail needs a note; a fail is
+        refused again only while the last one is known to have reached the lead (qc.sent), so a fail that did not get
+        through can be sent again."""
         from . import qc as qc_mod
         if actor != "jay" or not developer:
             raise ActionError(403, "Developer Unlock required: deciding a QC card")
@@ -3927,14 +3964,21 @@ class Daemon(LeadChat, HqDaemon):
             raise ActionError(400, "a fail needs a note")
         key = str(key or "").upper()
         db = self.tasks.db
-        row = db.execute("SELECT id, project FROM tickets WHERE key=?", (key,)).fetchone()
+        row = db.execute("SELECT t.id, t.project, w.merge FROM tickets t LEFT JOIN ticket_work w ON w.ticket_id=t.id "
+                         "WHERE t.key=?", (key,)).fetchone()
         if row is None:
             raise ActionError(404, "no such ticket")
-        tid, project = row
-        last = db.execute("SELECT kind FROM ticket_events WHERE ticket_id=? AND kind IN ('qc.pass','qc.fail') "
+        tid, project, merge = row
+        if project != "commandcenter" or not json.loads(merge or "{}").get("sha") \
+                or key not in {l["ticket"] for l in qc_mod.ui_test_lines(self._qc_ui_text())}:
+            raise ActionError(409, "not a QC card: only a Command Center ticket with a UI_TESTS line and a merged PR")
+        last = db.execute("SELECT id, kind FROM ticket_events WHERE ticket_id=? AND kind IN ('qc.pass','qc.fail') "
                           "ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
-        if result == "fail" and last and last[0] == "qc.fail":
-            raise ActionError(409, "this card already failed; the lead has the note")
+        if result == "fail" and last and last[1] == "qc.fail":
+            reached = [json.loads(d or "{}").get("delivery") for (d,) in db.execute(
+                "SELECT data FROM ticket_events WHERE ticket_id=? AND kind='qc.sent' AND id > ?", (tid, last[0]))]
+            if any(d in qc_mod.DELIVERED for d in reached):
+                raise ActionError(409, "this card already failed and the lead has the note")
         at = tasks_mod._now()
         db.execute("BEGIN IMMEDIATE")
         try:
@@ -3945,6 +3989,12 @@ class Daemon(LeadChat, HqDaemon):
             db.execute("ROLLBACK")
             raise
         return {"ok": True, "key": key, "result": result, "project": project}
+
+    def _qc_ui_text(self):
+        try:
+            return (Path(__file__).resolve().parents[2] / "docs" / "jay" / "UI_TESTS.md").read_text(encoding="utf-8")
+        except OSError:
+            return ""
 
     def ui_tests_state(self):
         """Every project's latest UI test run (report, findings with Jay's decisions), its fix mode, recent runs."""

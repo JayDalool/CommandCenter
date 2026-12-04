@@ -1,6 +1,7 @@
-// QC (CC-122): one card per feature shipped to live, newest release first. Jay passes a card, or fails it with a note
-// of up to 500 characters; a fail goes once to the project's lead. Both writes need Developer Unlock (ccd checks it
-// too). The cards come from GET /api/qc/cards; the steps come from docs/jay/UI_TESTS.md on the server.
+// QC (CC-122): the features that shipped to live, newest release first, for Jay to check. Jay passes a card, or fails it
+// with a note of up to 500 characters; a fail goes once to the project's lead, and is shown as not delivered until the
+// lead has it (a fail that did not reach the lead can be sent again). Both writes need Developer Unlock (ccd checks it
+// too). Cards come from GET /api/qc/cards: Command Center tickets that have a line in docs/jay/UI_TESTS.md and a merged PR.
 import { useEffect, useState } from "react";
 import "./qc.css";
 import { app } from "../../store/app";
@@ -22,11 +23,17 @@ export function canFail(note: string): boolean {
   return note.trim().length > 0 && noteLeft(note) >= 0;
 }
 
-/** The short status words on a card. */
+/** The short status words on a card. A fail the lead has not got is said as such, and can be sent again. */
 export function cardState(c: QcCard): { label: string; tone: string } {
   if (c.closed) return { label: "Passed", tone: "ok" };
-  if (c.result === "fail") return { label: "Failed, sent to lead", tone: "warn" };
+  if (c.result === "fail") return c.sent ? { label: "Failed, sent to lead", tone: "warn" } : { label: "Failed, not delivered", tone: "bad" };
   return { label: "Open", tone: "info" };
+}
+
+/** A card's link as an address Jay can open: the server gives "#/..." paths, which belong to this app's own address. */
+export function hrefOf(link: string): string {
+  const path = link && link.startsWith("#") ? link : "#/";
+  return `${window.location.origin}${window.location.pathname}${path}`;
 }
 
 /** Cards as the server gives them (already newest first), with one card's pass or fail on screen at a time. */
@@ -36,7 +43,7 @@ export function QcCards({ cards, active, decide }: {
 }) {
   const [failing, setFailing] = useState<string | null>(null);
   const [note, setNote] = useState("");
-  if (cards.length === 0) return <p className="hq-note">Nothing shipped to live yet.</p>;
+  if (cards.length === 0) return <p className="hq-note">Nothing to check yet.</p>;
   return (
     <ul className="qc-list" aria-label="QC cards">
       {cards.map((c) => {
@@ -45,30 +52,43 @@ export function QcCards({ cards, active, decide }: {
         return (
           <li key={c.key} className={cx("qc-card", c.closed && "qc-card--closed")} data-key={c.key}>
             <header className="qc-card__head">
-              <a className="hq-link" href={c.link || `#/tasks/${c.key}`}>{c.key}</a>
+              <a className="hq-link" href={hrefOf(c.ticketLink || `#/tasks/${c.key}`)}>{c.key}</a>
               <span className="qc-card__title">{c.title}</span>
               <Pill tone={st.tone}>{st.label}</Pill>
             </header>
             <p className="qc-card__meta">
-              {c.version ? `Release ${c.version}` : "Release unknown"}
-              {c.shippedAt ? ` · ${c.shippedAt}` : ""}
+              {c.version ? `Live ${c.version}` : "Live release unknown"}
+              {c.shippedAt ? ` · released ${c.shippedAt}` : c.releaseNote ? ` · ${c.releaseNote}` : ""}
               {" · "}{c.evidence.userCheck}
             </p>
-            {c.steps && <p className="qc-card__steps">{c.steps}</p>}
-            {c.expected && c.expected !== "See the steps." && <p className="qc-card__expected">{c.expected}</p>}
+            {c.changed && <p className="qc-card__changed">{c.changed}</p>}
+            {c.steps && <p className="qc-card__steps"><b>Check:</b> {c.steps}</p>}
+            {c.link && <p className="qc-card__meta"><a className="hq-link" href={hrefOf(c.link)}>Open the screen</a></p>}
+            {c.evidence.screenshots.length > 0 && (
+              <ul className="qc-card__shots" aria-label="Evidence">
+                {c.evidence.screenshots.map((s) => <li key={s}><a className="hq-link" href={s} target="_blank" rel="noreferrer">{s}</a></li>)}
+              </ul>
+            )}
             {c.note && <p className="qc-card__note">Feedback: {c.note}</p>}
             {open && (
               <div className="qc-card__actions">
-                <button type="button" className="hq-btn" onClick={() => decide(c.key, "pass", "")}>Pass</button>
-                <button type="button" className="hq-btn" disabled={c.result === "fail"}
-                  onClick={() => { setFailing(c.key); setNote(""); }}>Fail…</button>
+                <button type="button" className="hq-btn" onClick={() => { setFailing(null); decide(c.key, "pass", ""); }}>Pass</button>
+                <button type="button" className="hq-btn" onClick={() => { setFailing(c.key); setNote(""); }}>
+                  {c.result === "fail" ? "Fail again…" : "Fail…"}
+                </button>
                 {!active && <span className="hq-note">Needs Developer Unlock. <button type="button" className="hq-link" onClick={unlockDialogOpen}>Unlock…</button></span>}
               </div>
             )}
             {open && failing === c.key && (
-              <form className="qc-card__fail" onSubmit={(e) => { e.preventDefault(); if (canFail(note)) decide(c.key, "fail", note.trim()); }}>
-                <label className="hq-label" htmlFor={`qc-note-${c.key}`}>What is wrong</label>
-                <textarea id={`qc-note-${c.key}`} className="hq-input" value={note} onChange={(e) => setNote(e.target.value)} rows={3} />
+              <form className="qc-card__fail" onSubmit={(e) => {
+                e.preventDefault();
+                if (!canFail(note)) return;
+                decide(c.key, "fail", note.trim());
+                setFailing(null);
+                setNote("");
+              }}>
+                <label className="qc-label" htmlFor={`qc-note-${c.key}`}>What is wrong</label>
+                <textarea id={`qc-note-${c.key}`} className="qc-input" value={note} onChange={(e) => setNote(e.target.value)} rows={3} />
                 <span className={cx("qc-card__count", noteLeft(note) < 0 && "qc-card__count--over")}>
                   {noteLeft(note)} characters left
                 </span>
@@ -101,14 +121,17 @@ export function Qc() {
   const decide = (key: string, result: "pass" | "fail", note: string) => {
     if (!devOr(() => decide(key, result, note))) return;
     app.api.qcDecide(key, result, note)
-      .then((r) => { setMessage(result === "fail" ? `${key} failed. Lead: ${r.lead ?? "not reported"}` : `${key} passed.`); load(); })
+      .then((r) => {
+        setMessage(result === "pass" ? `${key} passed.` : r.sent ? `${key} failed; the lead has it.` : `${key} failed; the lead did not get it (${r.lead ?? "not reported"}). Send it again.`);
+        load();
+      })
       .catch((e) => setMessage(e instanceof ApiError ? e.message : `${key}: not recorded`));
   };
   const cards = state?.cards ?? [];
   const open = cards.filter((c) => !c.closed).length;
   return (
     <section className="hq-page qc-page" aria-labelledby="qc-title">
-      <h1 id="qc-title" className="hq-title"><Icon name="check" size={18} /> QC</h1>
+      <h1 id="qc-title" className="qc-title"><Icon name="check" size={18} /> Check what shipped</h1>
       <p className="hq-note">
         {state ? `${plural(open, "card")} to check, ${plural(cards.length - open, "card")} passed.` : "Loading…"}
         {state?.live.sha ? ` Live release ${state.live.sha}.` : ""}

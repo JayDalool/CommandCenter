@@ -1,15 +1,25 @@
 """HQ QC section (CC-122): one card per feature shipped to live, newest first.
 
-Cards come from existing records only: the released tickets (their release record and version), the lines of
-docs/jay/UI_TESTS.md (steps and expected result, read only), and Jay's pass or fail on the card. A card missing its
-UI_TESTS line or its release record still renders, with the gaps said plainly. A pass is stored as a ticket event, so
-a passed card stays closed after a reload or restart; a fail routes to the project's lead through the existing
-lead path, once, with the ticket link.
+Cards come from existing records only: the tickets whose UI_TESTS line Jay must check (docs/jay/UI_TESTS.md, read only),
+their merged PR (ticket_work.merge), the plan summary, the recorded user check and evidence, and Jay's pass or fail on the
+card. A pass is stored as a ticket event, so a passed card stays closed after a reload or restart; a fail is stored the
+same way, and goes to the project's lead through the existing lead path (leadchat.deliver_to_lead), with its delivery
+result kept so a fail that did not reach the lead can be sent again.
 """
+import os
 import re
+import subprocess
+from collections import OrderedDict
+from pathlib import Path
 
 MAX_NOTE = 500          # a feedback note is short; a longer one is refused, not cut (CC-122)
 LINE_RE = re.compile(r"^- \[ \] (?P<ticket>\S+) · (?P<what>[^·]+?)(?: · (?P<link>\S+))?\s*$")
+SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")   # a hex commit only: never a git option, never a ref name
+USER_CHECK_NONE = "no user check recorded"
+# Lead delivery results that mean Jay's words reached the lead; lead-offline and lead-paused do not (leadchat).
+DELIVERED = ("nudged", "queued")
+_REACH_MAX = 64
+_reach = OrderedDict()   # commit -> frozenset of every commit it contains; a commit's history never changes
 
 
 def ui_test_lines(text):
@@ -35,8 +45,8 @@ def check_note(note):
 def build_cards(shipped, ui_lines, verdicts):
     """Cards, newest first.
 
-    shipped: [{key, title, version, shippedAt, changed, link}] from the release records (synthetic in tests).
-    ui_lines: ui_test_lines(...) output. verdicts: {key: {result: 'pass'|'fail', note, at}} from the ticket events.
+    shipped: [{key, title, version, shippedAt, changed, link, userCheck, screenshots}] (see shipped_records).
+    ui_lines: ui_test_lines(...) output. verdicts: {key: {result: 'pass'|'fail', note, sent}} from the ticket events.
     A pass closes the card (it is still listed, marked closed). A fail stays open with its note.
     """
     by_ticket = {}
@@ -51,15 +61,22 @@ def build_cards(shipped, ui_lines, verdicts):
             "key": key,
             "title": s.get("title") or "",
             "version": s.get("version") or "",
-            "link": s.get("link") or (ui or {}).get("link") or "",
+            # The feature link is the UI_TESTS line's (what Jay opens to check); the ticket link stays separate.
+            "link": (ui or {}).get("link") or f"#/tasks/{key}",
+            "ticketLink": f"#/tasks/{key}",
             "changed": s.get("changed") or "",
+            # "shippedAt" is the release stamp; a ticket older than the kept releases says so in "releaseNote".
             "shippedAt": s.get("shippedAt") or "",
+            "releaseNote": s.get("releaseNote") or "",
             # The card still renders without its UI_TESTS line: the gap is said, not hidden.
             "steps": (ui or {}).get("what") or "No UI_TESTS line for this ticket yet.",
-            "expected": "See the steps." if ui else "",
+            "uiLink": (ui or {}).get("link") or "",
+            # docs/jay/UI_TESTS.md lines carry one text (what to check), so there is no separate expected result.
+            "expected": "",
             "evidence": {"userCheck": s.get("userCheck") or USER_CHECK_NONE, "screenshots": s.get("screenshots") or []},
             "result": verdict.get("result") or "open",
             "note": verdict.get("note") or "",
+            "sent": bool(verdict.get("sent")),
             "closed": verdict.get("result") == "pass",
         })
     return cards
@@ -69,30 +86,26 @@ def fail_message(card):
     """What the project's lead is sent on a fail: the ticket, the version, the note and the link. Written once per
     fail; the caller sends it through the existing lead path (leadchat.deliver_to_lead)."""
     return (f"QC fail on {card['key']} ({card.get('version') or 'version unknown'}): {card.get('title') or ''}. "
-            f"Feedback: {card.get('note') or '(no note)'}. Ticket and evidence: {card.get('link') or 'no link'}.")
+            f"Feedback: {card.get('note') or '(no note)'}. Ticket: {card.get('ticketLink') or card.get('link') or 'no link'}. "
+            f"Feature: {card.get('link') or 'no link'}.")
 
 
 # ---- live release and shipped-to-live (CC-122, cto's decision) ----
 # A ticket is shipped to live when its PR's merge commit is an ancestor of the commit the live release serves.
-# The live release is the name web/current points at: releases/<stamp>-<short sha> (scripts/deploy-web.sh). Its
-# release time is the stamp; a ticket's release time is the earliest release that contains its merge commit.
-
-import os
-import re
-import subprocess
-from pathlib import Path
-
-SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")   # a hex commit only: never a git option, never a ref name
-USER_CHECK_NONE = "no user check recorded"
-
+# The live release is the name web/current points at: releases/<stamp>-<short sha>[-dirty] (scripts/deploy-web.sh).
+# Its release time is the stamp; a ticket's release time is the earliest kept release that contains its merge commit.
 
 def live_release(web_current):
-    """(stamp, sha) of the release that web/current serves, or (None, None) if it is not a release."""
+    """(stamp, sha) of the release that web/current serves, or (None, None) if it is not a release. A dirty build
+    (`<stamp>-<sha>-dirty`) is the same commit with uncommitted changes, so its sha is used."""
     try:
         target = os.readlink(web_current)
     except OSError:
         return None, None
-    stamp, _, sha = Path(target).name.rpartition("-")
+    name = Path(target).name
+    if name.endswith("-dirty"):
+        name = name[: -len("-dirty")]
+    stamp, _, sha = name.rpartition("-")
     if not stamp or not SHA_RE.match(sha or ""):
         return None, None
     return stamp, sha
@@ -106,37 +119,62 @@ def release_names(web_releases):
     except OSError:
         return out
     for name in names:
+        if name.endswith("-dirty"):
+            name = name[: -len("-dirty")]
         stamp, _, sha = name.rpartition("-")
         if stamp and SHA_RE.match(sha or ""):
             out.append((stamp, sha))
-    return sorted(out)
+    return sorted(set(out))
+
+
+def reachable(repo, sha):
+    """Every commit that `sha` contains, as a frozenset of full hashes (one `git rev-list` per commit, cached: a commit's
+    history never changes). None if the commit is not a hex commit or git cannot read it."""
+    if not SHA_RE.match(sha or ""):
+        return None
+    if sha in _reach:
+        _reach.move_to_end(sha)
+        return _reach[sha]
+    try:
+        r = subprocess.run(["git", "-C", str(repo), "rev-list", sha], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    full = frozenset(r.stdout.split())
+    _reach[sha] = full
+    if len(_reach) > _REACH_MAX:
+        _reach.popitem(last=False)
+    return full
 
 
 def is_ancestor(repo, commit, of):
-    """True if `commit` is an ancestor of `of`. Both must be hex; anything else is False, never a git call."""
-    if not (SHA_RE.match(commit or "") and SHA_RE.match(of or "")):
-        return False
-    try:
-        r = subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", commit, of],
-                           capture_output=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return r.returncode == 0
+    """True if `commit` is an ancestor of `of` (both hex; anything else is False)."""
+    contained = reachable(repo, of)
+    return bool(contained) and commit in contained
 
 
 def shipped_records(repo, merges, releases, live_sha):
-    """The tickets shipped to live, newest release first. merges: [{key, title, sha, version, link, ...}];
-    releases: release_names() output. A ticket is shipped if its merge is in the live release; its shippedAt is the
-    earliest release that contains it (the release time). Tickets not in the live release are left out."""
+    """The tickets shipped to live, newest release first. merges: [{key, title, sha, ...}]; releases: release_names()
+    output (oldest first). A ticket is shipped if its merge commit is in the live release (set membership, one git call
+    per release). shippedAt is the earliest kept release that contains it. A ticket that is only in the oldest kept
+    release is older than the kept window: its date is said as "on or before <stamp>", not invented."""
+    live = reachable(repo, live_sha)
+    if not live:
+        return []
+    rel_sets = []
+    for stamp, rel_sha in releases or []:
+        rs = reachable(repo, rel_sha)
+        if rs is not None:
+            rel_sets.append((stamp, rs))
     out = []
     for m in merges or []:
         sha = m.get("sha") or ""
-        if not is_ancestor(repo, sha, live_sha):
+        if sha not in live:
             continue
-        first = None
-        for stamp, rel_sha in releases or []:
-            if is_ancestor(repo, sha, rel_sha):
-                first = stamp
-                break
-        out.append(dict(m, shippedAt=first or "", userCheck=m.get("userCheck") or USER_CHECK_NONE))
+        first = next((stamp for stamp, rs in rel_sets if sha in rs), "")
+        oldest = rel_sets[0][0] if rel_sets else ""
+        note = f"on or before {oldest}" if first and first == oldest else ""
+        out.append(dict(m, shippedAt="" if note else first, releaseNote=note,
+                        userCheck=m.get("userCheck") or USER_CHECK_NONE))
     return out

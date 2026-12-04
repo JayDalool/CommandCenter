@@ -704,27 +704,41 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
                                     str(body.get("decision") or ""), request.state.actor, developer=dev)
 
     async def qc_cards(request, _):
-        return daemon.qc_state()
+        return await asyncio.to_thread(daemon.qc_state)
 
     async def qc_decide(request, body):
-        # Jay AND Developer Unlock (act_qc checks both). A fail also goes to the project's lead, once (act_qc refuses a
-        # second fail on the same card); if Messages is off or the lead is not reachable, the fail is still recorded.
+        # Jay AND Developer Unlock (act_qc checks both). A fail goes to the project's lead, and is recorded as sent only
+        # when the lead got it (lead-offline and lead-paused do not count): a second fail is refused only after that.
         from . import qc as qc_mod
         dev = gate is not None and gate.check(request.headers.get(DEV_HEADER) or "")
-        out = daemon.act_qc(str(body.get("key") or ""), str(body.get("result") or ""), body.get("note"),
+        key_in = str(body.get("key") or "")
+        out = daemon.act_qc(key_in, str(body.get("result") or ""), body.get("note"),
                             request.state.actor, developer=dev)
-        if out["result"] == "fail":
-            card = next((c for c in daemon.qc_state()["cards"] if c["key"] == out["key"]), None)
-            text = qc_mod.fail_message(card or {"key": out["key"], "note": str(body.get("note") or "")})
-            if getattr(daemon, "chat", None) is None:
-                out["lead"] = "not delivered: Messages is off"
-            else:
-                try:
-                    await daemon.deliver_to_lead(out["project"], text, via="app",
-                                                 ref=(card or {}).get("link") or None, author="jay")
-                    out["lead"] = "delivered"
-                except ActionError as e:
-                    out["lead"] = f"not delivered: {e.message}"
+        out["sent"] = False
+        if out["result"] != "fail":
+            return out
+        key = out["key"]
+        card = next((c for c in (await asyncio.to_thread(daemon.qc_state, None, key))["cards"] if c["key"] == key), None)
+        ticket_link = f"http://127.0.0.1:{port}/#/tasks/{key}"
+        text = qc_mod.fail_message(dict(card or {"key": key, "note": str(body.get("note") or "")},
+                                        ticketLink=ticket_link))
+        if getattr(daemon, "chat", None) is None:
+            out["lead"] = "not delivered: Messages is off"
+            return out
+        try:
+            r = await daemon.deliver_to_lead(out["project"], text, via="app", ref=ticket_link, author="jay")
+        except ActionError as e:
+            out["lead"] = f"not delivered: {e.message}"
+            return out
+        except Exception:
+            logging.getLogger("ccd").exception("QC fail on %s: delivery to the lead failed", key)
+            out["lead"] = "not delivered: the lead could not be reached (see the ccd log)"
+            return out
+        delivery = str(r.get("delivery") or "")
+        out["lead"] = delivery or "not reported"
+        if delivery in qc_mod.DELIVERED:
+            daemon.qc_sent(key, delivery, request.state.actor)
+            out["sent"] = True
         return out
 
     async def profiles_state(request, _):

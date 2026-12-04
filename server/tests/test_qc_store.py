@@ -52,8 +52,11 @@ class Ancestry(unittest.TestCase):
         out = qc.shipped_records(self.repo, merges, releases, self.b)
         keys = [m["key"] for m in out]
         self.assertEqual(keys, ["CC-1", "CC-2"])
-        self.assertEqual(out[0]["shippedAt"], "20261201T000000Z")   # the earliest release containing it
+        # CC-1 is only in the oldest kept release: its date is "on or before" that stamp, not invented.
+        self.assertEqual(out[0]["shippedAt"], "")
+        self.assertEqual(out[0]["releaseNote"], "on or before 20261201T000000Z")
         self.assertEqual(out[1]["shippedAt"], "20261202T000000Z")
+        self.assertEqual(out[1]["releaseNote"], "")
         self.assertEqual(out[1]["userCheck"], qc.USER_CHECK_NONE)  # no user check: still a card, said plainly
 
 
@@ -66,6 +69,17 @@ class LiveRelease(unittest.TestCase):
         self.assertEqual(qc.live_release(os.path.join(d, "missing")), (None, None))
 
 
+UI_LINE = "- [ ] {key} · Check the thing · http://127.0.0.1:7777/#/budgets\n"
+
+
+def ship(store, key, sha="0" * 40):
+    """Make a ticket a shipped card: a merged PR in the store (the release check is tested separately)."""
+    tid = store._id_of(key)
+    store.db.execute("INSERT OR IGNORE INTO ticket_work(ticket_id, updated_at) VALUES (?, 0)", (tid,))
+    store.db.execute("UPDATE ticket_work SET merge=? WHERE ticket_id=?", (json.dumps({"sha": sha}), tid))
+    store.db.commit()
+
+
 class Verdicts(unittest.TestCase):
     """act_qc and the event rows, on a real TaskStore; the daemon method is called on a stand-in object."""
 
@@ -73,7 +87,8 @@ class Verdicts(unittest.TestCase):
         self.store = TaskStore(os.path.join(tempfile.mkdtemp(prefix="qc-tasks-"), "tasks.db"), PROJECTS)
         self.t, _ = self.store.create("commandcenter", "synthetic card")
         self.key = self.t["key"]
-        self.fake = type("D", (), {"tasks": self.store})()
+        ship(self.store, self.key)
+        self.fake = type("D", (), {"tasks": self.store, "_qc_ui_text": lambda self_: UI_LINE.format(key=self.key)})()
 
     def decide(self, result, note="", developer=True, actor="jay"):
         return Daemon.act_qc(self.fake, self.key, result, note, actor, developer=developer)
@@ -96,10 +111,22 @@ class Verdicts(unittest.TestCase):
             self.decide("fail", "x" * (qc.MAX_NOTE + 1))
         self.assertEqual(ctx.exception.status, 400)
 
-    def test_a_second_fail_on_a_failed_card_is_refused_so_the_lead_gets_it_once(self):
+    def test_a_second_fail_is_refused_once_the_lead_has_the_first(self):
         self.decide("fail", "the button does nothing")
+        Daemon.qc_sent(self.fake, self.key, "nudged")
         with self.assertRaises(ActionError) as ctx:
             self.decide("fail", "again")
+        self.assertEqual(ctx.exception.status, 409)
+
+    def test_a_fail_that_did_not_reach_the_lead_can_be_sent_again(self):
+        self.decide("fail", "the button does nothing")
+        Daemon.qc_sent(self.fake, self.key, "lead-offline")
+        self.decide("fail", "the button does nothing")     # no 409: nothing reached the lead
+
+    def test_only_a_card_can_be_decided(self):
+        other, _ = self.store.create("commandcenter", "not merged")
+        with self.assertRaises(ActionError) as ctx:
+            Daemon.act_qc(self.fake, other["key"], "pass", "", "jay", developer=True)
         self.assertEqual(ctx.exception.status, 409)
 
     def test_a_pass_is_recorded_as_a_ticket_event_that_survives_a_reopen(self):
@@ -120,7 +147,7 @@ class Verdicts(unittest.TestCase):
 class Cards(unittest.TestCase):
     def test_no_live_release_means_no_cards_and_the_query_still_runs(self):
         store = TaskStore(os.path.join(tempfile.mkdtemp(prefix="qc-cards-"), "tasks.db"), PROJECTS)
-        fake = type("D", (), {"tasks": store})()
+        fake = type("D", (), {"tasks": store, "pipeline": None, "_qc_ui_text": lambda self_: ""})()
         share = tempfile.mkdtemp(prefix="qc-share-")
         old = os.environ.get("CCD_SHARE_DIR")
         os.environ["CCD_SHARE_DIR"] = share
@@ -133,6 +160,47 @@ class Cards(unittest.TestCase):
                 os.environ["CCD_SHARE_DIR"] = old
         self.assertEqual(out["cards"], [])
         self.assertEqual(out["live"], {"stamp": None, "sha": None})
+
+
+class ShowsWhatShipped(unittest.TestCase):
+    """A card carries what changed, the user check recorded for the ticket and its screenshots and links, and the
+    version is the release web/current serves. Built on a throw-away repo and a throw-away release folder."""
+
+    def test_a_ticket_with_a_user_check_shows_it_on_its_card(self):
+        repo, a, b, _c = make_repo()
+        share = tempfile.mkdtemp(prefix="qc-live-")
+        os.makedirs(os.path.join(share, "web", "releases", "20261204T020958Z-" + b[:7]))
+        os.symlink("releases/20261204T020958Z-" + b[:7], os.path.join(share, "web", "current"))
+        store = TaskStore(os.path.join(tempfile.mkdtemp(prefix="qc-show-"), "tasks.db"), PROJECTS)
+        t, _ = store.create("commandcenter", "Budgets: weekly amount")
+        key, tid = t["key"], store._id_of(t["key"])
+        store.db.execute("INSERT OR IGNORE INTO ticket_work(ticket_id, updated_at) VALUES (?, 0)", (tid,))
+        store.db.execute("UPDATE ticket_work SET merge=?, plan=? WHERE ticket_id=?",
+                         (json.dumps({"pr": "JayDalool/CommandCenter#999", "sha": a}),
+                          json.dumps({"summary": "Weekly budget saves with a Developer Unlock check"}), tid))
+        store.db.execute("INSERT OR IGNORE INTO ticket_flow(ticket_id, updated_at) VALUES (?, 0)", (tid,))
+        store.db.execute("UPDATE ticket_flow SET user_check=? WHERE ticket_id=?",
+                         (json.dumps({"result": "pass", "by": "jay", "head": b}), tid))
+        store.db.execute("INSERT INTO ticket_evidence(ticket_id, at, actor, stage, kind, ref, note) "
+                         "VALUES (?,0,'jay','ui','screenshot','https://example.invalid/budgets.png','')", (tid,))
+        store.db.commit()
+        pipe = type("P", (), {"_has_flow": lambda self: True})()
+        fake = type("D", (), {"tasks": store, "pipeline": pipe, "_qc_ui_text": lambda self_: UI_LINE.format(key=key)})()
+        old = os.environ.get("CCD_SHARE_DIR")
+        os.environ["CCD_SHARE_DIR"] = share
+        try:
+            out = Daemon.qc_state(fake, repo=repo)
+        finally:
+            if old is None:
+                os.environ.pop("CCD_SHARE_DIR", None)
+            else:
+                os.environ["CCD_SHARE_DIR"] = old
+        card = next(c for c in out["cards"] if c["key"] == key)
+        self.assertEqual(card["changed"], "Weekly budget saves with a Developer Unlock check")
+        self.assertEqual(card["evidence"]["userCheck"], f"user check pass by jay on {b[:7]}")
+        self.assertEqual(card["evidence"]["screenshots"], ["https://example.invalid/budgets.png"])
+        self.assertEqual(card["version"], b[:7])
+        self.assertEqual(card["expected"], "")
 
 
 if __name__ == "__main__":
