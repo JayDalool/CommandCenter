@@ -1349,6 +1349,12 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
         body = await _body(request)
         return await daemon.act_prompt(str(body.get("agentId", "")), body.get("text"))
 
+    async def task_room_ask(request):
+        body = await _body(request)
+        if set(body) != {"project", "ticket"} or not isinstance(body["project"], str):
+            raise ActionError(400, "Send only the project and ticket.")
+        return await daemon.act_task_room_ask(body["project"], body["ticket"])
+
     async def claude_key(request):
         body = await _body(request)
         return await daemon.act_key(str(body.get("agentId", "")), body.get("key"))
@@ -1656,6 +1662,7 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
         *[Route(f"/api/scm/{op}", ws_route(scm_op, dev=True, fresh=True), methods=["POST"])
           for op in SCM_OPS],
         Route("/api/action/prompt", ws_route(claude_prompt, dev=True, fresh=True), methods=["POST"]),
+        Route("/api/task-room/ask", ws_route(task_room_ask, dev=True, fresh=True), methods=["POST"]),
         Route("/api/action/key", ws_route(claude_key, dev=True), methods=["POST"]),
         Route("/api/pty", ws_route(pty_list), methods=["GET"]),
         Route("/api/coordinators/adopt", ws_route(coord_adopt, dev=True), methods=["POST"]),

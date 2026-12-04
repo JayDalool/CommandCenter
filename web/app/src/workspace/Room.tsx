@@ -61,20 +61,9 @@ function TaskClaude({ room, proj, active }: { room: RoomT; proj: WorkspaceProjec
     const coord = proj.coordinator;
     const ask = async () => {
       if (!devOr(() => void ask())) return;
-      if (!coord?.id) { app.toast(`${proj.name} has no coordinator running`, "bad"); return; }
-      // CC-107: the old text named "a herdr pane" with no target, which a lead could read as its own pane. These are the
-      // words of the task brief (daemon.task_context, CC-103). The name is read here, not in a hook: this runs again
-      // from the Developer Mode dialog with an old render's closure. It is state.coordinators' name (ccd's canonical
-      // one), never proj.coordinator.name, which can be the lead's agent name or label.
-      const lead = app.store.get().state?.coordinators?.[proj.key]?.name;
-      if (!lead) { app.toast(`The ${proj.name} coordinator's name is not known yet; try again in a moment`, "bad"); return; }
-      const key = room.key!.toLowerCase();
-      const ok = await app.action(() => app.api.prompt(coord.id!, `Start the Claude task session for ${room.key}. ` +
-        `Start Claude in a new herdr pane, then name that new agent ${key} (herdr agent rename <new pane> ${key}); ` +
-        `Command Center's Task Room attaches to that name. The project lead (canonical name ${lead}) never renames its ` +
-        `own agent or pane: Command Center finds it by its recorded session, then by that name. Then continue ${room.key} ` +
-        `in that new session from its recorded work state (python -m ccd.pipeline_cli work ${room.key}).`),
-        `Asked ${coord.name ?? proj.key} to start ${key}`);
+      const ticket = room.key!;
+      const ok = await app.action(() => app.api.askTaskRoom(proj.key, ticket),
+        `Asked the coordinator to start ${ticket.toLowerCase()}`);
       if (ok) setAsked(true);
     };
     return <div className="pane-empty" role="status">
