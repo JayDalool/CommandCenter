@@ -1,21 +1,42 @@
 # Rehearsing go-live on a throwaway copy (CC-123, ADR 0010 prerequisite 1)
 
-Never run `scripts/go-live.sh` in a rehearsal without every override below. Without them it restarts the real
-`ccd` unit, writes `~/command-center/deploys`, `~/.claude` skills and settings, posts to Messages on port 7777,
-and can fast-forward the live checkout if `CC_REPO` is a worktree of it.
+Never run `scripts/go-live.sh` in a rehearsal without every override below. Without them it restarts the real `ccd`
+unit, writes `~/command-center/deploys`, `~/.claude` skills and settings, posts to Messages on port 7777, and can
+fast-forward the live checkout if `CC_REPO` is a worktree of it.
+
+## What go-live deploys
+
+`go-live.sh` deploys **`origin/main`** of the repository it runs in. A clone's `origin` is the live repository, so a
+rehearsal in a plain clone would deploy the live repository's main, not the commit under test. Point the rehearsal
+clone at a **rehearsal remote** whose `main` is the commit under test (step 2).
 
 ## Recipe
 
-1. **A separate clone**, never a worktree of the live repo: `git clone --no-hardlinks <live repo> /var/tmp/<name>/clone`,
-   then check out the commit to rehearse.
-2. **A throwaway HOME and data**: `HOME=/var/tmp/<name>/home`, `CCD_DATA_DIR=/var/tmp/<name>/data` (a copy of tasks.db).
-3. **Its own port**: `CCD_PORT=<not 7777>`. The release check and the healthy-check ccd use it.
-4. **Its own folders**: `CCD_WEB_DIR`, `CCD_BACKUP_DIR`, `CCD_DEPLOY_DIR`, `CCD_LAUNCHER_DIR`, `CCD_SHARE_DIR`, and a
-   `CCD_TOKEN_FILE` that is not the live token. Each must be an absolute path (empty or relative exits 2).
-5. **A systemctl stub first on PATH**: it answers `systemctl --user show ccd -p ActiveState -p MainPID -p NRestarts`
-   and `systemctl --user restart ccd` for the rehearsal's own process, and nothing else. No unit is created.
-6. **Run**: `CC_REPO=/var/tmp/<name>/clone PATH=<stub-dir>:$PATH HOME=... CCD_PORT=... bash clone/scripts/go-live.sh`
-   from the clone, with `--dry-run` first.
+1. **A separate clone**, never a worktree of the live repo:
+   `git clone --no-hardlinks <live repo> /var/tmp/<name>/clone`.
+2. **A rehearsal remote**: `git init --bare /var/tmp/<name>/origin.git`, push the commit under test to its `main`, then
+   `git -C /var/tmp/<name>/clone remote set-url origin /var/tmp/<name>/origin.git`. Check with `git ls-remote`.
+3. **A venv in the clone**: `ln -s <a venv that has server/requirements.txt> /var/tmp/<name>/clone/server/.venv`
+   (go-live runs `server/.venv/bin/python` and `pip`; the clone's own `.venv` is not in git).
+4. **A throwaway HOME and data**: `HOME=/var/tmp/<name>/home`, `CCD_DATA_DIR=/var/tmp/<name>/data` (a copy of tasks.db).
+5. **Its own port**: `CCD_PORT=<not 7777>`.
+6. **Its own folders, all absolute** (empty or relative exits 2):
+   - `CCD_SHARE_DIR=/var/tmp/<name>/share`
+   - `CCD_WEB_DIR` must equal `$CCD_SHARE_DIR/web`: deploy-web writes `CCD_WEB_DIR`, and the ccd serves
+     `$CCD_SHARE_DIR/web/current`. A different value deploys a UI ccd never serves.
+   - `CCD_BACKUP_DIR=/var/tmp/<name>/backups`, `CCD_DEPLOY_DIR=/var/tmp/<name>/deploys/commandcenter`,
+     `CCD_LAUNCHER_DIR=/var/tmp/<name>/launcher`.
+   - `CCD_TOKEN_FILE=/var/tmp/<name>/ccd.token`, not the live token.
+7. **A systemctl stub first on PATH**, in `/var/tmp/<name>/bin/systemctl` (executable). It answers only the rehearsal's
+   own ccd process and never a real unit:
+   - `systemctl --user show ccd -p ActiveState -p MainPID -p NRestarts` prints the rehearsal process's state;
+   - `systemctl --user restart ccd` stops that process and starts the rehearsal ccd (step 8);
+   - anything else exits 1.
+8. **Start the rehearsal ccd** as a plain process (never a unit): from the clone's `server/`, with the same env as steps
+   4 to 7 and `CCD_HERDR_SOCKET=/var/tmp/<name>/no-herdr.sock`: `python -m ccd > /var/tmp/<name>/ccd.log 2>&1 &`.
+   Record its pid in the file the stub reads.
+9. **Run**: from the clone, `--dry-run` first, then `bash scripts/go-live.sh` with the env above and
+   `PATH=/var/tmp/<name>/bin:$PATH`.
 
 ## What stays untouched
 

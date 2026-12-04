@@ -6,6 +6,7 @@ deploy step (pip, deploy-web.sh, ccd restart) ever runs.
 """
 import os
 import shutil
+import sys
 import subprocess
 import tempfile
 import unittest
@@ -143,16 +144,14 @@ class GoLiveTest(GoLiveBase):
         self.assertIn(str(custom), r.stdout)
         self.assertNotIn(str(self.home / "command-center" / "backups"), r.stdout)
         self.extra_env = {}
-        self.assertEqual(r.returncode, 0, r.stderr)
         r = self.run_script("--dry-run")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(str(self.home / "command-center" / "backups"), r.stdout)
         self.assert_untouched(before)
 
-    def test_f_real_run_writes_the_backup_only_to_the_override(self):
-        # CC-063 review: a real run (not --dry-run) reaches the backup step and writes it to CCD_BACKUP_DIR; the
-        # default folder must not appear. The run then stops at a missing venv step, which is fine: the backup is
-        # what this test is about.
+    def _real_run_setup(self):
+        """A real run reaches the backup and the release check. The venv python is a symlink to this interpreter;
+        pip and python3 are shims that record their arguments (the release check is never run for real)."""
         import sqlite3
         db = sqlite3.connect(str(self.data / "tasks.db"))
         db.execute("create table t (x)")
@@ -160,12 +159,42 @@ class GoLiveTest(GoLiveBase):
         db.close()
         venv = self.repo / "server" / ".venv" / "bin"
         venv.mkdir(parents=True)
-        os.symlink(os.sys.executable, venv / "python")
+        os.symlink(sys.executable, venv / "python")
+        # go-live runs server/.venv/bin/pip by path; release_check runs `python3` from PATH.
+        pip = venv / "pip"
+        pip.write_text(f'#!/bin/sh\necho "$@" >> "{self.markers}/pip"\nexit 0\n')
+        pip.chmod(0o755)
+        f = self.shims / "python3"
+        f.write_text(f'#!/bin/sh\necho "$@" >> "{self.markers}/python3"\nexit 0\n')
+        f.chmod(0o755)
+
+    def test_f_real_run_writes_the_backup_only_to_the_override(self):
+        # CC-063 review: a real run reaches the backup step and writes it to CCD_BACKUP_DIR; the default folder must
+        # not appear. The run then stops at the restart (the systemctl shim fails), so it exits non-zero.
+        self._real_run_setup()
         custom = self.tmp / "rehearsal-backups"
         self.extra_env = {"CCD_BACKUP_DIR": str(custom)}
-        self.run_script()
+        r = self.run_script()
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue(any(custom.glob("tasks.db.pre-main-*")), list(custom.glob("*")) if custom.exists() else "none")
         self.assertFalse((self.home / "command-center" / "backups").exists())
+        self.extra_env = {}
+
+    def test_h_release_log_uses_the_deploy_dir_override_or_the_default(self):
+        # CC-123 review: --log-file must be the override when CCD_DEPLOY_DIR is set, and the live default when not.
+        self._real_run_setup()
+        custom = self.tmp / "rehearsal-deploys"
+        self.extra_env = {"CCD_DEPLOY_DIR": str(custom), "CCD_BACKUP_DIR": str(self.tmp / "b1")}
+        r = self.run_script()
+        self.assertTrue((self.markers / "python3").exists(), r.stdout + r.stderr)
+        log = (self.markers / "python3").read_text()
+        self.assertIn(f"--log-file {custom}/releases.jsonl", log)
+        self.assertNotIn(str(self.home / "command-center" / "deploys"), log)
+        (self.markers / "python3").unlink()
+        self.extra_env = {"CCD_BACKUP_DIR": str(self.tmp / "b2")}
+        self.run_script()
+        log = (self.markers / "python3").read_text()
+        self.assertIn(f"--log-file {self.home / 'command-center' / 'deploys' / 'commandcenter'}/releases.jsonl", log)
         self.extra_env = {}
 
     def test_g_empty_or_relative_backup_dir_is_refused(self):
