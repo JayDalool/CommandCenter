@@ -15,7 +15,8 @@
 #   2. fetches, prints the target sha, the new commits and the commits leaving live (live = the commit named by
 #      the UI release ccd serves, else HEAD), and refuses if the local branch has diverged
 #      (--dry-run stops here and writes nothing)
-#   3. backs up tasks.db with SQLite's backup API (~/command-center/backups/tasks.db.pre-<branch>-<stamp>)
+#   3. backs up tasks.db with SQLite's backup API (~/command-center/backups/tasks.db.pre-<branch>-<stamp>;
+#      CCD_BACKUP_DIR names another absolute folder for a rehearsal)
 #   4. frees the branch if another worktree (e.g. ~/cc-preview) has it checked out (that worktree is
 #      left on the same commit, detached — its files do not change)
 #   5. switches to the branch and fast-forwards it to origin
@@ -64,7 +65,21 @@ fi
 
 REPO="${CC_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 DB="${CCD_DATA_DIR:-$HOME/command-center/data}/tasks.db"
-BACKUPS="$HOME/command-center/backups"
+# CC-063: the backup folder is overridable like the other paths, so a rehearsal on a throwaway copy never writes
+# into the live one. The default is unchanged. Empty or relative would silently write into the live folder or
+# under the checkout, so both are refused before anything changes.
+BACKUPS="${CCD_BACKUP_DIR-$HOME/command-center/backups}"
+case "$BACKUPS" in
+  /*) ;;
+  *) echo "go-live: CCD_BACKUP_DIR must be an absolute path (got '$BACKUPS'); nothing was changed" >&2; exit 2 ;;
+esac
+# CC-123: the release log folder is overridable too (default unchanged). Same rule as the backup folder: empty or
+# relative is refused, because it would write into the live folder or under the checkout.
+DEPLOY_DIR="${CCD_DEPLOY_DIR-$HOME/command-center/deploys/commandcenter}"
+case "$DEPLOY_DIR" in
+  /*) ;;
+  *) echo "go-live: CCD_DEPLOY_DIR must be an absolute path (got '$DEPLOY_DIR'); nothing was changed" >&2; exit 2 ;;
+esac
 PORT="${CCD_PORT:-7777}"
 cd "$REPO"
 
@@ -241,7 +256,7 @@ STEP="release check"
 echo "== release check (about 3 minutes; it changes nothing)"
 check_rc=0
 python3 -I "$REPO/server/ccd/release_check.py" --port "$PORT" --steps-file "$STEPS" \
-    --log-file "$HOME/command-center/deploys/commandcenter/releases.jsonl" \
+    --log-file "$DEPLOY_DIR/releases.jsonl" \
     --token-file "${CCD_TOKEN_FILE:-$HOME/.config/command-center/ccd.token}" \
     --from "$PREV_SHA" --to "$(git rev-parse HEAD)" --web "$(basename "$NEW_LINK")" --prev-web "$PREV_WEB_NAME" \
     --old-pid "$OLD_PID" "${RESTART_ARG[@]}" || check_rc=$?
