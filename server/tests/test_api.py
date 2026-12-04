@@ -41,6 +41,8 @@ ALLOWED = {
     ("GET", "/api/night-shift"), ("POST", "/api/night-shift/end"),
     ("POST", "/api/tasks/ui-test"), ("GET", "/api/ui-tests"), ("POST", "/api/ui-tests/decide"),
     ("GET", "/api/jay/merge"), ("POST", "/api/jay/merge"), ("POST", "/api/jay/go-live"),
+    # HQ QC (CC-122): read the cards; Jay AND Developer Unlock records a pass or fail (a fail also reaches the lead)
+    ("GET", "/api/qc/cards"), ("POST", "/api/qc/decide"),
     ("GET", "/api/tasks/{key}"), ("PATCH", "/api/tasks/{key}"), ("GET", "/api/tasks/{key}/context"),
     ("POST", "/api/tasks/{key}/comments"), ("POST", "/api/tasks/{key}/relations"),
     ("POST", "/api/tasks/{key}/links"),

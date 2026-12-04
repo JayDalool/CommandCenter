@@ -104,6 +104,9 @@
                                      the project's idle coordinator (Playwright tests of the UI merged since the
                                      last run, kept as a suite; findings reported) ({copy: true} as above)
     GET   /api/ui-tests              per project: latest run (report, findings with Jay's decisions), fix mode
+    GET   /api/qc/cards              HQ QC cards: tickets shipped to live (newest release first), Jay's latest pass or fail
+    POST  /api/qc/decide             Jay AND Developer Unlock. {key, result: pass|fail, note}: a pass closes the card; a fail (note
+                                     required, at most 500 characters) goes to the project's lead once with the ticket link
     POST  /api/ui-tests/decide       Jay AND Developer Unlock. {project, run, finding, decision: fix|skip}: fix makes
                                      a BUG ticket labelled ui-finding (it enters the pipeline); skip is recorded
     GET   /api/profiles              Project Operating Profiles (policy/): per project mode, [enforced] (today, mirrors
@@ -699,6 +702,30 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
         dev = gate is not None and gate.check(request.headers.get(DEV_HEADER) or "")
         return daemon.act_ui_decide(str(body.get("project") or ""), body.get("run"), str(body.get("finding") or ""),
                                     str(body.get("decision") or ""), request.state.actor, developer=dev)
+
+    async def qc_cards(request, _):
+        return daemon.qc_state()
+
+    async def qc_decide(request, body):
+        # Jay AND Developer Unlock (act_qc checks both). A fail also goes to the project's lead, once (act_qc refuses a
+        # second fail on the same card); if Messages is off or the lead is not reachable, the fail is still recorded.
+        from . import qc as qc_mod
+        dev = gate is not None and gate.check(request.headers.get(DEV_HEADER) or "")
+        out = daemon.act_qc(str(body.get("key") or ""), str(body.get("result") or ""), body.get("note"),
+                            request.state.actor, developer=dev)
+        if out["result"] == "fail":
+            card = next((c for c in daemon.qc_state()["cards"] if c["key"] == out["key"]), None)
+            text = qc_mod.fail_message(card or {"key": out["key"], "note": str(body.get("note") or "")})
+            if getattr(daemon, "chat", None) is None:
+                out["lead"] = "not delivered: Messages is off"
+            else:
+                try:
+                    await daemon.deliver_to_lead(out["project"], text, via="app",
+                                                 ref=(card or {}).get("link") or None, author="jay")
+                    out["lead"] = "delivered"
+                except ActionError as e:
+                    out["lead"] = f"not delivered: {e.message}"
+        return out
 
     async def profiles_state(request, _):
         return daemon.policy.summary()
@@ -1597,6 +1624,8 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
         Route("/api/tasks/ui-test", guarded(ui_test), methods=["POST"]),
         Route("/api/ui-tests", guarded(ui_tests_state), methods=["GET"]),
         Route("/api/ui-tests/decide", guarded(ui_decide), methods=["POST"]),
+        Route("/api/qc/cards", guarded(qc_cards), methods=["GET"]),
+        Route("/api/qc/decide", guarded(qc_decide), methods=["POST"]),
         Route("/api/night-shift/end", guarded(night_end), methods=["POST"]),
         # Jay's presses (/api/jay/…): Jay with Developer Unlock approves exactly what is listed and asks the
         # project's coordinator to act by the repository's own workflow. ccd itself merges and deploys nothing.
