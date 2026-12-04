@@ -206,11 +206,12 @@ class InputLine(unittest.TestCase):
     BOX = "\u256d" + "\u2500" * 20 + "\u256e\n\u2502 > {} \u2502\n\u2570" + "\u2500" * 20 + "\u256f"
     RULE = "\u2500" * 30
 
-    def test_empty_and_placeholder_prompts_are_empty(self):
+    def test_empty_bordered_prompts_are_empty(self):
         self.assertTrue(input_is_empty("done.\n" + self.BOX.format(" " * 14)))
-        self.assertTrue(input_is_empty("done.\n" + self.BOX.format('Try "fix lint errors"')))
         self.assertTrue(input_is_empty(f"done.\n{self.RULE}\n\u276f \n{self.RULE}\n  ? for shortcuts"))
         self.assertTrue(input_is_empty(f"{self.RULE}\n> \n{self.RULE}"))
+        self.assertTrue(input_is_empty(f">\n{self.RULE}"))
+        self.assertTrue(input_is_empty("done.\n" + self.BOX.format("").replace("> ", "")))
 
     def test_a_draft_is_not_empty(self):
         self.assertFalse(input_is_empty("done.\n" + self.BOX.format("fix the thing, then".ljust(14))))
@@ -219,6 +220,19 @@ class InputLine(unittest.TestCase):
         self.assertFalse(input_is_empty(f"{self.RULE}\n\u276f first line\n  second line\n{self.RULE}"))
         # older output above does not matter: only the LAST prompt line counts
         self.assertFalse(input_is_empty(f"> old\n{self.RULE}\n> now typing\n{self.RULE}"))
+
+    def test_a_bare_angle_bracket_at_the_end_of_a_paste_is_not_an_empty_prompt(self):
+        for text in (">", "pasted code\n>", "> first line\n  second line\n>",
+                     f"{self.RULE}\n❯ pasted code\n>\n{self.RULE}",
+                     f"{self.RULE}\n❯ pasted code\n  continuation\n>\n{self.RULE}"):
+            with self.subTest(text=text):
+                self.assertFalse(input_is_empty(text))
+
+    def test_a_try_draft_does_not_authorize_sending(self):
+        self.assertFalse(input_is_empty(self.BOX.format('Try "fix lint errors')))
+        self.assertFalse(input_is_empty(self.BOX.format('Try "fix lint errors" first')))
+        # The same plain text can come from a dim suggestion or from typing a complete quote.
+        self.assertIsNone(input_is_empty("done.\n" + self.BOX.format('Try "fix lint errors"')))
 
     def test_an_unparseable_screen_is_none(self):
         for text in ("", None, "line one\nline two", "Working... (esc to interrupt)"):
