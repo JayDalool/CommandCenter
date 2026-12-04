@@ -1614,15 +1614,9 @@ class Notifier:
                 return await self.answer_named(named)
             if SHOW_RE.match(text):
                 return self.show_questions(None if to == "cto" else to)
-            if cid == self._dm and looks_like_pick(text):
-                if threaded and item is None:
-                    # CC-114: a reply to an unknown thread cannot answer a different, newer DM.
-                    open_ = self.open_by_id()
-                    hint = (f" Say questions to see the open ones and answer with the number ({next(iter(open_))} 1)."
-                            if open_ else "")
-                    return {"did": "pick_unplaced",
-                            "say": "Nothing was recorded: CommandCenter no longer knows what this thread was about, "
-                                   "and passed this to no one." + hint + " To tell the CTO, write it as a sentence."}
+            if cid == self._dm and looks_like_pick(text) and not (threaded and item is None):
+                # CC-114: a pick in a thread ccd does not remember is never answered (it may be a newer DM's
+                # question). It falls through to the CTO once, and handle_reply says it was not recorded as an answer.
                 r = await self.dm_pick(text)
                 if r:
                     return r
@@ -2173,8 +2167,9 @@ class Notifier:
             self._ids = await self._call(self.slack().channels)
         if self.conf["jay_member_id"]:
             await self.dm_id()
-        try:
-            async with connect(url, max_size=2 ** 20, logger=QUIET_SOCKET_LOG) as ws:
+        # The flag is cleared inside the connection: "connected" never outlives the socket it describes.
+        async with connect(url, max_size=2 ** 20, logger=QUIET_SOCKET_LOG) as ws:
+            try:
                 self._socket_open = True
                 async for raw in ws:
                     msg = json.loads(raw)
@@ -2189,8 +2184,8 @@ class Notifier:
                             self._fail("slack reply", e)
                     if not self.settings["slack"]:
                         return
-        finally:
-            self._socket_open = False
+            finally:
+                self._socket_open = False
 
     def loops(self):
         return [self.tick_loop, self.event_loop, self.socket_loop]

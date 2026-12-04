@@ -1396,20 +1396,21 @@ class AnswerFromAnywhere(ReplyBase):
             for thread in (old, "forgotten"):
                 for text in ("1", "recommended", "Answer: 1", "yes", "a and c"):
                     with self.subTest(restarted=restarted, thread=thread, text=text):
+                        before = len(self.d.delivered)
                         r = self.reply(text, thread)
-                        self.assertEqual(r["did"], "pick_unplaced")
-                        self.assertEqual(self.slack.posts[-1]["thread"], thread)
-                        self.assertNotIn("message_id", r)
-        self.assertEqual((self.d.answered, self.d.confirmed, self.d.merged, self.d.deploys, self.d.delivered),
-                         ([], [], [], [], []))
+                        # Never answered: the pick reaches the CTO once, with the note that it was not recorded.
+                        self.assertTrue(r["did"].startswith("lead_"), r)
+                        self.assertIn("not recorded as an answer", r["say"])
+                        self.assertEqual(len(self.d.delivered), before + 1)
+        self.assertEqual((self.d.answered, self.d.confirmed, self.d.merged, self.d.deploys), ([], [], [], []))
         self.assertEqual(self.reply("questions", old)["did"], "questions_shown")
         self.assertEqual(self.reply("305 1", old)["did"], "answered")
         for text in ("approve", "fix", "merge", "deploy", "Please check this."):
             self.assertEqual(self.reply(text, old)["did"], "lead_nudged")
         self.d.questions.clear()
         r = self.reply("yes", "forgotten-test")
-        self.assertEqual(r["did"], "pick_unplaced")
-        self.assertNotIn("answer with the number", r["say"])
+        # No open question left, so there is nothing to point Jay at: it still goes to the CTO once, unanswered.
+        self.assertTrue(r["did"].startswith("lead_"), r)
 
     def test_the_questions_dm_thread_takes_recommended_and_keeps_free_text(self):
         ts = self.send(need("CC-104", "questions", None, project="commandcenter"), [self.q(305, rec=1)])

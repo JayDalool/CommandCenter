@@ -125,7 +125,8 @@ ccd reads only messages whose author is `jay_member_id`, never edits or bot mess
   records nothing. Everything else goes to the project's lead, tagged with the ticket; it never approves a gate.
 - **The DM itself, outside a thread:** a bare pick answers the questions DM only while that DM is ccd's latest
   top-level post there (not after a lead's reply or another item). In a DM thread ccd no longer remembers, a bare pick
-  records nothing and goes to no one. Say `questions` and use the question number to answer.
+  is never answered: it goes to the CTO once, and ccd says it was not recorded as an answer. Say `questions` and use
+  the question number to answer.
 - **Anything else** goes to the project's lead through Messages (`Daemon.deliver_to_lead`), and the lead's reply comes
   back in the same thread. Ordinary chat in a forgotten DM thread still goes to the CTO. Outside a thread, a project
   channel goes to its lead; `#cto` and the DM go to the CTO. When
