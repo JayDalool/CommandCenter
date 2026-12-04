@@ -1616,6 +1616,7 @@ class Socket(unittest.TestCase):
             for mode in ("disconnect", "close", "error", "cancel"):
                 with self.subTest(mode=mode):
                     entered = asyncio.Event()
+                    exits = []
 
                     class WS:
                         async def __aenter__(self):
@@ -1623,6 +1624,9 @@ class Socket(unittest.TestCase):
                             return self
 
                         async def __aexit__(self, *args):
+                            # The socket is closed on every path (disconnect, close, error, cancel): the status must
+                            # read "reconnecting" from the moment it closes, not keep saying "connected".
+                            exits.append(n.public()["status"]["socket"])
                             return False
 
                         def __aiter__(self):
@@ -1653,6 +1657,7 @@ class Socket(unittest.TestCase):
                             await task
                     else:
                         await task
+                    self.assertEqual(exits, ["reconnecting"])
                     await check("reconnecting")
 
         run(exercise())

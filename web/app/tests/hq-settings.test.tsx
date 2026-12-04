@@ -240,6 +240,32 @@ describe("HQ Settings", () => {
     expect(poll).toHaveBeenCalledTimes(calls);
   });
 
+  it("a hidden tab does not poll the socket, and reads again the moment it is shown", async () => {
+    load();
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    const live: NotifyState = {
+      ...NOTIFY, settings: { ...NOTIFY.settings, slack: true }, configured: { ...NOTIFY.configured, jayMemberId: true },
+      status: { ...NOTIFY.status, slack: "ok", socket: "connected", lastError: null },
+    };
+    const poll = vi.spyOn(app.api, "notify").mockResolvedValue(live);
+    let hidden = false;
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+    try {
+      const page = await show("#/settings?tab=notifications");
+      expect(within(page).getByText("Connection: ok · Your replies: connected")).toBeInTheDocument();
+      const shown = poll.mock.calls.length;
+      hidden = true;
+      await act(async () => { await vi.advanceTimersByTimeAsync(45_000); });
+      expect(poll.mock.calls.length).toBe(shown);   // three intervals passed while hidden: no read
+      hidden = false;
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      expect(poll.mock.calls.length).toBe(shown + 1);
+      cleanup();
+    } finally {
+      Reflect.deleteProperty(document, "hidden");
+    }
+  });
+
   it.each(["save", "test"] as const)("ignores a pending socket poll overtaken by a %s", async (operation) => {
     load();
     vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
