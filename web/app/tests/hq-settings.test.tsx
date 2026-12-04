@@ -148,7 +148,7 @@ describe("HQ Settings", () => {
     const asked = vi.fn();
     window.addEventListener("cc:dev-unlock", asked);
     const page = await show("#/settings?tab=notifications");
-    expect(within(page).getByText("Your Slack member ID is not in config.json")).toBeInTheDocument();
+    expect(within(page).getByText(/Your Slack member ID is not in config.json/)).toBeInTheDocument();
     expect(within(page).getByLabelText("Quiet hours start")).toHaveValue("22:00");
     expect(within(page).getByRole("button", { name: "Send a test" })).toBeDisabled();
     fireEvent.click(within(within(page).getByRole("group", { name: "Slack" })).getByRole("button", { name: "On" }));
@@ -203,13 +203,64 @@ describe("HQ Settings", () => {
     } finally { developer.set({ active: false, expiresAt: null, error: null }); }
   });
 
-  it("Slack shows whether Jay's replies can arrive, apart from whether posts go out", async () => {
+  it("polls the socket, keeps settings on a failed read and stops on unmount", async () => {
     load();
-    const st = (socket: string): NotifyState => ({ ...NOTIFY, configured: { ...NOTIFY.configured, jayMemberId: true },
-      status: { ...NOTIFY.status, slack: "ok", socket } });
-    vi.spyOn(app.api, "notify").mockResolvedValue(st("reconnecting"));
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    const st = (socket: string, slack = true, lastError: string | null = null): NotifyState => ({
+      ...NOTIFY, settings: { ...NOTIFY.settings, slack }, configured: { ...NOTIFY.configured, jayMemberId: true },
+      status: { ...NOTIFY.status, slack: "ok", socket, lastError },
+    });
+    const poll = vi.spyOn(app.api, "notify").mockResolvedValue(st("reconnecting"));
     const page = await show("#/settings?tab=notifications");
-    expect(within(page).getByText("Connection: ok · Your replies: reconnecting (see Last error below)")).toBeInTheDocument();
+    const line = (value: string) => expect(within(page).getByText(`Connection: ok · Your replies: ${value}`)).toBeInTheDocument();
+    const tick = () => act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+    line("reconnecting");
+    poll.mockResolvedValueOnce(st("reconnecting", true, "failed"));
+    await tick();
+    line("reconnecting (see Last error below)");
+    poll.mockResolvedValueOnce(st("connected"));
+    await tick();
+    line("connected");
+    poll.mockRejectedValueOnce(new Error("failed read"));
+    await tick();
+    line("unknown (could not read ccd)");
+    expect(within(page).getByRole("group", { name: "Slack" })).toBeInTheDocument();
+    poll.mockResolvedValueOnce(st("future state"));
+    await tick();
+    line("unknown");
+    poll.mockResolvedValueOnce(st("connected", false));
+    await tick();
+    line("off");
+    cleanup();
+    const calls = poll.mock.calls.length;
+    await tick();
+    expect(poll).toHaveBeenCalledTimes(calls);
+  });
+
+  it.each(["save", "test"] as const)("ignores a pending socket poll overtaken by a %s", async (operation) => {
+    load();
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    developer.set({ active: true, expiresAt: Date.now() + 300_000, error: null });
+    const connected: NotifyState = { ...NOTIFY, settings: { ...NOTIFY.settings, slack: true },
+      configured: { ...NOTIFY.configured, jayMemberId: true },
+      status: { ...NOTIFY.status, slack: "ok", socket: "connected" } };
+    const saved = { ...connected, settings: { ...connected.settings, slack: false } };
+    const waiting = { ...connected, status: { ...connected.status, socket: "reconnecting" } };
+    const poll = vi.spyOn(app.api, "notify").mockResolvedValue(connected);
+    vi.spyOn(app.api, "setNotify").mockResolvedValue(saved);
+    vi.spyOn(app.api, "notifyTest").mockResolvedValue({ ok: true, slack: true, ntfy: false, status: waiting.status });
+    const page = await show("#/settings?tab=notifications");
+    let finishPoll!: (s: NotifyState) => void;
+    poll.mockImplementationOnce(() => new Promise((resolve) => { finishPoll = resolve; }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+    const button = operation === "save"
+      ? within(within(page).getByRole("group", { name: "Slack" })).getByRole("button", { name: "Off" })
+      : within(page).getByRole("button", { name: "Send a test" });
+    await act(async () => { fireEvent.click(button); });
+    await act(async () => { finishPoll(connected); });
+    expect(within(page).getByText(`Connection: ok · Your replies: ${operation === "save" ? "off" : "reconnecting"}`))
+      .toBeInTheDocument();
+    developer.set({ active: false, expiresAt: null, error: null });
   });
 
   it("Files in Slack is not shown by a ccd that does not offer it", async () => {
