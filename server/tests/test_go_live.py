@@ -143,8 +143,40 @@ class GoLiveTest(GoLiveBase):
         self.assertIn(str(custom), r.stdout)
         self.assertNotIn(str(self.home / "command-center" / "backups"), r.stdout)
         self.extra_env = {}
+        self.assertEqual(r.returncode, 0, r.stderr)
         r = self.run_script("--dry-run")
+        self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(str(self.home / "command-center" / "backups"), r.stdout)
+        self.assert_untouched(before)
+
+    def test_f_real_run_writes_the_backup_only_to_the_override(self):
+        # CC-063 review: a real run (not --dry-run) reaches the backup step and writes it to CCD_BACKUP_DIR; the
+        # default folder must not appear. The run then stops at a missing venv step, which is fine: the backup is
+        # what this test is about.
+        import sqlite3
+        db = sqlite3.connect(str(self.data / "tasks.db"))
+        db.execute("create table t (x)")
+        db.commit()
+        db.close()
+        venv = self.repo / "server" / ".venv" / "bin"
+        venv.mkdir(parents=True)
+        os.symlink(os.sys.executable, venv / "python")
+        custom = self.tmp / "rehearsal-backups"
+        self.extra_env = {"CCD_BACKUP_DIR": str(custom)}
+        self.run_script()
+        self.assertTrue(any(custom.glob("tasks.db.pre-main-*")), list(custom.glob("*")) if custom.exists() else "none")
+        self.assertFalse((self.home / "command-center" / "backups").exists())
+        self.extra_env = {}
+
+    def test_g_empty_or_relative_backup_dir_is_refused(self):
+        before = self.head()
+        for value in ("", "relative/backups"):
+            with self.subTest(value=value):
+                self.extra_env = {"CCD_BACKUP_DIR": value}
+                r = self.run_script("--dry-run")
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("CCD_BACKUP_DIR must be an absolute path", r.stderr)
+        self.extra_env = {}
         self.assert_untouched(before)
 
     def test_b_bare_word_is_usage_error(self):
