@@ -38,12 +38,20 @@ cd /srv/server/repos/CommandCenter/server
 ```
 
 Send a new test DM with this version and reply in its thread. When ccd has recorded the test DM, it acknowledges the
-reply there and passes it to no one. Use a fresh test because older test DMs may no longer have a record. A missing
+reply there and passes it to no one. A missing
 acknowledgment only means you did not see a reply from ccd. Check the inbound socket and the last outbound error,
 since posting the acknowledgment can fail after ccd received the reply. Check, in order: Settings → Slack shows "Your replies: connected"
 (`notify_cli status`, `socket`); the Slack app subscribes to the bot events `message.im` (and `message.groups` for
 the private channels) and App Home → Messages Tab lets you send messages to the app; `jay_member_id` is your own
 member ID (ccd drops everyone else's messages without a word), and `team_id`, if set, is this workspace.
+
+The test has these limits:
+- A test DM sent by an older ccd has no record here, so a reply in it is not recognised. Send a fresh test DM.
+- A test post that timed out: Settings may say failed while the DM is already in Slack. Look in Slack before you send another.
+- A ccd rollback prunes its test records. After a rollback, send a fresh test DM.
+- A file-only reply, an edited reply, or one also sent to a channel gets no acknowledgment.
+- `305 1` does not answer in a test thread. A test is not a question; answer a real question in its own DM.
+- A bare pick in a DM thread that ccd no longer remembers goes to the CTO once, unrecorded (see the forgotten-thread rule below).
 
 Other settings: `quiet 22:00 07:00`, `scope answers|answers_low_risk|all`, `summary` (post the summaries now), `off …`.
 The same settings are `GET/PUT /api/notify` for the Settings screen.
