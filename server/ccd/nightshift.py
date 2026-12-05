@@ -60,30 +60,28 @@ def _now():
     return time.time()
 
 
-BOX_CHARS = set("─━│┃╭╮╯╰┌┐└┘ \t")
+TOP_BORDER_RE = re.compile(r"\s*(?:[╭┌][─━]+[╮┐]|[─━]+)\s*")
+BOTTOM_BORDER_RE = re.compile(r"\s*(?:[╰└][─━]+[╯┘]|[─━]+)\s*")
 PROMPT_RE = re.compile(r"^\s*(?:[│┃]\s*)?(?:>|❯)(?:\s+(.*?))?\s*(?:[│┃])?\s*$")
 
 
 def input_is_empty(text):
-    """Is Claude Code's input line empty? From the pane's text only, so best effort. True only when the LAST prompt
-    line (`>` or `❯`, optionally inside a box) is empty or shows the dim `Try "…"` placeholder and nothing but box
-    borders or blanks follow it before the next border. False when it holds text (or a further line of a draft).
-    None when no prompt line can be parsed: the caller treats None like False and sends nothing."""
+    """True for a visibly empty input box, False for a draft, and None when the pane text is ambiguous."""
     lines = str(text or "").splitlines()[-60:]
     at = next((i for i in range(len(lines) - 1, -1, -1) if PROMPT_RE.match(lines[i])), None)
     if at is None:
         return None
     typed = (PROMPT_RE.match(lines[at]).group(1) or "").strip()
-    if typed and not typed.startswith('Try "'):
+    if typed:
+        # CC-113: the pane's plain text loses the dim styling that distinguishes a suggestion from a typed quote.
+        return None if re.fullmatch(r'Try "[^"]+"', typed) else False
+
+    # CC-113: a pasted line can be just ">", even inside a box. An empty prompt cannot be preceded by draft text.
+    above = next((line for line in reversed(lines[:at]) if line.strip().strip("│┃").strip()), None)
+    if above is not None and not TOP_BORDER_RE.fullmatch(above):
         return False
-    for ln in lines[at + 1:]:
-        rest = ln.strip().strip("│┃").strip()
-        if not rest:
-            continue
-        if all(c in BOX_CHARS for c in rest):
-            return True          # the box's bottom border: nothing was typed inside
-        return False             # text under the prompt before any border: a multi-line draft
-    return True
+    below = next((line for line in lines[at + 1:] if line.strip().strip("│┃").strip()), "")
+    return bool(BOTTOM_BORDER_RE.fullmatch(below))
 
 
 def cutoff_after(started, hhmm=CUTOFF_DEFAULT):

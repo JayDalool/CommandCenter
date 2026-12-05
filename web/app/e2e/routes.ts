@@ -46,8 +46,8 @@ export const slug = (route: string) => route.replace(/[^A-Za-z0-9]+/g, "-").repl
  *  entry fails. Anything listed here is not compared, so keep it to new elements and say why in the PR. Once the
  *  branch merges, its base has them too: the next branch starts this list empty. */
 export const ADDED: Record<string, string[]> = {
-  // CC-100: the task detail pane gains the Acceptance criteria section (read mode, with its Edit button).
-  "tasks/SV-056": ['section[aria-label="Acceptance criteria"]'],
+  // Empty: CC-100 (6fd95c5) merged its Acceptance criteria section, so main has it. Its entry stayed here and hid the
+  // section on every PR's head build but not on its base build, which made every parity run fail by 97 px (CC-124).
 };
 
 /** Not new, but different in the HQ preview by design, by route: the preview's screenshots are compared with the

@@ -17,6 +17,61 @@ from .test_pipeline import HEAD, PLAN, Base
 from .test_tasks_api import PipelineApi
 
 
+class CriteriaSaveHttp(unittest.IsolatedAsyncioTestCase):
+    async def test_conflicting_criteria_save_returns_409_before_any_write(self):
+        from httpx import ASGITransport, AsyncClient
+
+        from ccd.api import create_app
+        from ccd.config import task_projects
+        from ccd.daemon import Daemon
+        from ccd.store import Store
+        from ccd.tasks import TaskStore
+
+        from .helpers import cfg
+        from .test_api import TOKEN
+
+        config = cfg()
+        tasks = TaskStore(":memory:", task_projects(config))
+        store = Store(":memory:")
+        self.addCleanup(tasks.close)
+        self.addCleanup(store.close)
+        daemon = Daemon(config, store, None, tasks=tasks, policy={})
+        # The global request audit records refused HTTP requests after the response. Trace ticket saves alone.
+        daemon.audit = None
+        key = tasks.create("samvision", "Synthetic criterion save")[0]["key"]
+        tid = tasks._id_of(key)
+        port = 7799
+        headers = dict(JSON, host=f"127.0.0.1:{port}", **{"x-ccd-actor": "agent:coordinator"})
+        guarded, _ = create_app(daemon, TOKEN, port)
+        async with AsyncClient(transport=ASGITransport(app=guarded), base_url=f"http://127.0.0.1:{port}") as client:
+            url = f"/api/tasks/{key}/work/criteria"
+            first = await client.post(url, json={"criteria": ["Original"]}, headers=headers)
+            self.assertEqual(first.status_code, 200, first.text)
+            base = {"criteria": [{"id": "c1", "text": "Original"}]}
+            newer = await client.post(url, json={"criteria": [{"id": "c1", "text": "Newer"}], "base": base},
+                                      headers=headers)
+            self.assertEqual(newer.status_code, 200, newer.text)
+            # A sparse ticket can have a flow row even when it has no work row.
+            for sparse in (False, True):
+                with self.subTest(sparse=sparse):
+                    if sparse:
+                        tasks.db.execute("DELETE FROM ticket_work WHERE ticket_id=?", (tid,))
+                    before = list(tasks.db.iterdump())
+                    trace = []
+                    tasks.db.set_trace_callback(trace.append)
+                    try:
+                        reply = await client.post(url, json={"criteria": ["Stale"], "base": base, "priority": "HIGH"},
+                                                  headers=headers)
+                    finally:
+                        tasks.db.set_trace_callback(None)
+                    self.assertEqual(reply.status_code, 409, reply.text)
+                    self.assertIn("criteria changed since your draft", reply.json()["error"])
+                    dml = [sql.split(None, 2)[:2] for sql in trace
+                           if sql.lstrip().upper().startswith(("INSERT ", "UPDATE ", "DELETE ", "REPLACE "))]
+                    self.assertEqual(dml, [])
+                    self.assertEqual(list(tasks.db.iterdump()), before)
+
+
 class Questions(Base):
     def test_one_and_three_questions_persist_and_are_answered_once_by_jay(self):
         k = self.ticket()
