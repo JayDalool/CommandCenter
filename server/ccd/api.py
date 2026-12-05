@@ -104,6 +104,9 @@
                                      the project's idle coordinator (Playwright tests of the UI merged since the
                                      last run, kept as a suite; findings reported) ({copy: true} as above)
     GET   /api/ui-tests              per project: latest run (report, findings with Jay's decisions), fix mode
+    GET   /api/qc/cards              HQ QC cards: tickets shipped to live (newest release first), Jay's latest pass or fail
+    POST  /api/qc/decide             Jay AND Developer Unlock. {key, result: pass|fail, note}: a pass closes the card; a fail (note
+                                     required, at most 500 characters) goes to the project's lead once with the ticket link
     POST  /api/ui-tests/decide       Jay AND Developer Unlock. {project, run, finding, decision: fix|skip}: fix makes
                                      a BUG ticket labelled ui-finding (it enters the pipeline); skip is recorded
     GET   /api/profiles              Project Operating Profiles (policy/): per project mode, [enforced] (today, mirrors
@@ -232,6 +235,8 @@ import os
 import re
 from pathlib import Path
 from urllib.parse import parse_qs
+
+_QC_LOCKS: dict = {}   # one asyncio lock per QC card key; see qc_decide
 
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
@@ -699,6 +704,50 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
         dev = gate is not None and gate.check(request.headers.get(DEV_HEADER) or "")
         return daemon.act_ui_decide(str(body.get("project") or ""), body.get("run"), str(body.get("finding") or ""),
                                     str(body.get("decision") or ""), request.state.actor, developer=dev)
+
+    async def qc_cards(request, _):
+        return await asyncio.to_thread(daemon.qc_state)
+
+    async def qc_decide(request, body):
+        # Jay AND Developer Unlock (act_qc checks both). A fail goes to the project's lead, and is recorded as sent only
+        # when the lead got it (lead-offline and lead-paused do not count): a second fail is refused only after that.
+        # The lock spans the check, the delivery and the record: two fails on one card must not both pass the check
+        # while the first is still on its way to the lead (CC-122 review).
+        key_in = str(body.get("key") or "")
+        async with _QC_LOCKS.setdefault(key_in.upper(), asyncio.Lock()):
+            return await _qc_decide(request, body, key_in)
+
+    async def _qc_decide(request, body, key_in):
+        from . import qc as qc_mod
+        dev = gate is not None and gate.check(request.headers.get(DEV_HEADER) or "")
+        out = daemon.act_qc(key_in, str(body.get("result") or ""), body.get("note"),
+                            request.state.actor, developer=dev)
+        out["sent"] = False
+        if out["result"] != "fail":
+            return out
+        key = out["key"]
+        card = next((c for c in (await asyncio.to_thread(daemon.qc_state, None, key))["cards"] if c["key"] == key), None)
+        ticket_link = f"http://127.0.0.1:{port}/#/tasks/{key}"
+        text = qc_mod.fail_message(dict(card or {"key": key, "note": str(body.get("note") or "")},
+                                        ticketLink=ticket_link))
+        if getattr(daemon, "chat", None) is None:
+            out["lead"] = "not delivered: Messages is off"
+            return out
+        try:
+            r = await daemon.deliver_to_lead(out["project"], text, via="app", ref=ticket_link, author="jay")
+        except ActionError as e:
+            out["lead"] = f"not delivered: {e.message}"
+            return out
+        except Exception:
+            logging.getLogger("ccd").exception("QC fail on %s: delivery to the lead failed", key)
+            out["lead"] = "not delivered: the lead could not be reached (see the ccd log)"
+            return out
+        delivery = str(r.get("delivery") or "")
+        out["lead"] = delivery or "not reported"
+        if delivery in qc_mod.DELIVERED:
+            daemon.qc_sent(key, delivery, request.state.actor)
+            out["sent"] = True
+        return out
 
     async def profiles_state(request, _):
         return daemon.policy.summary()
@@ -1597,6 +1646,8 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
         Route("/api/tasks/ui-test", guarded(ui_test), methods=["POST"]),
         Route("/api/ui-tests", guarded(ui_tests_state), methods=["GET"]),
         Route("/api/ui-tests/decide", guarded(ui_decide), methods=["POST"]),
+        Route("/api/qc/cards", guarded(qc_cards), methods=["GET"]),
+        Route("/api/qc/decide", guarded(qc_decide), methods=["POST"]),
         Route("/api/night-shift/end", guarded(night_end), methods=["POST"]),
         # Jay's presses (/api/jay/…): Jay with Developer Unlock approves exactly what is listed and asks the
         # project's coordinator to act by the repository's own workflow. ccd itself merges and deploys nothing.

@@ -28,12 +28,12 @@ import { EmptyState } from "./components/ui";
 const SCREENS: Record<string, () => React.JSX.Element> = { dashboard: Dashboard, overview: Dashboard, projects: Projects,
   agents: Agents, tasks: Tasks, development: Development, workspace: Workspace, files: Files, console: Files, prs: PullRequests,
   workspaces: Workspaces, server: Server, activity: Activity, alerts: Alerts, settings: Settings, needs: NeedsYou,
-  approvals: HqOnly, budgets: HqOnly, messages: HqOnly, revenue: HqOnly };
+  approvals: HqOnly, budgets: HqOnly, messages: HqOnly, revenue: HqOnly, qc: HqOnly };
 const FLUSH = new Set(["tasks", "workspaces", "console", "workspace", "files"]);
 /** Pop-out windows: one room, one terminal or one HQ page, no navigation around them. */
 const BARE: Record<string, () => React.JSX.Element> = { room: RoomWindow, pane: PaneWindow, pop: PopWindow };
 
-/** Approvals, Budgets, Messages and Revenue are HQ pages only (hq/pages): Classic says where they are. */
+/** Approvals, Budgets, Messages, QC and Revenue are HQ pages only (hq/pages): Classic says where they are. */
 function HqOnly() {
   const route = useRoute();
   return <EmptyState title={`${TITLES[route.screen] ?? "This page"} is in the HQ preview`}

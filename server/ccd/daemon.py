@@ -3870,6 +3870,165 @@ class Daemon(LeadChat, HqDaemon):
         name = await self._to_coordinator(project, "ui-test", text, {})
         return {"ok": True, "project": project, "coordinator": name}
 
+    def qc_state(self, repo=None, only=None):
+        """The HQ QC cards (CC-122). A card is a Command Center ticket that has a line in docs/jay/UI_TESTS.md (what Jay
+        must check) and whose PR merge commit is in the release web/current serves (cto's rule; release time: the
+        earliest kept release that has it). Each card carries the plan's summary, the recorded user check, its
+        screenshots and links, and Jay's latest pass or fail (sent or not). Read only; runs on a thread (api.py), never
+        on the event loop. only: one ticket key, for the one card a fail needs."""
+        if self.tasks is None:
+            raise ActionError(503, "the task system is off")
+        from . import qc as qc_mod
+        # Runs on a worker thread: its own read-only connection, closed after the read (as task_import_preview does).
+        reader = self.tasks.reader()
+        def read(db, repo):
+            share = Path(os.environ.get("CCD_SHARE_DIR", Path.home() / ".local" / "share" / "command-center"))
+            stamp, live_sha = qc_mod.live_release(share / "web" / "current")
+            repo = Path(repo) if repo else Path(__file__).resolve().parents[2]
+            ui_lines = qc_mod.ui_test_lines(self._qc_ui_text())
+            wanted = {line["ticket"] for line in ui_lines}
+            if only:
+                wanted &= {str(only).upper()}
+            has_flow = self.pipeline is not None and self.pipeline._has_flow()
+            # Whether a recorded check counts is flow.user_check_owed's answer (CC-116), on the ticket's own flow; the card
+            # shows that answer and who checked on which head, and never reads the check's result itself.
+            checks = {}
+            if has_flow:
+                for tid, key in db.execute("SELECT t.id, t.key FROM ticket_flow f JOIN tickets t ON t.id=f.ticket_id "
+                                           "WHERE f.user_check IS NOT NULL").fetchall():
+                    f = self.pipeline._flow(tid)
+                    uc = f.get("userCheck") or {}
+                    if uc:
+                        owed = flow_mod.user_check_owed(f, head=uc.get("head"))
+                        checks[key] = {"by": uc.get("by"), "head": uc.get("head"), "owed": owed}
+            shots = {}
+            for key, ref in db.execute(
+                    "SELECT t.key, e.ref FROM ticket_evidence e JOIN tickets t ON t.id=e.ticket_id "
+                    "WHERE e.kind IN ('screenshot','image','link') ORDER BY e.id"):
+                shots.setdefault(key, []).append(ref)
+            merges = []
+            for tid, key, title, plan, merge in db.execute(
+                    "SELECT t.id, t.key, t.title, w.plan, w.merge FROM tickets t JOIN ticket_work w ON w.ticket_id=t.id "
+                    "WHERE w.merge IS NOT NULL AND t.project='commandcenter' ORDER BY t.id DESC LIMIT 2000").fetchall():
+                if key not in wanted:
+                    continue
+                # The expected result: the ticket's acceptance criteria, as written (the first 400 characters).
+                criteria = [str(c.get("text") or "").strip() for c in (self.pipeline._flow(tid).get("criteria") or [])
+                            if isinstance(c, dict)] if has_flow else []
+                expected = "; ".join(x for x in criteria if x)[:400]
+                m = json.loads(merge or "{}")
+                if not m.get("sha"):
+                    continue
+                uc = checks.get(key)
+                user_check = (f"user check {'counts' if uc['owed'] is None else 'does not count yet (' + uc['owed'] + ')'}"
+                              f" by {uc['by']} on {str(uc['head'] or '')[:7]}" if uc else "")
+                merges.append({"key": key, "title": title, "sha": m["sha"],
+                               "changed": (json.loads(plan or "{}") or {}).get("summary") or "",
+                               "expected": expected, "userCheck": user_check, "screenshots": shots.get(key, [])[-10:]})
+            shipped = []
+            if live_sha:
+                releases = qc_mod.release_names(share / "web" / "releases")
+                shipped = qc_mod.shipped_records(repo, merges, releases, live_sha)
+                for s_ in shipped:
+                    s_["version"] = live_sha
+            verdicts = {}
+            for key, kind, data in db.execute(
+                    "SELECT t.key, e.kind, e.data FROM ticket_events e JOIN tickets t ON t.id=e.ticket_id "
+                    "WHERE e.kind IN ('qc.pass','qc.fail','qc.sent') ORDER BY e.id"):
+                v = verdicts.setdefault(key, {"result": None, "note": "", "sent": False})
+                if kind == "qc.sent":
+                    v["sent"] = v["result"] == "fail" and json.loads(data or "{}").get("delivery") in qc_mod.DELIVERED
+                    continue
+                v.update(result="pass" if kind == "qc.pass" else "fail", note=json.loads(data or "{}").get("note", ""),
+                         sent=False)
+            cards = qc_mod.build_cards(shipped, [l for l in ui_lines if l["ticket"] in wanted], verdicts)
+            return {"live": {"stamp": stamp, "sha": live_sha}, "cards": cards}
+        try:
+            return read(reader.db, repo)
+        finally:
+            if reader is not self.tasks:
+                reader.close()
+
+    def qc_sent(self, key, delivery, actor="jay"):
+        """Records where a fail went (qc.sent): only a delivery the lead received counts, so a fail that did not reach
+        the lead can be sent again (act_qc allows it)."""
+        tid = self.tasks._id_of(str(key).upper())
+        at = tasks_mod._now()
+        db = self.tasks.db
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            self.tasks._audit(tid, actor, "qc.sent", data={"delivery": delivery}, at=at)
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+
+    def act_qc(self, key, result, note, actor="jay", developer=False):
+        """Jay's pass or fail on one QC card (CC-122). Recorded as a ticket event, so it survives a restart. Only a card
+        can be decided (a Command Center ticket with a UI_TESTS line and a merged PR). A fail needs a note; a fail is
+        refused again only while the last one is known to have reached the lead (qc.sent), so a fail that did not get
+        through can be sent again."""
+        from . import qc as qc_mod
+        if actor != "jay" or not developer:
+            raise ActionError(403, "Developer Unlock required: deciding a QC card")
+        if self.tasks is None:
+            raise ActionError(503, "the task system is off")
+        if result not in ("pass", "fail"):
+            raise ActionError(400, "result must be pass or fail")
+        # A note is text or nothing: a list or an object would be stored as its Python repr in the lead's message.
+        if note is not None and not isinstance(note, str):
+            raise ActionError(400, "the note must be text")
+        try:
+            text = qc_mod.check_note(note)
+        except ValueError as e:
+            raise ActionError(400, str(e))
+        if result == "fail" and not text:
+            raise ActionError(400, "a fail needs a note")
+        key = str(key or "").upper()
+        db = self.tasks.db
+        row = db.execute("SELECT t.id, t.project, w.merge FROM tickets t LEFT JOIN ticket_work w ON w.ticket_id=t.id "
+                         "WHERE t.key=?", (key,)).fetchone()
+        if row is None:
+            raise ActionError(404, "no such ticket")
+        tid, project, merge = row
+        if project != "commandcenter" or not json.loads(merge or "{}").get("sha") \
+                or key not in {l["ticket"] for l in qc_mod.ui_test_lines(self._qc_ui_text())}:
+            raise ActionError(409, "not a QC card: only a Command Center ticket with a UI_TESTS line and a merged PR")
+        # A card exists only once its merge is in the live release (qc_state's rule). Merged but not live is not decided.
+        # Merged is not enough: the change must be in the live release (qc_state's rule), or the card is not decided yet.
+        share = Path(os.environ.get("CCD_SHARE_DIR", Path.home() / ".local" / "share" / "command-center"))
+        _stamp, live_sha = qc_mod.live_release(share / "web" / "current")
+        shipped = []
+        if live_sha:
+            shipped = qc_mod.shipped_records(Path(__file__).resolve().parents[2],
+                                             [{"key": key, "sha": json.loads(merge)["sha"]}],
+                                             qc_mod.release_names(share / "web" / "releases"), live_sha)
+        if not any(r.get("key") == key for r in shipped):
+            raise ActionError(409, "not live yet: this change is merged but is not in the live release")
+        last = db.execute("SELECT id, kind FROM ticket_events WHERE ticket_id=? AND kind IN ('qc.pass','qc.fail') "
+                          "ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
+        if result == "fail" and last and last[1] == "qc.fail":
+            reached = [json.loads(d or "{}").get("delivery") for (d,) in db.execute(
+                "SELECT data FROM ticket_events WHERE ticket_id=? AND kind='qc.sent' AND id > ?", (tid, last[0]))]
+            if any(d in qc_mod.DELIVERED for d in reached):
+                raise ActionError(409, "this card already failed and the lead has the note")
+        at = tasks_mod._now()
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            self.tasks._audit(tid, actor, f"qc.{result}", data={"note": text}, at=at)
+            self.tasks._touch(tid, at)
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+        return {"ok": True, "key": key, "result": result, "project": project}
+
+    def _qc_ui_text(self):
+        try:
+            return (Path(__file__).resolve().parents[2] / "docs" / "jay" / "UI_TESTS.md").read_text(encoding="utf-8")
+        except OSError:
+            return ""
+
     def ui_tests_state(self):
         """Every project's latest UI test run (report, findings with Jay's decisions), its fix mode, recent runs."""
         out = {}
