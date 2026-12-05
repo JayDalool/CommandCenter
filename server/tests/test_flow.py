@@ -902,6 +902,32 @@ class ReviewedMerge(Base):
                                  [{"summary": "fix the row", "category": "code"}], session="cr-2", pr=self.pr_b())
         self.assertEqual(t["status"], "IN_REVIEW")     # accepted: the failed verification lifts the guard
 
+    def test_a_later_reviewed_fix_pr_becomes_the_anchor_so_the_exception_expires(self):
+        k = self.approved()
+        self.merged_reviewed(k)
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="verify")
+        t, _, _ = self.pl.verify(k, "fail", "health 500", "agent:verifier")
+        self.assertEqual(t["status"], "BLOCKED")
+        self.pl.rework(k, "fix the 500", "agent:coordinator")
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="fix PR open")
+        ids = [c["id"] for c in self.pl.work(k)["criteria"]]
+        self.pl.user_check(k, "pass", HEAD2, "agent:user-reviewer", "tried both", {i: "pass" for i in ids},
+                           pr=self.pr_b(), session="ur-2")
+        self.pl.review(k, "APPROVE", HEAD2, "agent:reviewer", session="cr-3", pr=self.pr_b())
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="fix PR merged")
+        self.pl.merged(k, self.B, "d" * 40)
+        self.assertEqual(self.merge_row(k)["reviewedPr"], self.B)
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="rework")
+        self.refused_by_guard_for(self.pl.review, k, "APPROVE", "JayDalool/SamVisionAI#3", HEAD2,
+                                  "agent:reviewer", session="cr-4", pr={"ref": "JayDalool/SamVisionAI#3",
+                                  "head": HEAD2, "ciGreen": True, "draft": False}, anchor=self.B)
+
+    def refused_by_guard_for(self, fn, k, verdict, ref, head, actor, session, pr, anchor):
+        msg = self.refused(409, fn, k, verdict, head, actor, session=session, pr=pr)
+        self.assertIn(anchor, msg)
+        self.assertIn("intake --parent", msg)
+        return msg
+
     def test_a_plain_block_in_verifying_keeps_the_refusal(self):
         k = self.approved()
         self.merged_reviewed(k)

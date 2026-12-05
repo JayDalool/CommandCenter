@@ -1369,7 +1369,7 @@ class Pipeline:
             anchor = self._anchor(w)
             reviewed = rv["verdict"] == "APPROVE" and str(rv.get("pr") or "").lower() == str(pr_ref).lower()
             merge = {"pr": pr_ref, "sha": sha, "at": at, "reviewed": reviewed,
-                     "reviewedPr": anchor if anchor else (pr_ref if reviewed else None)}
+                     "reviewedPr": pr_ref if reviewed else anchor}
             work = {"merge": merge}
             if w["gate"] == "merge":
                 work.update(gate=None, gate_reason=None)
@@ -1407,9 +1407,9 @@ class Pipeline:
                 return {}, {}, [("pipeline.unreviewed_merge",
                                  f"{pin} merged at {head[:7]} without an approval of that PR at that head; "
                                  f"the lead moves {t['key']} by hand", {"pr": pin, "head": head})]
-            # CC-075: this merge was approved at this head, so it is the reviewed PR (kept if one is already anchored).
+            # CC-075: this merge was approved at this head, so it becomes the anchor (a later reviewed fix replaces an older one).
             work = {"merge": {"pr": pin, "sha": sha, "at": at, "reviewed": True,
-                              "reviewedPr": self._anchor(w) or pin}}
+                              "reviewedPr": pin}}
             if w["gate"] == "merge":
                 work.update(gate=None, gate_reason=None)
             return {"status": "VERIFYING"}, work, [("pipeline.merged", f"{pin} merged", {"pr": pin, "sha": sha})]
