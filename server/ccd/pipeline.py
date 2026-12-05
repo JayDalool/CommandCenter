@@ -1134,13 +1134,18 @@ class Pipeline:
         ref = str((pr or {}).get("ref") or "")
         if ref and ref.lower() == anchor.lower():
             return
-        # Narrowed (recovery-cto, Jay's workflow): a fix PR after a failed verification stays on the same ticket.
-        # Verification only runs after a merge, so any VERIFY block on this ticket was recorded after the anchor.
+        # Narrowed (recovery-cto, Jay's workflow): a fix PR after a FAILED VERIFICATION of the anchor stays on the same
+        # ticket. Only verify() records verify="fail"; a lead's block or a failed deploy never lifts the guard, and the
+        # failure must come after the anchor's merge event.
         tid = self.ts._id_of(t["key"])
-        if any(json.loads(r[0] or "{}").get("stage") == "VERIFY" for r in self.db.execute(
-                "SELECT data FROM ticket_events WHERE ticket_id=? AND kind='pipeline.blocked'", (tid,))):
+        rows = self.db.execute("SELECT id, data FROM ticket_events WHERE ticket_id=? AND kind IN "
+                               "('pipeline.merged','pipeline.blocked') ORDER BY id", (tid,)).fetchall()
+        anchor_id = max((i for i, d in rows if str(json.loads(d or "{}").get("pr") or "").lower() == anchor.lower()),
+                        default=None)
+        if anchor_id is not None and any(
+                i > anchor_id and json.loads(d or "{}").get("verify") == "fail" for i, d in rows):
             return
-        parent =self.ts._key_of(t["parent_id"]) if t.get("parent_id") else t["key"]
+        parent = t.get("parent") or t["key"]
         raise TaskError(409, f"{t['key']}'s reviewed PR {anchor} already merged; {ref or 'a PR with no visible ref'} "
                              f"needs its own ticket: intake --parent {parent} (one PR per ticket)")
 
@@ -1424,7 +1429,8 @@ class Pipeline:
             if result == "fail":
                 reason = f"verification failed: {evidence}"[:300]
                 work.update(gate="failure", gate_reason=reason, blocked={"stage": "VERIFY", "reason": reason, "at": at})
-                return {"status": "BLOCKED"}, work, [("pipeline.blocked", reason, {"stage": "VERIFY"})]
+                # CC-075: verify="fail" is what lets a fix PR on this ticket through the post-merge guard.
+                return {"status": "BLOCKED"}, work, [("pipeline.blocked", reason, {"stage": "VERIFY", "verify": "fail"})]
             status, more, events = self._after_verify(t, w)
             work.update(more)
             return status, work, [("pipeline.verified", "verification passed", {})] + events
