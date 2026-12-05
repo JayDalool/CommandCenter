@@ -72,6 +72,9 @@ def native_branch_problem(branch, base=None):
 
 USER_REVIEWERS = ("agent:user-reviewer", "agent:design-reviewer")
 CRITERION_ID_RE = re.compile(r"^c[0-9]{1,3}$")
+CRITERION_ID_MAX = 999
+# CC-121: early versions could store longer IDs. They still count in the allocation floor and a draft's base.
+CRITERION_HISTORY_ID_RE = re.compile(r"c(?:[0-9]{1,3}|[1-9][0-9]{3,})")
 MAX_REVIEW_CYCLES = 2
 # CC-076: who can own a blocked ticket's next step (the seat names of FLOW.md, plus Jay). A fixed list, checked on
 # its own, so "owner" can never be free text that a reader mistakes for a decision.
@@ -117,7 +120,7 @@ def clean_due(v, at):
     try:
         day = datetime.date.fromisoformat(v)
     except ValueError:
-        raise TaskError(400, "due is a date, YYYY-MM-DD")
+        raise TaskError(400, "The due date must be a real calendar date.") from None
     if day < datetime.datetime.fromtimestamp(at, DUE_TZ).date():
         raise TaskError(400, f"due {v} is already past")
     return _end_of(day)
@@ -307,7 +310,7 @@ def clean_criteria(raw, old=(), at=None, by=None, floor=0):
     if not isinstance(raw, list) or len(raw) > flow_mod.MAX_CRITERIA:
         raise TaskError(400, f"criteria must be a list of at most {flow_mod.MAX_CRITERIA} items")
     have = {c["id"]: c for c in old}
-    used = [int(c["id"][1:]) for c in old if CRITERION_ID_RE.match(c.get("id") or "")]
+    used = [int(c["id"][1:]) for c in old if CRITERION_HISTORY_ID_RE.fullmatch(c.get("id") or "")]
     nxt = max(max(used, default=0), floor) + 1
     out, seen = [], set()
     for item in raw:
@@ -323,12 +326,17 @@ def clean_criteria(raw, old=(), at=None, by=None, floor=0):
             cid = next((c["id"] for c in old if c["text"] == _text(text, 300, "criterion", multiline=False)
                         and c["id"] not in seen), None)
         if cid is not None:
+            if (isinstance(cid, str) and CRITERION_HISTORY_ID_RE.fullmatch(cid)
+                    and not CRITERION_ID_RE.fullmatch(cid)):
+                raise TaskError(400, "Remove criterion IDs above c999 before saving.")
             if cid not in have or cid in seen:
                 raise TaskError(400, f"no criterion {str(cid)[:20]} on this ticket")
             c = dict(have[cid])
             if c["text"] != text:
                 c.update(text=text, state="open", by=None, at=None, head=None)
         else:
+            if nxt > CRITERION_ID_MAX:
+                raise TaskError(400, "This ticket cannot add criteria with IDs above c999.")
             c = {"id": f"c{nxt}", "text": text, "state": "open", "by": None, "at": None, "head": None}
             nxt += 1
         seen.add(c["id"])
@@ -804,7 +812,7 @@ class Pipeline:
 
     # ---------- writing ----------
 
-    def _tx(self, key, actor, fn):
+    def _tx(self, key, actor, fn, *, defer_work_init=False):
         """Run fn(tid, ticket, work, at) in one transaction; it returns (status_fields, work_fields, events)."""
         at = _now()
         self.ts._begin()
@@ -812,11 +820,15 @@ class Pipeline:
             tid = self.ts._id_of(key)
             t = self.ts.get(key)
             w = self._row(tid)
-            if w is None:
+            needs_work_row = w is None
+            if needs_work_row and not defer_work_init:
                 self.db.execute("INSERT INTO ticket_work(ticket_id, updated_at) VALUES (?,?)", (tid, at))
                 w = self._row(tid)
             before = self._scope(tid)
-            fields, work, events = fn(tid, t, w, at)
+            # CC-121: intake and criteria validate under the write lock, before even an INSERT that would roll back.
+            fields, work, events = fn(tid, t, w if w is not None else self._empty_work(), at)
+            if needs_work_row and defer_work_init:
+                self.db.execute("INSERT INTO ticket_work(ticket_id, updated_at) VALUES (?,?)", (tid, at))
             changes = self.ts._apply(tid, fields, actor, at, trigger=events[0][1] if events else None) if fields else []
             if work:
                 cols = ", ".join(f"{c}=?" for c in work)
@@ -2055,7 +2067,7 @@ class Pipeline:
             return fields, {}, [("pipeline.intake", said, {"size": eff, "asked": size, "to": to,
                                                            "criteria": len(crit), "priority": prio,
                                                            "due": due_at, **({"removed": dropped} if dropped else {})})]
-        return self._tx(key, actor, fn)
+        return self._tx(key, actor, fn, defer_work_init=True)
 
     def _highest_removed(self, tid):
         """The highest criterion number any earlier edit removed (its event data names the removed ids): the floor for
@@ -2065,7 +2077,7 @@ class Pipeline:
                                        "AND data LIKE '%\"removed\"%'", (tid,)):
             try:
                 for cid in json.loads(data or "{}").get("removed") or []:
-                    if isinstance(cid, str) and CRITERION_ID_RE.match(cid):
+                    if isinstance(cid, str) and CRITERION_HISTORY_ID_RE.fullmatch(cid):
                         top = max(top, int(cid[1:]))
             except (ValueError, TypeError, AttributeError):
                 continue
@@ -2084,7 +2096,7 @@ class Pipeline:
             raw = base["criteria"]
             if (not isinstance(raw, list) or len(raw) > flow_mod.MAX_CRITERIA
                     or not all(isinstance(c, dict) and set(c) == {"id", "text"} and isinstance(c["text"], str)
-                               and isinstance(c["id"], str) and CRITERION_ID_RE.match(c["id"]) for c in raw)):
+                               and isinstance(c["id"], str) and CRITERION_HISTORY_ID_RE.fullmatch(c["id"]) for c in raw)):
                 raise TaskError(400, "base.criteria is a list of {id, text}")
             out["criteria"] = [(c["id"], c["text"]) for c in raw]
         if "requirements" in base:
@@ -2196,7 +2208,7 @@ class Pipeline:
             # A priority or due date alone is no scope change, and the activity line says what it was.
             return fields, {}, [("pipeline.criteria", ("criteria updated: " if scope else "updated: ") + ", ".join(said),
                                  data)]
-        return self._tx(key, actor, fn)
+        return self._tx(key, actor, fn, defer_work_init=True)
 
     def plan_review(self, key, verdict, actor, note, blast=None, tests=None, size=None, model=None, session=None):
         """The technical reviewer reads the investigator's plan: APPROVE sends it to build (a risky ticket opens the
