@@ -244,6 +244,10 @@ def run(coro):
     return asyncio.run(coro)
 
 
+async def call_fake_slack(fn, *args):
+    return fn(*args)
+
+
 def need(ref="SV-1", kind="gate", gate="merge", project="samvision", text="Ready to merge: Valuation table"):
     return {"project": project, "ref": ref, "kind": kind, "gate": gate, "text": text}
 
@@ -306,6 +310,47 @@ class Settings(unittest.TestCase):
         self.assertEqual((slack.posts[-1]["thread"], slack.posts[-1]["text"]),
                          (ts, "Got it: your Slack replies reach CommandCenter. This reply went to no one else."))
         self.assertEqual(d.delivered, [])                                   # not to the CTO
+
+    def test_test_thread_survives_pruning_and_restart(self):
+        n, d, slack, _ = make(settings={"slack": True})
+        n._call = call_fake_slack
+
+        async def exercise():
+            await n.send_test()
+            test_ts = slack.posts[-1]["ts"]
+            for _ in range(notify.THREADS_MAX + 5):
+                await n.post("dm", "ordinary", item={"type": "need"})
+            self.assertEqual(len(n.threads), notify.THREADS_MAX + 1)
+            self.assertNotIn("DJAY:6.0", n.threads)
+            self.assertIn("DJAY:7.0", n.threads)
+            restarted = notify.Notifier(d, {"notify": {"slack": {"jay_member_id": JAY}}}, slack=slack)
+            restarted._call = call_fake_slack
+            for current in (n, restarted):
+                for text in ("hello", "1", "305 1", "questions", "merge"):
+                    r = await current.on_slack({"event": {"type": "message", "user": JAY, "text": text,
+                        "channel": "DJAY", "ts": f"reply.{slack.n}", "thread_ts": test_ts}})
+                    self.assertEqual(r["did"], "test_reply")
+                    self.assertEqual(slack.posts[-1]["thread"], test_ts)
+                    self.assertIn("Got it", slack.posts[-1]["text"])
+            self.assertEqual((d.answered, d.delivered, d.confirmed, d.merged, d.deploys), ([], [], [], [], []))
+
+        run(exercise())
+
+    def test_failed_acknowledgment_still_records_the_test_reply(self):
+        n, d, slack, _ = make(settings={"slack": True})
+        n._call = call_fake_slack
+        run(n.send_test())
+        ts = slack.posts[-1]["ts"]
+
+        def refused(*args):
+            raise notify.SlackError("chat.postMessage: invalid_auth")
+
+        slack.post = refused
+        r = run(n.on_slack({"event": {"type": "message", "user": JAY, "text": "hello",
+                                      "channel": "DJAY", "ts": "60.0", "thread_ts": ts}}))
+        self.assertEqual(r["did"], "test_reply")
+        self.assertEqual([kind for kind, *_ in d.events][-2:], ["notify.slack_reply", "notify.failed"])
+        self.assertEqual(d.delivered, [])
 
     def test_a_failed_push_is_reported_as_failed(self):
         n, _, _, _ = make(settings={"ntfy": True})
@@ -1337,6 +1382,36 @@ class AnswerFromAnywhere(ReplyBase):
         self.assertIn("`320 1`", self.slack.posts[-1]["text"])
         self.assertEqual(len(self.d.answered), 1)
 
+    def test_a_bare_pick_in_a_forgotten_dm_thread_never_answers_the_latest_dm(self):
+        self.n._call = call_fake_slack
+        old = self.send(need("CC-110", "questions", None, project="commandcenter"), [self.q(320)])
+        self.n.threads.pop(f"DJAY:{old}")
+        self.send(need("CC-104", "questions", None, project="commandcenter"), [self.q(305)])
+        self.n.threads["msg:42"] = {"type": "origin", "channel": "DJAY", "ts": old, "conversation": "cto"}
+        self.n.store.put("notify:threads", self.n.threads)
+        for restarted in (False, True):
+            if restarted:
+                self.n = notify.Notifier(self.d, {"notify": {"slack": {"jay_member_id": JAY}}}, slack=self.slack)
+                self.n._call = call_fake_slack
+            for thread in (old, "forgotten"):
+                for text in ("1", "recommended", "Answer: 1", "yes", "a and c"):
+                    with self.subTest(restarted=restarted, thread=thread, text=text):
+                        before = len(self.d.delivered)
+                        r = self.reply(text, thread)
+                        # Never answered: the pick reaches the CTO once, with the note that it was not recorded.
+                        self.assertTrue(r["did"].startswith("lead_"), r)
+                        self.assertIn("not recorded as an answer", r["say"])
+                        self.assertEqual(len(self.d.delivered), before + 1)
+        self.assertEqual((self.d.answered, self.d.confirmed, self.d.merged, self.d.deploys), ([], [], [], []))
+        self.assertEqual(self.reply("questions", old)["did"], "questions_shown")
+        self.assertEqual(self.reply("305 1", old)["did"], "answered")
+        for text in ("approve", "fix", "merge", "deploy", "Please check this."):
+            self.assertEqual(self.reply(text, old)["did"], "lead_nudged")
+        self.d.questions.clear()
+        r = self.reply("yes", "forgotten-test")
+        # No open question left, so there is nothing to point Jay at: it still goes to the CTO once, unanswered.
+        self.assertTrue(r["did"].startswith("lead_"), r)
+
     def test_the_questions_dm_thread_takes_recommended_and_keeps_free_text(self):
         ts = self.send(need("CC-104", "questions", None, project="commandcenter"), [self.q(305, rec=1)])
         self.assertEqual(self.reply("Answer: recommended", ts)["did"], "answered")
@@ -1526,6 +1601,97 @@ class RealChatShape(unittest.TestCase):
 
 
 class Socket(unittest.TestCase):
+    def test_reported_socket_state_follows_connection_lifetime(self):
+        async def exercise():
+            n, _, _, _ = make()
+            n._call = call_fake_slack
+
+            async def check(expected):
+                self.assertEqual(n.public()["status"]["socket"], expected)
+                self.assertEqual((await n.send_test())["status"]["socket"], expected)
+
+            await check("off")
+            n.update_settings({"slack": True})
+            await check("reconnecting")
+            for mode in ("disconnect", "close", "error", "cancel"):
+                with self.subTest(mode=mode):
+                    entered = asyncio.Event()
+
+                    class WS:
+                        async def __aenter__(self):
+                            await check("reconnecting")
+                            return self
+
+                        async def __aexit__(self, *args):
+                            return False
+
+                        def __aiter__(self):
+                            return self.frames()
+
+                        async def frames(self):
+                            await check("connected")
+                            n.update_settings({"slack": False})
+                            await check("off")
+                            n.update_settings({"slack": True})
+                            await check("connected")
+                            entered.set()
+                            if mode == "error":
+                                raise OSError("closed")
+                            if mode == "disconnect":
+                                yield '{"type":"disconnect"}'
+                            if mode == "cancel":
+                                await asyncio.Future()
+
+                    task = asyncio.create_task(n._socket_once(connect=lambda *args, **kwargs: WS()))
+                    if mode == "cancel":
+                        await asyncio.wait_for(entered.wait(), 2)
+                        task.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                    elif mode == "error":
+                        with self.assertRaises(OSError):
+                            await task
+                    else:
+                        await task
+                    await check("reconnecting")
+
+        run(exercise())
+
+    def test_socket_loop_stays_reconnecting_between_sockets_and_during_backoff(self):
+        n, d, slack, _ = make(settings={"slack": True})
+        n._call = call_fake_slack
+        asks = []
+
+        def socket_url():
+            asks.append(n.public()["status"]["socket"])
+            if len(asks) == 3:
+                d._stopping = True
+                raise notify.SlackError("apps.connections.open: invalid_auth")
+            return FakeSlack.socket_url(slack)
+
+        def check_open():
+            self.assertEqual(n.public()["status"]["socket"], "connected")
+
+        class WS:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def __aiter__(self):
+                check_open()
+                yield '{"type":"disconnect"}'
+
+        async def backoff(delay):
+            self.assertEqual(delay, 2)
+            self.assertEqual(n.public()["status"]["socket"], "reconnecting")
+
+        slack.socket_url = socket_url
+        with mock.patch.object(notify.asyncio, "sleep", backoff):
+            run(n.socket_loop(connect=lambda *args, **kwargs: WS()))
+        self.assertEqual(asks, ["reconnecting"] * 3)
+
     def test_envelopes_are_acknowledged_and_events_handled(self):
         n, d, slack, _ = make(settings={"slack": True})
         frames = [{"type": "hello"},
@@ -1757,6 +1923,27 @@ class OverHttp(unittest.TestCase):
         r = self.c.put("/api/notify", content='{"slack": true, "quietStart": "23:00"}', headers=dev)
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual((r.json()["settings"]["slack"], r.json()["settings"]["quietStart"]), (True, "23:00"))
+
+    def test_notify_routes_share_socket_status(self):
+        sid = self.c.post("/api/developer/unlock", json={"token": self.DEV}, headers=self.h).json()["session"]
+        dev = dict(self.h, **{"x-ccd-developer": sid})
+        n = self.d.notifier
+        n._call = call_fake_slack
+        n.update_settings({"ntfy": True})
+        self.assertEqual(self.c.get("/api/notify", headers=self.h).json()["status"]["socket"], "off")
+        self.assertEqual(self.c.post("/api/notify/test", json={}, headers=dev).json()["status"]["socket"], "off")
+        self.assertEqual(self.c.post("/api/notify/summary", json={}, headers=dev).status_code, 409)
+        n.update_settings({"slack": True})
+        for opened, expected in ((False, "reconnecting"), (True, "connected")):
+            n._socket_open = opened
+            for path, response in (
+                ("state", self.c.get("/api/notify", headers=self.h)),
+                ("test", self.c.post("/api/notify/test", json={}, headers=dev)),
+                ("summary", self.c.post("/api/notify/summary", json={}, headers=dev)),
+            ):
+                with self.subTest(path=path, expected=expected):
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertEqual(response.json()["status"]["socket"], expected)
 
     def test_release_email_needs_developer_unlock_and_the_test_reports_mail(self):
         # CC-078: the switch is Jay's, behind Developer Unlock, like every notify setting; no new route.

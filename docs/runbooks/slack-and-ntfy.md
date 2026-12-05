@@ -37,8 +37,10 @@ cd /srv/server/repos/CommandCenter/server
 .venv/bin/python -m ccd.notify_cli status
 ```
 
-Reply in the test DM's thread: ccd answers there that the reply arrived, and passes it to no one. If nothing comes
-back, posting works but replies do not reach ccd. Check, in order: Settings → Slack shows "Your replies: connected"
+Send a new test DM with this version and reply in its thread. When ccd has recorded the test DM, it acknowledges the
+reply there and passes it to no one. Use a fresh test because older test DMs may no longer have a record. A missing
+acknowledgment only means you did not see a reply from ccd. Check the inbound socket and the last outbound error,
+since posting the acknowledgment can fail after ccd received the reply. Check, in order: Settings → Slack shows "Your replies: connected"
 (`notify_cli status`, `socket`); the Slack app subscribes to the bot events `message.im` (and `message.groups` for
 the private channels) and App Home → Messages Tab lets you send messages to the app; `jay_member_id` is your own
 member ID (ccd drops everyone else's messages without a word), and `team_id`, if set, is this workspace.
@@ -122,9 +124,12 @@ ccd reads only messages whose author is `jay_member_id`, never edits or bot mess
   several open, only `recommended` (each one's own) or a named pick. Otherwise ccd shows the open questions and
   records nothing. Everything else goes to the project's lead, tagged with the ticket; it never approves a gate.
 - **The DM itself, outside a thread:** a bare pick answers the questions DM only while that DM is ccd's latest
-  top-level post there (not after a lead's reply or another item).
+  top-level post there (not after a lead's reply or another item). In a DM thread ccd no longer remembers, a bare pick
+  is never answered: it goes to the CTO once, and ccd says it was not recorded as an answer. Say `questions` and use
+  the question number to answer.
 - **Anything else** goes to the project's lead through Messages (`Daemon.deliver_to_lead`), and the lead's reply comes
-  back in the same thread. Outside a thread, a project channel goes to its lead; `#cto` and the DM go to the CTO. When
+  back in the same thread. Ordinary chat in a forgotten DM thread still goes to the CTO. Outside a thread, a project
+  channel goes to its lead; `#cto` and the DM go to the CTO. When
   that text looks like a pick (`1`, `305 1` for a question that is not open), ccd adds that it was not recorded as an
   answer and how to record one.
 

@@ -870,7 +870,8 @@ class Notifier:
         self._ids = {}                 # channel name -> id
         self._ids_at = {}              # unknown channel id -> when a message from it last re-read the list
         self._dm = None
-        self.status = {"slack": "off", "socket": "off", "ntfy": "off", "lastError": None, "lastSentAt": None}
+        self._socket_open = False
+        self.status = {"slack": "off", "ntfy": "off", "lastError": None, "lastSentAt": None}
         saved, _ = self.store.get("notify:settings", {})
         try:
             self.settings = clean_settings(saved or {})
@@ -892,6 +893,10 @@ class Notifier:
 
     # ----- settings and status -----
 
+    def status_now(self):
+        socket = "off" if not self.settings["slack"] else "connected" if self._socket_open else "reconnecting"
+        return dict(self.status, socket=socket)
+
     def public(self):
         """GET /api/notify. Never a token, never the ntfy URL; whether each is configured, yes."""
         try:
@@ -899,7 +904,7 @@ class Notifier:
             env_error = None
         except SlackError as e:
             env, env_error = {}, str(e)
-        return {"settings": dict(self.settings), "status": dict(self.status),
+        return {"settings": dict(self.settings), "status": self.status_now(),
                 "configured": {"slackTokens": bool(env.get("SLACK_BOT_TOKEN") and env.get("SLACK_APP_TOKEN")),
                                "slackTokensError": env_error, "jayMemberId": bool(self.conf["jay_member_id"]),
                                "ntfy": bool(self.ntfy_url)},
@@ -1033,9 +1038,12 @@ class Notifier:
             self.store.put("notify:last_dm", self.last_dm)
         if item is not None and ts:
             self.threads[f"{cid}:{ts}"] = dict(item, at=self.clock())
+            # CC-114: test replies must stay isolated even after a busy week and a restart.
             if len(self.threads) > THREADS_MAX:
-                for k in sorted(self.threads, key=lambda k: self.threads[k].get("at") or 0)[:len(self.threads) - THREADS_MAX]:
-                    del self.threads[k]
+                ordinary = [k for k, record in self.threads.items() if record.get("type") != "test"]
+                if len(ordinary) > THREADS_MAX:
+                    for k in sorted(ordinary, key=lambda k: self.threads[k].get("at") or 0)[:-THREADS_MAX]:
+                        del self.threads[k]
             self.store.put("notify:threads", self.threads)
         return ts
 
@@ -1060,7 +1068,7 @@ class Notifier:
                                    "reach CommandCenter.", item={"type": "test"})
         pushed = await self.push("CommandCenter test", self.link())
         mailed = await self.mail.send_test() if self.settings["releaseMail"] else False
-        return {"ok": True, "slack": bool(ts), "ntfy": pushed, "mail": mailed, "status": dict(self.status)}
+        return {"ok": True, "slack": bool(ts), "ntfy": pushed, "mail": mailed, "status": self.status_now()}
 
     # ----- Needs You → DM and ntfy -----
 
@@ -1494,7 +1502,7 @@ class Notifier:
         item = self.threads.get(f"{cid}:{thread}") if thread else None
         if item is None and thread:
             item = self._ticket_item(cid, thread)
-        result = await self.handle_reply(cid, item, text)
+        result = await self.handle_reply(cid, item, text, threaded=bool(thread))
         self.d._event("notify", "notify.slack_reply", f"Slack reply: {result['did']}",
                       project=result.get("project"), ref=(item or {}).get("ref"),
                       data={"kind": result["did"], "count": len(text)})
@@ -1518,8 +1526,8 @@ class Notifier:
             return False
         return True
 
-    async def handle_reply(self, cid, item, text):
-        r = await self._handle_reply(cid, item, text)
+    async def handle_reply(self, cid, item, text, threaded=False):
+        r = await self._handle_reply(cid, item, text, threaded=threaded)
         if str(r.get("did") or "").startswith("lead_") and (looks_like_pick(text) or named_answers(text)):
             open_ = self.open_by_id()
             if open_:
@@ -1530,7 +1538,7 @@ class Notifier:
                                                        "*questions* to see the open ones.")
         return r
 
-    async def _handle_reply(self, cid, item, text):
+    async def _handle_reply(self, cid, item, text, threaded=False):
         if not text:
             return {"did": "empty"}
         if item and item.get("type") == "test":
@@ -1606,7 +1614,9 @@ class Notifier:
                 return await self.answer_named(named)
             if SHOW_RE.match(text):
                 return self.show_questions(None if to == "cto" else to)
-            if cid == self._dm and looks_like_pick(text):
+            if cid == self._dm and looks_like_pick(text) and not (threaded and item is None):
+                # CC-114: a pick in a thread ccd does not remember is never answered (it may be a newer DM's
+                # question). It falls through to the CTO once, and handle_reply says it was not recorded as an answer.
                 r = await self.dm_pick(text)
                 if r:
                     return r
@@ -2137,7 +2147,6 @@ class Notifier:
         backoff = 2
         while not self.d._stopping:
             if not self.settings["slack"]:
-                self.status["socket"] = "off"
                 await asyncio.sleep(10)
                 continue
             try:
@@ -2146,7 +2155,6 @@ class Notifier:
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001
-                self.status["socket"] = "reconnecting"
                 self._fail("slack socket", e)
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 300)
@@ -2159,21 +2167,25 @@ class Notifier:
             self._ids = await self._call(self.slack().channels)
         if self.conf["jay_member_id"]:
             await self.dm_id()
+        # The flag is cleared inside the connection: "connected" never outlives the socket it describes.
         async with connect(url, max_size=2 ** 20, logger=QUIET_SOCKET_LOG) as ws:
-            self.status["socket"] = "connected"
-            async for raw in ws:
-                msg = json.loads(raw)
-                if msg.get("envelope_id"):
-                    await ws.send(json.dumps({"envelope_id": msg["envelope_id"]}))
-                if msg.get("type") == "disconnect":
-                    return
-                if msg.get("type") == "events_api":
-                    try:
-                        await self.on_slack(msg.get("payload") or {})
-                    except Exception as e:  # noqa: BLE001
-                        self._fail("slack reply", e)
-                if not self.settings["slack"]:
-                    return
+            try:
+                self._socket_open = True
+                async for raw in ws:
+                    msg = json.loads(raw)
+                    if msg.get("envelope_id"):
+                        await ws.send(json.dumps({"envelope_id": msg["envelope_id"]}))
+                    if msg.get("type") == "disconnect":
+                        return
+                    if msg.get("type") == "events_api":
+                        try:
+                            await self.on_slack(msg.get("payload") or {})
+                        except Exception as e:  # noqa: BLE001
+                            self._fail("slack reply", e)
+                    if not self.settings["slack"]:
+                        return
+            finally:
+                self._socket_open = False
 
     def loops(self):
         return [self.tick_loop, self.event_loop, self.socket_loop]
