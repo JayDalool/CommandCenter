@@ -9,9 +9,10 @@ import time
 import unittest
 from unittest import mock
 
+from httpx import ASGITransport, AsyncClient
 from starlette.testclient import TestClient
 
-from ccd import security
+from ccd import coordinators, coordid, security
 from ccd.api import create_app
 from ccd.daemon import DISPATCH_TEMPLATE, Daemon
 from ccd.herdr import Herdr
@@ -59,6 +60,8 @@ ALLOWED = {
     ("POST", "/api/scm/stage"), ("POST", "/api/scm/unstage"), ("POST", "/api/scm/stage-all"),
     ("POST", "/api/scm/discard"), ("POST", "/api/scm/commit"), ("POST", "/api/scm/branch"),
     ("POST", "/api/action/prompt"), ("POST", "/api/action/key"),
+    # CC-109: resolve the current lead in ccd so a stale Task Room cannot address a reused pane.
+    ("POST", "/api/task-room/ask"),
     ("POST", "/api/coordinators/adopt"),
     ("GET", "/api/tasks/{key}/work"), ("POST", "/api/tasks/{key}/work/{op}"), ("GET", "/api/flow"), ("GET", "/api/release"), ("PUT", "/api/release/window"), ("PUT", "/api/release/projects/{project}"), ("GET", "/api/work-mode"), ("PUT", "/api/work-mode/projects/{project}"),
     # Control room: Jay answers Claude's questions (resumes the same task session); the readable record
@@ -516,6 +519,127 @@ class Actions(NoLiveData, ApiBase):
         wait_sync(lambda: not self.daemon.herdr_state["ok"], what="herdr down")
         self.assertEqual(self.post("/api/action/focus", {"agentId": "wE:p2"}).status_code, 503)
         self.fake = FakeHerdr().start_in_thread()  # for tearDown
+
+
+class TaskRoomAsk(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from pathlib import Path
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = str(root)
+        self.enterContext(mock.patch.object(coordinators, "root_of", return_value=self.root))
+        self.enterContext(mock.patch.object(coordid, "BINDINGS", root / "bindings.json"))
+        config = cfg()
+        store = Store(root / "ccd.db")
+        self.addCleanup(store.close)
+        tickets = TaskStore(root / "tasks.db", task_projects(config))
+        self.addCleanup(tickets.close)
+        self.ticket = tickets.create("samvision", "Test task room")[0]["key"]
+        self.other_ticket = tickets.create("gyst", "Test another project")[0]["key"]
+        self.prompt = mock.AsyncMock()
+        herdr = mock.Mock(prompt=self.prompt)
+        self.daemon = Daemon(config, store, herdr, tasks=tickets, policy={})
+        self.daemon.herdr_state["ok"] = True
+        self.daemon.files = self.daemon.attachments = object()
+        self.daemon.dev_gate = security.DeveloperGate("d" * 43)
+        sid, _ = self.daemon.dev_gate.unlock("d" * 43)
+        self.dev = dict(AUTH, **{"x-ccd-developer": sid})
+        guarded, self.app = create_app(self.daemon, TOKEN, PORT)
+        self.client = await self.enterAsyncContext(AsyncClient(transport=ASGITransport(app=guarded),
+                                                              base_url=f"http://127.0.0.1:{PORT}"))
+        self.lead = self.agent("wE:p2", "lead-session", "samvision")
+        self.sync([self.lead])
+
+    def agent(self, pane, session, name, status="idle"):
+        return {"pane_id": pane, "session_id": session, "agent_name": name, "status": status,
+                "agent": "claude", "live": True, "cwd": self.root}
+
+    def sync(self, first, second=None):
+        snapshots = iter((first, first if second is None else second))
+
+        async def resync(_):
+            self.daemon.panes = next(snapshots)
+
+        self.daemon.resync = mock.AsyncMock(side_effect=resync)
+
+    async def ask(self, headers=None, **body):
+        return await self.client.post("/api/task-room/ask", headers=self.dev if headers is None else headers,
+                                      json={"project": "samvision", "ticket": self.ticket, **body})
+
+    async def test_moved_lead_gets_the_exact_cc107_message(self):
+        self.daemon.panes = [self.lead]
+        coordinators.resolution(self.daemon._project("samvision"), self.daemon.panes)
+        moved = dict(self.lead, pane_id="wE:p9", agent_name="renamed")
+        other = self.agent("wE:p2", "another-session", "another-claude")
+        self.sync([other, moved])
+        response = await self.ask()
+        self.assertEqual(response.status_code, 200, response.text)
+        key = self.ticket.lower()
+        message = (
+            f"Start the Claude task session for {self.ticket}. Start Claude in a new herdr pane, then name that new "
+            f"agent {key} (herdr agent rename <new pane> {key}); Command Center's Task Room attaches to that name. "
+            "The project lead (canonical name samvision) never renames its own agent or pane: Command Center "
+            f"finds it by its recorded session, then by that name. Then continue {self.ticket} in that new session "
+            f"from its recorded work state (python -m ccd.pipeline_cli work {self.ticket})."
+        )
+        self.prompt.assert_awaited_once_with("wE:p9", message)
+
+    async def test_none_found_or_multiple_refuses_without_prompting(self):
+        unnamed = self.agent("wE:p8", "other-session", "")
+        named = self.agent("wE:p8", "other-session", "samvision")
+        for panes, reason in (([], "No project lead"), ([unnamed], "No project lead"),
+                              ([self.lead, named], "Several possible project leads")):
+            with self.subTest(reason=reason, panes=len(panes)):
+                self.daemon._last_action.clear()
+                self.sync(panes)
+                response = await self.ask()
+                self.assertEqual(response.status_code, 409, response.text)
+                self.assertTrue(response.json()["error"].startswith(reason))
+                self.prompt.assert_not_awaited()
+
+    async def test_a_lead_gone_or_replaced_on_the_second_snapshot_refuses(self):
+        replacement = self.agent("wE:p2", "other-session", "samvision")
+        for panes in ([], [replacement], [replacement, dict(self.lead, pane_id="wE:p9")]):
+            with self.subTest(panes=len(panes)):
+                self.daemon._last_action.clear()
+                self.sync([self.lead], panes)
+                response = await self.ask()
+                self.assertEqual(response.status_code, 409, response.text)
+                self.assertEqual(response.json()["error"], "The project lead moved or left its pane. Try again.")
+                self.prompt.assert_not_awaited()
+
+    async def test_working_or_blocked_lead_refuses(self):
+        for status in ("working", "blocked"):
+            with self.subTest(status=status):
+                self.daemon._last_action.clear()
+                self.sync([self.lead], [dict(self.lead, status=status)])
+                response = await self.ask()
+                self.assertEqual(response.status_code, 409, response.text)
+                self.prompt.assert_not_awaited()
+
+    async def test_requires_unlock_and_a_ticket_of_the_project(self):
+        for headers, args, expected in (
+            (AUTH, {}, 403),
+            (None, {"ticket": "SV-999999"}, 404),
+            (None, {"ticket": self.other_ticket}, 409),
+            (None, {"paneId": "wE:p2"}, 400),
+            (None, {"text": "custom prompt"}, 400),
+        ):
+            with self.subTest(args=args, expected=expected):
+                response = await self.ask(headers, **args)
+                self.assertEqual(response.status_code, expected, response.text)
+                self.daemon.resync.assert_not_awaited()
+                self.prompt.assert_not_awaited()
+
+    async def test_requests_are_throttled_per_project(self):
+        first = await self.ask()
+        self.assertEqual(first.status_code, 200, first.text)
+        second_ticket = self.daemon.tasks.create("samvision", "Another task room")[0]["key"]
+        self.sync([dict(self.lead, pane_id="wE:p9")])
+        second = await self.ask(ticket=second_ticket)
+        self.assertEqual(second.status_code, 429, second.text)
+        self.daemon.resync.assert_not_awaited()
+        self.prompt.assert_awaited_once()
 
 
 class NoSecrets(NoLiveData, ApiBase):
