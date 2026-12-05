@@ -119,6 +119,10 @@ Never put secrets, tokens, customer data, licensed data or pasted terminal outpu
 - When the last child closes and the parent is otherwise finished, the parent waits for its lead's closing note.
   Nothing closes it automatically.
 - `blocks` stays for order between tickets that are not parent and child.
+- **One reviewed PR per ticket (CC-075).** Work split into several PRs is split at plan time into child tickets; the
+  parent keeps the last slice. Once a ticket's reviewed PR has merged, a review or user check on any other PR of that
+  ticket is refused with 409 that names the merged PR and the `intake --parent` route. A fix after that merge is a new
+  ticket, never a rework of the parent. A stray unreviewed merge does not change which PR was reviewed.
 
 ## Limits that stop half-finished work
 

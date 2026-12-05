@@ -780,6 +780,73 @@ class UserCheck(Base):
         self.refused(409, self.pl.user_check, k, "pass", HEAD, "agent:user-reviewer", "ok", pr=self.pr(), session="u")
 
 
+class ReviewedMerge(Base):
+    """CC-075: after a ticket's reviewed PR merged, a review or user check on another PR is refused (409) and
+    the ticket keeps its anchor; a stray unreviewed merge does not anchor anything."""
+    B = "JayDalool/SamVisionAI#2"
+
+    def pr_b(self, head=HEAD2):
+        return {"ref": self.B, "head": head, "ciGreen": True, "draft": False}
+
+    def merged_reviewed(self, k):
+        self.in_review(k)
+        self.passed(k)
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr=self.pr())
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="PR merged")
+        self.pl.merged(k, self.pr()["ref"], "f" * 40)
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="rework")
+
+    def test_a_second_pr_after_the_reviewed_merge_is_refused_and_names_the_anchor(self):
+        k = self.approved()
+        self.merged_reviewed(k)
+        msg = self.refused(409, self.pl.user_check, k, "pass", HEAD2, "agent:user-reviewer", "ok", pr=self.pr_b(),
+                           session="ur-1")
+        self.assertIn(self.pr()["ref"], msg)
+        self.assertIn("intake --parent", msg)
+        msg = self.refused(409, self.pl.review, k, "APPROVE", HEAD2, "agent:reviewer", session="cr-2",
+                           pr=self.pr_b())
+        self.assertIn(self.pr()["ref"], msg)
+
+    def test_no_visible_pr_is_refused_after_the_reviewed_merge(self):
+        k = self.approved()
+        self.merged_reviewed(k)
+        self.refused(409, self.pl.review, k, "APPROVE", HEAD2, "agent:reviewer", session="cr-2", pr=None)
+
+    def test_the_anchor_survives_a_stray_unreviewed_merge(self):
+        k = self.approved()
+        self.merged_reviewed(k)
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="stray merged")
+        self.pl.merged(k, self.B, "e" * 40)
+        m = self.pl._row(self.ts._id_of(k))["merge"]
+        self.assertEqual((m["pr"], m["reviewed"], m["reviewedPr"]), (self.B, False, self.pr()["ref"]))
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="rework")
+        self.refused(409, self.pl.review, k, "APPROVE", HEAD2, "agent:reviewer", session="cr-2", pr=self.pr_b())
+
+    def test_an_unreviewed_merge_anchors_nothing_and_the_next_pr_is_accepted(self):
+        k = self.approved()
+        self.in_review(k)
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="PR merged")
+        self.pl.merged(k, self.pr()["ref"], "f" * 40)
+        m = self.pl._row(self.ts._id_of(k))["merge"]
+        self.assertFalse(m["reviewed"])
+        self.assertIsNone(m["reviewedPr"])
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="rework")
+        t, _, _ = self.pl.review(k, "REQUEST_CHANGES", HEAD2, "agent:reviewer",
+                                 [{"summary": "fix the row", "category": "code"}], session="cr-2", pr=self.pr_b())
+        self.assertEqual(t["status"], "IN_REVIEW")     # accepted (not 409): the unreviewed merge anchored nothing
+
+    def test_a_legacy_merge_record_with_the_reviewed_pr_still_anchors(self):
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr=self.pr())
+        self.pl.db.execute("UPDATE ticket_work SET merge=? WHERE ticket_id=?",
+                           (json.dumps({"pr": self.pr()["ref"], "sha": "f" * 40, "at": "2026-12-04T10:00:00Z"}),
+                            self.ts._id_of(k)))
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="rework")
+        self.refused(409, self.pl.review, k, "APPROVE", HEAD2, "agent:reviewer", session="cr-2", pr=self.pr_b())
+
+
 class Closing(Base):
     def verified(self, k):
         self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="PR merged")
