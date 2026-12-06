@@ -773,3 +773,16 @@ What it does **not** hold, said plainly:
 - **Who can write a pass.** Every seat runs as the same operating-system user; any process running as that user can
   write a stored pass without a `scope` key straight into tasks.db, and it counts as a pass written before CC-116. The
   API never writes one without it.
+
+
+### Backlog requests from Messages (CC-093)
+
+A GYST or Command Center lead can file a backlog ticket from a same-project message attributed to Jay and received via
+Slack or Messages. ccd checks the source row and project eligibility before writing the ticket and its provenance
+together. The link and creation event carry the conversation and message ID. The lead supplies a summary and ccd
+does not copy the source text. The ordinary links route cannot create or remove this provenance.
+
+When an actor token is supplied, ccd requires a current agent token for the asserted lead scoped to that project.
+A request without an actor token still uses the existing self-asserted actor header under the normal ccd token
+guard. That compatibility path has no independent proof of the caller's lead identity. Filing a request does not
+approve implementation or any ticket gate.

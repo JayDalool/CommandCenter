@@ -112,6 +112,13 @@ rounds.
 
 Never put secrets, tokens, customer data, licensed data or pasted terminal output in a ticket.
 
+## Requests from Slack and Messages
+
+For GYST and Command Center, the project lead can file a clear request from Jay in the project's conversation as an
+Inbox ticket using `pipeline_cli add --from-message`. Use a short summary of the request. The ticket is linked to the
+source message, and a repeated filing names the existing ticket. For an unclear request, ask one multiple-choice
+question through the existing AskUserQuestion path. File the request once Jay has clarified it.
+
 ## Parents and children
 
 - Two levels only: a parent and its children. A child cannot have children.

@@ -584,7 +584,7 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
         return daemon.task_list(project=q.get("project") or None, include_archived=q.get("archived") == "1")
 
     async def create_task(request, body):
-        return daemon.task_create(body, request.state.actor)
+        return daemon.task_create(body, request.state.actor, request.headers.get(identity_mod.HEADER))
 
     async def import_preview(request, _):
         daemon._need_tasks()

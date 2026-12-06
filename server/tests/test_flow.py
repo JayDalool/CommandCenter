@@ -65,6 +65,122 @@ class Base(unittest.TestCase):
         return e.exception.message
 
 
+class MessageRequests(unittest.TestCase):
+    def setUp(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from ccd.chat import Chat
+        from ccd.daemon import Daemon
+        from ccd.store import Store
+
+        from .helpers import cfg
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        projects = [{"key": "gyst", "name": "GYST", "prefix": "GYST"},
+                    {"key": "commandcenter", "name": "Command Center", "prefix": "CC"}]
+        self.tasks = TaskStore(":memory:", projects)
+        self.addCleanup(self.tasks.close)
+        self.store = Store(":memory:")
+        self.addCleanup(self.store.close)
+        self.daemon = Daemon(cfg(), self.store, None, tasks=self.tasks, policy={})
+        self.daemon.chat = Chat(root / "messages.db", root / "blobs", max_bytes=1024)
+        self.addCleanup(self.daemon.chat.close)
+        self.source = "Please implement the synthetic request with private scratch details."
+        self.lead = self.daemon.lead_actor("gyst")
+
+    def request(self, mid, project="gyst"):
+        return {"project": project, "title": "Add synthetic backlog item",
+                "description": "Track the requested example.", "fromMessage": mid}
+
+    def refused(self, status, fn, *args):
+        from ccd.daemon import ActionError
+
+        with self.assertRaises(ActionError) as caught:
+            fn(*args)
+        self.assertEqual(caught.exception.status, status)
+        self.assertNotIn(self.source, str(caught.exception.message))
+        return caught.exception.message
+
+    def test_one_inbox_ticket_and_provenance_for_each_jay_source(self):
+        for project, via in (("gyst", "slack"), ("commandcenter", "app")):
+            with self.subTest(via=via):
+                message = self.daemon.chat.add(project, "jay", "jay", self.source, via=via)
+                body = self.request(message["id"], project)
+                actor = self.daemon.lead_actor(project)
+                ticket = self.daemon.task_create(body, actor)
+                self.assertEqual((ticket["project"], ticket["status"]), (project, "INBOX"))
+                self.assertEqual([(link["provider"], link["kind"], link["ref"]) for link in ticket["links"]],
+                                 [("messages", "request", f"{project}:{message['id']}")])
+                before = list(self.tasks.db.iterdump())
+                msg = self.refused(409, self.daemon.task_create, body, actor)
+                self.assertIn(ticket["key"], msg)
+                self.assertEqual(list(self.tasks.db.iterdump()), before)
+                events = [event for event in self.store.since(0) if event["ref"] == ticket["key"]]
+                self.assertEqual([event["kind"] for event in events], ["task.created"])
+                self.assertEqual(events[0]["data"], {"fromMessage": message["id"], "conversation": project})
+                self.assertNotIn(self.source, json.dumps([ticket, events]))
+
+    def test_request_link_failure_rolls_back_ticket_and_counter(self):
+        before = list(self.tasks.db.iterdump())
+        with mock.patch.object(self.tasks, "link", side_effect=TaskError(400, "link failed")):
+            with self.assertRaises(TaskError):
+                self.tasks.create_requested("gyst", "Synthetic request", "", self.lead, "gyst", 1)
+        self.assertEqual(list(self.tasks.db.iterdump()), before)
+        ticket = self.tasks.create_requested("gyst", "Synthetic request", "", self.lead, "gyst", 1)
+        with self.assertRaises(TaskError) as caught:
+            self.tasks.create_requested("gyst", "Synthetic request", "", self.lead, "gyst", 1)
+        self.assertEqual(caught.exception.status, 409)
+        self.assertIn(ticket["key"], caught.exception.message)
+
+    def test_wrong_lead_paused_project_and_invalid_source_never_create(self):
+        good = self.daemon.chat.add("gyst", "jay", "jay", self.source, via="slack")
+        wrong = self.daemon.chat.add("commandcenter", "jay", "jay", self.source)
+        reply = self.daemon.chat.add("gyst", "lead", self.lead, self.source, via="cli")
+        non_app = self.daemon.chat.add("gyst", "jay", "jay", self.source, via="cli")
+        before = list(self.tasks.db.iterdump())
+        self.refused(403, self.daemon.task_create, self.request(good["id"]), "agent:lead-commandcenter")
+        for mid in (wrong["id"], reply["id"], non_app["id"], 999, True, 1.5):
+            self.refused(403, self.daemon.task_create, self.request(mid), self.lead)
+        self.refused(400, self.daemon.task_create, dict(self.request(good["id"]), priority="LOW"), self.lead)
+        self.refused(400, self.daemon.task_create, dict(self.request(good["id"]), description=self.source), self.lead)
+        with mock.patch("ccd.daemon.registry.paused", return_value="paused for the test"):
+            self.refused(403, self.daemon.task_create, self.request(good["id"]), self.lead)
+        self.assertEqual(list(self.tasks.db.iterdump()), before)
+        self.assertEqual(self.store.since(0), [])
+
+    def test_supplied_token_must_prove_the_matching_scoped_lead(self):
+        message = self.daemon.chat.add("gyst", "jay", "jay", self.source)
+        body = self.request(message["id"])
+        valid = {"kind": "agent", "actor": self.lead, "project": "gyst"}
+        for hit in (None, dict(valid, project="commandcenter"), dict(valid, actor="agent:lead-commandcenter"),
+                    dict(valid, project=None), dict(valid, kind="svc")):
+            with self.subTest(hit=hit), mock.patch.object(self.daemon.actor_tokens, "lookup", return_value=hit):
+                self.refused(403, self.daemon.task_create, body, self.lead, "synthetic-token")
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+        with mock.patch.object(self.daemon.actor_tokens, "lookup", return_value=valid) as lookup:
+            ticket = self.daemon.task_create(body, self.lead, "synthetic-token")
+        lookup.assert_called_once_with("synthetic-token")
+        self.assertEqual(ticket["status"], "INBOX")
+
+    def test_generic_link_cannot_add_or_remove_message_provenance(self):
+        message = self.daemon.chat.add("gyst", "jay", "jay", self.source)
+        ticket = self.daemon.task_create(self.request(message["id"]), self.lead)
+        before = list(self.tasks.db.iterdump())
+        for remove in (False, True):
+            self.refused(400, self.daemon.task_link, ticket["key"],
+                         {"provider": "messages", "kind": "request", "ref": f"gyst:{message['id']}", "remove": remove},
+                         "jay")
+        self.assertEqual(list(self.tasks.db.iterdump()), before)
+
+    def test_cli_builds_a_project_lead_request_without_accessing_ccd(self):
+        self.assertEqual(pipeline_cli.build(["add", "gyst", "--from-message", "42", "--title", "A request",
+                                             "--note", "Short summary"]),
+                         ("POST", "/api/tasks", {"project": "gyst", "title": "A request",
+                                                 "description": "Short summary", "fromMessage": 42},
+                          "agent:lead-gyst"))
+
+
 class Intake(Base):
     def test_intake_needs_a_description_a_size_and_a_criterion(self):
         k = self.ticket(description="")

@@ -67,6 +67,7 @@ TASK_ID_RE = re.compile(rf"^(?:{registry.board_id_pattern()}-\d{{1,5}}|#\d{{1,6}
 # but only when that ticket exists; the shape alone is not enough.
 TICKET_KEY_RE = re.compile(r"^[A-Z][A-Z0-9]{1,5}-\d{1,6}$")
 # Automatic ticket transitions. Each has one deterministic trigger; nothing is inferred.
+REQUEST_PROJECTS = frozenset(("gyst", "commandcenter"))
 CREATE_FIELDS = {"description", "status", "priority", "type", "assignee", "agentRole", "parent", "branch", "labels",
                  "flags", "dueAt", "estimate"} | set(tasks_mod.FLAGS)
 DISPATCH_TRANSITIONS = {"plan": (("INBOX", "PROPOSED"), "RESEARCHING"),
@@ -1677,10 +1678,12 @@ class Daemon(LeadChat, HqDaemon):
             self.cfg.get("dispatch_projects") or ("samvision", "gauzemate"))
         return ctx
 
-    def task_create(self, body, actor="jay"):
+    def task_create(self, body, actor="jay", actor_token=None):
         ts = self._need_tasks()
         if not isinstance(body, dict):
             raise ActionError(400, "body must be an object")
+        if "fromMessage" in body:
+            return self._task_create_requested(ts, body, actor, actor_token)
         # Only ticket fields. `number` (import-only) and anything else are refused, not passed on.
         extra = set(body) - {"project", "title"} - CREATE_FIELDS
         if extra:
@@ -1690,6 +1693,52 @@ class Daemon(LeadChat, HqDaemon):
             self._not_paused(str(body.get("project") or ""), "agent work")
         ticket, changes = self._wrap(ts.create, str(body.get("project") or ""), body.get("title"), actor, **fields)
         self._task_event("task.created", ticket, f"created · {ticket['title']}", {"status": ticket["status"]})
+        return self._with_work([ticket])[0]
+
+    def _task_create_requested(self, tasks, body, actor, actor_token):
+        if set(body) - {"project", "title", "description", "fromMessage"}:
+            raise ActionError(400, "A message request accepts only project, title, description and fromMessage.")
+        project = body.get("project")
+        if not isinstance(project, str) or project not in REQUEST_PROJECTS or registry.class_of(project) != "own":
+            raise ActionError(403, "Backlog requests are limited to owned GYST and Command Center projects.")
+        if registry.paused(project):
+            raise ActionError(403, "The requested project is paused.")
+        if actor != self.lead_actor(project):
+            raise ActionError(403, "Only this project's lead can file a message request.")
+        if actor_token is not None:
+            hit = self.actor_tokens.lookup(actor_token) if self.actor_tokens else None
+            if not hit or hit["kind"] != "agent" or hit["actor"] != actor or hit["project"] != project:
+                raise ActionError(403, "The actor token must identify this project's lead and be scoped to this project.")
+        raw = body["fromMessage"]
+        # Reject types int() would silently coerce, such as floats and booleans.
+        if isinstance(raw, str) and re.fullmatch(r"[0-9]{1,19}", raw):
+            raw = int(raw)
+        if type(raw) is not int or not 0 < raw < chat_mod.ID_MAX:
+            raise ActionError(403, "The source must be a valid message ID.")
+        if self.chat is None:
+            raise ActionError(403, "The source message cannot be checked because Messages is unavailable.")
+        try:
+            message = self.chat.get(raw)
+        except chat_mod.ChatError:
+            raise ActionError(403, "The source message could not be found.") from None
+        if message["conversation"] != project:
+            raise ActionError(403, "The source message is in another conversation.")
+        if message["side"] != "jay" or message["author"] != "jay":
+            raise ActionError(403, "The source message was not sent by Jay.")
+        if message["via"] not in ("slack", "app"):
+            raise ActionError(403, "The source message must come from Slack or Messages.")
+        source_text = message["text"].strip()
+        if not source_text:
+            raise ActionError(403, "The source message contains no request text.")
+        title, description = body.get("title"), body.get("description", "")
+        if not isinstance(title, str) or not isinstance(description, str):
+            raise ActionError(400, "Supply a title and a text description for the request.")
+        # The ticket carries the lead's summary and a reference, never a verbatim copy of the source.
+        if source_text in title or source_text in description:
+            raise ActionError(400, "Summarize the request without copying the source message.")
+        ticket = self._wrap(tasks.create_requested, project, title, description, actor, project, raw)
+        self._task_event("task.created", ticket, "created from a message",
+                         {"fromMessage": raw, "conversation": project})
         return self._with_work([ticket])[0]
 
     # What decides a pipeline ticket's gates and stage. On a ticket in the pipeline these move
@@ -3155,6 +3204,9 @@ class Daemon(LeadChat, HqDaemon):
         return self._with_work([ticket])[0]
 
     def task_link(self, key, body, actor="jay"):
+        provider = str(body.get("provider") or "github")
+        if provider == "messages":
+            raise ActionError(400, "Message request links are recorded only when filing the request.")
         kind = str(body.get("kind") or "pr")
         # CC-073: a kind=pr link (add or remove) decides which PR moves, reviews or merges an unpinned ticket
         # (_ticket_prs, _ticket_automation), so only the lead or Jay may write one; the lead pins with
@@ -3164,7 +3216,7 @@ class Daemon(LeadChat, HqDaemon):
         if kind == "pr" and actor not in pipeline_mod.LEADS:
             raise ActionError(403, "a PR link is the lead's or Jay's: the lead pins it "
                                    "(pipeline_cli link KEY --pr owner/repo#N)")
-        ticket, changed = self._wrap(self._need_tasks().link, key, str(body.get("provider") or "github"),
+        ticket, changed = self._wrap(self._need_tasks().link, key, provider,
                                      kind, body.get("ref"), body.get("url"),
                                      body.get("title"), actor, None, bool(body.get("remove")))
         if changed:
