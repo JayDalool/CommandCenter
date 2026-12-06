@@ -928,6 +928,35 @@ class ReviewedMerge(Base):
         self.assertIn("intake --parent", msg)
         return msg
 
+    def test_a_later_passing_verification_ends_the_exception(self):
+        k = self.approved()
+        self.merged_reviewed(k)
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="verify")
+        t, _, _ = self.pl.verify(k, "fail", "health 500", "agent:verifier")
+        self.assertEqual(t["status"], "BLOCKED")
+        self.pl.rework(k, "fix the 500", "agent:coordinator")
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="fix PR merged")
+        t, _, _ = self.pl.verify(k, "pass", "looks fine", "agent:verifier")
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="rework")
+        self.refused_by_guard_for(self.pl.review, k, "REQUEST_CHANGES", "JayDalool/SamVisionAI#2", HEAD2,
+                                  "agent:reviewer", session="cr-5", pr=self.pr_b(), anchor=self.pr()["ref"])
+
+    def test_a_pinned_reviewed_merge_moves_the_anchor(self):
+        k = self.approved()
+        self.merged_reviewed(k)                                    # anchor: PR A
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="verify")
+        self.pl.verify(k, "fail", "health 500", "agent:verifier")  # the exception applies to the fix PR
+        self.pl.rework(k, "fix the 500", "agent:coordinator")
+        with mock.patch.object(self.pl, "_pin_of", return_value=self.B), \
+                mock.patch.object(self.pl, "pins", return_value={self.B.lower(): k}):
+            self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="fix PR open")
+            ids = [c["id"] for c in self.pl.work(k)["criteria"]]
+            self.pl.user_check(k, "pass", HEAD2, "agent:user-reviewer", "tried both", {i: "pass" for i in ids},
+                               pr=self.pr_b(), session="ur-2")
+            self.pl.review(k, "APPROVE", HEAD2, "agent:reviewer", session="cr-3", pr=self.pr_b())
+            self.pl.pin_merged(k, self.B, HEAD2, "d" * 40)
+        self.assertEqual(self.merge_row(k)["reviewedPr"], self.B)
+
     def test_a_plain_block_in_verifying_keeps_the_refusal(self):
         k = self.approved()
         self.merged_reviewed(k)

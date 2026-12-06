@@ -1138,12 +1138,14 @@ class Pipeline:
         # ticket. Only verify() records verify="fail"; a lead's block or a failed deploy never lifts the guard, and the
         # failure must come after the anchor's merge event.
         tid = self.ts._id_of(t["key"])
-        rows = self.db.execute("SELECT id, data FROM ticket_events WHERE ticket_id=? AND kind IN "
-                               "('pipeline.merged','pipeline.blocked') ORDER BY id", (tid,)).fetchall()
-        anchor_id = max((i for i, d in rows if str(json.loads(d or "{}").get("pr") or "").lower() == anchor.lower()),
+        rows = self.db.execute("SELECT id, kind, data FROM ticket_events WHERE ticket_id=? AND kind IN "
+                               "('pipeline.merged','pipeline.blocked','pipeline.verified') ORDER BY id", (tid,)).fetchall()
+        anchor_id = max((i for i, _, d in rows if str(json.loads(d or "{}").get("pr") or "").lower() == anchor.lower()),
                         default=None)
-        if anchor_id is not None and any(
-                i > anchor_id and json.loads(d or "{}").get("verify") == "fail" for i, d in rows):
+        verdicts = [json.loads(d or "{}").get("verify") for i, k, d in rows
+                    if anchor_id is not None and i > anchor_id and k in ("pipeline.blocked", "pipeline.verified")]
+        verdicts = [v for v in verdicts if v in ("fail", "pass")]
+        if verdicts and verdicts[-1] == "fail":
             return
         parent = t.get("parent") or t["key"]
         raise TaskError(409, f"{t['key']}'s reviewed PR {anchor} already merged; {ref or 'a PR with no visible ref'} "
@@ -1433,7 +1435,7 @@ class Pipeline:
                 return {"status": "BLOCKED"}, work, [("pipeline.blocked", reason, {"stage": "VERIFY", "verify": "fail"})]
             status, more, events = self._after_verify(t, w)
             work.update(more)
-            return status, work, [("pipeline.verified", "verification passed", {})] + events
+            return status, work, [("pipeline.verified", "verification passed", {"verify": "pass"})] + events
         return self._tx(key, actor, fn)
 
     def _after_verify(self, t, w):
