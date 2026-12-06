@@ -1367,7 +1367,7 @@ class Pipeline:
         """A linked PR merged (the GitHub poll moved the ticket to VERIFYING): record it, close the merge gate."""
         def fn(tid, t, w, at):
             rv = w["review"]
-            # CC-075: the first reviewed delivery PR is the anchor; later merges (a stray PR) never replace it.
+            # CC-075: a reviewed delivery PR becomes the anchor; a stray unreviewed merge never replaces it.
             anchor = self._anchor(w)
             reviewed = rv["verdict"] == "APPROVE" and str(rv.get("pr") or "").lower() == str(pr_ref).lower()
             merge = {"pr": pr_ref, "sha": sha, "at": at, "reviewed": reviewed,

@@ -74,7 +74,7 @@ or merges the ticket; every other PR for it, key-led included, is ignored.
 
 - Work that needs several PRs is split into child tickets when it is planned, not after the first merge. The parent keeps the last slice.
 - After a ticket's reviewed PR merges, a review or user check on another PR of that ticket returns 409. Open a new ticket with `intake --parent <KEY>` (a child uses its parent's key).
-- The one exception is a fix after a failed verification of that merge, which stays on the same ticket.
+- The one exception is a fix after a failed verification of that merge, which stays on the same ticket. It ends when a later verification passes, or when a later reviewed fix merges and becomes the new anchor.
 
 ## When a review sends it back (round 1)
 

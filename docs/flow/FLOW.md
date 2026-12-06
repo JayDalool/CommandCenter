@@ -122,7 +122,7 @@ Never put secrets, tokens, customer data, licensed data or pasted terminal outpu
 - **One reviewed PR per ticket (CC-075).** Work split into several PRs is split at plan time into child tickets; the
   parent keeps the last slice. Once a ticket's reviewed PR has merged, a review or user check on any other PR of that
   ticket is refused with 409 that names the merged PR and the `intake --parent` route. A fix after that merge is a new
-  ticket, never a rework of the parent. The one exception: a fix after a failed verification of the reviewed PR stays on the same ticket. A stray unreviewed merge does not change which PR was reviewed.
+  ticket, never a rework of the parent. The one exception: a fix after a failed verification of the anchor stays on the same ticket. The exception ends when a later verification passes, or when a later reviewed fix merges and becomes the anchor. A stray unreviewed merge does not change which PR was reviewed.
 
 ## Limits that stop half-finished work
 
