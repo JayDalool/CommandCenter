@@ -1989,7 +1989,7 @@ class Notifier:
             return {"did": "lead_unavailable", "project": conversation,
                     "say": "Messages to leads arrive with the chat update. Open CommandCenter for now."}
         try:
-            r = await deliver(conversation, text, via="slack", ref=ref, author="jay")
+            r = await deliver(conversation, text, via="slack", ref=ref, author="jay", verified_jay=True)
         except Exception as e:  # noqa: BLE001
             return {"did": "lead_failed", "project": conversation,
                     "say": f"Could not pass that on: {esc(error_line(e))}"}

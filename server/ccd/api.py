@@ -1116,7 +1116,9 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
                                    request.state.actor)
 
     async def chat_send(request, body):
-        return await daemon.chat_send(request.path_params["conv"], body, request.state.actor)
+        actor = request.state.actor
+        verified_jay = actor == "jay" and identity_mod.developer_session_valid(gate, request.headers.get(DEV_HEADER))
+        return await daemon.chat_send(request.path_params["conv"], body, actor, verified_jay=verified_jay)
 
     async def chat_seen(request, body):
         return daemon.chat_seen(request.path_params["conv"], body, request.state.actor)

@@ -36,6 +36,8 @@ PENDING_TTL = 24 * 3600     # an uploaded file not attached to a message within 
 FILES_PER_MESSAGE = 10
 PENDING_MAX = 20            # uploaded but not yet sent, per conversation and side
 ID_MAX = 2 ** 62
+# CC-093: a server-set ref distinguishes a proven direct send from a relay or an unverified app write.
+REQUEST_SOURCE_REF = "direct-jay"
 # The extension a saved file gets for its type: a name never says .bat, .hta or .html for bytes read as a PDF or image.
 EXTENSIONS = {"image/png": (".png",), "image/jpeg": (".jpg", ".jpeg"), "image/gif": (".gif",), "image/webp": (".webp",),
               "application/pdf": (".pdf",), "text/markdown": (".md", ".markdown"), "text/plain": (".txt",)}

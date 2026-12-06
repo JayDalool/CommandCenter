@@ -88,6 +88,19 @@ class MessageRequests(unittest.TestCase):
         self.addCleanup(self.daemon.chat.close)
         self.source = "Please implement the synthetic request with private scratch details."
         self.lead = self.daemon.lead_actor("gyst")
+        self.tokens = {project: self.daemon.actor_tokens.issue(self.daemon.lead_actor(project), "jay",
+                                                              project=project)["token"]
+                       for project in ("gyst", "commandcenter")}
+        self.daemon._chat_deliver = mock.AsyncMock(return_value="queued")
+
+    def source_message(self, project="gyst", via="app"):
+        import asyncio
+
+        if via == "slack":
+            result = asyncio.run(self.daemon.deliver_to_lead(project, self.source, verified_jay=True))
+        else:
+            result = asyncio.run(self.daemon.chat_send(project, {"text": self.source}, "jay", verified_jay=True))
+        return result["message"]
 
     def request(self, mid, project="gyst"):
         return {"project": project, "title": "Add synthetic backlog item",
@@ -105,15 +118,15 @@ class MessageRequests(unittest.TestCase):
     def test_one_inbox_ticket_and_provenance_for_each_jay_source(self):
         for project, via in (("gyst", "slack"), ("commandcenter", "app")):
             with self.subTest(via=via):
-                message = self.daemon.chat.add(project, "jay", "jay", self.source, via=via)
+                message = self.source_message(project, via)
                 body = self.request(message["id"], project)
                 actor = self.daemon.lead_actor(project)
-                ticket = self.daemon.task_create(body, actor)
+                ticket = self.daemon.task_create(body, actor, self.tokens[project])
                 self.assertEqual((ticket["project"], ticket["status"]), (project, "INBOX"))
                 self.assertEqual([(link["provider"], link["kind"], link["ref"]) for link in ticket["links"]],
                                  [("messages", "request", f"{project}:{message['id']}")])
                 before = list(self.tasks.db.iterdump())
-                msg = self.refused(409, self.daemon.task_create, body, actor)
+                msg = self.refused(409, self.daemon.task_create, body, actor, self.tokens[project])
                 self.assertIn(ticket["key"], msg)
                 self.assertEqual(list(self.tasks.db.iterdump()), before)
                 events = [event for event in self.store.since(0) if event["ref"] == ticket["key"]]
@@ -123,7 +136,14 @@ class MessageRequests(unittest.TestCase):
 
     def test_request_link_failure_rolls_back_ticket_and_counter(self):
         before = list(self.tasks.db.iterdump())
-        with mock.patch.object(self.tasks, "link", side_effect=TaskError(400, "link failed")):
+        audit = self.tasks._audit
+
+        def fail_link_audit(tid, actor, kind, *args, **kwargs):
+            if kind == "linked":
+                raise TaskError(400, "link audit failed")
+            return audit(tid, actor, kind, *args, **kwargs)
+
+        with mock.patch.object(self.tasks, "_audit", side_effect=fail_link_audit):
             with self.assertRaises(TaskError):
                 self.tasks.create_requested("gyst", "Synthetic request", "", self.lead, "gyst", 1)
         self.assertEqual(list(self.tasks.db.iterdump()), before)
@@ -134,23 +154,25 @@ class MessageRequests(unittest.TestCase):
         self.assertIn(ticket["key"], caught.exception.message)
 
     def test_wrong_lead_paused_project_and_invalid_source_never_create(self):
-        good = self.daemon.chat.add("gyst", "jay", "jay", self.source, via="slack")
-        wrong = self.daemon.chat.add("commandcenter", "jay", "jay", self.source)
+        good = self.source_message(via="slack")
+        wrong = self.source_message("commandcenter")
         reply = self.daemon.chat.add("gyst", "lead", self.lead, self.source, via="cli")
         non_app = self.daemon.chat.add("gyst", "jay", "jay", self.source, via="cli")
         before = list(self.tasks.db.iterdump())
-        self.refused(403, self.daemon.task_create, self.request(good["id"]), "agent:lead-commandcenter")
+        self.refused(403, self.daemon.task_create, self.request(good["id"]), "agent:lead-commandcenter",
+                     self.tokens["commandcenter"])
         for mid in (wrong["id"], reply["id"], non_app["id"], 999, True, 1.5):
-            self.refused(403, self.daemon.task_create, self.request(mid), self.lead)
-        self.refused(400, self.daemon.task_create, dict(self.request(good["id"]), priority="LOW"), self.lead)
-        self.refused(400, self.daemon.task_create, dict(self.request(good["id"]), description=self.source), self.lead)
+            self.refused(403, self.daemon.task_create, self.request(mid), self.lead, self.tokens["gyst"])
+        self.refused(400, self.daemon.task_create, dict(self.request(good["id"]), priority="LOW"), self.lead, self.tokens["gyst"])
+        self.refused(400, self.daemon.task_create, dict(self.request(good["id"]), description=self.source), self.lead,
+                     self.tokens["gyst"])
         with mock.patch("ccd.daemon.registry.paused", return_value="paused for the test"):
-            self.refused(403, self.daemon.task_create, self.request(good["id"]), self.lead)
+            self.refused(403, self.daemon.task_create, self.request(good["id"]), self.lead, self.tokens["gyst"])
         self.assertEqual(list(self.tasks.db.iterdump()), before)
-        self.assertEqual(self.store.since(0), [])
+        self.assertFalse(any(e["kind"] == "task.created" for e in self.store.since(0)))
 
     def test_supplied_token_must_prove_the_matching_scoped_lead(self):
-        message = self.daemon.chat.add("gyst", "jay", "jay", self.source)
+        message = self.source_message()
         body = self.request(message["id"])
         valid = {"kind": "agent", "actor": self.lead, "project": "gyst"}
         for hit in (None, dict(valid, project="commandcenter"), dict(valid, actor="agent:lead-commandcenter"),
@@ -164,14 +186,129 @@ class MessageRequests(unittest.TestCase):
         self.assertEqual(ticket["status"], "INBOX")
 
     def test_generic_link_cannot_add_or_remove_message_provenance(self):
-        message = self.daemon.chat.add("gyst", "jay", "jay", self.source)
-        ticket = self.daemon.task_create(self.request(message["id"]), self.lead)
+        message = self.source_message()
+        ticket = self.daemon.task_create(self.request(message["id"]), self.lead, self.tokens["gyst"])
         before = list(self.tasks.db.iterdump())
         for remove in (False, True):
             self.refused(400, self.daemon.task_link, ticket["key"],
                          {"provider": "messages", "kind": "request", "ref": f"gyst:{message['id']}", "remove": remove},
                          "jay")
         self.assertEqual(list(self.tasks.db.iterdump()), before)
+
+    def test_missing_lead_actor_token_returns_403(self):
+        msg = self.source_message()
+        self.refused(403, self.daemon.task_create, self.request(msg["id"]), self.lead)
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_ccd_answer_relays_are_not_direct_jay_requests(self):
+        import asyncio
+
+        for via in ("slack", "app"):
+            with self.subTest(via=via):
+                asyncio.run(self.daemon._answers_to_lead({"key": "GYST-1"}, "gyst",
+                    [{"batch": 1, "answer": self.source}], 1, False, via))
+                message = self.daemon.chat.history("gyst", limit=1)[0]
+                self.assertEqual((message["side"], message["author"], message["via"]), ("jay", "jay", via))
+                self.refused(403, self.daemon.task_create, self.request(message["id"]), self.lead,
+                             self.tokens["gyst"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_tokenless_app_message_cannot_supply_its_own_provenance(self):
+        import asyncio
+
+        from ccd.chat import REQUEST_SOURCE_REF
+
+        out = asyncio.run(self.daemon.chat_send("gyst", {"text": self.source, "ref": REQUEST_SOURCE_REF}, "jay"))
+        self.assertEqual(out["message"]["via"], "app")
+        self.assertIsNone(out["message"]["ref"])
+        self.refused(403, self.daemon.task_create, self.request(out["message"]["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_repeat_names_the_original_ticket_even_after_archive(self):
+        message = self.source_message()
+        body = self.request(message["id"])
+        actor_token = self.tokens["gyst"]
+        ticket = self.daemon.task_create(body, self.lead, actor_token)
+        self.tasks.update(ticket["key"], {"archived": True})
+        before = list(self.tasks.db.iterdump())
+        self.assertIn(ticket["key"], self.refused(409, self.daemon.task_create, body, self.lead, actor_token))
+        self.assertEqual(list(self.tasks.db.iterdump()), before)
+
+    def test_task_store_link_reserves_message_provenance(self):
+        ticket, _ = self.tasks.create("gyst", "Synthetic existing ticket")
+        before = list(self.tasks.db.iterdump())
+        for remove in (False, True):
+            with self.assertRaises(TaskError) as caught:
+                self.tasks.link(ticket["key"], "messages", "request", "gyst:7", remove=remove)
+            self.assertEqual(caught.exception.status, 400)
+        self.assertEqual(list(self.tasks.db.iterdump()), before)
+
+    def test_filed_request_enters_workmode_as_intake_and_yields_to_started_work(self):
+        message = self.source_message()
+        ticket = self.daemon.task_create(self.request(message["id"]), self.lead, self.tokens["gyst"])
+        ready = self.daemon.work_next("gyst")
+        self.assertEqual([(row["key"], row["stage"]) for row in ready], [(ticket["key"], "intake")])
+        started, _ = self.tasks.create("gyst", "Started ticket", status="IN_PROGRESS")
+        self.assertEqual([row["key"] for row in self.daemon.work_next("gyst")], [started["key"]])
+        self.assertEqual(self.tasks.get(ticket["key"])["status"], "INBOX")
+
+    def ask_for_clarification(self):
+        import asyncio
+
+        self.daemon.herdr_state["ok"] = True
+        self.daemon.panes = [{"pane_id": "wE:p2", "session_id": "lead-session", "agent": "claude", "live": True}]
+        questions = [{"question": "Which view should change?", "header": "View", "multiSelect": False,
+                      "options": [{"label": "Overview", "description": ""}, {"label": "Details", "description": ""}]}]
+        with mock.patch.object(self.daemon, "_lead_conversation", return_value="gyst"):
+            return asyncio.run(self.daemon.ask_from_session_async({"sessionId": "lead-session", "questions": questions}))
+
+    def test_ask_hook_sends_one_multiple_choice_question_instead_of_a_ticket(self):
+        result = self.ask_for_clarification()
+        self.assertEqual((result["routed"], result["conversation"]), ("lead", "gyst"))
+        messages = self.daemon.chat.history("gyst")
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0]["side"], "lead")
+        for text in ("Which view should change?", "Overview", "Details"):
+            self.assertIn(text, messages[0]["text"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_notify_relays_the_clarification_once_without_filing_a_ticket(self):
+        import asyncio
+
+        from ccd.notify import Notifier
+
+        self.ask_for_clarification()
+        notifier = Notifier(self.daemon, {})
+        notifier.post = mock.AsyncMock(return_value="slack-ts")
+        notifier.channel_id = mock.AsyncMock(return_value="C_GYST")
+        notifier.dm_id = mock.AsyncMock(return_value="D_JAY")
+        event, = [item for item in self.store.since(0) if item["kind"] == "chat.reply"]
+        asyncio.run(notifier.on_event(event))
+        notifier.post.assert_awaited_once()
+        body = notifier.post.await_args.args[1]
+        for text in ("Which view should change?", "Overview", "Details"):
+            self.assertIn(text, body)
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_only_jays_verified_slack_event_marks_direct_request_provenance(self):
+        import asyncio
+
+        from ccd.notify import Notifier
+
+        cfg = {"notify": {"slack": {"jay_member_id": "U_JAY", "channels": {"gyst": "gyst"}}}}
+        notifier = Notifier(self.daemon, cfg)
+        notifier.settings["slack"] = True
+        notifier._ids = {"gyst": "C_GYST"}
+        notifier._dm = "D_JAY"
+        notifier._reply = mock.AsyncMock()
+        event = {"type": "message", "channel": "C_GYST", "text": self.source, "ts": "1.0"}
+        self.assertIsNone(asyncio.run(notifier.on_slack({"event": dict(event, user="U_OTHER")})))
+        self.assertEqual(self.daemon.chat.history("gyst"), [])
+        routed = asyncio.run(notifier.on_slack({"event": dict(event, user="U_JAY")}))
+        msg = self.daemon.chat.get(routed["message_id"])
+        self.assertEqual(msg["via"], "slack")
+        ticket = self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(ticket["status"], "INBOX")
 
     def test_cli_builds_a_project_lead_request_without_accessing_ccd(self):
         self.assertEqual(pipeline_cli.build(["add", "gyst", "--from-message", "42", "--title", "A request",

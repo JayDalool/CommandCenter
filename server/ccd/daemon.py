@@ -1705,10 +1705,9 @@ class Daemon(LeadChat, HqDaemon):
             raise ActionError(403, "The requested project is paused.")
         if actor != self.lead_actor(project):
             raise ActionError(403, "Only this project's lead can file a message request.")
-        if actor_token is not None:
-            hit = self.actor_tokens.lookup(actor_token) if self.actor_tokens else None
-            if not hit or hit["kind"] != "agent" or hit["actor"] != actor or hit["project"] != project:
-                raise ActionError(403, "The actor token must identify this project's lead and be scoped to this project.")
+        hit = self.actor_tokens.lookup(actor_token) if actor_token and self.actor_tokens else None
+        if not hit or hit["kind"] != "agent" or hit["actor"] != actor or hit["project"] != project:
+            raise ActionError(403, "Supply an actor token for this project's lead, scoped to this project.")
         raw = body["fromMessage"]
         # Reject types int() would silently coerce, such as floats and booleans.
         if isinstance(raw, str) and re.fullmatch(r"[0-9]{1,19}", raw):
@@ -1727,6 +1726,10 @@ class Daemon(LeadChat, HqDaemon):
             raise ActionError(403, "The source message was not sent by Jay.")
         if message["via"] not in ("slack", "app"):
             raise ActionError(403, "The source message must come from Slack or Messages.")
+        ref = message.get("ref") or ""
+        direct = chat_mod.REQUEST_SOURCE_REF
+        if ref != direct and not (message["via"] == "slack" and ref.startswith(direct + ":")):
+            raise ActionError(403, "The source was not a verified direct message from Jay.")
         source_text = message["text"].strip()
         if not source_text:
             raise ActionError(403, "The source message contains no request text.")

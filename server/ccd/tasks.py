@@ -42,8 +42,8 @@ FLAGS = ("needs_jay", "needs_legal", "needs_ui_review", "needs_deploy")
 FLAG_LABEL = {"needs_jay": "needs:jay", "needs_legal": "needs:legal", "needs_ui_review": "needs:ui-review",
               "needs_deploy": "needs:deploy"}
 RELATION_KINDS = ("blocks", "related", "duplicates")  # "blocked_by" is the inverse view of "blocks"
-LINK_PROVIDERS = ("github", "legacy", "url", "messages")
-LINK_KINDS = ("pr", "issue", "legacy_id", "commit", "url", "import_source", "request")
+LINK_PROVIDERS = ("github", "legacy", "url")
+LINK_KINDS = ("pr", "issue", "legacy_id", "commit", "url", "import_source")
 # CC-071: owner/repo#N, no leading zero on N, no "." or ".." repo, no spaces or newlines (matched with fullmatch).
 PR_REF_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9_][A-Za-z0-9._-]{0,99}#[1-9][0-9]{0,6}")
 
@@ -1431,7 +1431,12 @@ class TaskStore:
                 if existing:
                     raise TaskError(409, f"This message already has ticket {existing}.")
                 ticket, _ = self.create(project, title, actor, description=description)
-                ticket, _ = self.link(ticket["key"], "messages", "request", ref, actor=actor)
+                at = _now()
+                self.db.execute("INSERT INTO ticket_links(ticket_id, provider, kind, ref, created_at, created_by) "
+                                "VALUES (?, 'messages', 'request', ?, ?, ?)", (ticket["id"], ref, at, actor))
+                self._audit(ticket["id"], actor, "linked", field="request", to=ref,
+                            data={"provider": "messages", "url": None}, at=at)
+                ticket = self.get(ticket["key"])
         except BaseException:
             self.last_change = last_change
             raise

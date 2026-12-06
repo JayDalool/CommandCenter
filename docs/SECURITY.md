@@ -782,7 +782,7 @@ Slack or Messages. ccd checks the source row and project eligibility before writ
 together. The link and creation event carry the conversation and message ID. The lead supplies a summary and ccd
 does not copy the source text. The ordinary links route cannot create or remove this provenance.
 
-When an actor token is supplied, ccd requires a current agent token for the asserted lead scoped to that project.
-A request without an actor token still uses the existing self-asserted actor header under the normal ccd token
-guard. That compatibility path has no independent proof of the caller's lead identity. Filing a request does not
-approve implementation or any ticket gate.
+Filing requires a current agent token for the asserted lead scoped to that project. Slack verifies Jay's sender ID.
+For direct Messages sends, ccd marks provenance only while Jay has a valid Developer Unlock session. Generated
+relays and older or unverified rows cannot be used as request sources. Filing a request does not approve
+implementation or any ticket gate.
