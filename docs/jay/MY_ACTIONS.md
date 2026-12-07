@@ -2,6 +2,7 @@
 
 Steps only Jay can do. Newest first. Delete a line when it's done.
 
+- [ ] CC-093 · Issue scoped GYST and Command Center lead tokens · docs/API.md
 - [ ] CC-105 · 1/7 Before deploy: check checkout .git/config; no zaylolabs config entry · docs/runbooks/zaylolabs-onboarding.md
 - [ ] CC-105 · 2/7 Say whether a push to main deploys the website · docs/runbooks/zaylolabs-onboarding.md
 - [ ] CC-105 · 3/7 After deploy: check the checkout, add config entry, restart · docs/runbooks/zaylolabs-onboarding.md

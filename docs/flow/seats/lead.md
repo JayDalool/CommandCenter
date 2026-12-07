@@ -143,3 +143,12 @@ restart line: it resumes the old conversation. A ccd fresh restart is the follow
 - Assign outside your project, or to an agent that does not report to you.
 - Start a new ticket while one of yours waits more than 4 hours for a reviewer: fill that seat first.
 - Cancel a ticket. `stale` proposes; only Jay's "Cancel it" cancels.
+
+
+## File a request from Jay
+
+For a clear GYST or Command Center request in the project's Slack or Messages conversation, use
+`python -m ccd.pipeline_cli add PROJECT --from-message ID --title "Short title" --note "Request summary"`.
+Use the Messages ID, and summarize Jay's request in your own words. A repeat returns the existing key.
+For an unclear request, ask one multiple-choice question through AskUserQuestion and wait for Jay's answer
+before filing.

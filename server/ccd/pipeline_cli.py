@@ -46,6 +46,7 @@ that is not KEY-<slug> needs the pin. The actor is self-asserted.
 Intake needs a priority (URGENT, HIGH, MEDIUM or LOW) unless the ticket already has one; without --due the ticket is
 due 2, 5 or 10 days from today for small, standard or risky.
     python -m ccd.pipeline_cli add      samvision --role coordinator --title "…" --note "plans/x.md:12" [--label night-finding]
+    python -m ccd.pipeline_cli add      gyst --from-message 42 --title "…" --note "Summarized request"
 
 The task check: `stale` asks Jay "Cancel it / Keep it" (only his answer cancels anything); `add` puts a
 missing task in the project's Inbox.
@@ -176,6 +177,7 @@ def build(argv):
     for f in ("why", "action", "impact", "technical"):
         p.add_argument(f"--{f}")
     p.add_argument("--title")
+    p.add_argument("--from-message", type=int, metavar="ID", help="add: file a Jay Slack or Messages request")
     p.add_argument("--label", choices=("task-check", "night-finding", "ui-finding"), default="task-check")
     p.add_argument("--scope", choices=("in", "out"), default="in")
     p.add_argument("--source", choices=("review", "owner", "verifier"), default="review")
@@ -194,7 +196,10 @@ def build(argv):
     if not a.role:
         a.role = DEFAULT_ROLE.get(a.op)
     key = urllib.parse.quote(a.key, safe="")
-    if a.op not in ("work", "tasks") and not a.role:
+    from_message = a.from_message is not None
+    if from_message and a.op != "add":
+        p.error("--from-message is only for add")
+    if a.op not in ("work", "tasks") and not a.role and not from_message:
         p.error("--role is required: every write is recorded as agent:<role>")
     meta = {k: v for k, v in (("model", a.model), ("session", a.session)) if v}
     body = {
@@ -243,6 +248,12 @@ def build(argv):
     if a.op == "add":
         if not a.title:
             p.error("--title is required")
+        if from_message:
+            project = a.key.lower()
+            if a.from_message <= 0:
+                p.error("--from-message must be a positive message ID")
+            return "POST", "/api/tasks", {"project": project, "title": a.title, "description": a.note or "",
+                                          "fromMessage": a.from_message}, f"agent:lead-{project}"
         by = {"night-finding": "the night shift", "ui-finding": "a UI test run"}.get(a.label, "the task check")
         desc = f"Added by {by}. Evidence / source: {a.note}" if a.note else f"Added by {by}."
         return "POST", "/api/tasks", {"project": a.key, "title": a.title, "description": desc,
