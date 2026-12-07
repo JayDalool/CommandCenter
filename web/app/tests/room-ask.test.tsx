@@ -67,13 +67,20 @@ it.each([
 //    the four cases map to ccd's refusals (test_api.py test_none_found_or_multiple_refuses_without_prompting).
 //  - "no lead running: the old toast, nothing sent": now ccd's 409 refusal, shown as the toast above.
 //  - "success toast, and a failed send leaves the button enabled": below.
-const ROWS: [string, string][] = [
-  ["samvision", "SV-071"], ["gauzemate", "GM-012"], ["mfe", "MFE-9"], ["gyst", "GYST-14"], ["commandcenter", "CC-107"],
+// CC-107's 5-row table, restored: project key, ticket, the lead's canonical name (shown on the button) and the project's
+// display name. The lead-name guarantee itself (canonical name, not the key) is pinned on ccd, test_api.py.
+const ROWS: [string, string, string, string][] = [
+  ["samvision", "SV-071", "samvision", "SamVision"],
+  ["gauzemate", "GM-012", "gauzemate", "GauzeMate"],
+  ["mfe", "MFE-9", "mfe", "MFE"],
+  ["gyst", "GYST-14", "gyst", "GYST"],
+  ["commandcenter", "CC-107", "command-center", "Command Center"],
 ];
-it.each(ROWS)("%s: the ticket is routed once, and the button says it was asked", async (key, ticket) => {
+it.each(ROWS)("%s: the button names the lead, the ticket is routed once, and the button says it was asked", async (key, ticket, lead, name) => {
   const r: Room = { id: `t:${ticket}`, kind: "task", project: key, key: ticket, slots: ["claude"], out: {}, where: "wall" };
-  const p: WorkspaceProject = { ...proj, key, name: key, prefix: ticket.split("-")[0] };
+  const p: WorkspaceProject = { ...proj, key, name, prefix: ticket.split("-")[0], coordinator: { id: "%9", name: lead, status: "idle", cwd: null } };
   render(<PaneBody room={r} tool="claude" proj={p} active />);
+  expect(screen.getByRole("button", { name: `Ask ${lead} to start it` })).toBeEnabled();
   fireEvent.click(screen.getByRole("button", { name: /to start it$/ }));
   await screen.findByRole("button", { name: "Asked the coordinator" });
   expect(fetchRequest).toHaveBeenCalledExactlyOnceWith("/api/task-room/ask", expect.objectContaining({

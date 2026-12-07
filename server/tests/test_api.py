@@ -604,6 +604,16 @@ class TaskRoomAsk(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("pane rename", message)
         self.assertNotIn("a herdr pane named", message)
 
+    async def test_canonical_name_differs_from_the_key(self):
+        # CC-107's "lead-x" guarantee: the message names the canonical lead, not the project key. Here the two differ.
+        from unittest import mock
+        with mock.patch.dict(coordid.CANONICAL, {"samvision": "lead-x"}):
+            response = await self.ask()
+        self.assertEqual(response.status_code, 200, response.text)
+        message = self.prompt.await_args.args[1]
+        self.assertIn("(canonical name lead-x)", message)
+        self.assertNotIn("(canonical name samvision)", message)
+
     async def test_none_found_or_multiple_refuses_without_prompting(self):
         unnamed = self.agent("wE:p8", "other-session", "")
         named = self.agent("wE:p8", "other-session", "samvision")
