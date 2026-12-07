@@ -1132,6 +1132,59 @@ class TeamThreads(ReplyBase):
         self.assertEqual((merged["thread"], merged["broadcast"], merged["as"]), (root["ts"], True, None))
         self.assertEqual(merged["text"], "merged: PR #12")                 # ccd's own step: the app's name
 
+    def test_merge_notices_are_one_line(self):
+        for kind, text, expected in (
+            ("pipeline.merged", "PR #12\n\r\tmerged", "PR #12 merged"),
+            ("pipeline.auto_merged", "PR #12\nmerged by ccd\r\tat abc1234", "PR #12 merged by ccd at abc1234"),
+            ("pipeline.auto_merge_failed", "auto-merge\nfailed\r\tat abc1234", "auto-merge failed at abc1234"),
+        ):
+            with self.subTest(kind=kind):
+                self.step("SV-41", kind, text)
+                post = self.channel_posts()[-1]
+                self.assertTrue(post["broadcast"])
+                self.assertEqual(post["text"], expected)
+                self.assertEqual(self.n.alert_text({"kind": "task.pipeline", "project": "samvision", "text": text,
+                                                   "data": {"kind": kind}}), expected)
+
+    def test_auto_merge_failure_drops_paths(self):
+        kind = "pipeline.auto_merge_failed"
+        text = ("auto-merge failed at abc1234: gh could not merge /srv/server/repos/CommandCenter/x\n"
+                "fatal: cannot read C:\\Client\\project")
+        expected = "auto-merge failed at abc1234"
+        self.step("SV-41", kind, text)
+        post = self.channel_posts()[-1]
+        self.assertTrue(post["broadcast"])
+        self.assertEqual(post["text"], expected)
+        self.assertEqual(self.n.alert_text({"kind": "task.pipeline", "project": "samvision", "text": text,
+                                           "data": {"kind": kind}}), expected)
+
+    def test_client_merge_posts_nothing(self):
+        title = "/srv/server/repos/GauzeMate/x"
+        self.d.tasks.get = lambda key: {"key": key, "title": title}
+        self.n.conf["channels"]["gauzemate"] = "gauzemate"
+        before = list(self.slack.posts)
+        self.step("GM-3", "pipeline.merged", "GauzeMate#12 merged", project="gauzemate")
+        self.assertEqual(self.slack.posts, before)
+        self.assertEqual(self.n.alert_text({"kind": "task.pipeline", "project": "gauzemate", "ref": "GM-3",
+                                           "text": title, "data": {"kind": "pipeline.merged"}}), "GM-3 merged")
+
+    def test_own_merge_notice_unchanged(self):
+        self.d.tasks.get = lambda key: {"key": key, "title": "/srv/server/repos/CommandCenter/x"}
+        for kind, text in (
+            ("pipeline.auto_merged", "JayDalool/CommandCenter#7 merged by ccd at abc1234 (green)"),
+            ("pipeline.merged", "merged: PR #12"),
+        ):
+            with self.subTest(kind=kind):
+                self.step("CC-7", kind, text, project="commandcenter")
+                post = self.channel_posts("CCC")[-1]
+                self.assertTrue(post["broadcast"])
+                self.assertEqual(post["text"], text)
+
+    def test_handoff_keeps_its_lines(self):
+        self.d.task_work = lambda key: {"handoff": {"done": "Tests passed", "next": "Review the screen"}}
+        self.step("SV-41", "pipeline.handoff", "handoff updated")
+        self.assertEqual(self.channel_posts()[-1]["text"], "Completed: Tests passed\nNext: Review the screen")
+
     def test_agent_text_is_escaped_and_a_client_project_gets_nothing(self):
         self.step("SV-42", "pipeline.blocked", "blocked: <!channel> <https://evil|Open>", "agent:implementer")
         text = self.channel_posts()[-1]["text"]
