@@ -74,6 +74,12 @@ from .releasemail import ReleaseMail
 from .security import redact
 
 log = logging.getLogger("ccd.notify")
+# CC-106: websockets logs 'parser failed' and 'keepalive ping failed' with their tracebacks, and at DEBUG the upgrade
+# request line with the one-time ticket in it. This logger takes the socket's records and drops them (the NullHandler
+# stops the standard library's last-resort handler printing them to stderr); socket_loop still records the failure.
+QUIET_SOCKET_LOG = logging.getLogger("ccd.slack-socket")
+QUIET_SOCKET_LOG.addHandler(logging.NullHandler())
+QUIET_SOCKET_LOG.propagate = False
 
 SLACK_ENV = Path(os.environ.get("CCD_SLACK_ENV", Path.home() / ".config" / "command-center" / "slack.env"))
 SLACK_API = "https://slack.com/api/"
@@ -172,8 +178,173 @@ NEED_LABEL = {"plan": "Plan needs approval", "merge": "Ready to merge", "ui": "U
               "blocked": "Agent waiting", "flag": "Needs you"}
 
 
+class ChannelList(dict):
+    """Channel name -> id, plus whether reading the list stopped early (a page and cursor seen before)."""
+    stopped = False
+
+
 class SlackError(Exception):
-    pass
+    """A failure of a Slack call, worded only by ccd (method, HTTP code, class name or a fixed code), never by what
+    the remote side or a lower library said: CC-106."""
+
+
+# CC-106: Slack's own error code is shown only when it is one of these. A pattern would also admit a connection value
+# or a message word that happens to look like a code, so anything else is "unknown error". The first group is the
+# codes file_list and the runbook read; the rest are the documented Web API codes this app can meet.
+SLACK_CODES = frozenset("""
+    missing_scope not_allowed_token_type invalid_auth not_authed account_inactive token_revoked token_expired
+    no_permission access_denied restricted_action team_access_not_granted org_login_required
+    channel_not_found not_in_channel is_archived cannot_post_to_channel_type thread_locked message_not_found
+    user_not_found users_not_found cannot_dm_bot user_disabled
+    invalid_arguments invalid_arg_name invalid_array_arg invalid_charset invalid_cursor invalid_form_data
+    invalid_limit invalid_post_type invalid_types missing_post_type no_text msg_too_long too_many_attachments
+    file_not_found file_deleted invalid_file_id invalid_name_specials
+    ratelimited rate_limited fatal_error internal_error service_unavailable request_timeout
+    method_deprecated deprecated_endpoint team_added_to_org
+""".split())
+UNKNOWN_CODE = "unknown error"
+# Shapes of the fields ccd uses from an otherwise valid answer. A malformed timestamp, dm id, file id or upload URL is the
+# same SlackError as a wrong-shape answer, so it never reports success; a malformed channel entry is skipped (CC-106,
+# condition C). An id is ASCII letters, digits, "_" and "-" only: it becomes a thread key, a request body field and a
+# stored value, so text that carries more (a URL, a token) must never pass for one.
+TS_RE = re.compile(r"[0-9]{1,16}\.[0-9]{1,9}")      # [0-9], not \d: \d also matches digits of other scripts
+ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+# Said when a channel is not found AND the list stopped early on a page or cursor it had already seen. A fixed line with
+# no channel name: the stop is Slack's list misbehaving, not proof that the bot is missing from the channel (CC-106).
+CHANNEL_LIST_STOPPED = "conversations.list: the channel list repeated a page, so reading stopped early"
+
+
+def clean_id(value):
+    """A Slack id (channel, dm or file) ccd may keep: ASCII text of the id shape that the secret filter would also
+    leave alone, so a token-shaped value is not an id either (CC-106). Ids reach the request body sent back to Slack and
+    the thread keys in the notifier's store, never the status, API, events or log."""
+    return type(value) is str and bool(ID_RE.fullmatch(value)) and not redact(value)[1]
+RETRY_AFTER_MAX = 30
+
+
+def slack_code(value):
+    """Slack's `error` field as a line that ccd chose: the code when it is in SLACK_CODES, 'failed' when Slack sent
+    none, else 'unknown error' (a string of any other shape, or not a string at all)."""
+    if value is None:
+        return "failed"
+    return value if isinstance(value, str) and value in SLACK_CODES else UNKNOWN_CODE
+
+
+def retry_wait(err):
+    """Seconds to wait on a 429: Retry-After when it is a whole number, held to 0..30; 1 when missing or not a number
+    (CC-106: a bad header used to raise out of the except block with Slack's text in it). Takes the HTTPError itself,
+    so no caller handles the header's text."""
+    try:
+        raw = str((getattr(err, "headers", None) or {}).get("Retry-After")).strip()
+        # ASCII digits only: int() would also read digits of other scripts and "1_0"
+        return max(0, min(RETRY_AFTER_MAX, int(raw))) if re.fullmatch(r"-?[0-9]{1,9}", raw) else 1
+    except Exception:  # noqa: BLE001 — any odd header is just "1 second"
+        return 1
+
+
+def _small_int(value, low, high):
+    return value if type(value) is int and low <= value <= high else None
+
+
+def http_code(err):
+    """An HTTPError's status as an int in range, else 0."""
+    try:
+        return _small_int(err.code, 100, 599) or 0
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+UNEXPECTED = "unexpected error"
+_KNOWN = []
+
+
+def _known_classes():
+    """The exception classes this notifier can meet from Slack, websockets, urllib/http, ssl, sockets and json, each
+    with the name ccd itself writes for it. Built on first use (websockets is imported late, as elsewhere)."""
+    if not _KNOWN:
+        import http.client as hc
+        import socket
+        import ssl
+        pairs = [
+            (urllib.error.HTTPError, "HTTPError"), (urllib.error.ContentTooShortError, "ContentTooShortError"),
+            (urllib.error.URLError, "URLError"),
+            (hc.BadStatusLine, "BadStatusLine"), (hc.IncompleteRead, "IncompleteRead"), (hc.InvalidURL, "InvalidURL"),
+            (hc.RemoteDisconnected, "RemoteDisconnected"), (hc.LineTooLong, "LineTooLong"),
+            (hc.ResponseNotReady, "ResponseNotReady"), (hc.CannotSendRequest, "CannotSendRequest"),
+            (hc.HTTPException, "HTTPException"),
+            (ssl.SSLCertVerificationError, "SSLCertVerificationError"), (ssl.SSLError, "SSLError"),
+            (socket.gaierror, "gaierror"), (socket.herror, "herror"),
+            (ConnectionRefusedError, "ConnectionRefusedError"), (ConnectionResetError, "ConnectionResetError"),
+            (ConnectionAbortedError, "ConnectionAbortedError"), (BrokenPipeError, "BrokenPipeError"),
+            (ConnectionError, "ConnectionError"), (TimeoutError, "TimeoutError"),
+            (FileNotFoundError, "FileNotFoundError"), (PermissionError, "PermissionError"), (OSError, "OSError"),
+            (json.JSONDecodeError, "JSONDecodeError"), (UnicodeEncodeError, "UnicodeEncodeError"),
+            (UnicodeDecodeError, "UnicodeDecodeError"), (ValueError, "ValueError"), (EOFError, "EOFError"),
+        ]
+        try:
+            from websockets import exceptions as w
+            pairs += [(w.InvalidURI, "InvalidURI"), (w.InvalidProxy, "InvalidProxy"), (w.InvalidStatus, "InvalidStatus"),
+                      (w.SecurityError, "SecurityError"), (w.InvalidHandshake, "InvalidHandshake"),
+                      (w.ConnectionClosedOK, "ConnectionClosedOK"), (w.ConnectionClosedError, "ConnectionClosedError"),
+                      (w.ConnectionClosed, "ConnectionClosed"), (w.PayloadTooBig, "PayloadTooBig"),
+                      (w.ProtocolError, "ProtocolError"), (w.WebSocketException, "WebSocketException")]
+        except ImportError:      # pragma: no cover — websockets is pinned in requirements.txt
+            pass
+        _KNOWN.extend(pairs)
+    return _KNOWN
+
+
+def class_name(e):
+    """The fixed name for an exception: the most specific class of _known_classes() it is an instance of, else
+    'unexpected error'. Never the exception's own class name (CC-106): a class name is code, but code can be a library
+    that builds one from remote text, so the written name comes from this table only."""
+    try:
+        best = None
+        for cls, name in _known_classes():
+            if issubclass(type(e), cls) and (best is None or len(cls.__mro__) > len(best[0].__mro__)):
+                best = (cls, name)
+        return best[1] if best else UNEXPECTED
+    except Exception:  # noqa: BLE001
+        return UNEXPECTED
+
+
+def error_line(e):
+    """What may be recorded for an exception (CC-106): a SlackError's own line, which only ccd words; for anything
+    else a name from a closed table (class_name) and, when there is one, a number from a fixed place: the HTTP status
+    of a refused WebSocket upgrade, the close code, or errno. Never str(), repr() or args: a connection error can carry
+    Slack's one-time ticket URL, a file path or message words."""
+    if issubclass(type(e), SlackError):        # by the real type: an object that only CLAIMS to be one is not trusted
+        # The text ccd put in it (args[0], a plain str), never str(e): a subclass could override __str__.
+        text = e.args[0] if e.args else ""
+        return text if type(text) is str else UNEXPECTED
+    try:
+        from .daemon import ActionError
+    except Exception:  # noqa: BLE001 — daemon is always loaded in the running process; without it no ActionError exists
+        ActionError = ()
+    if ActionError and issubclass(type(e), ActionError):
+        # CC-120: a daemon ActionError's message can carry herdr or OS text ("herdr refused: ..."), and the Slack thread
+        # replies that quote this line go out to Slack, so only its HTTP status is written.
+        code = _small_int(getattr(e, "status", None), 100, 599)
+        return f"refused, HTTP {code}" if code is not None else UNEXPECTED
+    name = class_name(e)
+    if name == UNEXPECTED:
+        return name
+    number = None
+    try:
+        if issubclass(type(e), OSError):
+            number = _small_int(e.errno, 1, 4095)
+        else:
+            try:
+                from websockets.exceptions import ConnectionClosed, InvalidStatus
+            except ImportError:      # pragma: no cover — websockets is pinned in requirements.txt
+                ConnectionClosed = InvalidStatus = ()
+            if issubclass(type(e), InvalidStatus):
+                number = _small_int(e.response.status_code, 100, 599)
+            elif issubclass(type(e), ConnectionClosed):
+                number = _small_int(e.rcvd.code, 1000, 4999)
+    except Exception:  # noqa: BLE001 — an attribute that is missing or raises is simply left out
+        number = None
+    return f"{name} {number}" if number is not None else name
 
 
 # ---------- settings ----------
@@ -298,14 +469,17 @@ class SlackWeb:
         self.scopes = None      # the bot token's scopes, from the last response's x-oauth-scopes header
 
     def call(self, method, body=None, token=None, retries=2, form=False):
-        if form:
-            data = urllib.parse.urlencode({k: str(v).lower() if isinstance(v, bool) else v
-                                           for k, v in (body or {}).items()}).encode()
-            kind = "application/x-www-form-urlencoded"
-        else:
-            data, kind = json.dumps(body or {}).encode(), "application/json; charset=utf-8"
-        req = urllib.request.Request(SLACK_API + method, data=data, method="POST", headers={
-            "Authorization": f"Bearer {token or self.bot}", "Content-Type": kind})
+        try:
+            if form:
+                data = urllib.parse.urlencode({k: str(v).lower() if isinstance(v, bool) else v
+                                               for k, v in (body or {}).items()}).encode()
+                kind = "application/x-www-form-urlencoded"
+            else:
+                data, kind = json.dumps(body or {}).encode(), "application/json; charset=utf-8"
+            req = urllib.request.Request(SLACK_API + method, data=data, method="POST", headers={
+                "Authorization": f"Bearer {token or self.bot}", "Content-Type": kind})
+        except Exception as e:  # noqa: BLE001 — an unencodable value carries the text itself (CC-106)
+            raise SlackError(f"{method}: {class_name(e)}") from None
         for attempt in range(retries + 1):
             try:
                 with self.open(req, timeout=15) as r:
@@ -314,14 +488,16 @@ class SlackWeb:
                     if granted is not None and (token or self.bot) == self.bot:
                         self.scopes = {x.strip() for x in granted.split(",") if x.strip()}
             except urllib.error.HTTPError as e:
-                if e.code == 429 and attempt < retries:
-                    time.sleep(min(30, int(e.headers.get("Retry-After") or 1)))
+                if http_code(e) == 429 and attempt < retries:
+                    time.sleep(retry_wait(e))
                     continue
-                raise SlackError(f"{method}: HTTP {e.code}") from None
-            except (urllib.error.URLError, OSError, ValueError) as e:
-                raise SlackError(f"{method}: {type(e).__name__}") from None
-            if not out.get("ok"):
-                raise SlackError(f"{method}: {out.get('error') or 'failed'}")
+                raise SlackError(f"{method}: HTTP {http_code(e)}") from None
+            except Exception as e:  # noqa: BLE001 — http.client's and the JSON reader's errors carry remote text
+                raise SlackError(f"{method}: {class_name(e)}") from None
+            if not isinstance(out, dict):
+                raise SlackError(f"{method}: unreadable answer")
+            if out.get("ok") is not True:          # exactly true: "true", 1, [] or a missing ok are failures
+                raise SlackError(f"{method}: {slack_code(out.get('error'))}")
             return out
         raise SlackError(f"{method}: rate limited")
 
@@ -335,47 +511,96 @@ class SlackWeb:
                 body["reply_broadcast"] = True
         if as_:
             body["username"], body["icon_emoji"] = as_
-        return self.call("chat.postMessage", body)
+        r = self.call("chat.postMessage", body)
+        ts = r.get("ts")
+        if not (type(ts) is str and TS_RE.fullmatch(ts)):
+            raise SlackError("chat.postMessage: unexpected answer")
+        return r
 
     def upload(self, channel, thread_ts, name, data):
         """Upload one file into a thread (needs files:write): Slack's external upload, the only one it still
         offers. Ask for an upload URL, send the bytes there (no token: the URL is signed), then share the file."""
         r = self.call("files.getUploadURLExternal", {"filename": name, "length": len(data)}, form=True)
-        url, fid = r.get("upload_url") or "", r.get("file_id")
-        parts = urllib.parse.urlsplit(url)
-        if parts.scheme != "https" or not (parts.hostname or "").endswith(".slack.com") or not fid:
-            raise SlackError("files.getUploadURLExternal: no Slack upload URL")
-        req = urllib.request.Request(url, data=data, method="POST", headers={"Content-Type": "application/octet-stream"})
+        url, fid = r.get("upload_url"), r.get("file_id")
+        if not clean_id(fid):
+            raise SlackError("files.getUploadURLExternal: unexpected answer")
         try:
+            parts = urllib.parse.urlsplit(url)
+            valid = (isinstance(url, str) and parts.scheme == "https"
+                     and (parts.hostname or "").endswith(".slack.com"))
+        except Exception:  # noqa: BLE001 — urlsplit's error quotes the URL (CC-106)
+            valid = False
+        if not valid:
+            raise SlackError("files.getUploadURLExternal: no Slack upload URL")
+        try:
+            req = urllib.request.Request(url, data=data, method="POST",
+                                         headers={"Content-Type": "application/octet-stream"})
             with self.open(req, timeout=120) as resp:
                 resp.read()
         except urllib.error.HTTPError as e:
-            raise SlackError(f"file upload: HTTP {e.code}") from None
-        except (urllib.error.URLError, OSError, ValueError) as e:
-            raise SlackError(f"file upload: {type(e).__name__}") from None
+            raise SlackError(f"file upload: HTTP {http_code(e)}") from None
+        except Exception as e:  # noqa: BLE001 — http.client errors and a bad URL quote the signed path (CC-106)
+            raise SlackError(f"file upload: {class_name(e)}") from None
         body = {"files": json.dumps([{"id": fid, "title": name}]), "channel_id": channel}
         if thread_ts:
             body["thread_ts"] = thread_ts
         return self.call("files.completeUploadExternal", body, form=True)
 
     def channels(self):
-        out, cursor = {}, None
+        """Channel name -> id. An entry that is not an object, or whose name or id is not usable text, is skipped: one
+        channel ccd does not need must never cost the list (main raised a bare TypeError or KeyError on such an entry
+        and lost it). There is no page limit (a workspace may have many channels); the only stop is a page seen
+        before under the same cursor, so a list that repeats itself does not loop. It returns what was read with `stopped` set, so a channel not
+        found is reported as that and never as "the bot is not in it"."""
+        out, cursor, seen = ChannelList(), None, set()
         while True:
             body = {"types": "private_channel,public_channel", "exclude_archived": True, "limit": 200}
             if cursor:
                 body["cursor"] = cursor
             r = self.call("conversations.list", body, form=True)     # as JSON, Slack lists public channels only
-            for c in r.get("channels") or []:
-                out[c["name"]] = c["id"]
-            cursor = (r.get("response_metadata") or {}).get("next_cursor")
+            # Missing or null is "none", as on main. `or` here would also turn false, 0, "" and {} (as channels) and []
+            # (as response_metadata) into "none" and pass them as valid: those are the wrong shape (CC-106).
+            listed = [] if r.get("channels") is None else r.get("channels")
+            meta = {} if r.get("response_metadata") is None else r.get("response_metadata")
+            if not isinstance(listed, list) or not isinstance(meta, dict):
+                raise SlackError("conversations.list: unexpected answer")
+            cursor = meta.get("next_cursor")
+            if not (cursor is None or isinstance(cursor, str)):
+                raise SlackError("conversations.list: unexpected answer")
+            page = []
+            for c in listed:
+                name, cid = (c.get("name"), c.get("id")) if isinstance(c, dict) else (None, None)
+                # The name only keys the private _ids dict and is looked up by the configured name, so a name of any
+                # form is kept as on main; it is never written anywhere (CC-106).
+                if type(name) is str and clean_id(cid):
+                    page.append((name, cid))
+                    out[name] = cid
             if not cursor:
                 return out
+            # Stop only when this very page AND its cursor were read before: that is a loop. Distinct cursors whose
+            # pages merely overlap go on (the next page may hold a channel main would find), and a list of ever-new
+            # pages has no end by design (answer 272 removed the page limit) (CC-106).
+            sig = (tuple(page), cursor)
+            if sig in seen:
+                out.stopped = True
+                return out
+            seen.add(sig)
 
     def dm(self, user):
-        return self.call("conversations.open", {"users": user})["channel"]["id"]
+        r = self.call("conversations.open", {"users": user})
+        try:
+            cid = r["channel"]["id"]
+            if not clean_id(cid):
+                raise ValueError
+            return cid
+        except Exception:  # noqa: BLE001
+            raise SlackError("conversations.open: unexpected answer") from None
 
     def socket_url(self):
-        return self.call("apps.connections.open", token=self.app)["url"]
+        url = self.call("apps.connections.open", token=self.app).get("url")
+        if type(url) is not str or not url:
+            raise SlackError("apps.connections.open: unexpected answer")
+        return url
 
 
 def ntfy_send(url, title, link=None, priority="default", opener=None):
@@ -490,6 +715,80 @@ def bad_pick(q, text):
     return bool(marks) and any(not 0 <= j < len(opts) for j in marks)
 
 
+# Jay types "Answer: recommended", "recomended", "1" (Slack, 2026-11-30). The "answer:" word is dropped before a
+# reply is read as a pick, and "recommended" (any spelling Jay used) takes the question's recommended option.
+ANSWER_WORD_RE = re.compile(r"^\s*(?:answer|pick|choose|option)\b\s*[:=\-]?\s*(?=\S)", re.I)
+RECOMMENDED_RE = re.compile(r"^\s*(?:the\s+|go\s+with\s+(?:the\s+)?)?(?:rec|rec+om+e?n+d+e?d?)"
+                            r"(?:\s+(?:one|option|choice))?\s*[.!]*\s*$|^\s*(?:⭐|:star:)\s*$", re.I)
+# "305 1", "Q305: recommended", "#305 · 2": a question named by its number (the numbers HQ and the lead show), then the
+# pick. "CC-104 1" names the ticket instead. One per line for several.
+NAMED_QID_RE = re.compile(r"^\s*(?:q|question|#)?\s*(\d{1,7})\s*(?:[:.)·=\-]\s*|\s+)(.+?)\s*$", re.I)
+NAMED_KEY_RE = re.compile(r"^\s*([A-Z][A-Z0-9-]{0,20}-\d{1,6})\s*(?:[:.)·=\-]\s*|\s+)(.+?)\s*$", re.I)
+SHOW_RE = re.compile(r"^\s*(?:(?:please\s+)?(?:show|see|list|repost|what\s+are)\s+(?:me\s+)?(?:the\s+|all\s+|my\s+|open\s+)*"
+                     r"questions?(?:\s+(?:here|again|of\s+this\s+(?:task|ticket)|for\s+this\s+(?:task|ticket)))?"
+                     r"|(?:open\s+)?questions)\s*[?.!]*\s*$", re.I)
+LIST_MAX = 8      # questions one Slack list shows; the rest are in CommandCenter
+
+
+def answer_text(text):
+    """The reply without a leading "Answer:" word."""
+    return ANSWER_WORD_RE.sub("", text or "", count=1).strip()
+
+
+def is_recommended(text):
+    return bool(RECOMMENDED_RE.match(answer_text(text)))
+
+
+def looks_like_pick(text):
+    """A reply that can only be a pick: option numbers or letters, "recommended", yes or no. Never a sentence."""
+    t = answer_text(text)
+    return bool(t) and (_marks(t) is not None or is_recommended(t) or t.strip(" .!").lower() in ("yes", "no"))
+
+
+def named_answers(text):
+    """[(question number or ticket key, pick)] when every line of the reply names a question or ticket and picks
+    for it; None otherwise. A line that is only picks ("1 3") is not a name: it is two picks."""
+    out = []
+    for line in [x for x in (text or "").splitlines() if x.strip()]:
+        line = answer_text(line)
+        if _marks(line) is not None:
+            return None
+        m = NAMED_KEY_RE.match(line)
+        if m and is_ticket(m.group(1).upper()):
+            ref = m.group(1).upper()
+        else:
+            m = NAMED_QID_RE.match(line)
+            if not m:
+                return None
+            ref = int(m.group(1))
+        pick = m.group(2)
+        if not looks_like_pick(pick):
+            return None
+        out.append((ref, pick))
+    return out or None
+
+
+def resolve_answer(q, a, which="This question", letters=False):
+    """(the answer to record, None), or (None, what to tell Jay) for a pick the question does not have."""
+    a = (a or "").strip()
+    t = answer_text(a)
+    if is_recommended(t):
+        rec = q.get("recommended")
+        if q.get("kind") != "choice" or not isinstance(rec, int) or not 0 <= rec < len(q.get("options") or []):
+            return None, f"{which} has no recommended option, so nothing was recorded. Reply with your pick."
+        return str(q["options"][rec]).strip(), None
+    if looks_like_pick(t):
+        a = t
+    if bad_pick(q, a):
+        n = len(q["options"])
+        return None, (f"{which} has options " + (f"a–{LETTERS[n - 1]}" if letters else f"1–{n}")
+                      + ". Reply with those, or start with Other: for your own answer.")
+    a = pick_option(q, a)
+    if q.get("kind") == "yesno" and a.strip().lower() not in ("yes", "no") and not a.lower().startswith("other:"):
+        return None, f"“{esc(q['text'][:120])}” is yes or no (or Other: …)."
+    return a.strip(), None
+
+
 def _cut(text, n):
     """Agent text on ONE line of the DM: line breaks collapsed, so it cannot pass a line of its own off as ccd's
     (a "Technical review" or "Reply approve" line); cut at n characters, marked with "…"."""
@@ -583,6 +882,7 @@ class Notifier:
         self.threads = dict(self.store.get("notify:threads", {})[0] or {})
         self.tickets = dict(self.store.get("notify:tickets", {})[0] or {})    # ticket key -> its thread in Slack
         self.daily = dict(self.store.get("notify:daily", {})[0] or {})
+        self.last_dm = self.store.get("notify:last_dm", None)[0]     # "cid:ts" of ccd's latest top-level DM post
         self._queue = None
         seen_ev, _ = self.store.get("notify:events", [])
         self.seen_events = collections.deque(seen_ev or [], maxlen=SEEN_EVENTS_MAX)
@@ -673,6 +973,8 @@ class Notifier:
         if name not in self._ids:
             self._ids = await self._call(self.slack().channels)
         cid = self._ids.get(name)
+        if not cid and getattr(self._ids, "stopped", False):
+            raise SlackError(CHANNEL_LIST_STOPPED)
         if not cid:
             raise SlackError(f"the bot is not in #{name} (type /invite @CommandCenter there)")
         return cid
@@ -685,11 +987,23 @@ class Notifier:
         return self._dm
 
     def _fail(self, what, e):
-        msg = redact(str(e))[0][:200]
+        """Record one failure. `e` is the exception itself, never its text (CC-106): error_line() says only its class
+        and a fixed number. A string is for ccd's own fixed lines (release mail) and is still redacted."""
+        try:
+            # By the real type, never __class__: only a str is a line ccd chose; error_line() describes anything else
+            # by its class (an exception) or as the fixed "unexpected error" (any other object, whose str() could be
+            # any text).
+            line = e if type(e) is str else error_line(e)
+            msg = redact(line)[0][:200]
+        except Exception:  # noqa: BLE001
+            msg = "error"
         self.status["lastError"] = f"{what}: {msg}"
         log.warning(json.dumps({"msg": "notify failed", "what": what, "error": msg}))
-        self.d._event("notify", "notify.failed", f"{what} failed", severity="warn",
-                      data={"kind": what, "error": msg})
+        try:
+            self.d._event("notify", "notify.failed", f"{what} failed", severity="warn",
+                          data={"kind": what, "error": msg})
+        except Exception as ex:  # noqa: BLE001 — a failed write (disk full) must not end a loop or chain the text
+            log.warning(json.dumps({"msg": "notify failed: event not stored", "error": class_name(ex)}))
 
     def _as(self, who):
         """How a post shows who wrote it, `who` being (name, icon emoji): under that name and icon once Slack has
@@ -713,6 +1027,10 @@ class Notifier:
             return None
         self.status.update(slack="ok", lastSentAt=self.clock())
         ts = r.get("ts")
+        if where == "dm" and thread_ts is None and ts:
+            # A bare pick typed in the DM answers this post only if it is a questions DM (dm_pick).
+            self.last_dm = f"{cid}:{ts}"
+            self.store.put("notify:last_dm", self.last_dm)
         if item is not None and ts:
             self.threads[f"{cid}:{ts}"] = dict(item, at=self.clock())
             if len(self.threads) > THREADS_MAX:
@@ -738,7 +1056,8 @@ class Notifier:
         """One test DM, one test push and (Release email on) one test email, each reported on its own. lastError is
         cleared first, so it holds only what failed in this test."""
         self.status["lastError"] = None
-        ts = await self.post("dm", "CommandCenter test: Slack works. Reply here to check that replies reach ccd.")
+        ts = await self.post("dm", "CommandCenter test: Slack works. Reply in this thread to check that your replies "
+                                   "reach CommandCenter.", item={"type": "test"})
         pushed = await self.push("CommandCenter test", self.link())
         mailed = await self.mail.send_test() if self.settings["releaseMail"] else False
         return {"ok": True, "slack": bool(ts), "ntfy": pushed, "mail": mailed, "status": dict(self.status)}
@@ -954,6 +1273,9 @@ class Notifier:
         if kind == "chat.reply":
             await self.relay_reply(ev)
             return
+        if kind == "budget.alert":
+            await self.relay_budget_alert(ev)
+            return
         if kind == "alert.raised" and ev.get("source") == "alerts" and not ev.get("project"):
             await self.post(self.conf["cto_channel"], f":warning: {esc(ev.get('text'))}")
             return
@@ -974,6 +1296,16 @@ class Notifier:
         if text:
             await self.post(chan, text)
 
+    async def relay_budget_alert(self, ev):
+        """A weekly budget alert (CC-064 a): the app's channel, or the CTO channel for the all-apps line, posted as the
+        app itself (not under a lead's name: no lead wrote it). A client project's channel is never used."""
+        proj = ev.get("project")
+        if proj and self.client(proj):
+            return
+        chan = self.conf["channels"].get(proj) if proj else self.conf["cto_channel"]
+        if chan:
+            await self.post(chan, f":bar_chart: {esc(ev.get('text'))}")
+
     async def team_step(self, ev, chan):
         """One step of a ticket, in the ticket's own thread in its project's channel, under the seat that recorded
         it (SEATS). The first step starts the thread. Jay's replies there go to the lead with the ticket's key.
@@ -982,10 +1314,36 @@ class Notifier:
         text = str(ev.get("text") or "")
         if text.startswith(key + " "):
             text = text[len(key) + 1:]
+        if data.get("kind") in ("pipeline.handoff", "pipeline.user_checked"):
+            work = self._work(key)
+            when = ev.get("at") or self.clock()
+            if data.get("kind") == "pipeline.handoff":
+                handoff = work.get("handoff") or {}
+                if (handoff.get("at") or 0) > when:
+                    handoff = {}  # A newer handoff is a different Slack update.
+                parts = [f"{label}: {str(handoff[field])[:220]}"
+                         + (f" (owner: {handoff['owner']})" if field == "next" and handoff.get("owner") else "")
+                         for field, label in
+                         (("done", "Completed"), ("next", "Next"), ("blockers", "Blocked by")) if handoff.get(field)]
+                text = "\n".join(parts) or text
+            else:
+                check = work.get("userCheck") or {}
+                if check.get("note") and (check.get("at") or 0) <= when:
+                    text += f"\nChecked: {str(check['note'])[:220]}"
         root = await self._ticket_thread(key, ev.get("project"), chan)
-        if root is not None:
-            await self.post(chan, esc(text), thread_ts=root, who=SEATS.get(data.get("actor")),
-                            broadcast=data.get("kind") in PIPELINE_ALERTS)
+        if root is None:
+            return
+        body = esc(text)
+        if data.get("kind") == "pipeline.questions":
+            # The questions themselves, not only "Claude needs 1 answer": Jay answers where he reads them, and a
+            # bare pick in this thread answers exactly these (ticket_pick).
+            mine = [x for x in self.open_by_id(ev.get("project")).values() if x[1] == key]
+            if mine:
+                body = "\n".join([body] + self.question_lines(mine) + [self.how_to_answer(mine, here=True)])
+                self.tickets[key] = dict(self.tickets.get(key) or {}, qids=[q["id"] for _, _, q in mine[:LIST_MAX]])
+                self.store.put("notify:tickets", self.tickets)
+        await self.post(chan, body, thread_ts=root, who=SEATS.get(data.get("actor")),
+                        broadcast=data.get("kind") in PIPELINE_ALERTS)
 
     def _ticket_item(self, cid, ts):
         """A ticket's thread found from notify:tickets, for a root that `threads` has already pruned (it keeps
@@ -1161,13 +1519,46 @@ class Notifier:
         return True
 
     async def handle_reply(self, cid, item, text):
+        r = await self._handle_reply(cid, item, text)
+        if str(r.get("did") or "").startswith("lead_") and (looks_like_pick(text) or named_answers(text)):
+            open_ = self.open_by_id()
+            if open_:
+                # Said by ccd, not left to the lead: a pick that went to the lead as chat is not an answer.
+                first = next(iter(open_))
+                r = dict(r, say=(r.get("say") or "") + f" That was not recorded as an answer: reply with the "
+                                                       f"question's number and your pick (`{first} 1`), or say "
+                                                       "*questions* to see the open ones.")
+        return r
+
+    async def _handle_reply(self, cid, item, text):
         if not text:
             return {"did": "empty"}
+        if item and item.get("type") == "test":
+            # The test DM's own thread: say the reply arrived and pass it to no one (it used to reach the CTO).
+            return {"did": "test_reply", "say": "Got it: your Slack replies reach CommandCenter. This reply went to "
+                                                "no one else."}
         if item and item.get("type") == "ticket":
-            return await self.to_lead(item.get("project"), text, item.get("ref"))
+            proj, key = item.get("project"), item.get("ref")
+            if not self.client(proj):
+                named = named_answers(text)
+                if named and self._all_open(named):
+                    return await self.answer_named(named)
+                if SHOW_RE.match(text):
+                    return self.show_questions(proj, key)
+                if looks_like_pick(text):
+                    r = await self.ticket_pick(key, proj, text)
+                    if r:
+                        return r
+            return await self.to_lead(proj, text, key)
         if item and item.get("type") == "need":
             proj, ref = item.get("project"), item.get("ref")
             if not self.client(proj):
+                named = named_answers(text)
+                if named and self._all_open(named):
+                    # "305 1" names its question wherever it is typed, but only when each name is an open question
+                    # Slack may answer: "12 apples" stays this question's own answer, and a typo reaches the lead
+                    # with ccd's note that nothing was recorded.
+                    return await self.answer_named(named)
                 if item.get("kind") == "questions" and not item.get("stale") and text.rstrip().endswith("?"):
                     # Jay asks the agent back instead of answering (Jay, 2026-11-16): nothing is recorded as an answer.
                     return dict(await self.ask_back(ref, text, proj), project=proj)
@@ -1200,9 +1591,25 @@ class Notifier:
                 return {"did": "deploy_word_needed", "project": proj,
                         "say": "Nothing was deployed: reply *deploy* to deploy by this plan."}
             return await self.to_lead(proj, text, ref)
+        if self._dm is None and cid not in self._ids.values():
+            # After a restart ccd knows its DM's id only once it has posted there; Jay's DM was "ignored" till then.
+            try:
+                await self.dm_id()
+            except SlackError as e:
+                self._fail("slack dm", e)
         to = self._route(cid)
         if to is None and cid not in self._ids.values() and await self._reread_channels(cid):
             to = self._route(cid)
+        if to and not self.client(to):
+            named = named_answers(text)
+            if named and self._all_open(named):
+                return await self.answer_named(named)
+            if SHOW_RE.match(text):
+                return self.show_questions(None if to == "cto" else to)
+            if cid == self._dm and looks_like_pick(text):
+                r = await self.dm_pick(text)
+                if r:
+                    return r
         if to:
             return await self.to_lead(to, text, None)
         return {"did": "ignored"}
@@ -1236,15 +1643,15 @@ class Notifier:
         try:
             r = await self.d.slack_ask_back(key, text)
         except Exception as e:  # noqa: BLE001
-            return {"did": "ask_back_failed", "say": f"Could not send that: {esc(getattr(e, 'message', None) or e)}"}
+            return {"did": "ask_back_failed", "say": f"Could not send that: {esc(error_line(e))}"}
         if r.get("delivered"):
             return {"did": "asked_back",
                     "say": "Sent to the agent. Its answer comes back in this thread; your answers still go here too."}
         if r.get("noSession"):
             return await self.to_lead(project, text, key)
         return {"did": "ask_back_undelivered",
-                "say": "Not delivered: " + esc(str(r.get("reason") or "the task session was not reached"))
-                + ". Try again in a minute."}
+                # CC-120: the daemon's reason is not written here; a fixed line, as the other failure replies are.
+                "say": "Not delivered: the task session was not reached. Try again in a minute."}
 
     def _questions_thread(self, key):
         """(channel id, ts) of the latest questions DM for this ticket, or None."""
@@ -1285,29 +1692,30 @@ class Notifier:
         qs = [open_[i] for i in qids]
         if len(qs) == 1:
             parts = [text]
+        elif is_recommended(text):
+            parts = [text] * len(qs)       # "recommended" on a message of several: each one's recommended option
         else:
             found = dict(re.findall(r"(?m)^\s*(\d{1,2})[.):]\s*(.+?)\s*$", text))
             parts = [found.get(str(i)) for i in range(1, len(qs) + 1)]
             if not all(parts):
                 return {"did": "answer_incomplete",
                         "say": f"There are {len(qs)} questions. Reply with numbered lines (1. …, 2. …), one per question."}
+        answers = []
         for i, (q, a) in enumerate(zip(qs, parts), 1):
-            if bad_pick(q, a):
-                which = f"Question {i} has" if len(qs) > 1 else "This question has"
-                n = len(q["options"])
-                return {"did": "answer_invalid",
-                        "say": f"{which} options " + (f"a–{LETTERS[n - 1]}" if len(qs) > 1 else f"1–{n}")
-                               + ". Reply with those, or start with Other: for your own answer."}
-        parts = [pick_option(q, a) for q, a in zip(qs, parts)]
-        for q, a in zip(qs, parts):
-            if q.get("kind") == "yesno" and a.strip().lower() not in ("yes", "no") and not a.lower().startswith("other:"):
-                return {"did": "answer_invalid", "say": f"“{esc(q['text'][:120])}” is yes or no (or Other: …)."}
-        answers = [{"id": q["id"], "answer": a.strip()} for q, a in zip(qs, parts)]
+            got, why = resolve_answer(q, a, f"Question {i}" if len(qs) > 1 else "This question", letters=len(qs) > 1)
+            if why:
+                return {"did": "answer_invalid", "say": why}
+            answers.append({"id": q["id"], "answer": got})
+        return await self._record(key, answers)
+
+    async def _record(self, key, answers):
         try:
             # Jay, identified by his Slack member ID: answering is within what a Slack reply may do (C3, D4).
             r = await self.d.task_answers(key, {"answers": answers}, actor="jay", developer=True, via="slack")
         except Exception as e:  # noqa: BLE001
-            return {"did": "answer_failed", "say": f"Could not record that: {esc(getattr(e, 'message', None) or e)}"}
+            # The class line, never the exception's words: they can carry paths or remote text, and this reply goes to
+            # Slack (CC-106; #175 sends it from any thread).
+            return {"did": "answer_failed", "say": f"Could not record that: {esc(error_line(e))}."}
         if r.get("complete") is False:
             said = "Answered. Another question on this task is still open in CommandCenter."
         else:
@@ -1318,8 +1726,146 @@ class Notifier:
             elif to == "lead":
                 said = "Answered. Saved for the project's lead in Messages; it reads it when it runs."
             else:
-                said = "Answered. Not delivered yet: " + esc(str(r.get("reason") or "no session was reached")) + "."
+                # CC-120: the reason is not written (see ask_back); a fixed line.
+                said = "Answered. Not delivered yet: no session was reached."
         return {"did": "answered", "say": said}
+
+    # ----- answering from anywhere in Slack (Jay, 2026-11-30) -----
+    # Before, only a reply in the questions DM's own thread was recorded; a reply in the ticket's channel thread or
+    # in the DM itself reached the lead as chat, and question 305 stayed open after Jay answered it twice.
+
+    def open_by_id(self, project=None):
+        """{question id: (project, ticket key, question)}: every open question a Slack reply may answer (never a
+        client project's), oldest ticket first as the needs list orders them."""
+        out = {}
+        for n in self.needs():
+            proj, key = n.get("project"), n.get("ref")
+            if n.get("kind") != "questions" or not is_ticket(key) or self.client(proj):
+                continue
+            if project and proj != project:
+                continue
+            for q in self.open_questions(key):
+                out.setdefault(q["id"], (proj, key, q))
+        return out
+
+    def question_lines(self, items):
+        """Open questions as a Slack list: each one's number, ticket and text, its options under it as a quote, the
+        recommended one starred. Agent text stays on one line each."""
+        lines = []
+        for _, key, q in items[:LIST_MAX]:
+            lines.append(f"*{q['id']}* · {esc(key)} · {esc(_cut(q['text'], 400))}")
+            if q.get("kind") == "choice":
+                for j, o in enumerate(q.get("options") or []):
+                    line = f">*{j + 1}*  {esc(_cut(o, 200))}"
+                    if q.get("recommended") == j:
+                        line += "  ⭐ _recommended_" + (f": {esc(_cut(q.get('why'), 300))}" if q.get("why") else "")
+                    lines.append(line)
+            elif q.get("kind") == "yesno":
+                lines.append(">yes or no")
+        if len(items) > LIST_MAX:
+            lines.append(f"_…and {len(items) - LIST_MAX} more in CommandCenter._")
+        return lines
+
+    def how_to_answer(self, items, here=False):
+        first = items[0][2]["id"] if items else 305
+        tail = ("Reply here with the option's number or *recommended*, or anywhere in Slack with the question's "
+                f"number and your pick: `{first} 1`") if here else \
+            f"To answer, reply anywhere in Slack with the question's number and your pick: `{first} 1`"
+        return f"_{tail}, or `{first} recommended`. Several at once: one per line._"
+
+    def show_questions(self, project=None, key=None):
+        """Jay's "show me the questions": the open ones of this ticket, this project, or (DM, #cto) all of them."""
+        found = list(self.open_by_id(project).values())
+        if key:
+            found = [x for x in found if x[1] == key]
+        if not found:
+            where = key or (self.name(project) if project else "any project")
+            return {"did": "questions_none", "project": project, "say": f"No open questions for {esc(where)}."}
+        if key:
+            t = dict(self.tickets.get(key) or {})
+            if t:
+                # What this thread showed: a bare pick here answers exactly these (ticket_pick).
+                self.tickets[key] = dict(t, qids=[q["id"] for _, _, q in found[:LIST_MAX]])
+                self.store.put("notify:tickets", self.tickets)
+        head = f"{plural(len(found), 'open question')}" + (f" on {esc(key)}" if key else "") + ":"
+        body = "\n".join([head] + self.question_lines(found) + [self.how_to_answer(found, here=bool(key))])
+        return {"did": "questions_shown", "project": project, "say": body}
+
+    def _all_open(self, pairs):
+        open_ = self.open_by_id()
+        keys = {x[1] for x in open_.values()}
+        return all((ref in open_) if isinstance(ref, int) else (ref in keys) for ref, _ in pairs)
+
+    async def answer_named(self, pairs):
+        """Answers named by question number ("305 1") or ticket ("CC-104 recommended"). Every line is checked
+        before anything is recorded; a ticket with several open questions needs the question's number."""
+        open_ = self.open_by_id()
+        picked, seen = [], set()
+        for ref, pick in pairs:
+            if isinstance(ref, int):
+                if ref not in open_:
+                    return {"did": "answer_unknown",
+                            "say": f"Question {ref} is not open (answered already, or not one Slack can answer), so "
+                                   "nothing was recorded. Say *questions* to see the open ones."}
+                proj, key, q = open_[ref]
+            else:
+                mine = [x for x in open_.values() if x[1] == ref]
+                if not mine:
+                    return {"did": "answer_unknown", "say": f"{esc(ref)} has no open question, so nothing was recorded."}
+                if len(mine) > 1:
+                    return {"did": "answer_which", "project": mine[0][0],
+                            "say": f"{esc(ref)} has {len(mine)} open questions, so nothing was recorded. Name the one "
+                                   "you mean:\n" + "\n".join(self.question_lines(mine) + [self.how_to_answer(mine)])}
+                proj, key, q = mine[0]
+            if q["id"] in seen:
+                return {"did": "answer_invalid", "say": f"Question {q['id']} was answered twice here, so nothing was "
+                                                        "recorded. Name each question once."}
+            seen.add(q["id"])
+            got, why = resolve_answer(q, pick, f"Question {q['id']}")
+            if why:
+                return {"did": "answer_invalid", "project": proj, "say": why}
+            picked.append((proj, key, q["id"], got))
+        by_ticket = {}
+        for proj, key, qid, got in picked:
+            by_ticket.setdefault((proj, key), []).append({"id": qid, "answer": got})
+        said, dids = [], []
+        for (proj, key), answers in by_ticket.items():
+            r = await self._record(key, answers)
+            dids.append(r["did"])
+            what = "; ".join(f"{a['id']}: “{esc(cut(a['answer'], 120))}”" for a in answers)
+            said.append(f"*{esc(key)}* · {what}. {r['say']}")
+        did = "answered" if all(d == "answered" for d in dids) else "answer_failed"
+        return {"did": did, "project": picked[0][0], "say": "\n".join(said)}
+
+    async def ticket_pick(self, key, project, text):
+        """A bare pick in a ticket's channel thread ("1", "Answer: recommended"). It answers what ccd last showed in
+        that thread, when those questions are all still open; otherwise ccd shows the open ones and records nothing,
+        so a pick never lands on a question Jay has not seen. None when the ticket has no open question."""
+        mine = [x for x in self.open_by_id(project).values() if x[1] == key]
+        if not mine:
+            return None
+        open_ids = {x[2]["id"] for x in mine}
+        shown = [i for i in (self.tickets.get(key) or {}).get("qids") or []]
+        if shown and set(shown) <= open_ids and (len(shown) == 1 or is_recommended(text)):
+            r = await self.answer(key, text, shown)
+            return dict(r, project=project)
+        r = self.show_questions(project, key)
+        lead = ("Nothing was recorded yet: these questions changed since this thread showed them. "
+                if shown and not set(shown) <= open_ids else "Nothing was recorded yet. ")
+        if len(mine) > 1 and shown and set(shown) <= open_ids:
+            lead = "Nothing was recorded: this ticket has several open questions, so name the one you mean. "
+        return dict(r, did="answer_shown", say=lead + r["say"])
+
+    async def dm_pick(self, text):
+        """A bare pick typed in the DM itself, not in a thread: it answers the questions DM ccd posted last, only
+        when ccd's latest DM post is that questions DM (not a lead's reply, not another item)."""
+        item = self.threads.get(self.last_dm or "")
+        if not item or item.get("type") != "need" or item.get("kind") != "questions" or item.get("stale") \
+                or self.client(item.get("project")) or not is_ticket(item.get("ref")):
+            return None
+        r = await self.answer(item["ref"], text, item.get("qids") or [])
+        return dict(r, project=item.get("project"), say=f"For *{esc(item['ref'])}* (the latest questions message): "
+                                                       + r["say"])
 
     def allows(self, gate, project=None):
         """Whether a Slack reply closes this gate now: fixed in code (SLACK_GATES), then Jay's replyScope. A blocker
@@ -1355,7 +1901,7 @@ class Notifier:
         try:
             r = await self.d.slack_unblock(key, op, reason[:300])
         except Exception as e:  # noqa: BLE001
-            return {"did": "unblock_failed", "say": f"Could not do that: {esc(getattr(e, 'message', None) or e)}"}
+            return {"did": "unblock_failed", "say": f"Could not do that: {esc(error_line(e))}"}
         said = ("Back to implementation: Claude fixes it in the same worktree and it returns to review on the new head."
                 if op == "rework" else "Back to planning: Claude re-plans it.")
         return {"did": f"unblocked_{op}",
@@ -1385,8 +1931,12 @@ class Notifier:
             if gate == "merge":
                 # The Merge button's own path, for this one PR at the head the DM showed.
                 m = await self.d.slack_merge(key, item["head"])
-                if not m.get("merging"):
-                    why = "; ".join(esc(s.get("reason")) for s in m.get("skipped") or []) or "it is no longer ready"
+                # CC-116: a ticket in `errors` was dropped (scope edit, hand move) while the message was sent: the
+                # lead was told to check it first, but Slack must not say "Merging" for it.
+                errs = [e for e in m.get("errors") or [] if str(e.get("key")).upper() == str(key).upper()]
+                if not m.get("merging") or errs:
+                    why = "; ".join(esc(s.get("reason")) for s in m.get("skipped") or []) \
+                        or "; ".join(esc(e.get("error")) for e in errs) or "it is no longer ready"
                     return {"did": "merge_skipped", "say": f"Not merged: {why}."}
                 return {"did": "approved_merge", "say": "Merging: the lead merges this PR at that head and reports "
                                                        "in the ticket's thread."}
@@ -1395,7 +1945,7 @@ class Notifier:
             r = await (self.d.slack_confirm(key, gate, plan_hash=item.get("planHash")) if gate in PLAN_GATES
                        else self.d.slack_confirm(key, gate))
         except Exception as e:  # noqa: BLE001
-            return {"did": "approve_failed", "say": f"Could not approve: {esc(getattr(e, 'message', None) or e)}"}
+            return {"did": "approve_failed", "say": f"Could not approve: {esc(error_line(e))}"}
         said = {"failure": "Blocker cleared; the task resumes.", "ui": "UI accepted.",
                 "plan": "Plan approved; implementation starts."}.get(gate, "Approved.")
         d = ((r or {}).get("work") or {}).get("deploy") or {}
@@ -1426,7 +1976,7 @@ class Notifier:
         try:
             r = await self.d.slack_deploy(key, item["planHash"])
         except Exception as e:  # noqa: BLE001
-            return {"did": "deploy_failed", "say": f"Could not confirm: {esc(getattr(e, 'message', None) or e)}"}
+            return {"did": "deploy_failed", "say": f"Could not confirm: {esc(error_line(e))}"}
         return {"did": "deploy_confirmed",
                 "say": "Deploying by this plan. The result comes in the ticket's thread."
                 + ("" if (r or {}).get("delivered", True) else " The task session was not running to hear it: open "
@@ -1442,7 +1992,7 @@ class Notifier:
             r = await deliver(conversation, text, via="slack", ref=ref, author="jay")
         except Exception as e:  # noqa: BLE001
             return {"did": "lead_failed", "project": conversation,
-                    "say": f"Could not pass that on: {esc(getattr(e, 'message', None) or e)}"}
+                    "say": f"Could not pass that on: {esc(error_line(e))}"}
         delivery = (r or {}).get("delivery")
         say = {"nudged": f"Sent to {who}.", "queued": f"Sent; {who} sees it when it finishes what it is doing.",
                "lead-offline": f"Saved, but {who} is not running. Open Messages in CommandCenter to start it.",
@@ -1523,7 +2073,7 @@ class Notifier:
             except Exception as e:  # noqa: BLE001 — a file that cannot go is listed; the words already went
                 self._fail("slack file", e)
                 failed.append(f)
-                reason = reason or str(e)
+                reason = reason or error_line(e)
                 continue
             # What left the server, on the record: which conversation's file, its name, size and digest.
             self.d._event("notify", "notify.file_uploaded", f"{conv}: uploaded {cut(str(f.get('name')), 120)} to Slack",
@@ -1555,7 +2105,7 @@ class Notifier:
                 if self.settings["slack"]:
                     await self.summaries()
             except Exception as e:  # noqa: BLE001 — notifications never take ccd down
-                self._fail("notify tick", repr(e))
+                self._fail("notify tick", e)
         if self.settings["releaseMail"]:
             # Its own guard and not under the Slack one: a failing Slack must not stop the digest, nor a failing
             # mail step the needs and summaries (CC-078). Sent whatever the quiet hours: Jay fixed the time (c10).
@@ -1578,7 +2128,7 @@ class Notifier:
                     try:
                         await self.on_event(ev)
                     except Exception as e:  # noqa: BLE001
-                        self._fail("notify event", repr(e))
+                        self._fail("notify event", e)
         finally:
             self.d.unsubscribe(q)
 
@@ -1597,7 +2147,7 @@ class Notifier:
                 raise
             except Exception as e:  # noqa: BLE001
                 self.status["socket"] = "reconnecting"
-                self._fail("slack socket", repr(e))
+                self._fail("slack socket", e)
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 300)
 
@@ -1609,7 +2159,7 @@ class Notifier:
             self._ids = await self._call(self.slack().channels)
         if self.conf["jay_member_id"]:
             await self.dm_id()
-        async with connect(url, max_size=2 ** 20) as ws:
+        async with connect(url, max_size=2 ** 20, logger=QUIET_SOCKET_LOG) as ws:
             self.status["socket"] = "connected"
             async for raw in ws:
                 msg = json.loads(raw)
@@ -1621,7 +2171,7 @@ class Notifier:
                     try:
                         await self.on_slack(msg.get("payload") or {})
                     except Exception as e:  # noqa: BLE001
-                        self._fail("slack reply", repr(e))
+                        self._fail("slack reply", e)
                 if not self.settings["slack"]:
                     return
 

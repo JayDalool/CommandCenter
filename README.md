@@ -119,14 +119,32 @@ http://127.0.0.1:7777, paste the token (`ssh jay-server cat
 ## Go live (main)
 
 ```
-scripts/go-live.sh --dry-run       # prints the origin/main sha, the new commits and the rollback; changes nothing
+scripts/go-live.sh --dry-run       # prints the origin/main sha, the new commits and the rollback runbook; changes nothing
 scripts/go-live.sh                 # deploys origin/main: backs up tasks.db, switches the live checkout, builds the UI, restarts ccd
 scripts/go-live.sh --branch <name> --i-know   # emergency hotfix only: another branch, not reviewed
 scripts/reconcile-cc-ui.py         # dry run: what the control room does to the old CC UI tickets
 scripts/reconcile-cc-ui.py --apply
 ```
 
-main is the reviewed release line. `go-live.sh` prints the exact rollback (previous commit + the tasks.db backup) when it finishes.
+main is the reviewed release line. `go-live.sh` never rolls back and prints no rollback commands (Q220, Q296): which
+steps are safe depends on the schema the old release supports and on rows written since. It points at the runbook
+index, [docs/runbooks/](docs/runbooks/) (pick the `tasks-db-vN-rollback.md` page for the schema in use), and never says
+to copy the tasks.db backup back: that loses rows written since.
+
+**Release check (CC-063).** After the restart, `go-live.sh` runs `server/ccd/release_check.py` for up to about 3
+minutes. It checks three things: the API answers healthy, ccd is running as the process systemd reports, and `GET /`
+returns a whole HTML page. Anything not clearly healthy counts as failed. It changes nothing and rolls nothing back. A
+healthy run prints `release check: healthy` and writes a line to the release log. A failed run prints an alert in the
+pane (naming the release and the failed checks, linking the runbook index), posts it once to Jay in Messages, and
+writes a line to the release log.
+
+Exit codes of `go-live.sh`: 0 healthy; 3 failed (including checker exit 4); 2 go-live
+refused to start (a usage error, or a branch other than main without `--i-know`) or the check could not run (a
+missing `python3`, a broken checker, any other checker exit code); 1 go-live stopped before the check, or the check
+looked healthy but the ccd restart had failed. Record a pass only on 0.
+
+An error part way through the check (for example a failed log write, a failed post, or an interrupted run) can leave
+only some of the records (pane output, log line, alert); an interrupted run can also leave no final verdict.
 
 ## Roll back
 

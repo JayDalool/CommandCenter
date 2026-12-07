@@ -58,11 +58,19 @@ PROJECTS = {
                       "pipeline": {"merge": "owner"}},   # Jay accepts every MFE merge (2026-10-09)
     "commandcenter": {"name": "Command Center",   "prefix": "CC",   "legacy": (),
                       "root": "/srv/server/repos/CommandCenter",    "github": "JayDalool/CommandCenter",
+                      # CC-071: a CC ticket may be linked (by the lead or Jay) to a PR in these other repos.
+                      "link_repos": ("JayDalool/jay-dev",),
                       # The only project that may auto-merge, and only its tests and docs (merge_policy.ALLOW).
                       "pipeline": {"merge": "low-risk"}},
     "gyst":          {"name": "GYST / LifeOps",   "prefix": "GYST", "legacy": (),
                       "root": "/srv/server/repos/gyst-lifeops",     "github": "JayDalool/gyst-lifeops",
                       "pipeline": {"merge": "owner"}},   # Jay accepts every GYST merge (2026-10-09)
+    "zaylolabs":     {"name": "Zaylo Labs Website", "prefix": "ZL", "legacy": (),
+                      "root": "/srv/server/repos/Zaylolabs-Web",    "github": "JayDalool/Zaylolabs-Web",
+                      "pipeline": {"merge": "owner"},
+                      # CC-105 and its plan gate: registered paused (Jay's answer 262). Lifting it is a PR Jay
+                      # merges, which also changes the profile's mode: docs/runbooks/zaylolabs-onboarding.md.
+                      "paused": "Onboarding: Jay confirms the steps in MY_ACTIONS.md"},
 }
 
 # Ticket pipeline defaults (plans/TICKET-PIPELINE-V1.md), the one place they live.
@@ -223,6 +231,15 @@ def class_of(key):
 def github_of(key):
     """`owner/repo` of a registered project, or None."""
     return (PROJECTS.get(key) or {}).get("github")
+
+
+def link_repos(key):
+    """Repositories (`owner/repo`) a lead may explicitly link a ticket's PR from: the project's own repo plus the
+    extras its registry row names (CC-071). The ONLY allow list ccd reads for explicit PR links; a repo not here is
+    refused, so a typo or another project's repo can never be read from GitHub."""
+    p = PROJECTS.get(key) or {}
+    own = p.get("github")
+    return tuple(([own] if own else []) + list(p.get("link_repos") or ()))
 
 
 def rows():

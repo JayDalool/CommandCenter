@@ -37,6 +37,12 @@ cd /srv/server/repos/CommandCenter/server
 .venv/bin/python -m ccd.notify_cli status
 ```
 
+Reply in the test DM's thread: ccd answers there that the reply arrived, and passes it to no one. If nothing comes
+back, posting works but replies do not reach ccd. Check, in order: Settings → Slack shows "Your replies: connected"
+(`notify_cli status`, `socket`); the Slack app subscribes to the bot events `message.im` (and `message.groups` for
+the private channels) and App Home → Messages Tab lets you send messages to the app; `jay_member_id` is your own
+member ID (ccd drops everyone else's messages without a word), and `team_id`, if set, is this workspace.
+
 Other settings: `quiet 22:00 07:00`, `scope answers|answers_low_risk|all`, `summary` (post the summaries now), `off …`.
 The same settings are `GET/PUT /api/notify` for the Settings screen.
 
@@ -103,10 +109,24 @@ ccd reads only messages whose author is `jay_member_id`, never edits or bot mess
 - The scope is `answers` by default; Jay changes it in Settings → Slack and phone, or `notify_cli scope …`, both
   with Developer Unlock. The gate lists are fixed in code (`notify.PLAN_GATES`, `LOW_RISK_GATES`, `SHIP_GATES`) and
   checked again in the daemon, which also checks the scope for merges and deploys. Client projects never approve.
-- **A ticket's thread:** the reply goes to the project's lead, tagged with the ticket. It never answers a
-  question or approves a gate: answer a question in the DM it came in (its own thread there).
+- **Answering from anywhere** (Jay, 2026-11-30). Every question has a number (HQ and the lead show it). A reply
+  that names it and picks, anywhere in Slack, records the answer: `305 1`, `Q305: recommended`, or one per line for
+  several (all are checked before any is recorded). `CC-104 1` names the ticket instead, when it has one open
+  question; with several, ccd lists them and records nothing. `recommended` (`Answer: recommended`, any spelling
+  Jay uses) takes the question's recommended option, and is refused on a question without one. `questions` (or
+  "show me the questions") lists the open ones with their numbers: in the DM or `#cto` all of them, in a project
+  channel that project's, in a ticket's thread that ticket's. Client projects' questions are never listed or
+  answered.
+- **A ticket's thread:** the questions step shows the questions and their options there. A bare pick (`1`,
+  `recommended`) answers exactly what ccd last showed in that thread when those questions are still open; with
+  several open, only `recommended` (each one's own) or a named pick. Otherwise ccd shows the open questions and
+  records nothing. Everything else goes to the project's lead, tagged with the ticket; it never approves a gate.
+- **The DM itself, outside a thread:** a bare pick answers the questions DM only while that DM is ccd's latest
+  top-level post there (not after a lead's reply or another item).
 - **Anything else** goes to the project's lead through Messages (`Daemon.deliver_to_lead`), and the lead's reply comes
-  back in the same thread. Outside a thread, a project channel goes to its lead; `#cto` and the DM go to the CTO.
+  back in the same thread. Outside a thread, a project channel goes to its lead; `#cto` and the DM go to the CTO. When
+  that text looks like a pick (`1`, `305 1` for a question that is not open), ccd adds that it was not recorded as an
+  answer and how to record one.
 
 ## Files
 
@@ -131,11 +151,86 @@ hidden). A file is at most 20 MB in Messages; ccd uploads at most 50 MB.
 Set `team_id` (Slack: workspace settings, or the `T…` id in any Slack URL) and turn on two-factor sign-in for
 Jay's Slack account: that account can answer agents' questions, approve plans and instruct leads, and with the
 scope `all` merge reviewed PRs and deploy. A reply answers only the questions
-its message showed, and approves only the gate it showed; if either changed since, nothing is recorded. Leads treat a
+its message showed or that it names by number or ticket, and approves only the gate it showed; if either changed
+since, nothing is recorded. Leads treat a
 `via: "slack"` message as unable to approve gated actions.
 
 Every reply is an event (`notify.slack_reply`) with what it did and its length, never its text. A gate closed from
 Slack is recorded with `via: "slack"`.
+
+## What Last error means (CC-106)
+
+Settings shows `Last error` as `<what>: <line>`, and the same line is in each `notify.failed` event and the ccd log. ccd
+writes only a name from a fixed list of failure classes and a fixed number, or a line it worded itself, never the
+error's own text, so the line says which kind of failure it was and nothing more. `<what>` is where it happened
+(`slack socket`, `slack dm`, `slack <channel>`, `slack reply`, `slack file`, `notify tick`, `notify event`, `ntfy`,
+`release mail`). `<method>` below is the Slack method, such as `chat.postMessage`. Read it like this:
+
+| Line | Meaning | What to do |
+|---|---|---|
+| `slack socket: InvalidStatus 403` (or another status) | Slack refused the socket upgrade | check the app-level token (`xapp-`) and that Socket Mode is on |
+| `slack socket: ConnectionRefusedError 111`, `ConnectionResetError`, `ConnectionAbortedError`, `BrokenPipeError`, `ConnectionError`, `TimeoutError`, `OSError <errno>`, `PermissionError`, `FileNotFoundError` | the network dropped the connection | usually passes; ccd reconnects with backoff |
+| `gaierror`, `herror` | the name did not resolve | check the server's DNS |
+| `SSLError`, `SSLCertVerificationError` | the secure connection failed or the certificate was refused | check the server's clock and CA certificates; usually a network device in between |
+| `slack socket: ConnectionClosedError 1011`, `ConnectionClosedOK`, `ConnectionClosed`, `EOFError` | Slack closed the socket (the number is its close code) | usually passes; ccd reconnects |
+| `slack socket: InvalidURI`, `InvalidProxy`, `SecurityError`, `InvalidHandshake`, `ProtocolError`, `PayloadTooBig`, `WebSocketException` | Slack gave a socket address or answer ccd will not use. A redirect to an address that is not a WebSocket one also shows as `InvalidURI` | try again; if it repeats, tell the technical reviewer |
+| `<method>: URLError`, `HTTPError`, `HTTPException`, `BadStatusLine`, `IncompleteRead`, `InvalidURL`, `RemoteDisconnected`, `LineTooLong`, `ResponseNotReady`, `CannotSendRequest`, `ContentTooShortError` | the request to Slack failed in transit | usually passes |
+| `<method>: JSONDecodeError`, `ValueError`, `UnicodeEncodeError`, `UnicodeDecodeError` | Slack's answer could not be read, or a value could not be sent | try again; if it repeats, tell the technical reviewer |
+| `<method>: HTTP 500` (or another status) | Slack answered with an error status | usually passes |
+| `<method>: HTTP 429` or `<method>: rate limited` | Slack answered HTTP 429 and the retries ran out; only an HTTP 429 makes ccd wait and retry | passes; ccd waited at most 30 s before each of two retries |
+| `<method>: failed` | Slack said no and gave no code | usually passes; if it repeats, tell the technical reviewer |
+| `<method>: unreadable answer` | Slack's answer was not a JSON object | usually passes |
+| `<method>: unexpected answer` | an answer ccd could not use: a field of the wrong type or form (a timestamp, a DM, file or upload id, a socket address, or a channel list whose `channels` is not a list or whose cursor or `response_metadata` has the wrong type). A channel list that repeats a page has its own row below. | try again; if it repeats, tell the technical reviewer |
+| `slack dm: chat.postMessage: invalid_auth` (or `not_authed`, `token_revoked`, `token_expired`, `account_inactive`), or the same code from any method except `apps.connections.open` | Slack refused the **bot** token (`xoxb-`), which every call uses except opening the socket | put a new bot token (`xoxb-`) in slack.env |
+| `slack socket: apps.connections.open: invalid_auth` (or `not_authed`, `token_revoked`, `not_allowed_token_type`, `missing_scope`) | Slack refused the **app-level** token (`xapp-`), which only opening the socket uses (it needs the scope `connections:write`) | put a new app-level token (`xapp-`) in slack.env |
+| `slack <where>: <method>: missing_scope` | the token lacks a scope (files need `files:write`) | add the scope and reinstall the app |
+| `slack <where>: <method>: not_allowed_token_type` | the call was made with a token of a type Slack does not allow for it; a scope does not change a token's type. (For a file upload ccd's thread note still says `files:write` is missing, whichever of the two codes came back) | check which token that call uses: the bot token (`xoxb-`) for every call except opening the socket, the app-level token (`xapp-`) for that; put the right type in slack.env |
+| `slack <where>: <method>: not_in_channel` or `channel_not_found` | the bot is not in that channel | `/invite @CommandCenter` there |
+| `slack <where>: <method>: ratelimited` (or `rate_limited`) | Slack's answer said `ok: false` with that error. ccd does not wait or retry for it (only an HTTP 429 does), so the call failed at once | usually passes on the next call |
+| `slack <where>: <method>: unknown error` | Slack sent a code ccd does not list, so ccd shows no more of it | open Slack's status page and check the app's logs in Slack (Your Apps); ccd cannot show more |
+| `slack file: file upload: HTTP 4xx` or a class name, `files.getUploadURLExternal: no Slack upload URL` | the file did not upload; its name and size were listed instead | see the scope rows above |
+| `slack <where>: the bot is not in #<channel> (type /invite @CommandCenter there)` | the channel list was read to its end and the bot is not in that channel | `/invite @CommandCenter` there |
+| `slack <where>: conversations.list: the channel list repeated a page, so reading stopped early` | Slack's channel list sent the same page under the same cursor ccd had already read, so ccd stopped instead of looping (a repeated cursor with a new page, or a repeated page under a new cursor, is read on); the channel was not found, which does not mean the bot is missing from it | try again; if it repeats, tell the technical reviewer |
+| `slack <where>: no Slack tokens yet (slack.env)` | `slack.env` has no bot token | put the tokens in slack.env (setup step 2) |
+| `slack <where>: Jay's Slack member ID is not in config.json yet` | `jay_member_id` is empty, so ccd cannot open Jay's DM | add it to config.json (setup step 3) |
+| `slack file: not a file this lead sent` or `file too large to upload` | the file is not one this lead sent in Messages, or is over 50 MB; it was listed instead | none, or send a smaller file |
+| `slack ...: <file> must be a plain file, not a link`, `<file> must be a regular file`, `<file> must belong to the user ccd runs as`, `<file> must be readable by its owner only (chmod 600)` | the token file (`<file>` is `slack.env`) failed ccd's safety check | fix the file: a plain file, owned by the ccd user, `chmod 600` |
+| `<file> could not be read as text` | the token file (`slack.env`) is not valid text | write it again as plain text |
+| `slack file: this file looks like it holds a password, token or key` | ccd found a secret in a text file and kept it on the server; its name was listed instead | none |
+| `<what>: unexpected error` | a failure of a kind ccd does not list (a bug in ccd, or something new), so ccd writes no more | tell the technical reviewer when it repeats |
+| `ntfy: <class>` (such as `TimeoutError`, `HTTPError`, `URLError`) | the phone push failed; this line is worded as before CC-106 | check the topic address and the network |
+| `release mail: <app>: <reason>` | the release digest failed; worded as before CC-106 | see Release email below |
+
+`<what>` says where it happened:
+
+| `<what>` | Where |
+|---|---|
+| `slack socket` | the Socket Mode connection (opening it, reading from it, or its close) |
+| `slack <where>`: `slack dm`, `slack cto`, or `slack <channel>` for each project channel | posting a message to Jay's DM or to a channel |
+| `slack reply` | posting a reply in a thread, or handling a message that came from Slack |
+| `slack agent reply` | posting an agent's answer to Jay's question |
+| `slack channels` | re-reading the channel list after the bot was invited somewhere |
+| `slack file` | uploading a lead's file |
+| `notify tick`, `notify event` | ccd's own notifier loops (needs, summaries, events) |
+| `ntfy` | the phone push |
+| `release mail`, `release mail test` | the release digest, and the test mail from Settings |
+
+The log has the same failure as one JSON line (`{"msg": "notify failed", "what": …, "error": …}`). If the event could not
+be stored (the disk is full, say) a second line says `notify failed: event not stored` with the class of that failure.
+A failed reply to an agent's question logs `notify: agent reply failed: <class>`.
+
+Slack's own codes are shown only when they are one of these: `missing_scope`, `not_allowed_token_type`, `invalid_auth`,
+`not_authed`, `account_inactive`, `token_revoked`, `token_expired`, `no_permission`, `access_denied`,
+`restricted_action`, `team_access_not_granted`, `org_login_required`, `channel_not_found`, `not_in_channel`,
+`is_archived`, `cannot_post_to_channel_type`, `thread_locked`, `message_not_found`, `user_not_found`,
+`users_not_found`, `cannot_dm_bot`, `user_disabled`, `invalid_arguments`, `invalid_arg_name`, `invalid_array_arg`,
+`invalid_charset`, `invalid_cursor`, `invalid_form_data`, `invalid_limit`, `invalid_post_type`, `invalid_types`,
+`missing_post_type`, `no_text`, `msg_too_long`, `too_many_attachments`, `file_not_found`, `file_deleted`,
+`invalid_file_id`, `invalid_name_specials`, `ratelimited`, `rate_limited`, `fatal_error`, `internal_error`,
+`service_unavailable`, `request_timeout`, `method_deprecated`, `deprecated_endpoint`, `team_added_to_org`. Any other
+code is `unknown error`.
+
+ccd's log has no traceback for these failures, by design: a traceback would carry the text.
 
 ## Release email (CC-078)
 

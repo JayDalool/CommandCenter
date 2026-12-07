@@ -1,0 +1,19 @@
+# Zaylo Labs website: PAUSED (CC-105 and its plan gate; Jay's answer 262). Lifting the pause is a PR Jay merges that
+# also removes the registry row's paused line: docs/runbooks/zaylolabs-onboarding.md. Nothing here is enforced.
+schema = 1
+project = "zaylolabs"
+mode = "paused"
+decisions = ["D-008"]
+learning = "off"
+
+[enforced]
+merge = "owner"
+night = "normal"
+paused = "Onboarding: Jay confirms the steps in MY_ACTIONS.md"
+ui_fix = "ask"
+
+[target]
+
+[capabilities]
+health_checks = false
+auto_rollback = false

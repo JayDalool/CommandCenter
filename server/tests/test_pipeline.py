@@ -37,6 +37,89 @@ class Base(unittest.TestCase):
         return {"ref": "JayDalool/SamVisionAI#1", "head": head, "ciGreen": green, "draft": draft}
 
 
+class Triage(Base):
+    """CC-076 (c20, c8): a blocked ticket names its next step and owner, or the lead triages it today."""
+
+    def blocked(self, **kw):
+        key = self.ticket()
+        self.pl.plan(key, PLAN, "agent:planner")
+        self.pl.block(key, "CI is red on main", "agent:implementer", **kw)
+        return key
+
+    def needs(self, key):
+        return self.pl.needs_triage(self.ts.get(key), self.pl.work_row(self.ts.get(key)["id"]))
+
+    def test_action_and_owner_together_clear_it_and_anything_less_does_not(self):
+        self.assertFalse(self.needs(self.blocked(explain={"action": "Fix the flaky test"}, owner="developer")))
+        self.assertTrue(self.needs(self.blocked(explain={"action": "Fix the flaky test"})))
+        self.assertTrue(self.needs(self.blocked(owner="developer")))
+        self.assertTrue(self.needs(self.blocked()))
+
+    def test_a_later_handoff_with_next_and_owner_clears_it_and_an_earlier_one_does_not(self):
+        key = self.ticket()
+        self.pl.plan(key, PLAN, "agent:planner")
+        self.pl.handoff(key, {"next": "Wait for CI", "owner": "developer"}, "agent:implementer")
+        self.pl.block(key, "CI is red", "agent:implementer")
+        self.assertTrue(self.needs(key))                                  # that handoff is older than the block
+        self.pl.handoff(key, {"next": "Re-run the job"}, "agent:coordinator")
+        self.assertTrue(self.needs(key))                                  # no owner
+        self.pl.handoff(key, {"next": "Re-run the job", "owner": "lead"}, "agent:coordinator")
+        self.assertFalse(self.needs(key))
+
+    def test_an_open_question_or_leaving_blocked_clears_it(self):
+        key = self.blocked()
+        self.pl.ask(key, [{"text": "Which way?", "kind": "yesno"}], "agent:coordinator")
+        self.assertFalse(self.needs(key))
+        other = self.blocked()
+        self.pl.rework(other, "fix it", "agent:coordinator")
+        self.assertFalse(self.needs(other))
+
+    def test_an_owner_outside_the_seat_list_is_refused(self):
+        key = self.ticket()
+        self.pl.plan(key, PLAN, "agent:planner")
+        with self.assertRaises(TaskError) as e:
+            self.pl.block(key, "stuck", "agent:implementer", owner="somebody")
+        self.assertEqual(e.exception.status, 400)
+        with self.assertRaises(TaskError) as e:
+            self.pl.handoff(key, {"next": "x", "owner": "somebody"}, "agent:implementer")
+        self.assertEqual(e.exception.status, 400)
+
+    def test_the_list_marks_agree_with_the_single_check(self):
+        flagged, clear = self.blocked(), self.blocked(explain={"action": "Fix"}, owner="lead")
+        ids = [self.ts.get(k)["id"] for k in (flagged, clear)]
+        marks = self.pl.compact(ids)
+        got = [Pipeline.list_marks(self.ts.get(k), marks[i])["needsTriage"] for k, i in zip((flagged, clear), ids)]
+        self.assertEqual(got, [True, False])
+
+
+class CliBuild(unittest.TestCase):
+    """CC-076: the CLI maps --next-owner onto the existing work route."""
+
+    def test_next_owner_goes_with_block_and_handoff_and_must_be_a_seat(self):
+        _m, _p, body, _a = pipeline_cli.build(["block", "CC-9", "--role", "coordinator", "--reason", "CI", "--action",
+                                               "Fix it", "--next-owner", "developer"])
+        self.assertEqual((body["action"], body["owner"]), ("Fix it", "developer"))
+        _m, _p, body, _a = pipeline_cli.build(["handoff", "CC-9", "--role", "coordinator", "--next", "Wait",
+                                               "--next-owner", "lead"])
+        self.assertEqual(body, {"next": "Wait", "owner": "lead"})
+        with self.assertRaises(SystemExit):
+            pipeline_cli.build(["handoff", "CC-9", "--role", "coordinator", "--next", "x", "--next-owner", "nobody"])
+
+    def test_tasks_marks_a_blocked_ticket_that_needs_triage_whatever_work_mode_says(self):
+        import contextlib
+        import io
+        rows = {"tickets": [{"key": "CC-1", "number": 1, "status": "BLOCKED", "title": "stuck", "needsTriage": True},
+                            {"key": "CC-2", "number": 2, "status": "BLOCKED", "title": "owned", "needsTriage": False}]}
+        real, pipeline_cli.call = pipeline_cli.call, lambda *a, **kw: (0, rows)
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                pipeline_cli.main(["tasks", "commandcenter"])
+        finally:
+            pipeline_cli.call = real
+        self.assertEqual(out.getvalue().splitlines(), ["CC-1\tBLOCKED\tstuck\tTRIAGE TODAY", "CC-2\tBLOCKED\towned"])
+
+
 class Stages(Base):
     def test_every_canonical_status_maps_to_one_stage(self):
         self.assertEqual({stage_of(s) for s in tasks.STATUSES},
@@ -182,10 +265,131 @@ class Review(Base):
         self.pl.review(c, "APPROVE", head_c, "agent:reviewer", session="shared-review", pr=self.pr(head=head_c))
         with self.assertRaises(TaskError):                                    # it built B, so it may not review B
             self.pl.review(b, "APPROVE", head_b, "agent:reviewer", session="shared-review", pr=self.pr(head=head_b))
-        self.pl.review(b, "REQUEST_CHANGES", head_b, "agent:reviewer", session="shared-review")   # a round on B only
+        with self.assertRaises(TaskError):                                    # CC-072: nor may it request changes on B
+            self.pl.review(b, "REQUEST_CHANGES", head_b, "agent:reviewer", session="shared-review")
+        self.assertEqual(self.pl.work(b)["review"]["cycles"], 0)              # the refusal wrote nothing
+        self.pl.review(b, "REQUEST_CHANGES", head_b, "agent:reviewer", session="review-2")   # a round on B only
         wa, wb, wc = self.pl.work(a), self.pl.work(b), self.pl.work(c)
         self.assertEqual((wa["review"]["head"], wc["review"]["head"]), (HEAD, head_c))
         self.assertEqual((wa["review"]["cycles"], wb["review"]["cycles"], wc["review"]["cycles"]), (0, 1, 0))
+
+    def test_the_implementer_cannot_request_changes_on_its_own_ticket(self):
+        # CC-072: the own-work refusal used to cover APPROVE only.
+        k = self.ticket()
+        self.to_review(k)
+        before = self.pl.work(k)
+        for actor, session in (("agent:implementer", "review-1"), ("agent:reviewer", k.lower())):
+            with self.assertRaises(TaskError) as e:
+                self.pl.review(k, "REQUEST_CHANGES", HEAD, actor, session=session)
+            self.assertEqual(e.exception.status, 409)
+        after = self.pl.work(k)
+        self.assertEqual((after["review"], after["roles"], after["findings"]), (before["review"], before["roles"], before["findings"]))
+
+    def test_a_review_without_a_reviewer_session_is_refused_and_writes_nothing(self):
+        # CC-072: REQUEST_CHANGES used to skip the own-work check when no session was given, so a sessionless
+        # verdict (and a cycle) could be written by anyone claiming agent:reviewer.
+        k = self.ticket()
+        self.to_review(k)
+        snap = lambda: (self.pl.work(k), self.ts.get(k)["status"],
+                        self.pl.db.execute("SELECT COUNT(*) FROM ticket_events").fetchone()[0],
+                        self.pl.db.execute("SELECT COUNT(*) FROM ticket_findings").fetchone()[0])
+        before = snap()
+        for verdict in ("APPROVE", "REQUEST_CHANGES"):
+            for session in (None, "", "   "):
+                with self.subTest(verdict=verdict, session=session):
+                    with self.assertRaises(TaskError) as e:
+                        self.pl.review(k, verdict, HEAD, "agent:reviewer", findings=[{"summary": "x"}], session=session)
+                    self.assertEqual(e.exception.status, 400)
+                    self.assertEqual(snap(), before)
+
+    def test_the_implementers_own_session_is_refused_on_both_verdicts_in_either_key_case(self):
+        k = self.ticket()
+        self.to_review(k)
+        self.pl.role(k, "implementer", "agent:implementer", model="sonnet", session="Impl-Session")
+        before = self.pl.work(k)
+        for verdict in ("APPROVE", "REQUEST_CHANGES"):
+            for session in ("Impl-Session", k.lower(), k.upper()):
+                with self.subTest(verdict=verdict, session=session):
+                    with self.assertRaises(TaskError) as e:
+                        self.pl.review(k, verdict, HEAD, "agent:reviewer", session=session)
+                    self.assertEqual(e.exception.status, 409)
+            with self.assertRaises(TaskError) as e:                                  # the implementer actor, any session
+                self.pl.review(k, verdict, HEAD, "agent:implementer", session="review-1")
+            self.assertEqual(e.exception.status, 409)
+        self.assertEqual(self.pl.work(k)["review"], before["review"])
+
+    def test_a_stored_implementer_session_with_whitespace_still_matches_itself(self):
+        # CC-072: only the incoming session was trimmed, so "dev-1 " stored earlier no longer matched "dev-1 ".
+        k = self.ticket()
+        self.to_review(k)
+        self.pl.role(k, "implementer", "agent:implementer", model="sonnet", session="dev-1")
+        self.pl.db.execute("UPDATE ticket_work SET roles=REPLACE(roles, '\"dev-1\"', '\"dev-1 \"')")
+        self.assertEqual(self.pl.work(k)["roles"]["implementer"]["session"], "dev-1 ")
+        snap = lambda: (self.pl.work(k)["review"], self.pl.db.execute("SELECT COUNT(*) FROM ticket_events").fetchone()[0])
+        before = snap()
+        for verdict in ("APPROVE", "REQUEST_CHANGES"):
+            for session in ("dev-1", "dev-1 ", " dev-1"):
+                with self.subTest(verdict=verdict, session=session):
+                    with self.assertRaises(TaskError) as e:
+                        self.pl.review(k, verdict, HEAD, "agent:reviewer", session=session)
+                    self.assertEqual(e.exception.status, 409)
+                    self.assertEqual(snap(), before)
+        self.assertEqual(self.pl.work(k)["roles"]["implementer"]["session"], "dev-1 ")   # stored record untouched
+
+    def test_a_padded_reviewer_session_keeps_its_model_either_way_round(self):
+        # CC-072: the role step stored "rev-1 " while the review trimmed to "rev-1", so the model was lost.
+        model = lambda k: self.pl.work(k)["roles"]["reviewer"]["model"]
+        for registered, reviewing in (("rev-1 ", "rev-1"), ("rev-1\t", "rev-1"), ("rev-1", "rev-1 "),
+                                      ("rev-1", "\nrev-1\t"), (" rev-1\n", "rev-1")):
+            with self.subTest(registered=registered, reviewing=reviewing):
+                k = self.ticket()
+                self.to_review(k)
+                try:
+                    self.pl.role(k, "reviewer", "agent:reviewer", model="opus", session=registered)
+                except TaskError:        # a leading space is refused by the name rule; that is not this test's subject
+                    continue
+                self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", session=reviewing)
+                self.assertEqual(model(k), "opus")
+                self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", session="rev-2")   # another session: no inheritance
+                self.assertIsNone(model(k))
+
+    def test_a_stored_padded_reviewer_session_from_before_the_trim_keeps_its_model(self):
+        k = self.ticket()
+        self.to_review(k)
+        self.pl.role(k, "reviewer", "agent:reviewer", model="opus", session="rev-1")
+        self.pl.db.execute("UPDATE ticket_work SET roles=REPLACE(roles, '\"rev-1\"', '\"rev-1 \"')")
+        self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", session="rev-1")
+        self.assertEqual(self.pl.work(k)["roles"]["reviewer"]["model"], "opus")
+
+    def test_a_whitespace_only_session_is_still_refused_and_changes_nothing(self):
+        k = self.ticket()
+        self.to_review(k)
+        self.pl.role(k, "reviewer", "agent:reviewer", model="opus", session="rev-1")
+        snap = lambda: (self.pl.work(k), self.ts.get(k)["status"],
+                        self.pl.db.execute("SELECT COUNT(*) FROM ticket_findings").fetchone()[0])
+        before = snap()
+        for verdict in ("APPROVE", "REQUEST_CHANGES"):
+            for session in (" ", "\t\n ", "\u00a0"):
+                with self.subTest(verdict=verdict, session=session):
+                    with self.assertRaises(TaskError):
+                        self.pl.review(k, verdict, HEAD, "agent:reviewer", findings=[{"summary": "x"}], session=session)
+                    self.assertEqual(snap(), before)
+        self.assertEqual(before[0]["review"]["cycles"], 0)
+
+    def test_the_role_step_keeps_the_model_across_padded_spellings(self):
+        # Same comparison as review's, reached through the role step itself (incoming not pre-trimmed).
+        k = self.ticket()
+        self.pl.role(k, "reviewer", "agent:reviewer", model="opus", session="rev-1")
+        self.pl.role(k, "reviewer", "agent:reviewer", session="rev-1  ")
+        self.assertEqual(self.pl.work(k)["roles"]["reviewer"]["model"], "opus")
+        self.pl.role(k, "reviewer", "agent:reviewer", session="rev-2")
+        self.assertIsNone(self.pl.work(k)["roles"]["reviewer"]["model"])
+
+    def test_the_role_step_keeps_a_session_as_given(self):
+        # CC-072: only the keep-the-model comparison trims; the stored name is unchanged, so no other check moves.
+        k = self.ticket()
+        self.pl.role(k, "implementer", "agent:implementer", model="sonnet", session="dev-1 ")
+        self.assertEqual(self.pl.work(k)["roles"]["implementer"]["session"], "dev-1 ")
 
     def test_review_keeps_the_model_of_the_same_session_only(self):
         # CC-067: writing the verdict used to reset the model; a new session must not inherit the old one either.
@@ -206,9 +410,9 @@ class Review(Base):
         self.to_review(k)
         f = [{"scope": "in", "category": "correctness", "summary": "off by one"},
              {"scope": "out", "category": "perf", "summary": "slow query elsewhere"}]
-        t, _, _ = self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", findings=f)
+        t, _, _ = self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", findings=f, session="review-1")
         self.assertEqual(t["status"], "IN_REVIEW")
-        t, _, _ = self.pl.review(k, "REQUEST_CHANGES", "1234567" + "0" * 33, "agent:reviewer")
+        t, _, _ = self.pl.review(k, "REQUEST_CHANGES", "1234567" + "0" * 33, "agent:reviewer", session="review-1")
         self.assertEqual(t["status"], "BLOCKED")
         w = self.pl.work(k)
         self.assertEqual((w["gate"], w["review"]["cycles"], w["blocked"]["stage"]), ("failure", MAX_REVIEW_CYCLES, "REVIEW"))
@@ -226,7 +430,7 @@ class Review(Base):
     def test_changes_requested_after_ready_closes_the_merge_gate(self):
         k = self.ticket()
         self.ready_and_authorised(k)
-        t, _, _ = self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", pr=self.pr())
+        t, _, _ = self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", session="review-1", pr=self.pr())
         w = self.pl.work(k)
         self.assertEqual((t["status"], w["gate"]), ("IN_REVIEW", None))
         self.assertEqual(self.pl.needs(), [])
@@ -357,7 +561,7 @@ class Durable(Base):
             db.executescript(f"BEGIN;\n{sql}\nPRAGMA user_version = {version};\nCOMMIT;")
         db.close()
         ts = TaskStore(path, PROJECTS)
-        self.assertEqual(ts.applied, [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])
+        self.assertEqual(ts.applied, [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
         t, _ = ts.create("samvision", "x")
         self.assertEqual(Pipeline(ts).work(t["key"])["planState"], "none")
         ts.close()
@@ -377,6 +581,11 @@ class Cli(unittest.TestCase):
         for argv in (["confirm", "SV-056", "--role", "coordinator"], ["review", "SV-056", "--verdict", "APPROVE"]):
             with self.assertRaises(SystemExit):
                 pipeline_cli.build(argv)
+
+    def test_link_pins_a_ticket_to_a_pr_as_the_lead(self):
+        m, path, body, actor = pipeline_cli.build(["link", "SV-087", "--pr", "JayDalool/SamVisionAI#249"])
+        self.assertEqual((m, path, body, actor), ("POST", "/api/tasks/SV-087/work/link",
+                                                  {"pr": "JayDalool/SamVisionAI#249"}, "agent:coordinator"))
 
     def test_plan_reads_a_json_file(self):
         f = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
