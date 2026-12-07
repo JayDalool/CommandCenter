@@ -260,3 +260,22 @@ class OverHttp(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AllowedByFact(unittest.TestCase):
+    """CC-117: the engine verdict may come as allowed_by (the name pipeline.merged records); the decision is the same."""
+
+    def merge_by_system(self, approval):
+        return broker.check("pr.merge", {"resolvedActor": "system:ccd", "via": "system", "reasons": []},
+                            project="commandcenter", profile="ok", approval=approval)["terms"]["approval"]
+
+    def test_allowed_by_auto_is_the_same_as_engine_auto(self):
+        self.assertEqual(self.merge_by_system({"allowed_by": "auto"}), self.merge_by_system({"engine": "auto"}))
+        self.assertEqual(self.merge_by_system({"allowed_by": "auto"})["result"], "ok")
+
+    def test_allowed_by_jay_or_recovery_is_still_denied_for_the_engine(self):
+        for name in ("jay", "recovery"):
+            self.assertEqual(self.merge_by_system({"allowed_by": name})["result"], "deny", name)
+
+    def test_no_fact_is_still_unknown(self):
+        self.assertEqual(self.merge_by_system({})["result"], "unknown")
