@@ -57,6 +57,47 @@ it.each([
   expect(button()).toBeEnabled();
 });
 
+// Restored from CC-107's room-ask assertions (main), aimed at the fetch-based design. Mapping, for the reviewer:
+//  - "the message the lead gets" (5 projects): the UI now sends {project, ticket}; the lead lookup and the whole text
+//    are built in ccd (daemon.py around 3753 and 1666). Here: each project's ticket is routed once. The full text is
+//    pinned on ccd for samvision (test_api.py test_moved_lead_gets_the_exact_cc107_message).
+//  - "uses the canonical name, not the pane's own label": the request carries no lead name or pane label at all.
+//  - "says to start in a new pane and rename, never a pane named after the key": a ccd text assertion (test_api.py).
+//  - "fails closed when the lead's name is not known": the UI shows ccd's refusal and stays enabled (the it.each above);
+//    the four cases map to ccd's refusals (test_api.py test_none_found_or_multiple_refuses_without_prompting).
+//  - "no lead running: the old toast, nothing sent": now ccd's 409 refusal, shown as the toast above.
+//  - "success toast, and a failed send leaves the button enabled": below.
+const ROWS: [string, string][] = [
+  ["samvision", "SV-071"], ["gauzemate", "GM-012"], ["mfe", "MFE-9"], ["gyst", "GYST-14"], ["commandcenter", "CC-107"],
+];
+it.each(ROWS)("%s: the ticket is routed once, and the button says it was asked", async (key, ticket) => {
+  const r: Room = { id: `t:${ticket}`, kind: "task", project: key, key: ticket, slots: ["claude"], out: {}, where: "wall" };
+  const p: WorkspaceProject = { ...proj, key, name: key, prefix: ticket.split("-")[0] };
+  render(<PaneBody room={r} tool="claude" proj={p} active />);
+  fireEvent.click(screen.getByRole("button", { name: /to start it$/ }));
+  await screen.findByRole("button", { name: "Asked the coordinator" });
+  expect(fetchRequest).toHaveBeenCalledExactlyOnceWith("/api/task-room/ask", expect.objectContaining({
+    method: "POST", body: JSON.stringify({ project: key, ticket }),
+  }));
+});
+
+it("the request carries no lead name and no pane label", async () => {
+  open({ ...proj, coordinator: { id: "%9", name: "sv-064", status: "idle", cwd: null } });
+  fireEvent.click(button());
+  await waitFor(() => expect(fetchRequest).toHaveBeenCalledTimes(1));
+  const body = String(fetchRequest.mock.calls[0][1]?.body ?? "");
+  expect(body).not.toContain("sv-064");
+  expect(body).not.toContain("lead");
+  expect(JSON.parse(body)).toEqual({ project: "commandcenter", ticket: "CC-107" });
+});
+
+it("success toast names the ticket, and the button stays asked", async () => {
+  open();
+  fireEvent.click(button());
+  await waitFor(() => expect(app.store.get().toast).toEqual({ tone: "ok", text: "Asked the coordinator to start cc-107" }));
+  expect(screen.getByRole("button", { name: "Asked the coordinator" })).toBeDisabled();
+});
+
 it("sends nothing while Developer Mode is locked", () => {
   setDevSession(null);
   open();

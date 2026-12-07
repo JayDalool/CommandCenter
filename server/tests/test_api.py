@@ -597,6 +597,12 @@ class TaskRoomAsk(unittest.IsolatedAsyncioTestCase):
             f"from its recorded work state (python -m ccd.pipeline_cli work {self.ticket})."
         )
         self.prompt.assert_awaited_once_with("wE:p9", message)
+        # CC-107's wording guarantees, from the old UI test: a new pane and the new agent's name, never a pane named
+        # after the key, and no bare "pane rename" target.
+        self.assertIn(f"(herdr agent rename <new pane> {key})", message)
+        self.assertIn("in a new herdr pane, then name that new agent", message)
+        self.assertNotIn("pane rename", message)
+        self.assertNotIn("a herdr pane named", message)
 
     async def test_none_found_or_multiple_refuses_without_prompting(self):
         unnamed = self.agent("wE:p8", "other-session", "")
