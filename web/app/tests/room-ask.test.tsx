@@ -12,7 +12,8 @@ vi.mock("../src/workspace/Terminal", () => ({ TerminalView: ({ label }: { label:
 import { PaneBody } from "../src/workspace/Room";
 import { app } from "../src/store/app";
 import { setDevSession } from "../src/api/developer";
-import { unlockDialogGone } from "../src/components/DevMode";
+import { UnlockDialog, unlockDialogGone } from "../src/components/DevMode";
+import React from "react";
 import type { WorkspaceProject } from "../src/api/types";
 import type { Room } from "../src/workspace/rooms";
 import { state } from "./helpers";
@@ -114,16 +115,28 @@ describe("fails closed when the lead's name is not known", () => {
 });
 
 describe("Developer Mode", () => {
-  it("locked sends nothing; the name is read when it is unlocked, not when the button was drawn", async () => {
+  // The dialog is mounted as the shell mounts it: its own `cc:dev-unlock` listener opens it, and the unlock runs the
+  // pressed action from the dialog, with no second press (scope-editor.test.tsx does the same).
+  function Host() {
+    const [open, setOpen] = React.useState(false);
+    React.useEffect(() => {
+      const on = () => setOpen(true);
+      window.addEventListener("cc:dev-unlock", on);
+      return () => window.removeEventListener("cc:dev-unlock", on);
+    }, []);
+    return open ? <UnlockDialog onClose={() => setOpen(false)} /> : null;
+  }
+  it("locked: the press waits for unlock in the dialog, then sends once with the name read at that time", async () => {
     setDevSession(null);
-    app.store.patch({ state: null });
-    render(<PaneBody room={room("GYST-14", "gyst")} tool="claude" proj={proj("gyst")} active />);
+    withLeads({});                                    // no lead name yet when the press happens
+    vi.spyOn(app.api, "developerStatus").mockResolvedValue({ active: false, expiresIn: null, tokenFile: null } as never);
+    vi.spyOn(app.api, "unlock").mockResolvedValue({ ok: true, session: "s".repeat(43), expiresIn: 3600 } as never);
+    render(<><Host /><PaneBody room={room("GYST-14", "gyst")} tool="claude" proj={proj("gyst")} active /></>);
     press();
     expect(prompt).not.toHaveBeenCalled();
     act(() => withLeads({ gyst: "gyst" }));           // the name arrives while the dialog is open
-    act(() => setDevSession("s".repeat(43), 3600));   // and Jay unlocks
-    // Same press, run again by the dialog's `then` in the app: here it is pressed once more, as the dialog does.
-    press();
+    fireEvent.change(await screen.findByLabelText("Developer token"), { target: { value: "k".repeat(43) } });
+    fireEvent.click(screen.getByRole("button", { name: "Unlock and continue" }));  // the dialog runs the pressed action
     await waitFor(() => expect(prompt).toHaveBeenCalledTimes(1));
     expect(prompt.mock.calls[0][1]).toBe(msg("GYST-14", "gyst"));
   });
