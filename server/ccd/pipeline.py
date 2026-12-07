@@ -1363,16 +1363,14 @@ class Pipeline:
             {}, {}, [("pipeline.auto_merged", f"{pr_ref} merged by ccd at {str(head)[:7]} ({checks})",
                       {"head": head, "pr": pr_ref, "ci": ci})]))
 
-    def approved_at_head(self, key, head):
-        """CC-110: "approved" for the base-change alert: the ticket's latest pipeline.review is APPROVE at this PR head."""
-        if not isinstance(head, str) or not head:
+    def approved_at_head(self, key, head, pr_ref):
+        """CC-110: "approved" for the base-change alert (tech review, round 2): the ticket's recorded review is APPROVE
+        for this PR (review.pr) at this head, the same test pin_merged makes."""
+        if not isinstance(head, str) or not head or not pr_ref:
             return False
-        r = self.db.execute("SELECT data FROM ticket_events WHERE ticket_id=(SELECT id FROM tickets WHERE key=?) "
-                            "AND kind='pipeline.review' ORDER BY id DESC LIMIT 1", (str(key).upper(),)).fetchone()
-        if not r:
-            return False
-        d = json.loads(r[0] or "{}")
-        return d.get("verdict") == "APPROVE" and str(d.get("head") or "").lower() == head.lower()
+        rev = (self.work(key) or {}).get("review") or {}
+        return (rev.get("verdict") == "APPROVE" and str(rev.get("head") or "").lower() == head.lower()
+                and str(rev.get("pr") or "").lower() == str(pr_ref).lower())
 
     def base_changed(self, key, pr_ref, base, target, stage):
         """CC-110: a delivery PR (approved or pinned) has a base other than the project branch. Written by the GitHub
