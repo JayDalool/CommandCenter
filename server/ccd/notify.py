@@ -153,6 +153,7 @@ IDS_REFRESH_S = 60              # at most one re-read of the channel list a minu
 ALERT_KINDS = ("pr.opened", "pr.closed", "ci.main_changed", "pr.ci_changed", "task.pipeline")
 PIPELINE_ALERTS = {"pipeline.merged": "merged", "pipeline.auto_merged": "auto-merged", "pipeline.deployed": "deployed",
                    "pipeline.done": "done", "pipeline.auto_merge_failed": "auto-merge failed"}
+MERGE_NOTICES = frozenset({"pipeline.merged", "pipeline.auto_merged", "pipeline.auto_merge_failed"})
 # Who posts a ticket's steps in its Slack thread: the seat of the actor that recorded the step (pipeline_cli
 # --role), with its icon. Anything else (Jay, ccd's own GitHub poll) posts as the app itself.
 SEATS = {"agent:coordinator": ("Lead", ":compass:"), "agent:planner": ("Investigator", ":mag:"),
@@ -637,6 +638,20 @@ def esc(text):
     """Untrusted text (agent-set reasons, question text, lead replies, PR titles) as plain Slack text: no
     <!channel>, no mentions, no links that look like ccd's own."""
     return str(text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def one_line(text):
+    # CC-119: the verifier found that Slack escaping leaves control characters in merge notices.
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", str(text or "")).strip()
+
+
+def merge_notice_text(kind, text):
+    line = one_line(text)
+    if kind == "pipeline.auto_merge_failed":
+        # Keep the merge head without publishing gh stderr, which can name client paths.
+        summary = re.match(r"auto-merge failed at [0-9a-f]{7}(?=:|$)", line)
+        line = summary[0] if summary else "auto-merge failed"
+    return esc(line)
 
 
 def _digest(text):
@@ -1263,7 +1278,8 @@ class Notifier:
                 return None
             if self.client(proj):
                 return f"{esc(ev.get('ref'))} {what}"
-            return esc(ev.get("text"))
+            text = ev.get("text")
+            return merge_notice_text(data.get("kind"), text) if data.get("kind") in MERGE_NOTICES else esc(text)
         if self.client(proj):
             return f"{esc(ev.get('ref') or '')} {kind}".strip()
         return esc(ev.get("text"))
@@ -1333,8 +1349,9 @@ class Notifier:
         root = await self._ticket_thread(key, ev.get("project"), chan)
         if root is None:
             return
-        body = esc(text)
-        if data.get("kind") == "pipeline.questions":
+        kind = data.get("kind")
+        body = merge_notice_text(kind, text) if kind in MERGE_NOTICES else esc(text)
+        if kind == "pipeline.questions":
             # The questions themselves, not only "Claude needs 1 answer": Jay answers where he reads them, and a
             # bare pick in this thread answers exactly these (ticket_pick).
             mine = [x for x in self.open_by_id(ev.get("project")).values() if x[1] == key]
