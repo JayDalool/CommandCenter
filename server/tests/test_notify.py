@@ -296,6 +296,17 @@ class Settings(unittest.TestCase):
         r = run(n.send_test())
         self.assertEqual((r["slack"], r["ntfy"]), (True, False))
 
+    def test_a_reply_to_the_test_says_it_arrived_and_goes_to_no_one(self):
+        n, d, slack, _ = make(settings={"slack": True})
+        run(n.send_test())
+        ts = slack.posts[-1]["ts"]
+        r = run(n.on_slack({"event": {"type": "message", "user": JAY, "text": "hello", "channel": "DJAY", "ts": "60.0",
+                                      "thread_ts": ts}}))
+        self.assertEqual(r["did"], "test_reply")
+        self.assertEqual((slack.posts[-1]["thread"], slack.posts[-1]["text"]),
+                         (ts, "Got it: your Slack replies reach CommandCenter. This reply went to no one else."))
+        self.assertEqual(d.delivered, [])                                   # not to the CTO
+
     def test_a_failed_push_is_reported_as_failed(self):
         n, _, _, _ = make(settings={"ntfy": True})
 
@@ -570,7 +581,8 @@ class Replies(ReplyBase):
         self.d.ask_back_result = {"delivered": False, "reason": "the agent is working"}
         r = self.reply("why not both?", ts)
         self.assertEqual(r["did"], "ask_back_undelivered")
-        self.assertIn("the agent is working", self.slack.posts[-1]["text"])
+        # CC-120: the daemon's reason is not written to Slack (it can carry herdr text); the reply says a fixed line.
+        self.assertIn("Not delivered: the task session was not reached", self.slack.posts[-1]["text"])
         self.assertEqual(self.d.answered, [])
 
     def test_an_agent_reply_for_a_client_project_or_with_no_thread(self):
@@ -672,6 +684,21 @@ class Replies(ReplyBase):
         self.assertEqual((self.d.merged, self.d.confirmed), ([], []))
         self.assertEqual(self.reply("Merge it.", ts)["did"], "approved_merge")
         self.assertEqual(self.d.merged, [("SV-39", self.HEAD)])
+
+    def test_a_ticket_in_errors_after_the_send_is_never_reported_as_merging(self):
+        # CC-116 condition 7: the ticket was dropped (scope edit, hand move) while the message was being sent.
+        self.n.update_settings({"replyScope": "all"})
+        self.d.work["SV-43"] = {"review": {"verdict": "APPROVE", "head": self.HEAD, "pr": "o/r#8"}}
+
+        async def dropped(key, head):
+            return {"merging": [{"key": key, "head": head}], "skipped": [],
+                    "errors": [{"key": key, "error": "it is no longer ready to merge: In Review; not approved"}]}
+        self.d.slack_merge = dropped
+        ts = self.send(need("SV-43", "gate", "merge", text="Ready to merge: PR o/r#8 approved and green"))
+        r = self.reply("merge", ts)
+        self.assertEqual(r["did"], "merge_skipped")
+        self.assertIn("no longer ready to merge", r["say"])
+        self.assertNotIn("Merging", r["say"])
 
     def test_a_merge_reply_after_a_new_head_merges_nothing(self):
         self.n.update_settings({"replyScope": "all"})
@@ -1075,6 +1102,27 @@ class TeamThreads(ReplyBase):
         self.assertEqual(code["as"], ("Code reviewer", ":eyes:"))
         self.assertEqual(len([p for p in self.channel_posts() if p["thread"] is None]), 1)      # still one thread
 
+    def test_handoff_and_blocker_state_explain_the_next_action(self):
+        self.d.task_work = lambda key: {
+            "handoff": {"done": "Portion tests passed", "next": "Check the review screen", "owner": "user-reviewer"},
+            "blocked": {"action": "Check the missing fixture", "owner": "developer"},
+        }
+        self.step("SV-44", "pipeline.handoff", "handoff updated", "agent:implementer")
+        self.step("SV-44", "pipeline.blocked", "Preview data missing", "agent:coordinator")
+        _, handoff, blocker = self.channel_posts()
+        self.assertIn("Completed: Portion tests passed\nNext: Check the review screen (owner: user-reviewer)",
+                      handoff["text"])
+        # Jay's answer 422: the blocked post's Next line left #147; it reads as on main, the block text alone.
+        self.assertTrue(blocker["text"].endswith("Preview data missing"))
+        self.assertNotIn("Next:", blocker["text"])
+
+    def test_user_check_says_what_was_tested(self):
+        self.d.task_work = lambda key: {"userCheck": {"note": "Tried the export on 375px", "at": 1}}
+        self.step("SV-47", "pipeline.user_checked", "user check passed", "agent:user-reviewer")
+        post = self.channel_posts()[-1]
+        self.assertIn("user check passed\nChecked: Tried the export on 375px", post["text"])
+        self.assertIn("User reviewer", post["text"])                      # the seat label on the post
+
     def test_milestones_also_show_in_the_channel_and_small_records_stay_out(self):
         self.step("SV-41", "pipeline.criteria", "criteria updated: 3 criteria", "agent:coordinator")
         self.step("SV-41", "pipeline.evidence", "evidence: screenshot", "agent:user-reviewer")
@@ -1083,6 +1131,59 @@ class TeamThreads(ReplyBase):
         root, merged = self.channel_posts()
         self.assertEqual((merged["thread"], merged["broadcast"], merged["as"]), (root["ts"], True, None))
         self.assertEqual(merged["text"], "merged: PR #12")                 # ccd's own step: the app's name
+
+    def test_merge_notices_are_one_line(self):
+        for kind, text, expected in (
+            ("pipeline.merged", "PR #12\n\r\tmerged", "PR #12 merged"),
+            ("pipeline.auto_merged", "PR #12\nmerged by ccd\r\tat abc1234", "PR #12 merged by ccd at abc1234"),
+            ("pipeline.auto_merge_failed", "auto-merge\nfailed\r\tat abc1234", "auto-merge failed at abc1234"),
+        ):
+            with self.subTest(kind=kind):
+                self.step("SV-41", kind, text)
+                post = self.channel_posts()[-1]
+                self.assertTrue(post["broadcast"])
+                self.assertEqual(post["text"], expected)
+                self.assertEqual(self.n.alert_text({"kind": "task.pipeline", "project": "samvision", "text": text,
+                                                   "data": {"kind": kind}}), expected)
+
+    def test_auto_merge_failure_drops_paths(self):
+        kind = "pipeline.auto_merge_failed"
+        text = ("auto-merge failed at abc1234: gh could not merge /srv/server/repos/CommandCenter/x\n"
+                "fatal: cannot read C:\\Client\\project")
+        expected = "auto-merge failed at abc1234"
+        self.step("SV-41", kind, text)
+        post = self.channel_posts()[-1]
+        self.assertTrue(post["broadcast"])
+        self.assertEqual(post["text"], expected)
+        self.assertEqual(self.n.alert_text({"kind": "task.pipeline", "project": "samvision", "text": text,
+                                           "data": {"kind": kind}}), expected)
+
+    def test_client_merge_posts_nothing(self):
+        title = "/srv/server/repos/GauzeMate/x"
+        self.d.tasks.get = lambda key: {"key": key, "title": title}
+        self.n.conf["channels"]["gauzemate"] = "gauzemate"
+        before = list(self.slack.posts)
+        self.step("GM-3", "pipeline.merged", "GauzeMate#12 merged", project="gauzemate")
+        self.assertEqual(self.slack.posts, before)
+        self.assertEqual(self.n.alert_text({"kind": "task.pipeline", "project": "gauzemate", "ref": "GM-3",
+                                           "text": title, "data": {"kind": "pipeline.merged"}}), "GM-3 merged")
+
+    def test_own_merge_notice_unchanged(self):
+        self.d.tasks.get = lambda key: {"key": key, "title": "/srv/server/repos/CommandCenter/x"}
+        for kind, text in (
+            ("pipeline.auto_merged", "JayDalool/CommandCenter#7 merged by ccd at abc1234 (green)"),
+            ("pipeline.merged", "merged: PR #12"),
+        ):
+            with self.subTest(kind=kind):
+                self.step("CC-7", kind, text, project="commandcenter")
+                post = self.channel_posts("CCC")[-1]
+                self.assertTrue(post["broadcast"])
+                self.assertEqual(post["text"], text)
+
+    def test_handoff_keeps_its_lines(self):
+        self.d.task_work = lambda key: {"handoff": {"done": "Tests passed", "next": "Review the screen"}}
+        self.step("SV-41", "pipeline.handoff", "handoff updated")
+        self.assertEqual(self.channel_posts()[-1]["text"], "Completed: Tests passed\nNext: Review the screen")
 
     def test_agent_text_is_escaped_and_a_client_project_gets_nothing(self):
         self.step("SV-42", "pipeline.blocked", "blocked: <!channel> <https://evil|Open>", "agent:implementer")
@@ -1132,6 +1233,179 @@ class TeamThreads(ReplyBase):
         run(self.n.on_event({"source": "chat", "kind": "chat.reply", "data": {"messageId": 9}}))
         self.assertEqual((self.slack.posts[-1]["as"], self.slack.posts[-1]["text"]),
                          (("SamVision lead", ":compass:"), "It touches the importer."))
+
+
+class AnswerFromAnywhere(ReplyBase):
+    """Jay, Slack 2026-11-30: "Answer: recommended" in CC-104's thread and "1" in the DM reached the lead as chat and
+    question 305 stayed open. A reply that names its question, a pick in a thread that showed the questions, or a
+    pick right after a questions DM now records the answer."""
+
+    def setUp(self):
+        super().setUp()
+
+        class Tasks:
+            def get(self, key):
+                return {"key": key, "title": "Proof files and the upgrade"}
+        self.d.tasks = Tasks()
+
+    def q(self, qid, rec=0, text="Who starts CC-107's user check?"):
+        return {"id": qid, "text": text, "kind": "choice", "answer": None, "recommended": rec,
+                "why": "frees four tickets" if rec is not None else None,
+                "options": ["You start the check", "Hold CC-107", "Leave it waiting"]}
+
+    def open_(self, key, questions, project="commandcenter"):
+        self.d.questions[key] = questions
+        self.d.needs_list = self.d.needs_list + [need(key, "questions", None, project=project, text="Questions")]
+
+    def step(self, key, kind, text, project="commandcenter", actor="agent:coordinator"):
+        run(self.n.on_event({"source": "tasks", "kind": "task.pipeline", "project": project, "ref": key,
+                             "text": f"{key} {text}", "data": {"kind": kind, "actor": actor}}))
+
+    def root(self, key, cid="CCC"):
+        return [p for p in self.slack.posts if p["channel"] == cid and p["thread"] is None
+                and p["text"].startswith(f"*{key}*")][0]["ts"]
+
+    def test_the_questions_step_shows_the_questions_and_a_pick_in_the_thread_answers(self):
+        self.open_("CC-104", [self.q(305)])
+        self.step("CC-104", "pipeline.questions", "Claude needs 1 answer")
+        post = self.slack.posts[-1]
+        self.assertTrue(post["text"].endswith("_"))
+        self.assertIn("Claude needs 1 answer", post["text"])
+        self.assertIn("*305* · CC-104 · Who starts CC-107's user check?", post["text"])
+        self.assertIn(">*1*  You start the check  ⭐ _recommended_: frees four tickets", post["text"])
+        self.assertIn("`305 1`", post["text"])
+        r = self.reply("ANswer:recomended", self.root("CC-104"), channel="CCC")      # Jay's own words
+        self.assertEqual(r["did"], "answered")
+        self.assertEqual(self.d.answered, [("CC-104", {"answers": [{"id": 305, "answer": "You start the check"}]},
+                                            "jay", True, "slack")])
+        self.assertEqual(self.d.delivered, [])                                      # not sent to the lead as chat
+
+    def test_a_pick_in_a_thread_that_never_showed_the_questions_shows_them_first(self):
+        self.step("CC-104", "pipeline.plan", "plan recorded")                       # thread from before the change
+        self.open_("CC-104", [self.q(305)])
+        root = self.root("CC-104")
+        r = self.reply("1", root, channel="CCC")
+        self.assertEqual(r["did"], "answer_shown")
+        self.assertEqual(self.d.answered, [])
+        self.assertIn("Nothing was recorded yet.", self.slack.posts[-1]["text"])
+        self.assertIn("*305* · CC-104", self.slack.posts[-1]["text"])
+        self.assertEqual(self.reply("1", root, channel="CCC")["did"], "answered")
+        self.assertEqual(self.d.answered[-1][1]["answers"], [{"id": 305, "answer": "You start the check"}])
+
+    def test_show_me_the_questions_in_a_tickets_thread(self):
+        self.step("CC-104", "pipeline.plan", "plan recorded")
+        self.open_("CC-104", [self.q(305), self.q(306, rec=1, text="Allow the release check's command?")])
+        self.open_("CC-065", [self.q(312)])
+        r = self.reply("show me the question of this task", self.root("CC-104"), channel="CCC")
+        self.assertEqual(r["did"], "questions_shown")
+        text = self.slack.posts[-1]["text"]
+        self.assertIn("*305* · CC-104", text)
+        self.assertIn("*306* · CC-104", text)
+        self.assertNotIn("312", text)                                               # another ticket's
+        self.assertEqual(self.d.delivered, [])
+        # Two open here: a bare "1" is not guessed, "recommended" takes each one's recommended option.
+        self.assertEqual(self.reply("1", self.root("CC-104"), channel="CCC")["did"], "answer_shown")
+        self.assertEqual(self.d.answered, [])
+        self.assertEqual(self.reply("recommended", self.root("CC-104"), channel="CCC")["did"], "answered")
+        self.assertEqual(self.d.answered[-1][1]["answers"], [{"id": 305, "answer": "You start the check"},
+                                                             {"id": 306, "answer": "Hold CC-107"}])
+
+    def test_a_reply_naming_its_question_answers_it_anywhere(self):
+        self.open_("CC-104", [self.q(305)])
+        self.open_("CC-065", [self.q(311), self.q(312, rec=2)])
+        r = self.reply("305 1")                                                     # the DM itself, no thread
+        self.assertEqual(r["did"], "answered")
+        self.assertEqual(self.d.answered[-1][:2], ("CC-104", {"answers": [{"id": 305, "answer": "You start the check"}]}))
+        self.assertIn("*CC-104* · 305: “You start the check”", self.slack.posts[-1]["text"])
+        r = self.reply("Q312: recommended", channel="CCC")                          # the project channel
+        self.assertEqual(r["did"], "answered")
+        self.assertEqual(self.d.answered[-1][1]["answers"], [{"id": 312, "answer": "Leave it waiting"}])
+        self.assertEqual(self.d.delivered, [])
+
+    def test_several_named_answers_across_tickets_are_checked_before_any_is_recorded(self):
+        self.open_("CC-104", [self.q(305)])
+        self.open_("CC-065", [self.q(312)])
+        self.assertEqual(self.reply("305 1\n312 9")["did"], "answer_invalid")      # 312 has three options
+        self.assertIn("Question 312 has options 1–3", self.slack.posts[-1]["text"])
+        self.assertEqual(self.d.answered, [])
+        self.assertEqual(self.reply("305 1\n312 2")["did"], "answered")
+        self.assertEqual([(k, b["answers"]) for k, b, *_ in self.d.answered],
+                         [("CC-104", [{"id": 305, "answer": "You start the check"}]),
+                          ("CC-065", [{"id": 312, "answer": "Hold CC-107"}])])
+
+    def test_a_ticket_key_answers_its_only_question_and_asks_which_of_several(self):
+        self.open_("CC-104", [self.q(305)])
+        self.open_("CC-065", [self.q(311), self.q(312)])
+        self.assertEqual(self.reply("CC-104 1")["did"], "answered")
+        self.assertEqual(self.d.answered[-1][1]["answers"], [{"id": 305, "answer": "You start the check"}])
+        r = self.reply("CC-065: recommended")
+        self.assertEqual(r["did"], "answer_which")
+        self.assertIn("*311* · CC-065", self.slack.posts[-1]["text"])
+        self.assertEqual(len(self.d.answered), 1)
+
+    def test_a_question_that_is_not_open_records_nothing(self):
+        self.open_("CC-104", [self.q(305)])
+        self.assertEqual(self.reply("999 1")["did"], "lead_nudged")                 # a typo: the lead, and ccd says
+        self.assertIn("That was not recorded as an answer", self.slack.posts[-1]["text"])
+        self.assertEqual(self.reply("CC-200 1")["did"], "lead_nudged")
+        self.assertEqual(self.d.answered, [])
+
+    def test_recommended_needs_a_recommended_option(self):
+        self.open_("CC-104", [self.q(305, rec=None)])
+        r = self.reply("305 recommended")
+        self.assertEqual(r["did"], "answer_invalid")
+        self.assertIn("no recommended option", self.slack.posts[-1]["text"])
+        self.assertEqual(self.d.answered, [])
+
+    def test_a_client_projects_questions_are_never_listed_or_answered(self):
+        self.open_("GM-3", [self.q(401)], project="gauzemate")
+        self.assertEqual(self.reply("401 1")["did"], "lead_nudged")                 # the CTO, as any DM text
+        self.assertEqual(self.d.answered, [])
+        self.assertEqual(self.slack.posts[-1]["text"], "Sent to the CTO.")
+        self.reply("questions")
+        self.assertNotIn("401", self.slack.posts[-1]["text"])
+
+    def test_questions_in_the_dm_lists_every_open_one_with_its_number(self):
+        self.open_("CC-104", [self.q(305)])
+        self.open_("SV-9", [self.q(42, text="Which comps?")], project="samvision")
+        r = self.reply("show me the questions")
+        self.assertEqual(r["did"], "questions_shown")
+        text = self.slack.posts[-1]["text"]
+        self.assertTrue(text.startswith("2 open questions:"))
+        self.assertIn("*305* · CC-104", text)
+        self.assertIn("*42* · SV-9 · Which comps?", text)
+
+    def test_a_bare_pick_in_the_dm_answers_the_latest_questions_message_only(self):
+        ts = self.send(need("CC-104", "questions", None, project="commandcenter"), [self.q(305)])
+        self.assertTrue(ts)
+        r = self.reply("1")
+        self.assertEqual(r["did"], "answered")
+        self.assertIn("For *CC-104* (the latest questions message): Answered.", self.slack.posts[-1]["text"])
+        # A newer DM that is not a questions message: a bare pick is no longer guessed.
+        self.send(need("CC-110", "questions", None, project="commandcenter"), [self.q(320)])
+        self.send(need("SV-1", "gate", "merge"))
+        r = self.reply("1")
+        self.assertEqual(r["did"], "lead_nudged")
+        self.assertIn("That was not recorded as an answer", self.slack.posts[-1]["text"])
+        self.assertIn("`320 1`", self.slack.posts[-1]["text"])
+        self.assertEqual(len(self.d.answered), 1)
+
+    def test_the_questions_dm_thread_takes_recommended_and_keeps_free_text(self):
+        ts = self.send(need("CC-104", "questions", None, project="commandcenter"), [self.q(305, rec=1)])
+        self.assertEqual(self.reply("Answer: recommended", ts)["did"], "answered")
+        self.assertEqual(self.d.answered[-1][1]["answers"], [{"id": 305, "answer": "Hold CC-107"}])
+        q = {"id": 330, "text": "How many apples?", "kind": "text", "answer": None}
+        ts = self.send(need("CC-111", "questions", None, project="commandcenter"), [q])
+        self.assertEqual(self.reply("12 apples", ts)["did"], "answered")
+        self.assertEqual(self.d.answered[-1][1]["answers"], [{"id": 330, "answer": "12 apples"}])
+
+    def test_ordinary_talk_in_a_tickets_thread_still_reaches_the_lead(self):
+        self.step("CC-104", "pipeline.plan", "plan recorded")
+        self.open_("CC-104", [self.q(305)])
+        r = self.reply("did you merge #162?", self.root("CC-104"), channel="CCC")
+        self.assertEqual(r["did"], "lead_nudged")
+        self.assertEqual(self.d.delivered[-1][:4], ("commandcenter", "did you merge #162?", "slack", "CC-104"))
+        self.assertNotIn("not recorded as an answer", self.slack.posts[-1]["text"])
 
 
 class LeadFiles(unittest.TestCase):
@@ -1565,3 +1839,33 @@ class OverHttp(unittest.TestCase):
         with mock.patch.object(releasemail.smtplib, "SMTP_SSL", fake_smtp_for(server)):
             t = self.c.post("/api/notify/test", content="{}", headers=dev)
         self.assertEqual((t.status_code, t.json()["mail"], len(server.sent)), (200, True, 1))
+
+
+class QuietListNeverReachesSlack(unittest.IsolatedAsyncioTestCase):
+    """CC-085 (answer 457, tech review C3): the weekly quiet-ticket list is a Messages row only. Run through the real
+    daemon and notifier, not a hand-built event: main relays chat.reply to Slack, so the event the daemon really emits must
+    be one the notifier ignores."""
+
+    async def test_the_real_event_posts_nothing_and_dms_nobody(self):
+        from ccd import chat as chat_mod
+        base = tempfile.mkdtemp()
+        store = Store(os.path.join(base, "ccd.db"))
+        ts = TaskStore(":memory:", [{"key": "samvision", "name": "SamVision", "prefix": "SV"}])
+        d = Daemon(cfg(meter={"enabled": False}), store, None, tasks=ts)
+        d.chat = chat_mod.Chat(os.path.join(base, "chat.db"), os.path.join(base, "files"), 1 << 20)
+        self.addCleanup(d.chat.close)
+        slack = FakeSlack()
+        d.notifier = n = notify.Notifier(d, {"notify": {"slack": {"jay_member_id": JAY}}}, slack=slack,
+                                         ntfy=lambda *a, **k: None, env_path=os.path.join(base, "none.env"))
+        n.update_settings({"slack": True})
+        ts.create("samvision", "Valuation")
+        far = d.chat.clock() + 30 * 86400
+        d.chat.clock = lambda: far
+        d.started = far - 3600
+        before = len(slack.posts)                                    # the baseline comes before the sweep can post
+        self.assertIsNotNone(d.weekly_quiet_list())                  # the row is written, with an event for Messages
+        events = [e for e in store.since(0) if e["kind"].startswith("chat.")]
+        self.assertEqual([e["kind"] for e in events], ["chat.quiet_list"])
+        for e in events:
+            await n.on_event(e)
+        self.assertEqual((len(slack.posts), slack.uploads), (before, []))

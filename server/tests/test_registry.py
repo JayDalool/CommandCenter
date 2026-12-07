@@ -18,7 +18,18 @@ class TheRegistry(unittest.TestCase):
     def test_project_to_prefix(self):
         self.assertEqual({r["key"]: r["prefix"] for r in registry.rows()},
                          {"samvision": "SV", "gauzemate": "GZ", "mfe": "MFE",
-                          "commandcenter": "CC", "gyst": "GYST"})
+                          "commandcenter": "CC", "gyst": "GYST", "zaylolabs": "ZL"})
+
+    def test_the_zaylolabs_row_is_pinned(self):
+        # CC-105: ZL is permanent once merged (a prefix is never recycled), so every field is written out here.
+        import tests
+        row = registry.PROJECTS["zaylolabs"]
+        self.assertEqual((row["name"], row["prefix"], row["legacy"], row["github"], row["pipeline"]),
+                         ("Zaylo Labs Website", "ZL", (), "JayDalool/Zaylolabs-Web", {"merge": "owner"}))
+        # tests.ZAYLOLABS_ROOT is the row's own root, read before the suite swaps it for an empty temp folder.
+        self.assertEqual(tests.ZAYLOLABS_ROOT, "/srv/server/repos/Zaylolabs-Web")
+        self.assertEqual(registry.prefixes()["ZL"], "zaylolabs")
+        self.assertEqual(registry.legacy_of("zaylolabs"), ())
 
     def test_gauzemate_is_gz_not_gm(self):
         self.assertEqual(registry.prefix_of("gauzemate"), "GZ")
@@ -213,3 +224,15 @@ class RetiringAPrefix(unittest.TestCase):
         self.assertEqual(self.s.applied, [])
         self.assertEqual(self.s.aliases(), {"GM": "gauzemate"})
         self.assertEqual({r["key"]: r["prefix"] for r in self.s.projects()}["gauzemate"], "GZ")
+
+
+class LinkRepos(unittest.TestCase):
+    """CC-071: the one allow list ccd reads for a ticket's pinned PR."""
+    def test_a_project_allows_its_own_repo_and_only_the_extras_the_registry_names(self):
+        self.assertEqual(registry.link_repos("commandcenter"), ("JayDalool/CommandCenter", "JayDalool/jay-dev"))
+        self.assertEqual(registry.link_repos("samvision"), ("JayDalool/SamVisionAI",))
+        self.assertEqual(registry.link_repos("nope"), ())
+        for key in registry.PROJECTS:
+            for extra in registry.PROJECTS[key].get("link_repos") or ():
+                self.assertRegex(extra, r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
+                self.assertNotIn(extra, [p["github"] for p in registry.PROJECTS.values()])

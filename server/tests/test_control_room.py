@@ -17,6 +17,61 @@ from .test_pipeline import HEAD, PLAN, Base
 from .test_tasks_api import PipelineApi
 
 
+class CriteriaSaveHttp(unittest.IsolatedAsyncioTestCase):
+    async def test_conflicting_criteria_save_returns_409_before_any_write(self):
+        from httpx import ASGITransport, AsyncClient
+
+        from ccd.api import create_app
+        from ccd.config import task_projects
+        from ccd.daemon import Daemon
+        from ccd.store import Store
+        from ccd.tasks import TaskStore
+
+        from .helpers import cfg
+        from .test_api import TOKEN
+
+        config = cfg()
+        tasks = TaskStore(":memory:", task_projects(config))
+        store = Store(":memory:")
+        self.addCleanup(tasks.close)
+        self.addCleanup(store.close)
+        daemon = Daemon(config, store, None, tasks=tasks, policy={})
+        # The global request audit records refused HTTP requests after the response. Trace ticket saves alone.
+        daemon.audit = None
+        key = tasks.create("samvision", "Synthetic criterion save")[0]["key"]
+        tid = tasks._id_of(key)
+        port = 7799
+        headers = dict(JSON, host=f"127.0.0.1:{port}", **{"x-ccd-actor": "agent:coordinator"})
+        guarded, _ = create_app(daemon, TOKEN, port)
+        async with AsyncClient(transport=ASGITransport(app=guarded), base_url=f"http://127.0.0.1:{port}") as client:
+            url = f"/api/tasks/{key}/work/criteria"
+            first = await client.post(url, json={"criteria": ["Original"]}, headers=headers)
+            self.assertEqual(first.status_code, 200, first.text)
+            base = {"criteria": [{"id": "c1", "text": "Original"}]}
+            newer = await client.post(url, json={"criteria": [{"id": "c1", "text": "Newer"}], "base": base},
+                                      headers=headers)
+            self.assertEqual(newer.status_code, 200, newer.text)
+            # A sparse ticket can have a flow row even when it has no work row.
+            for sparse in (False, True):
+                with self.subTest(sparse=sparse):
+                    if sparse:
+                        tasks.db.execute("DELETE FROM ticket_work WHERE ticket_id=?", (tid,))
+                    before = list(tasks.db.iterdump())
+                    trace = []
+                    tasks.db.set_trace_callback(trace.append)
+                    try:
+                        reply = await client.post(url, json={"criteria": ["Stale"], "base": base, "priority": "HIGH"},
+                                                  headers=headers)
+                    finally:
+                        tasks.db.set_trace_callback(None)
+                    self.assertEqual(reply.status_code, 409, reply.text)
+                    self.assertIn("criteria changed since your draft", reply.json()["error"])
+                    dml = [sql.split(None, 2)[:2] for sql in trace
+                           if sql.lstrip().upper().startswith(("INSERT ", "UPDATE ", "DELETE ", "REPLACE "))]
+                    self.assertEqual(dml, [])
+                    self.assertEqual(list(tasks.db.iterdump()), before)
+
+
 class Questions(Base):
     def test_one_and_three_questions_persist_and_are_answered_once_by_jay(self):
         k = self.ticket()
@@ -58,7 +113,7 @@ class Routing(Base):
     def test_rework_goes_to_implementation_and_replan_to_planning(self):
         k = self.ticket()
         self.to_review(k)
-        self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer")
+        self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", session="review-1")
         t, _, _ = self.pl.rework(k, "button overlaps on mobile", "jay")
         self.assertEqual(t["status"], "IN_PROGRESS")
         self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation")
@@ -75,7 +130,7 @@ class Routing(Base):
         self.to_review(k)
         self.pl.role(k, "implementer", "agent:implementer", model="sonnet", session="sv-x")
         with self.assertRaises(TaskError):
-            self.pl.review(k, "APPROVE", HEAD, "agent:implementer")
+            self.pl.review(k, "APPROVE", HEAD, "agent:implementer", session="sv-review")
         with self.assertRaises(TaskError):
             self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="sv-x")
         self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="sv-review", pr=self.pr())
@@ -329,7 +384,7 @@ class Records(Base):
                               "## Acceptance criteria\n- [ ] works on all screen sizes\n- [ ] no breaking changes")
         k = t["key"]
         self.to_review(k)
-        self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", findings=[{"summary": "overlap on mobile"}])
+        self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", findings=[{"summary": "overlap on mobile"}], session="review-1")
         self.pl.rework(k, "overlap on mobile", "agent:coordinator")
         self.pl.evidence(k, "screenshot", "mobile.png", None, "agent:verifier")
         t, w = self.ts.get(k), self.pl.work(k)
@@ -652,6 +707,65 @@ class ControlRoomApi(PipelineApi):
         self.assertNotIn("/exit", [p["text"] for m, p in self.fake.calls if m == "agent.prompt"])
         self.assertIn("left running", self.get("/api/tasks/SV-056/work").json()["released"]["claude"])
 
+    def test_the_criteria_op_past_investigation_is_jays_with_developer_unlock(self):       # CC-100 (c2, c4)
+        self.ticket("IN_PROGRESS")
+        body = {"criteria": ["First", "Second"], "requirements": ["keep the URL"], "size": "risky", "due": "2999-01-01"}
+        crit = lambda: self.get("/api/tasks/SV-056/work").json()["criteria"]
+        for actor, headers, code in (("agent:coordinator", self.dev(), 409), ("jay", None, 403)):
+            self.assertEqual(self.step("criteria", body, actor, headers).status_code, code, actor)
+            self.assertEqual(crit(), [])                                       # nothing written
+        r = self.client.post("/api/tasks/SV-056/work/criteria", content=json.dumps(body), headers=JSON)
+        self.assertEqual(r.status_code, 403)                                   # no actor header, no Unlock
+        r = self.step("criteria", body, "jay", self.dev())
+        self.assertEqual(r.status_code, 200, r.text)
+        w = r.json()
+        self.assertEqual([c["text"] for c in w["criteria"]], ["First", "Second"])
+        self.assertEqual((w["requirements"], w["size"]), (["keep the URL"], "risky"))
+        self.assertIsNotNone(self.get("/api/tasks/SV-056").json()["dueAt"])
+        # Seed checked criteria (only the user check sets them), then edit through the authenticated route.
+        self.step("criteria", {"criteria": ["First", "Second", "Third", "Fourth"]}, "jay", self.dev())
+        pl = self.daemon.pipeline
+
+        def check(tid, t, w, at):
+            pl._flow_set(tid, at, criteria=[dict(c, state="pass", by="agent:user-reviewer", at=at, head="a" * 40)
+                                            for c in pl._flow(tid)["criteria"]])
+            return {}, {}, []
+        pl._tx("SV-056", "agent:user-reviewer", check)
+        before = crit()
+        self.assertEqual([c["state"] for c in before], ["pass"] * 4)
+        r = self.client.post("/api/tasks/SV-056/work/criteria", content=json.dumps({"criteria": ["Other"]}), headers=JSON)
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(crit(), before)                                       # the refusal wrote nothing
+        # Remove c2, keep c1 as is, edit c3, keep c4, and add a row with the SAME words as the removed passed c2.
+        r = self.step("criteria", {"criteria": [{"id": "c1", "text": "First"}, {"id": "c3", "text": "Third, edited"},
+                                                {"id": "c4", "text": "Fourth"}, {"new": True, "text": "Second"}]},
+                      "jay", self.dev())
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual([(c["id"], c["text"], c["state"]) for c in r.json()["criteria"]],
+                         [("c1", "First", "pass"), ("c3", "Third, edited", "open"), ("c4", "Fourth", "pass"),
+                          ("c5", "Second", "open")])                           # c2 is gone for good, c5 starts open
+        self.assertEqual(crit(), r.json()["criteria"])
+
+    def test_the_criteria_op_refuses_a_save_whose_base_went_stale_and_writes_nothing(self):       # CC-100
+        self.ticket("IN_PROGRESS")
+        self.step("criteria", {"criteria": ["First", "Second"]}, "jay", self.dev())
+        crit = lambda: self.get("/api/tasks/SV-056/work").json()["criteria"]
+        base = {"criteria": [{"id": c["id"], "text": c["text"]} for c in crit()], "requirements": [], "size": "", "due": ""}
+        self.step("criteria", {"criteria": ["First", "Second", "Third"]}, "jay", self.dev())      # another tab
+        before = crit()
+        r = self.step("criteria", {"criteria": ["Mine"], "base": base}, "jay", self.dev())
+        self.assertEqual((r.status_code, "criteria changed since your draft" in r.text), (409, True), r.text)
+        self.assertEqual(crit(), before)
+        r = self.step("criteria", {"criteria": ["Mine"], "base": "nonsense"}, "jay", self.dev())
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertEqual(crit(), before)
+        # Past investigation an agent is still refused whatever base it sends, and Jay still needs Unlock.
+        self.assertEqual(self.step("criteria", {"criteria": ["Mine"], "base": base}, "agent:coordinator", self.dev()).status_code, 409)
+        self.assertEqual(self.step("criteria", {"criteria": ["Mine"], "base": base}, "jay", None).status_code, 403)
+        base["criteria"] = [{"id": c["id"], "text": c["text"]} for c in before]
+        r = self.step("criteria", {"criteria": ["Mine"], "base": base}, "jay", self.dev())
+        self.assertEqual(r.status_code, 200, r.text)
+
     def test_a_writer_handover_sends_one_fixed_sentence_never_the_checkpoint_text(self):
         self.ticket("IN_PROGRESS")
         self.task_agent()
@@ -687,6 +801,193 @@ class ControlRoomApi(PipelineApi):
         self.assertEqual(t["status"], "INBOX")
         self.assertIn("Kept in the task check", t["comments"][-1]["body"])
         self.assertEqual(self.get("/api/tasks/SV-056/work").json()["openQuestions"], 0)
+
+    def _chat_on(self):
+        from ccd import chat as chat_mod
+        self._base = base = tempfile.mkdtemp(prefix="quiet-list-")
+        self.daemon.chat = chat_mod.Chat(os.path.join(base, "chat.db"), os.path.join(base, "files"), 1 << 20)
+
+        def off():
+            self.daemon.chat.close()
+            self.daemon.chat = None
+            import shutil
+            shutil.rmtree(base)
+        self.addCleanup(off)
+
+    # CC-085: a Wednesday noon in Winnipeg, far enough ahead that every ticket made now has been quiet for months.
+    T0 = __import__("datetime").datetime(2027, 6, 16, 17, 0, tzinfo=__import__("datetime").timezone.utc).timestamp()
+    MARK = "MARK-7f3a"
+
+    def _list_at(self, at, started_ago=3600):
+        self.daemon.chat.clock = lambda: at
+        self.daemon.started = at - started_ago
+        return self.daemon.weekly_quiet_list()
+
+    def _dump(self):
+        db = self.tickets.db
+        return {t: db.execute(f"SELECT * FROM {t}").fetchall() for (t,) in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()}
+
+    def test_the_weekly_quiet_list_is_one_row_that_is_its_own_stamp_also_after_a_restart(self):
+        """CC-085 c16, c18, c19: one Messages row a week from ccd (not agent:cto), no title, nothing written to tasks.db."""
+        from ccd import chat as chat_mod
+        from ccd.store import Store
+        self._chat_on()
+        self.tickets.create("samvision", f"{self.MARK} client token: x", number=56, status="IN_PROGRESS")
+        before = self._dump()
+        msg = self._list_at(self.T0)
+        self.assertEqual((msg["conversation"], msg["side"], msg["author"], msg["ref"]), ("cto", "lead", "ccd", "quiet-list"))
+        lines = msg["text"].split("\n")
+        self.assertIn("written by no agent", lines[0])
+        self.assertEqual(lines[1], "Ticket pages: http://localhost:7777/ followed by each line's #/tasks/KEY")
+        self.assertEqual(msg["text"].count("http://localhost:7777"), 1)
+        self.assertRegex(lines[2], r"^SV-056 IN_PROGRESS \d+d #/tasks/SV-056$")
+        self.assertNotIn(self.MARK, msg["text"])                                       # no title, ever
+        self.assertEqual(self._dump(), before)                                         # c18: every table identical
+        events = self.store.since(0)
+        self.assertIn("chat.quiet_list", [e["kind"] for e in events])
+        self.assertNotIn("chat.reply", [e["kind"] for e in events])                    # that kind relays as the CTO
+        ev = next(e for e in events if e["kind"] == "chat.quiet_list")
+        self.assertEqual((ev["ref"], ev["project"]), (None, None))                     # tech review C6: no ref, project, key
+        self.assertNotIn("SV-056", json.dumps(ev))
+        self.assertNotIn("localhost", json.dumps(ev))
+        self.assertNotIn(self.MARK, json.dumps(events))
+        self.assertIsNone(self._list_at(self.T0 + 3 * 86400))
+        self.assertIsNone(self._list_at(self.T0 + 7 * 86400 - 60))                     # 6 d 23 h 59 m
+        self.store.close()                                                             # a ccd restart: both databases reopen
+        self.store = self.daemon.store = Store(self.store.path)
+        self.daemon.chat.close()
+        self.daemon.chat = chat_mod.Chat(os.path.join(self._base, "chat.db"), os.path.join(self._base, "files"), 1 << 20)
+        self.assertIsNone(self._list_at(self.T0 + 7 * 86400 - 60))
+        self.assertIsNotNone(self._list_at(self.T0 + 7 * 86400))                       # exactly a week
+        self.assertIsNone(self._list_at(self.T0 + 7 * 86400 + 5))                      # two calls in one tick: one list
+        self.assertEqual([m["author"] for m in self.daemon.chat.history("cto")], ["ccd", "ccd"])
+
+    def test_an_empty_list_writes_nothing_and_a_ticket_waiting_on_jay_a_gate_or_a_pause_is_left_out(self):
+        self._chat_on()
+        self.assertIsNone(self._list_at(self.T0))                                      # no tickets
+        self.ticket("INBOX")
+        self.step("ask", {"questions": ["Which?"]})                                    # waiting on Jay
+        self.assertIsNone(self._list_at(self.T0))
+        self.assertEqual(self.daemon.chat.history("cto"), [])
+        q = self.tickets.db.execute("SELECT id FROM ticket_questions").fetchone()[0]
+        self.tickets.db.execute("UPDATE ticket_questions SET answered_at=1, answer='x' WHERE id=?", (q,))
+        self.assertIsNotNone(self._list_at(self.T0))                                   # an empty one did not use up the week
+
+    def test_the_list_waits_15_minutes_after_start_and_has_no_quiet_hours(self):
+        """c19: no GitHub or quiet-hours conditions any more (answer 457), only the start hold."""
+        self._chat_on()
+        self.ticket("INBOX")
+        self.assertIsNone(self._list_at(self.T0, started_ago=899))                     # 14 min 59 s
+        msg = self._list_at(self.T0 + 10 * 3600, started_ago=900)                      # exactly 15 min, 23:00 in Winnipeg
+        self.assertIsNotNone(msg)
+        self.assertNotIn("GitHub", msg["text"])
+
+    def _bases(self):
+        return [n for n in (21, 100, 1000, 1001, 50000)]
+
+    def _addr(self, n):
+        return "https://" + "h" * (n - 8)
+
+    def _tickets(self, count, start=100000):
+        for n in range(start, start + count):
+            self.tickets.create("gyst", "t", number=n, status="READY_TO_IMPLEMENT")
+        self.tickets.db.execute("UPDATE tickets SET created_at=1 WHERE project='gyst'")   # 5-digit days
+
+    def test_150_worst_case_tickets_fit_for_any_link_base(self):
+        """CC-085 c16 (answer 457: fix the line cap): the address is printed once, so 150 whole lines fit at any length."""
+        import re
+        from ccd import chat as chat_mod
+        self._chat_on()
+        self._tickets(150)
+        self.daemon.notifier = type("N", (), {"conf": {}, "settings": None})()
+        for i, n in enumerate(self._bases()):
+            self.daemon.notifier.conf = {"link_base": self._addr(n)}
+            text = self._list_at(self.T0 + i * 7 * 86400)["text"]
+            lines = text.split("\n")
+            self.assertLessEqual(len(text), chat_mod.TEXT_MAX, n)
+            self.assertEqual(self.daemon.chat.history("cto")[-1]["text"], text)
+            for k in range(100000, 100150):
+                self.assertEqual(sum(1 for x in lines if re.fullmatch(rf"GYST-{k} READY_TO_IMPLEMENT \d{{5}}d #/tasks/GYST-{k}", x)), 1)
+            self.assertFalse(any(x.startswith("+") for x in lines), n)
+            self.assertEqual(self._addr(n) in lines[1], n <= 1000, n)                  # shown at 1,000, left out at 1,001
+            self.assertEqual(text.count(self._addr(n)), 1 if n <= 1000 else 0)
+
+    def test_400_tickets_end_in_whole_lines_and_a_count_at_every_link_base(self):
+        import re
+        from ccd import chat as chat_mod, tasks
+        self._chat_on()
+        self._tickets(400)
+        self.daemon.notifier = type("N", (), {"conf": {}, "settings": None})()
+        for i, n in enumerate(self._bases()):
+            self.daemon.notifier.conf = {"link_base": self._addr(n)}
+            text = self._list_at(self.T0 + i * 7 * 86400)["text"]
+            lines = text.split("\n")
+            self.assertLessEqual(len(text), chat_mod.TEXT_MAX, n)
+            shown = [x for x in lines if "/#/tasks/" in x or re.search(r" #/tasks/", x)]
+            shown = [x for x in shown if x.startswith("GYST-")]
+            self.assertTrue(all(re.fullmatch(r"(GYST-\d+) \S+ \d+d #/tasks/\1", x) for x in shown), n)   # never cut
+            self.assertRegex(lines[-1], r"^\+\d+ more$")
+            self.assertEqual(len(shown) + int(lines[-1][1:].split()[0]), 400, n)
+        # The arithmetic behind it, from the real limits: key 25, longest status, 5-digit days.
+        line = 25 + 1 + max(map(len, tasks.ALL_STATUSES)) + 1 + 6 + 1 + len("#/tasks/") + 25
+        head = 400 + len("Ticket pages: ") + 1000 + len("/ followed by each line's #/tasks/KEY")
+        self.assertLess(head + 150 * (line + 1) + 20, chat_mod.TEXT_MAX)
+
+    def test_an_odd_link_address_is_left_out_and_the_list_is_still_sent(self):
+        """Tech review C2: a newline, an invisible character or a credential in link_base would fail chat's text check at
+        every poll and no list would ever be sent."""
+        self._chat_on()
+        self.ticket("INBOX")
+        self.daemon.notifier = type("N", (), {"conf": {}, "settings": None})()
+        for i, bad in enumerate(("https://a.test\nhttps://b.test", "https://a.test\u200b", "https://u:p@h.test", "https://a b.test",
+                                     "https://token:7777", "https://secret=abcd.test")):
+            self.daemon.notifier.conf = {"link_base": bad}
+            msg = self._list_at(self.T0 + i * 7 * 86400)
+            self.assertIsNotNone(msg, repr(bad))
+            self.assertEqual(msg["text"].split("\n")[1],
+                             "Ticket pages: your Command Center address followed by each line's #/tasks/KEY")
+            self.assertNotIn("a.test", msg["text"])
+            self.assertNotIn("h.test", msg["text"])
+
+    def test_a_failed_write_leaves_no_stamp_and_a_failed_event_sends_no_second_list(self):
+        self._chat_on()
+        self.ticket("INBOX")
+        real = self.daemon.chat.add
+
+        def boom(*a, **kw):
+            raise RuntimeError(self.MARK)
+        self.daemon.chat.add = boom
+        with self.assertRaises(RuntimeError):
+            self._list_at(self.T0)
+        self.daemon.chat.add = real
+        self.assertEqual(self.daemon.chat.history("cto"), [])                          # no row, no stamp
+        self.daemon._event, ev = (lambda *a, **kw: (_ for _ in ()).throw(RuntimeError(self.MARK))), self.daemon._event
+        with self.assertRaises(RuntimeError):
+            self._list_at(self.T0 + 300)                                               # the row is written, the event is not
+        self.daemon._event = ev
+        self.assertEqual(len(self.daemon.chat.history("cto")), 1)
+        self.assertIsNone(self._list_at(self.T0 + 600))                                # the row is the stamp: no second list
+
+    def test_the_git_loop_goes_on_when_the_list_raises_and_logs_only_the_class_name(self):
+        from unittest import mock
+        self.daemon.cfg["git_seconds"] = 0.01
+        calls = []
+
+        def boom():
+            calls.append(1)
+            if len(calls) >= 2:
+                self.daemon._stopping = True   # stop only on the second pass
+            raise ValueError(self.MARK)
+        # Codex round 5: the loop must reach the sweep a second time. With the handler removed the first ValueError ends
+        # git_loop (portal.call re-raises), so there is no second call and no log line, and this test fails.
+        with mock.patch.object(self.daemon, "weekly_quiet_list", boom), self.assertLogs("ccd", "WARNING") as cm:
+            self.client.portal.call(self.daemon.git_loop)
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertTrue(any("weekly quiet list failed" in m for m in cm.output))
+        self.assertNotIn(self.MARK, "\n".join(cm.output))
+        self.assertIn("ValueError", "\n".join(cm.output))
+        self.daemon._stopping = False
 
     def test_the_task_check_sends_one_fixed_message_to_the_idle_coordinator(self):
         self.ticket("INBOX")

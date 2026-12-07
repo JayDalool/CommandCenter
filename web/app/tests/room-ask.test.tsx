@@ -7,7 +7,8 @@ vi.mock("../src/workspace/Terminal", () => ({ TerminalView: () => <div data-test
 import { PaneBody } from "../src/workspace/Room";
 import { app } from "../src/store/app";
 import { setDevSession } from "../src/api/developer";
-import { unlockDialogGone } from "../src/components/DevMode";
+import { UnlockDialog, unlockDialogGone } from "../src/components/DevMode";
+import React from "react";
 import type { WorkspaceProject } from "../src/api/types";
 import type { Room } from "../src/workspace/rooms";
 import { jsonResponse, state } from "./helpers";
@@ -79,4 +80,32 @@ it("offers no ask button when several sessions already exist", () => {
   open();
   expect(screen.getByText("SEVERAL SESSIONS")).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: /to start it/ })).toBeNull();
+});
+
+describe("Developer Mode, on this design (the ccd call carries only project and ticket)", () => {
+  // The dialog is mounted as the shell mounts it: its own `cc:dev-unlock` listener opens it, and the unlock runs the
+  // pressed action from the dialog, with no second press (the CC-107 test, ported to the fetch-based ask).
+  function Host() {
+    const [open, setOpen] = React.useState(false);
+    React.useEffect(() => {
+      const on = () => setOpen(true);
+      window.addEventListener("cc:dev-unlock", on);
+      return () => window.removeEventListener("cc:dev-unlock", on);
+    }, []);
+    return open ? <UnlockDialog onClose={() => setOpen(false)} /> : null;
+  }
+  it("locked: the press waits for unlock in the dialog, then sends once", async () => {
+    setDevSession(null);
+    vi.spyOn(app.api, "developerStatus").mockResolvedValue({ active: false, expiresIn: null, tokenFile: null } as never);
+    vi.spyOn(app.api, "unlock").mockResolvedValue({ ok: true, session: "s".repeat(43), expiresIn: 3600 } as never);
+    render(<><Host /><PaneBody room={room} tool="claude" proj={proj} active /></>);
+    fireEvent.click(button());
+    expect(fetchRequest).not.toHaveBeenCalled();
+    fireEvent.change(await screen.findByLabelText("Developer token"), { target: { value: "k".repeat(43) } });
+    fireEvent.click(screen.getByRole("button", { name: "Unlock and continue" }));  // the dialog runs the pressed action
+    await waitFor(() => expect(fetchRequest).toHaveBeenCalledTimes(1));
+    expect(fetchRequest).toHaveBeenCalledWith("/api/task-room/ask", expect.objectContaining({
+      method: "POST", body: JSON.stringify({ project: "commandcenter", ticket: "CC-107" }),
+    }));
+  });
 });
