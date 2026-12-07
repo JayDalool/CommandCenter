@@ -1114,6 +1114,43 @@ class Pipeline:
             raise TaskError(409, f"{head[:7]} is not the head of {pin} ({pr['head'][:7]})")
         return pin
 
+    @staticmethod
+    def _anchor(w):
+        """CC-075: the reviewed delivery PR this ticket already merged, or None. Records written before the
+        reviewed keys existed fall back to merge.pr when it is the PR review.pr named (review.pr survives rework)."""
+        m = w.get("merge") or {}
+        if m.get("reviewedPr"):
+            return str(m["reviewedPr"])
+        if "reviewed" not in m and m.get("pr") and str(w["review"].get("pr") or "").lower() == str(m["pr"]).lower():
+            return str(m["pr"])
+        return None
+
+    def _post_merge_guard(self, t, w, pr):
+        """CC-075: after a ticket's reviewed PR merged, a review or user check on any other PR is refused (409)
+        before anything changes. The route is a new ticket: a child's sibling, or a child of this ticket."""
+        anchor = self._anchor(w)
+        if not anchor:
+            return
+        ref = str((pr or {}).get("ref") or "")
+        if ref and ref.lower() == anchor.lower():
+            return
+        # Narrowed (recovery-cto, Jay's workflow): a fix PR after a FAILED VERIFICATION of the anchor stays on the same
+        # ticket. Only verify() records verify="fail"; a lead's block or a failed deploy never lifts the guard, and the
+        # failure must come after the anchor's merge event.
+        tid = self.ts._id_of(t["key"])
+        rows = self.db.execute("SELECT id, kind, data FROM ticket_events WHERE ticket_id=? AND kind IN "
+                               "('pipeline.merged','pipeline.blocked','pipeline.verified') ORDER BY id", (tid,)).fetchall()
+        anchor_id = max((i for i, _, d in rows if str(json.loads(d or "{}").get("pr") or "").lower() == anchor.lower()),
+                        default=None)
+        verdicts = [json.loads(d or "{}").get("verify") for i, k, d in rows
+                    if anchor_id is not None and i > anchor_id and k in ("pipeline.blocked", "pipeline.verified")]
+        verdicts = [v for v in verdicts if v in ("fail", "pass")]
+        if verdicts and verdicts[-1] == "fail":
+            return
+        parent = t.get("parent") or t["key"]
+        raise TaskError(409, f"{t['key']}'s reviewed PR {anchor} already merged; {ref or 'a PR with no visible ref'} "
+                             f"needs its own ticket: intake --parent {parent} (one PR per ticket)")
+
     def review(self, key, verdict, head, actor, findings=(), model=None, session=None, pr=None):
         if verdict not in ("APPROVE", "REQUEST_CHANGES"):
             raise TaskError(400, "verdict must be APPROVE or REQUEST_CHANGES")
@@ -1129,6 +1166,7 @@ class Pipeline:
         def fn(tid, t, w, at):
             self._need(t, ("IN_REVIEW", "READY_TO_MERGE"), "a review")
             pin = self._one_pr(tid, t, pr, head)
+            self._post_merge_guard(t, w, pr)
             impl = (w["roles"].get("implementer") or {})
             # CC-072: the refusal covers REQUEST_CHANGES too, so an implementer cannot write a review verdict
             # (and a cycle count) on its own ticket; only a fresh reviewer session may.
@@ -1328,11 +1366,16 @@ class Pipeline:
     def merged(self, key, pr_ref, sha=None):
         """A linked PR merged (the GitHub poll moved the ticket to VERIFYING): record it, close the merge gate."""
         def fn(tid, t, w, at):
-            work = {"merge": {"pr": pr_ref, "sha": sha, "at": at}}
+            rv = w["review"]
+            # CC-075: a reviewed delivery PR becomes the anchor; a stray unreviewed merge never replaces it.
+            anchor = self._anchor(w)
+            reviewed = rv["verdict"] == "APPROVE" and str(rv.get("pr") or "").lower() == str(pr_ref).lower()
+            merge = {"pr": pr_ref, "sha": sha, "at": at, "reviewed": reviewed,
+                     "reviewedPr": pr_ref if reviewed else anchor}
+            work = {"merge": merge}
             if w["gate"] == "merge":
                 work.update(gate=None, gate_reason=None)
             events = [("pipeline.merged", f"{pr_ref} merged", {"pr": pr_ref, "sha": sha})]
-            rv = w["review"]
             if rv["verdict"] != "APPROVE":
                 events.append(("pipeline.unreviewed_merge", f"{pr_ref} merged without a recorded approval", {}))
             return {}, work, events
@@ -1366,7 +1409,9 @@ class Pipeline:
                 return {}, {}, [("pipeline.unreviewed_merge",
                                  f"{pin} merged at {head[:7]} without an approval of that PR at that head; "
                                  f"the lead moves {t['key']} by hand", {"pr": pin, "head": head})]
-            work = {"merge": {"pr": pin, "sha": sha, "at": at}}
+            # CC-075: this merge was approved at this head, so it becomes the anchor (a later reviewed fix replaces an older one).
+            work = {"merge": {"pr": pin, "sha": sha, "at": at, "reviewed": True,
+                              "reviewedPr": pin}}
             if w["gate"] == "merge":
                 work.update(gate=None, gate_reason=None)
             return {"status": "VERIFYING"}, work, [("pipeline.merged", f"{pin} merged", {"pr": pin, "sha": sha})]
@@ -1386,10 +1431,11 @@ class Pipeline:
             if result == "fail":
                 reason = f"verification failed: {evidence}"[:300]
                 work.update(gate="failure", gate_reason=reason, blocked={"stage": "VERIFY", "reason": reason, "at": at})
-                return {"status": "BLOCKED"}, work, [("pipeline.blocked", reason, {"stage": "VERIFY"})]
+                # CC-075: verify="fail" is what lets a fix PR on this ticket through the post-merge guard.
+                return {"status": "BLOCKED"}, work, [("pipeline.blocked", reason, {"stage": "VERIFY", "verify": "fail"})]
             status, more, events = self._after_verify(t, w)
             work.update(more)
-            return status, work, [("pipeline.verified", "verification passed", {})] + events
+            return status, work, [("pipeline.verified", "verification passed", {"verify": "pass"})] + events
         return self._tx(key, actor, fn)
 
     def _after_verify(self, t, w):
@@ -2341,6 +2387,7 @@ class Pipeline:
         def fn(tid, t, w, at):
             self._need(t, ("IN_REVIEW",), "a user check")
             self._one_pr(tid, t, pr, head)
+            self._post_merge_guard(t, w, pr)
             f = self._flow(tid)
             if "userCheck" not in flow_mod.route(f["size"], policy(t)):
                 raise TaskError(409, f"{t['key']}'s route has no user check")
