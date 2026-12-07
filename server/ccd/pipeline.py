@@ -1363,6 +1363,31 @@ class Pipeline:
             {}, {}, [("pipeline.auto_merged", f"{pr_ref} merged by ccd at {str(head)[:7]} ({checks})",
                       {"head": head, "pr": pr_ref, "ci": ci})]))
 
+    def approved_at_head(self, key, head):
+        """CC-110: "approved" for the base-change alert: the ticket's latest pipeline.review is APPROVE at this PR head."""
+        if not isinstance(head, str) or not head:
+            return False
+        r = self.db.execute("SELECT data FROM ticket_events WHERE ticket_id=(SELECT id FROM tickets WHERE key=?) "
+                            "AND kind='pipeline.review' ORDER BY id DESC LIMIT 1", (str(key).upper(),)).fetchone()
+        if not r:
+            return False
+        d = json.loads(r[0] or "{}")
+        return d.get("verdict") == "APPROVE" and str(d.get("head") or "").lower() == head.lower()
+
+    def base_changed(self, key, pr_ref, base, target, stage):
+        """CC-110: a delivery PR (approved or pinned) has a base other than the project branch. Written by the GitHub
+        poll only, once per (PR, base, stage). The merge decision is not touched here."""
+        def fn(tid, t, w, at):
+            for (d,) in self.db.execute("SELECT data FROM ticket_events WHERE ticket_id=? AND kind='pipeline.base_changed'",
+                                        (tid,)).fetchall():
+                x = json.loads(d or "{}")
+                if x.get("pr") == pr_ref and x.get("base") == base and x.get("stage") == stage:
+                    return {}, {}, []
+            where = "before it merged" if stage == "before_merge" else "after it merged"
+            return {}, {}, [("pipeline.base_changed", f"{pr_ref} base is {base}, not {target}, {where}",
+                             {"pr": pr_ref, "base": base, "target": target, "stage": stage})]
+        return self._tx(key, "system:automation", fn)
+
     def merged(self, key, pr_ref, sha=None):
         """A linked PR merged (the GitHub poll moved the ticket to VERIFYING): record it, close the merge gate."""
         def fn(tid, t, w, at):
