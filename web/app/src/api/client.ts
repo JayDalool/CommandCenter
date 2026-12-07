@@ -294,6 +294,7 @@ export class Api {
 
   // ---------- Claude input (Developer Mode) and terminals ----------
   prompt(agentId: string, text: string) { return this.req<{ ok: true }>("POST", "/api/action/prompt", { agentId, text }); }
+  askTaskRoom(project: string, ticket: string) { return this.req<{ ok: true }>("POST", "/api/task-room/ask", { project, ticket }); }
   key(agentId: string, key: "esc" | "enter") { return this.req<{ ok: true }>("POST", "/api/action/key", { agentId, key }); }
   ptyList() { return this.req<{ sessions: PtySession[]; enabled: boolean }>("GET", "/api/pty"); }
   adoptCoordinator(project: string, sessionId: string) {

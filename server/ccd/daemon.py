@@ -3709,6 +3709,62 @@ class Daemon(LeadChat, HqDaemon):
             raise ActionError(502, f"herdr refused: {e}")
         return {"ok": True, "agentId": pid}
 
+    async def act_task_room_ask(self, project, ticket):
+        """Ask the current lead to start a task session using the fixed CC-107 message."""
+        proj = self._project(project)
+        if proj is None:
+            raise ActionError(404, "Unknown project.")
+        if not isinstance(ticket, str) or not TICKET_KEY_RE.fullmatch(ticket):
+            raise ActionError(400, "A valid ticket key is required.")
+        tasks = self._need_tasks()
+        if not tasks.exists(ticket):
+            raise ActionError(404, "Unknown ticket.")
+        if tasks.get(ticket)["project"] != project:
+            raise ActionError(409, "That ticket belongs to another project.")
+        self._not_paused(project, "task room requests")
+        self._throttle(f"task-room-ask:{project}")
+        if not self.herdr_state["ok"]:
+            raise ActionError(503, "herdr unreachable")
+
+        await self.resync("action")
+        r = coordinators.resolution(proj, self.panes)
+        if r["state"] == "multiple":
+            raise ActionError(409, "Several possible project leads are running. Select the lead in Workspace and try again.")
+        if r["state"] != "ready":
+            raise ActionError(409, "No project lead is identified. Check the project lead in Workspace and try again.")
+        pid = r["paneId"]
+        moved = "The project lead moved or left its pane. Try again."
+        try:
+            agent = await self._fresh_agent(pid)
+        except ActionError as e:
+            if e.status != 404:
+                raise
+            raise ActionError(409, moved) from None
+        # CC-109: _fresh_agent takes a second snapshot. A different Claude can now occupy the same pane.
+        current = coordinators.resolution(proj, self.panes)
+        if (current["state"], current["paneId"], current["sessionId"]) != ("ready", pid, r["sessionId"]):
+            raise ActionError(409, moved)
+        if agent["status"] == "blocked":
+            raise ActionError(409, "The project lead is waiting on a question. Answer it before trying again.")
+        if agent["status"] not in ("idle", "done"):
+            raise ActionError(409, "The project lead is not idle. Wait until it is idle and try again.")
+
+        lead, key = coordinators.canonical(proj), ticket.lower()
+        text = (f"Start the Claude task session for {ticket}. "
+                f"Start Claude in a new herdr pane, then name that new agent {key} (herdr agent rename <new pane> {key}); "
+                f"Command Center's Task Room attaches to that name. The project lead (canonical name {lead}) never "
+                f"renames its own agent or pane: Command Center finds it by its recorded session, then by that name. "
+                f"Then continue {ticket} in that new session from its recorded work state "
+                f"(python -m ccd.pipeline_cli work {ticket}).")
+        self._event("action", "action.task_room_ask", f"task session requested from {lead}", project=project,
+                    ref=ticket, agent_id=pid, data={"count": len(text)})
+        self._broker("pane.input", project, f"task room {ticket} -> coordinator pane {pid}")
+        try:
+            await self.herdr.prompt(pid, text)
+        except (OSError, herdr_mod.HerdrError, asyncio.TimeoutError):
+            raise ActionError(502, "herdr could not deliver the task room message.") from None
+        return {"ok": True}
+
     async def act_key(self, ident, key):
         """One whitelisted key into a Claude pane: esc (interrupt) or enter."""
         k = self.KEYS.get(str(key or "").lower())
