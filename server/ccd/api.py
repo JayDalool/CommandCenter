@@ -1,6 +1,6 @@
 """The HTTP and WebSocket surface. This file IS the list of what ccd can do.
 
-    GET  /api/health                 no token; booleans, ages and counters only
+    GET  /api/health                 no token; booleans, ages, counters and the live build id and commit (CC-125)
     GET  /api/state                  full bootstrap
     GET  /api/activity               event history
     GET  /api/agents/{id}/tail       on-demand pane output, redacted, never stored
@@ -484,9 +484,27 @@ def ui_dir():
     return Path(__file__).resolve().parents[2] / "web" / "app" / "dist"
 
 
+def release_build():
+    """CC-125: which UI build is live, for /api/health. deploy-web.sh names each release <stamp>-<rev>[-dirty], and
+    the `current` link points at it; the rev is the commit the build was made from. The response carries only the
+    folder name and the commit, never a path. Both are null when the link is missing or does not name a build, so a
+    deploy that did not record one shows null rather than a guess."""
+    share = Path(os.environ.get("CCD_SHARE_DIR", Path.home() / ".local" / "share" / "command-center"))
+    try:
+        target = (share / "web" / "current").resolve(strict=True)
+    except OSError:
+        return {"id": None, "commit": None}
+    m = re.fullmatch(r"(\d{8}T\d{6}Z)-([0-9a-f]{7,40})(-dirty)?", target.name)
+    if not m:
+        return {"id": None, "commit": None}
+    return {"id": target.name, "commit": m.group(2)}
+
+
 def create_app(daemon, token, port, lifespan=None, ui=None):
     async def health(request):
-        return _json(daemon.health())
+        body = daemon.health()
+        body["build"] = release_build()  # CC-125: the live UI build, so a deploy can be checked from the endpoint
+        return _json(body)
 
     async def state(request):
         if daemon.snap is None:

@@ -345,6 +345,38 @@ class Reads(NoLiveData, ApiBase):
         self.assertIn("calls", h)
         self.assertNotIn("token", json.dumps(h).lower())
 
+    def _release(self, share, name):
+        """A throwaway UI release folder named like deploy-web.sh's, with `current` pointing at it (CC-125)."""
+        rel = os.path.join(share, "web", "releases", name)
+        os.makedirs(rel, exist_ok=True)
+        with open(os.path.join(rel, "index.html"), "w") as f:
+            f.write("<!doctype html>")
+        link = os.path.join(share, "web", "current")
+        if os.path.islink(link):
+            os.remove(link)
+        os.symlink(rel, link)
+
+    def test_health_reports_the_live_build_id_and_commit(self):
+        with tempfile.TemporaryDirectory() as share, mock.patch.dict(os.environ, {"CCD_SHARE_DIR": share}):
+            self._release(share, "20261207T114320Z-b153d3f")
+            raw = self.client.get("/api/health", headers=HOST)
+            self.assertEqual(raw.json()["build"], {"id": "20261207T114320Z-b153d3f", "commit": "b153d3f"})
+            self.assertNotIn(share, raw.text, "the response names the folder, never its path")
+            self.assertNotIn("/", json.dumps(raw.json()["build"]))
+
+    def test_health_build_changes_with_the_release(self):
+        with tempfile.TemporaryDirectory() as share, mock.patch.dict(os.environ, {"CCD_SHARE_DIR": share}):
+            self._release(share, "20261207T114320Z-b153d3f")
+            self.assertEqual(self.client.get("/api/health", headers=HOST).json()["build"]["commit"], "b153d3f")
+            self._release(share, "20261207T074334Z-7a6b784")
+            self.assertEqual(self.client.get("/api/health", headers=HOST).json()["build"]["commit"], "7a6b784")
+
+    def test_health_build_is_null_when_no_release_names_one(self):
+        with tempfile.TemporaryDirectory() as share, mock.patch.dict(os.environ, {"CCD_SHARE_DIR": share}):
+            self.assertEqual(self.client.get("/api/health", headers=HOST).json()["build"], {"id": None, "commit": None})
+            self._release(share, "manual-HEAD")
+            self.assertEqual(self.client.get("/api/health", headers=HOST).json()["build"], {"id": None, "commit": None})
+
     def test_health_gates_are_two_integers_and_nothing_else(self):
         self.assertEqual(self.client.get("/api/health", headers=HOST).json()["gates"], {"open": 0, "last": 0})
         k = self.tickets.create("gyst", "Risky change", labels=["migration"])[0]["key"]
