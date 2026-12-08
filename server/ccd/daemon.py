@@ -3787,7 +3787,13 @@ class Daemon(LeadChat, HqDaemon):
         self._broker("pane.input", project, f"task room {ticket} -> coordinator pane {pid}")
         try:
             await self.herdr.prompt(pid, text)
-        except (OSError, herdr_mod.HerdrError, asyncio.TimeoutError):
+        except (OSError, herdr_mod.HerdrError, asyncio.TimeoutError) as e:
+            # CC-130: a failed delivery is logged as action.failed, as _to_coordinator does (the audit trail must show it).
+            self._event("action", "action.failed", f"task room ask to {lead} failed", severity="warn",
+                        project=project, ref=ticket, agent_id=pid,
+                        # CC-130 review: HerdrError can carry the remote's own text; the audit event stores only the
+                        # exception class, never its message (EventStore.append keeps the error key unsanitized).
+                        data={"kind": "task_room_ask", "error": type(e).__name__})
             raise ActionError(502, "herdr could not deliver the task room message.") from None
         return {"ok": True}
 

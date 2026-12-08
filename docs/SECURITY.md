@@ -249,7 +249,7 @@ browser does not copy `sessionStorage` into it.
   above.
 - **The terminal and file writes keep short limits.** A remembered session older than 8 hours since the token was
   last typed can still approve and answer, but the live terminal (`WS /api/pty/*`), typing a free-text prompt into a Claude pane
-  (`/api/action/prompt`, which can make that agent run anything) and every file write
+  (`/api/action/prompt`, which can make that agent run anything; `/api/task-room/ask`, which asks the project lead to start a task session) and every file write
   (`/api/files/save|upload|mkdir|rename|duplicate|remove`, `/api/scm/*`) refuse it: 403 `{reenter: true}`, and an
   open terminal closes with code 4412. Typing the token again (`POST /api/developer/unlock` with the same
   `X-CCD-Developer`) re-proves that session in place for another 8 hours. The page sends `reprove: true` for this, so a session locked
@@ -284,7 +284,7 @@ A page cannot mint a code: minting needs both tokens, which only a process runni
 address with a fresh code, which only Command Center's own origin can read.
 
 **What reaches a Claude pane.** Typing into Claude stays a Developer action:
-`POST /api/action/prompt` (DEVELOPER), the terminals (DEVELOPER), and Jay's
+`POST /api/action/prompt` (DEVELOPER), `POST /api/task-room/ask` (DEVELOPER; it asks the project lead to start a task session and never names a pane), the terminals (DEVELOPER), and Jay's
 answers to Claude's questions — `POST /api/tasks/{key}/answers` needs `jay`
 **and** Developer Unlock, and only ever goes to the ticket's EXISTING task
 session (named after the key, e.g. `sv-071`, via herdr `agent.prompt` on an
