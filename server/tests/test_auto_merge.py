@@ -784,6 +784,22 @@ class BaseChangedPoll(Base):
         self.poll(self.pr(7, "feature/x"))
         self.assertEqual(len(self.alerts(k, "before_merge")), 1, "one alert across two polls")
 
+    async def test_a_cached_snapshot_from_before_this_start_raises_no_alert(self):
+        # CC-110 review: at startup self.gh holds the persisted GitHub data. A base alert from that cached snapshot
+        # would fire before GitHub confirms the PR's base, and would use up its dedup key. A snapshot taken after
+        # this process started is the only one that may raise it.
+        k = self.ready(number=7, cache=False)
+        self.daemon.started = time.time()
+        if not any(p["key"] == "commandcenter" for p in self.daemon.cfg["projects"]):
+            self.daemon.cfg["projects"].append({"key": "commandcenter", "repo": REPO})
+        self.daemon.gh["commandcenter"] = {"data": {"prs": [self.pr(7, "feature/x")], "merged": []},
+                                           "asOf": self.daemon.started - 600, "error": None}
+        self.daemon._ticket_automation()
+        self.assertEqual(self.alerts(k), [], "a cached snapshot from before this start alerts nothing")
+        self.daemon.gh["commandcenter"]["asOf"] = time.time() + 1   # the same PR, from a snapshot taken now
+        self.daemon._ticket_automation()
+        self.assertEqual(len(self.alerts(k, "before_merge")), 1, "a fresh snapshot alerts once")
+
     async def test_an_unapproved_pr_retargeted_is_silent(self):
         k = self.ready(number=7, cache=False)
         self.poll(self.pr(7, "feature/x", head="1" * 40))   # the approval was for HEAD, this PR is a new head
