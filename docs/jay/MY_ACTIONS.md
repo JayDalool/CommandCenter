@@ -2,6 +2,8 @@
 
 Steps only Jay can do. Newest first. Delete a line when it's done.
 
+- [ ] CC-122 · Check /#/qc on phone and desktop after deploy f3b0d4e · https://github.com/JayDalool/CommandCenter/pull/183
+- [ ] CC-114 · Live Slack checks c1, c4, c6 after deploy f3b0d4e · https://github.com/JayDalool/CommandCenter/blob/main/docs/runbooks/slack-and-ntfy.md
 - [ ] CC-105 · 1/7 Before deploy: check checkout .git/config; no zaylolabs config entry · docs/runbooks/zaylolabs-onboarding.md
 - [ ] CC-105 · 2/7 Say whether a push to main deploys the website · docs/runbooks/zaylolabs-onboarding.md
 - [ ] CC-105 · 3/7 After deploy: check the checkout, add config entry, restart · docs/runbooks/zaylolabs-onboarding.md
