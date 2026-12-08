@@ -113,7 +113,25 @@ it("sends nothing while Developer Mode is locked", () => {
   expect(button()).toBeEnabled();
 });
 
+// CC-126: the label names the lead as the live store has it now, not the name from the workspace load.
+it("the button names the lead as it is now, after a rename in the live store", () => {
+  open({ ...proj, coordinator: { id: "old-pane", name: "old-lead-name", status: "idle", cwd: null } });
+  expect(button()).toHaveTextContent("Ask command-center to start it");
+  act(() => {
+    const s = state();
+    s.agents = [];
+    s.coordinators = { commandcenter: { name: "renamed-lead", paneId: "old-pane", status: "idle", canonical: true } };
+    app.store.patch({ state: s });
+  });
+  expect(button()).toHaveTextContent("Ask renamed-lead to start it");
+});
+
 it("keeps the empty-state text and coordinator label", () => {
+  // No live lead in the store: the label falls back to the name from the workspace load (CC-126 keeps that fallback).
+  const s = state();
+  s.agents = [];
+  s.coordinators = {};
+  app.store.patch({ state: s });
   open();
   expect(screen.getByText("NO TASK SESSION")).toBeInTheDocument();
   expect(screen.getByText("No Claude task session for CC-107 is running (it would be named cc-107). Command Center never starts one itself.")).toBeInTheDocument();
