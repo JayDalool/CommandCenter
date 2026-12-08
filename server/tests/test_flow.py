@@ -1307,3 +1307,54 @@ class Cli(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BaseChangedAlert(Base):
+    """CC-110: a delivery PR (approved at its head, or pinned) whose base is not the project branch raises one
+    pipeline.base_changed per (PR, base, stage). Only the GitHub poll writes it; the merge decision is untouched."""
+    B = "JayDalool/SamVisionAI#5"
+
+    def test_approved_at_head_needs_the_latest_review_to_be_an_approve_at_that_head(self):
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        self.assertFalse(self.pl.approved_at_head(k, HEAD, self.B))
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr={"ref": self.B, "head": HEAD, "ciGreen": True, "draft": False})
+        self.assertTrue(self.pl.approved_at_head(k, HEAD, self.B))
+        self.assertFalse(self.pl.approved_at_head(k, "1" * 40, self.B), "a new head is not approved")
+        self.assertFalse(self.pl.approved_at_head(k, "", self.B), "no head, no approval")
+
+    def test_one_event_per_pr_base_and_stage(self):
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        _, _, ev = self.pl.base_changed(k, self.B, "feature/x", "main", "before_merge")
+        self.assertEqual([e[0] for e in ev], ["pipeline.base_changed"])
+        self.assertEqual(ev[0][2], {"pr": self.B, "base": "feature/x", "target": "main", "stage": "before_merge"})
+        _, _, again = self.pl.base_changed(k, self.B, "feature/x", "main", "before_merge")
+        self.assertEqual(again, [], "a second poll writes nothing")
+        _, _, after = self.pl.base_changed(k, self.B, "feature/x", "main", "after_merge")
+        self.assertEqual([e[2]["stage"] for e in after], ["after_merge"], "the merge stage is a separate event")
+
+    def test_a_repeat_poll_writes_nothing_and_leaves_the_ticket_untouched(self):
+        # CC-110 review: a repeat base-change poll must not open the write transaction (it used to touch updated_at
+        # and insert a work row on every poll).
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        self.pl.base_changed(k, self.B, "feature/x", "main", "before_merge")
+        before = self.ts.get(k)["updatedAt"] if "updatedAt" in self.ts.get(k) else None
+        before_row = self.ts.db.execute("SELECT COUNT(*) FROM ticket_work").fetchone()[0]
+        self.pl.base_changed(k, self.B, "feature/x", "main", "before_merge")
+        self.assertEqual(self.ts.db.execute("SELECT COUNT(*) FROM ticket_work").fetchone()[0], before_row)
+        if before is not None:
+            self.assertEqual(self.ts.get(k)["updatedAt"], before, "a repeat poll does not touch the ticket")
+
+    def test_the_merge_decision_is_unchanged_by_the_alert(self):
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr={"ref": self.B, "head": HEAD, "ciGreen": True, "draft": False})
+        self.pl.base_changed(k, self.B, "feature/x", "main", "before_merge")
+        self.assertEqual(self.pl.merged_pr(k), None, "an alert records no merge")
+        self.assertTrue(self.pl.approved_at_head(k, HEAD, self.B), "the approval itself is unchanged")

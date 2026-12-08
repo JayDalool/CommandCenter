@@ -1747,8 +1747,11 @@ class Daemon(LeadChat, HqDaemon):
             if self.pipeline.pins().get(pin.lower()) != ticket["key"] or not entry or entry.get("error") is not None \
                     or not entry.get("asOf") or entry["asOf"] < self.started:
                 return []
+            target = (self._project(ticket["project"]) or {}).get("branch") or "main"
             for pr in (entry.get("data") or {}).get("prs") or []:
                 if isinstance(pr, dict) and f"{slug}#{pr.get('number')}".lower() == pin.lower():
+                    if pr.get("baseRefName") and pr["baseRefName"] != target:
+                        return []  # CC-110: a retargeted pin is not held for Merge ready; the poll alerts once
                     return [self._pr_of(pin, pr)]
             return []
         g = (self.gh.get(ticket["project"]) or {}).get("data") or {}
@@ -2458,7 +2461,7 @@ class Daemon(LeadChat, HqDaemon):
                                                       "pipeline.unreviewed_merge", "pipeline.questions",
                                                       "pipeline.deploy_requested", "pipeline.replan",
                                                       "pipeline.auto_merge_held", "pipeline.auto_merged",
-                                                      "pipeline.auto_merge_failed") else "info")
+                                                      "pipeline.auto_merge_failed", "pipeline.base_changed") else "info")
         if events:
             self._record_soon(ticket["key"])
             self._shadow_record(ticket, events)
@@ -3245,6 +3248,7 @@ class Daemon(LeadChat, HqDaemon):
                     ref = f"{p['repo']}#{n}"
                     if ref.lower() in pins:
                         if fresh:
+                            self._base_alert(pins[ref.lower()], ref, pr.get("baseRefName"), "before_merge")  # CC-110
                             self._pin_open(pins[ref.lower()], pr, ref)
                         continue
                     keys = [k for k in self.tasks.pr_keys(pr.get("title", ""), pr.get("headRefName", "")) if mine(k)
@@ -3264,6 +3268,8 @@ class Daemon(LeadChat, HqDaemon):
                                                    "system:automation", trigger=f"PR #{n} title or branch leads with {k}")
                             self._task_event("task.updated", t, f"linked PR #{n}", {"kind": "links"})
                         if pr.get("baseRefName") and pr["baseRefName"] != target:
+                            if fresh and self.pipeline.participating(k) and self.pipeline.approved_at_head(k, pr_state["head"], ref):
+                                self._base_alert(k, ref, pr["baseRefName"], "before_merge")  # CC-110
                             continue  # linked for context; a stacked PR is not this ticket's delivery
                         t = self.tasks.get(k)
                         if not t["branch"] and pr.get("headRefName"):
@@ -3302,11 +3308,17 @@ class Daemon(LeadChat, HqDaemon):
                     # ticket's delivery, and pin_merged still needs an approval at the merged head.
                     if ref.lower() in pins:
                         if fresh:
+                            self._base_alert(pins[ref.lower()], ref, m.get("baseRefName"), "after_merge")  # CC-110
                             self._pipeline_result(*self.pipeline.pin_merged(
                                 pins[ref.lower()], ref, m.get("headRefOid"), (m.get("mergeCommit") or {}).get("oid")))
                         continue
                     base = m.get("baseRefName")
                     if base != target:
+                        for k in self.tasks.pr_keys(m.get("title", ""), m.get("headRefName") or "") + \
+                                self.tasks.keys_linked("github", "pr", ref):
+                            if fresh and mine(k) and k not in pinned and self.pipeline.participating(k) \
+                                    and self.pipeline.approved_at_head(k, m.get("headRefOid"), ref):
+                                self._base_alert(k, ref, base, "after_merge")  # CC-110
                         if base:
                             # Merged into a feature branch (a stacked PR) before it was ever seen open: keep it as
                             # related work, once (has_link makes a later poll a no-op), and move nothing.
@@ -3343,6 +3355,7 @@ class Daemon(LeadChat, HqDaemon):
                 try:
                     ref = f"{entry['slug']}#{pr['number']}"
                     if ref.lower() in pins:
+                        self._base_alert(pins[ref.lower()], ref, pr.get("baseRefName"), "before_merge")  # CC-110
                         self._pin_open(pins[ref.lower()], pr, ref)
                 except Exception as e:  # noqa: BLE001
                     log.warning(json.dumps({"msg": "ticket automation skipped a pinned PR", "error": repr(e)[:200]}))
@@ -3350,10 +3363,21 @@ class Daemon(LeadChat, HqDaemon):
                 try:
                     ref = f"{entry['slug']}#{m['number']}"
                     if ref.lower() in pins:
+                        self._base_alert(pins[ref.lower()], ref, m.get("baseRefName"), "after_merge")  # CC-110
                         self._pipeline_result(*self.pipeline.pin_merged(
                             pins[ref.lower()], ref, m.get("headRefOid"), (m.get("mergeCommit") or {}).get("oid")))
                 except Exception as e:  # noqa: BLE001
                     log.warning(json.dumps({"msg": "ticket automation skipped a pinned merge", "error": repr(e)[:200]}))
+
+    def _base_alert(self, owner, pr_ref, base, stage):
+        """CC-110: a delivery PR (approved or pinned) whose base is not the project branch. Called only from the GitHub
+        poll; the pipeline writes it once per (PR, base, stage) and the notifier posts it."""
+        if not base or not owner or not self.tasks.exists(owner):
+            return
+        target = (self._project(self.tasks.get(owner)["project"]) or {}).get("branch") or "main"
+        if base == target:
+            return
+        self._pipeline_result(*self.pipeline.base_changed(owner, pr_ref, base, target, stage))
 
     def _pin_open(self, owner, pr, ref):
         """CC-071: a pinned PR is open: its owner reaches review on the PR's first or a new head, and its recorded
@@ -3362,6 +3386,8 @@ class Daemon(LeadChat, HqDaemon):
         st = dict(self._pr_of(pin or ref, pr))
         if not pin or not self.tasks.exists(owner):
             return
+        if pr.get("baseRefName") and pr["baseRefName"] != ((self._project(self.tasks.get(owner)["project"]) or {}).get("branch") or "main"):
+            return  # CC-110: a retargeted pin is not this ticket's delivery; the poll's base alert says so once
         # CC-071 (Codex round 5): a poll node without a head is not an observation; "" would count as a new
         # head and move the pinned ticket to review.
         if not st["head"]:

@@ -756,3 +756,80 @@ class SlackReplays(ReplyBase):
         for text in ("merge?", "ok", "merge it but wait", "merge after lunch", "yes"):
             self.assertNotEqual(self.reply(text, ts)["did"], "approved_merge", text)
         self.assertEqual((self.d.merged, self.d.confirmed), ([], []))
+
+
+class BaseChangedPoll(Base):
+    """CC-110: the GitHub poll alerts once per delivery PR (approved at its head, or pinned) whose base is not the
+    project branch. A pinned PR on another base is not returned for Merge ready; a reads never write the alert."""
+
+    def poll(self, *prs, merged=()):
+        # The poll walks cfg["projects"]; these tickets live in commandcenter, which the Merges fixture leaves out.
+        if not any(p["key"] == "commandcenter" for p in self.daemon.cfg["projects"]):
+            self.daemon.cfg["projects"].append({"key": "commandcenter", "repo": REPO})
+        self.daemon.gh["commandcenter"] = {"data": {"prs": list(prs), "merged": list(merged)},
+                                           "asOf": time.time() + 1, "error": None}
+        self.daemon._ticket_automation()
+
+    def pr(self, number, base, head=HEAD, title="Add tests"):
+        return {"number": number, "title": title, "headRefName": f"cc-{number}-tests", "headRefOid": head,
+                "baseRefName": base, "statusCheckRollup": [], "isDraft": False, "reviewDecision": "APPROVED"}
+
+    def alerts(self, key, stage=None):
+        return [e for e in self.tickets.get(key)["timeline"] if e["kind"] == "pipeline.base_changed"
+                and (stage is None or e["data"].get("stage") == stage)]
+
+    async def test_an_approved_pr_retargeted_before_merge_alerts_once(self):
+        k = self.ready(number=7, cache=False)
+        self.poll(self.pr(7, "feature/x"))
+        self.poll(self.pr(7, "feature/x"))
+        self.assertEqual(len(self.alerts(k, "before_merge")), 1, "one alert across two polls")
+
+    async def test_a_cached_snapshot_from_before_this_start_raises_no_alert(self):
+        # CC-110 review: at startup self.gh holds the persisted GitHub data. A base alert from that cached snapshot
+        # would fire before GitHub confirms the PR's base, and would use up its dedup key. A snapshot taken after
+        # this process started is the only one that may raise it.
+        k = self.ready(number=7, cache=False)
+        self.daemon.started = time.time()
+        if not any(p["key"] == "commandcenter" for p in self.daemon.cfg["projects"]):
+            self.daemon.cfg["projects"].append({"key": "commandcenter", "repo": REPO})
+        self.daemon.gh["commandcenter"] = {"data": {"prs": [self.pr(7, "feature/x")], "merged": []},
+                                           "asOf": self.daemon.started - 600, "error": None}
+        self.daemon._ticket_automation()
+        self.assertEqual(self.alerts(k), [], "a cached snapshot from before this start alerts nothing")
+        self.daemon.gh["commandcenter"]["asOf"] = time.time() + 1   # the same PR, from a snapshot taken now
+        self.daemon._ticket_automation()
+        self.assertEqual(len(self.alerts(k, "before_merge")), 1, "a fresh snapshot alerts once")
+
+    async def test_an_unapproved_pr_retargeted_is_silent(self):
+        k = self.ready(number=7, cache=False)
+        self.poll(self.pr(7, "feature/x", head="1" * 40))   # the approval was for HEAD, this PR is a new head
+        self.assertEqual(self.alerts(k), [])
+
+    async def test_a_pinned_pr_retargeted_is_not_returned_for_merge_ready_and_alerts_before_merge(self):
+        k = self.ready(number=7, pin=True, cache=False)
+        self.poll(self.pr(7, "feature/x"))
+        self.assertEqual(self.daemon._ticket_prs(self.tickets.get(k)), [], "a retargeted pin is not held")
+        self.assertEqual(len(self.alerts(k, "before_merge")), 1)
+
+    async def test_an_approved_pr_merged_into_another_branch_alerts_after_merge(self):
+        k = self.ready(number=7, cache=False)
+        self.poll(merged=[self.pr(7, "feature/x")])
+        self.assertEqual(len(self.alerts(k, "after_merge")), 1)
+
+    async def test_a_pinned_pr_merged_into_another_branch_alerts_after_merge(self):
+        k = self.ready(number=7, pin=True, cache=False)
+        self.poll(merged=[self.pr(7, "feature/x")])
+        self.assertEqual(len(self.alerts(k, "after_merge")), 1)
+
+    async def test_a_merge_into_main_records_no_base_alert(self):
+        k = self.ready(number=7, cache=False)
+        self.poll(merged=[self.pr(7, "main")])
+        self.assertEqual(self.alerts(k), [])
+
+    async def test_the_alert_is_an_action_event_on_the_activity_feed(self):
+        self.ready(number=7, cache=False)
+        self.poll(self.pr(7, "feature/x"))
+        rows = [e for e in self.store.since(0) if e["kind"] == "task.pipeline"
+                and (e.get("data") or {}).get("kind") == "pipeline.base_changed"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["severity"], "action")

@@ -671,6 +671,22 @@ class TaskRoomAsk(unittest.IsolatedAsyncioTestCase):
         self.assertIn("(canonical name lead-x)", message)
         self.assertNotIn("(canonical name samvision)", message)
 
+    async def test_base_alert_is_one_action_event_on_the_activity_feed(self):
+        # CC-110 API-level: the alert the poll writes reaches /api/activity as one action event, with its PR, base,
+        # target and stage, and a second write for the same PR, base and stage adds nothing.
+        k = self.daemon.tasks.create("samvision", "Base alert")[0]["key"]
+        ref = "JayDalool/SamVisionAI#9"
+        self.daemon._base_alert(k, ref, "feature/x", "before_merge")
+        self.daemon._base_alert(k, ref, "feature/x", "before_merge")
+        self.daemon._base_alert(k, ref, None, "before_merge")   # an unknown base records nothing
+        events = (await self.client.get("/api/activity?limit=200", headers=self.dev)).json()["events"]
+        rows = [e for e in events if (e.get("data") or {}).get("kind") == "pipeline.base_changed"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["severity"], "action")
+        timeline = [e for e in self.daemon.tasks.get(k)["timeline"] if e["kind"] == "pipeline.base_changed"]
+        self.assertEqual(len(timeline), 1, "the ticket records it once too")
+        self.assertEqual(timeline[0]["data"], {"pr": ref, "base": "feature/x", "target": "main", "stage": "before_merge"})
+
     async def test_none_found_or_multiple_refuses_without_prompting(self):
         unnamed = self.agent("wE:p8", "other-session", "")
         named = self.agent("wE:p8", "other-session", "samvision")
