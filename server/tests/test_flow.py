@@ -1336,6 +1336,20 @@ class BaseChangedAlert(Base):
         _, _, after = self.pl.base_changed(k, self.B, "feature/x", "main", "after_merge")
         self.assertEqual([e[2]["stage"] for e in after], ["after_merge"], "the merge stage is a separate event")
 
+    def test_a_repeat_poll_writes_nothing_and_leaves_the_ticket_untouched(self):
+        # CC-110 review: a repeat base-change poll must not open the write transaction (it used to touch updated_at
+        # and insert a work row on every poll).
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        self.pl.base_changed(k, self.B, "feature/x", "main", "before_merge")
+        before = self.ts.get(k)["updatedAt"] if "updatedAt" in self.ts.get(k) else None
+        before_row = self.ts.db.execute("SELECT COUNT(*) FROM ticket_work").fetchone()[0]
+        self.pl.base_changed(k, self.B, "feature/x", "main", "before_merge")
+        self.assertEqual(self.ts.db.execute("SELECT COUNT(*) FROM ticket_work").fetchone()[0], before_row)
+        if before is not None:
+            self.assertEqual(self.ts.get(k)["updatedAt"], before, "a repeat poll does not touch the ticket")
+
     def test_the_merge_decision_is_unchanged_by_the_alert(self):
         k = self.approved()
         self.in_review(k)

@@ -1375,12 +1375,15 @@ class Pipeline:
     def base_changed(self, key, pr_ref, base, target, stage):
         """CC-110: a delivery PR (approved or pinned) has a base other than the project branch. Written by the GitHub
         poll only, once per (PR, base, stage). The merge decision is not touched here."""
+        # CC-110 review: a repeat poll is a no-op that never opens the write transaction. Going through _tx would
+        # touch the ticket's updated_at (and settle) on every poll, and insert a work row, for nothing.
+        tid = self.ts._id_of(key)
+        for (d,) in self.db.execute("SELECT data FROM ticket_events WHERE ticket_id=? AND kind='pipeline.base_changed'",
+                                    (tid,)).fetchall():
+            x = json.loads(d or "{}")
+            if x.get("pr") == pr_ref and x.get("base") == base and x.get("stage") == stage:
+                return self.ts.get(key), [], []
         def fn(tid, t, w, at):
-            for (d,) in self.db.execute("SELECT data FROM ticket_events WHERE ticket_id=? AND kind='pipeline.base_changed'",
-                                        (tid,)).fetchall():
-                x = json.loads(d or "{}")
-                if x.get("pr") == pr_ref and x.get("base") == base and x.get("stage") == stage:
-                    return {}, {}, []
             where = "before it merged" if stage == "before_merge" else "after it merged"
             return {}, {}, [("pipeline.base_changed", f"{pr_ref} base is {base}, not {target}, {where}",
                              {"pr": pr_ref, "base": base, "target": target, "stage": stage})]

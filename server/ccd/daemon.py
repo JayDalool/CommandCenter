@@ -3268,7 +3268,7 @@ class Daemon(LeadChat, HqDaemon):
                                                    "system:automation", trigger=f"PR #{n} title or branch leads with {k}")
                             self._task_event("task.updated", t, f"linked PR #{n}", {"kind": "links"})
                         if pr.get("baseRefName") and pr["baseRefName"] != target:
-                            if self.pipeline.participating(k) and self.pipeline.approved_at_head(k, pr_state["head"], ref):
+                            if fresh and self.pipeline.participating(k) and self.pipeline.approved_at_head(k, pr_state["head"], ref):
                                 self._base_alert(k, ref, pr["baseRefName"], "before_merge")  # CC-110
                             continue  # linked for context; a stacked PR is not this ticket's delivery
                         t = self.tasks.get(k)
@@ -3316,7 +3316,7 @@ class Daemon(LeadChat, HqDaemon):
                     if base != target:
                         for k in self.tasks.pr_keys(m.get("title", ""), m.get("headRefName") or "") + \
                                 self.tasks.keys_linked("github", "pr", ref):
-                            if mine(k) and k not in pinned and self.pipeline.participating(k) \
+                            if fresh and mine(k) and k not in pinned and self.pipeline.participating(k) \
                                     and self.pipeline.approved_at_head(k, m.get("headRefOid"), ref):
                                 self._base_alert(k, ref, base, "after_merge")  # CC-110
                         if base:
