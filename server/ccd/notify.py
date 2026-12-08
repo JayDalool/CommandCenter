@@ -1491,7 +1491,7 @@ class Notifier:
             try:
                 ready, _ = self.d.merge_batch(p["key"])
             except Exception as e:  # noqa: BLE001 — one project's failure must not hide the others
-                self._fail("merge list " + str(p.get("key")), repr(e))
+                self._fail("merge list " + str(p.get("key")), e)  # CC-127: the exception itself, as the other sinks pass it
                 continue
             for r in ready:
                 if self.client(p["key"]):
