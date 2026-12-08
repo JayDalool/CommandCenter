@@ -604,6 +604,18 @@ class TaskRoomAsk(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("pane rename", message)
         self.assertNotIn("a herdr pane named", message)
 
+    async def test_a_failed_delivery_records_action_failed(self):
+        # CC-130: a herdr failure on the ask is logged as action.failed (the audit trail shows the failed ask), not only
+        # answered with a 502 that nothing records.
+        self.daemon.panes = [self.lead]
+        coordinators.resolution(self.daemon._project("samvision"), self.daemon.panes)
+        self.prompt.side_effect = OSError("herdr socket gone")
+        response = await self.ask()
+        self.assertEqual(response.status_code, 502, response.text)
+        failed = self.daemon.store.recent(kind="action.failed")
+        self.assertTrue(failed, "action.failed is recorded for the failed ask")
+        self.assertEqual(failed[0]["data"].get("kind"), "task_room_ask")
+
     async def test_canonical_name_differs_from_the_key(self):
         # CC-107's "lead-x" guarantee: the message names the canonical lead, not the project key. Here the two differ.
         from unittest import mock
