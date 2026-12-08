@@ -28,6 +28,27 @@ def git(cwd, *args):
     return r.stdout.strip()
 
 
+CI_GATE = Path(__file__).resolve().parent.parent / "ccd" / "ci_gate.py"
+
+
+GH_STUB = r"""#!/bin/sh
+echo "$@" >> "${CI_STUB_LOG:-/dev/null}"
+case "$*" in
+  *"/runs?"*)
+    sha=$(printf '%s' "$*" | sed -n 's/.*head_sha=\([0-9a-f]*\).*/\1/p')
+    if [ "${CI_STUB_MODE:-green}" = none ]; then echo '{"workflow_runs":[]}'; exit 0; fi
+    concl=success; [ "${CI_STUB_MODE:-green}" = red ] && concl=failure
+    printf '{"workflow_runs":[{"id":1,"head_sha":"%s","event":"push","head_branch":"main","status":"completed","conclusion":"%s","run_number":1,"run_attempt":1}]}' "$sha" "$concl"
+    ;;
+  *"/jobs?"*)
+    bc=success; [ "${CI_STUB_MODE:-green}" = red ] && bc=failure
+    printf '{"jobs":[{"name":"backend","status":"completed","conclusion":"%s"},{"name":"web","status":"completed","conclusion":"success"}]}' "$bc"
+    ;;
+  *) exit 1 ;;
+esac
+"""
+
+
 class GoLiveBase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="go-live-test-"))
@@ -44,6 +65,11 @@ class GoLiveBase(unittest.TestCase):
             f = self.shims / name
             f.write_text(f'#!/bin/sh\necho "$@" >> "{self.markers}/{name}"\nexit 1\n')
             f.chmod(0o755)
+        # CC-129: a gh stub for the CI gate. CI_STUB_MODE: green (default: a backend+web pair on the asked sha),
+        # red (backend failed), none (no run). Only GET reads; anything else fails.
+        gh = self.shims / "gh"
+        gh.write_text(GH_STUB)
+        gh.chmod(0o755)
         # bare origin, the live checkout (CC_REPO) and a second clone that plays "the reviewers merging"
         self.origin = self.tmp / "origin.git"
         git(self.tmp, "init", "-q", "--bare", "-b", "main", str(self.origin))
@@ -56,6 +82,9 @@ class GoLiveBase(unittest.TestCase):
             f = scripts / name
             f.write_text(f'#!/bin/sh\necho ran >> "{self.markers}/{name}"\n')
             f.chmod(0o755)
+        # CC-129: the gate runs from the live checkout before the switch, so the clone carries the real ci_gate.py.
+        (self.repo / "server" / "ccd").mkdir(parents=True)
+        (self.repo / "server" / "ccd" / "ci_gate.py").write_text(CI_GATE.read_text())
         (self.repo / "app.txt").write_text("one\n")
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "initial")
@@ -415,7 +444,7 @@ mkdir -p "{web}/$d" && echo '<html>new</html>' > "{web}/$d/index.html"
 [ -f "{t}/noindex" ] && rm "{web}/$d/index.html"
 ln -sfn "$d" "{web}/current"
 """)
-        (self.repo / "server" / "ccd").mkdir(parents=True)
+        (self.repo / "server" / "ccd").mkdir(parents=True, exist_ok=True)
         write(self.repo / "server" / "ccd" / "release_check.py", """import os, sys
 args = sys.argv[1:]
 with open(os.environ["STUB_MARKER"], "a") as f:
@@ -591,3 +620,38 @@ def write(path, text):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GoLiveGateTest(GoLiveBase):
+    """CC-129: go-live deploys only what main's CI says is green on the exact sha. The gate runs before the dry-run
+    exit, for every branch, so --i-know cannot get a non-main commit past it (no main CI run exists for it)."""
+
+    def test_red_main_refuses_a_real_run_and_changes_nothing(self):
+        self.extra_env = {"CI_STUB_MODE": "red"}
+        before = self.head()
+        self.push_main("new commit with red CI")
+        r = self.run_script()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("main CI is not green", r.stderr)
+        self.assert_untouched(before)
+
+    def test_missing_main_ci_refuses_the_dry_run_too(self):
+        self.extra_env = {"CI_STUB_MODE": "none"}
+        self.push_main("new commit with no CI run")
+        r = self.run_script("--dry-run")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("main CI is not green", r.stderr)
+
+    def test_i_know_cannot_bypass_the_gate(self):
+        self.extra_env = {"CI_STUB_MODE": "none"}
+        before = self.head()
+        self.push_feature("feature commit: no main CI run exists")
+        r = self.run_script("--branch", "feature", "--i-know")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("main CI is not green", r.stderr)
+        self.assert_untouched(before)
+
+    def test_green_main_passes_the_gate_for_the_checked_sha(self):
+        target = self.push_main("new commit with green CI")
+        r = self.run_script()
+        self.assertIn(f"ci gate: main CI is green on {target[:12]}", r.stdout + r.stderr)

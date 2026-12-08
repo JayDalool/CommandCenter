@@ -52,3 +52,11 @@ The live ccd unit, the live checkout, `~/command-center`, `~/.claude`, Messages,
 ## Clean up
 
 Leave the throwaway copies in place and list them; delete nothing without asking.
+
+## The CI gate in a rehearsal (CC-129)
+
+go-live.sh refuses unless main's CI is green on the sha it deploys. A rehearsal target is a throwaway commit with no
+main CI run, so the rehearsal needs a `gh` stub on PATH that answers a green backend+web pair for that one sha only
+(the same shape as server/tests/test_go_live.py's GH_STUB). Never point a rehearsal at the real GitHub answer for
+main, and never leave the stub on PATH for a real release. A rehearsal that runs with no stub must refuse, and that
+refusal is the expected result.
