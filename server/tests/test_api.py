@@ -356,26 +356,36 @@ class Reads(NoLiveData, ApiBase):
             os.remove(link)
         os.symlink(rel, link)
 
+    def _started(self, share):
+        """A client for an app created now, as a daemon start does: the build is read at this moment (CC-125)."""
+        guarded, _ = create_app(self.daemon, TOKEN, PORT)
+        return TestClient(guarded, base_url=f"http://127.0.0.1:{PORT}")
+
     def test_health_reports_the_live_build_id_and_commit(self):
         with tempfile.TemporaryDirectory() as share, mock.patch.dict(os.environ, {"CCD_SHARE_DIR": share}):
             self._release(share, "20261207T114320Z-b153d3f")
-            raw = self.client.get("/api/health", headers=HOST)
+            raw = self._started(share).get("/api/health", headers=HOST)
             self.assertEqual(raw.json()["build"], {"id": "20261207T114320Z-b153d3f", "commit": "b153d3f"})
             self.assertNotIn(share, raw.text, "the response names the folder, never its path")
             self.assertNotIn("/", json.dumps(raw.json()["build"]))
 
-    def test_health_build_changes_with_the_release(self):
+    def test_health_keeps_the_build_the_process_started_with_when_the_link_moves(self):
+        # CC-125 review P1: the link moves at deploy, before the daemon restarts; health must still name the old build.
         with tempfile.TemporaryDirectory() as share, mock.patch.dict(os.environ, {"CCD_SHARE_DIR": share}):
             self._release(share, "20261207T114320Z-b153d3f")
-            self.assertEqual(self.client.get("/api/health", headers=HOST).json()["build"]["commit"], "b153d3f")
+            running = self._started(share)
+            self.assertEqual(running.get("/api/health", headers=HOST).json()["build"]["commit"], "b153d3f")
             self._release(share, "20261207T074334Z-7a6b784")
-            self.assertEqual(self.client.get("/api/health", headers=HOST).json()["build"]["commit"], "7a6b784")
+            self.assertEqual(running.get("/api/health", headers=HOST).json()["build"]["commit"], "b153d3f",
+                             "the running process still reports the commit it started with")
+            restarted = self._started(share)
+            self.assertEqual(restarted.get("/api/health", headers=HOST).json()["build"]["commit"], "7a6b784")
 
     def test_health_build_is_null_when_no_release_names_one(self):
         with tempfile.TemporaryDirectory() as share, mock.patch.dict(os.environ, {"CCD_SHARE_DIR": share}):
-            self.assertEqual(self.client.get("/api/health", headers=HOST).json()["build"], {"id": None, "commit": None})
+            self.assertEqual(self._started(share).get("/api/health", headers=HOST).json()["build"], {"id": None, "commit": None})
             self._release(share, "manual-HEAD")
-            self.assertEqual(self.client.get("/api/health", headers=HOST).json()["build"], {"id": None, "commit": None})
+            self.assertEqual(self._started(share).get("/api/health", headers=HOST).json()["build"], {"id": None, "commit": None})
 
     def test_health_gates_are_two_integers_and_nothing_else(self):
         self.assertEqual(self.client.get("/api/health", headers=HOST).json()["gates"], {"open": 0, "last": 0})

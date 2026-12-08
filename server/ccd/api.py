@@ -501,9 +501,13 @@ def release_build():
 
 
 def create_app(daemon, token, port, lifespan=None, ui=None):
+    # CC-125 (review P1): health reports the build this process started with. The `current` link moves at deploy,
+    # before the daemon restarts, so reading it per request would name a build the running code is not. Read once here.
+    build_at_start = release_build()
+
     async def health(request):
         body = daemon.health()
-        body["build"] = release_build()  # CC-125: the live UI build, so a deploy can be checked from the endpoint
+        body["build"] = build_at_start
         return _json(body)
 
     async def state(request):
