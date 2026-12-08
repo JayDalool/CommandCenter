@@ -86,7 +86,7 @@ def check(verb, who, project=None, profile=None, approval=None, node="server"):
     `who`: identity.resolve(...) for an API request, or {"resolvedActor": "system:ccd", "via": "system",
     "reasons": []} for ccd itself. `profile`: "ok" | "paused" | "missing" (None when the verb names no project).
     `approval`: facts for the approval term: {"developer": bool} and, for a merge by ccd, {"engine": "auto"|"jay"|
-    "refuse"|None}; for deploy.record, {"deployApproved": bool}. `node`: where the action runs ("server" today).
+    "refuse"|None} (or {"allowed_by": ...}, the same verdict under the name pipeline.merged uses); for deploy.record, {"deployApproved": bool}. `node`: where the action runs ("server" today).
 
     Returns {verb, actor, kind, terms{term: {result, reason}}, wouldRefuse, reasons["term:reason"], enforced}."""
     who = who or {}
@@ -128,7 +128,8 @@ def check(verb, who, project=None, profile=None, approval=None, node="server"):
         terms["approval"] = _term("ok") if dev else _term("deny", "no_jay_session")
     elif need == "merge":
         if kind == "system":
-            engine = approval.get("engine")
+            # CC-117: pipeline.merged records the same verdict as "allowed_by"; either name gives the same decision.
+            engine = approval.get("engine") or approval.get("allowed_by")
             terms["approval"] = _term("ok") if engine == "auto" else \
                 _term("unknown", "engine_unknown") if engine is None else _term("deny", "engine_not_auto")
         else:

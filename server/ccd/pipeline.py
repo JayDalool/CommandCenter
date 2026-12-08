@@ -1375,7 +1375,17 @@ class Pipeline:
             work = {"merge": merge}
             if w["gate"] == "merge":
                 work.update(gate=None, gate_reason=None)
-            events = [("pipeline.merged", f"{pr_ref} merged", {"pr": pr_ref, "sha": sha})]
+            # CC-117: who allowed this merge. "auto": ccd's engine merged this PR; "jay": Jay's merge OK for the
+            # reviewed head is recorded; anything else is "unknown" (a merge outside ccd with no Jay OK on record).
+            auto = self.db.execute("SELECT data FROM ticket_events WHERE ticket_id=? AND kind='pipeline.auto_merged' "
+                                   "ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
+            if auto and str(json.loads(auto[0] or "{}").get("pr") or "").lower() == str(pr_ref).lower():
+                allowed_by = "auto"
+            elif rv.get("head") and _merge_ok(w["confirmed"] or [], rv["head"]):
+                allowed_by = "jay"
+            else:
+                allowed_by = "unknown"
+            events = [("pipeline.merged", f"{pr_ref} merged", {"pr": pr_ref, "sha": sha, "allowed_by": allowed_by})]
             if rv["verdict"] != "APPROVE":
                 events.append(("pipeline.unreviewed_merge", f"{pr_ref} merged without a recorded approval", {}))
             return {}, work, events

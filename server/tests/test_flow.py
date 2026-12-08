@@ -1307,3 +1307,38 @@ class Cli(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MergeAllowedBy(Base):
+    """CC-117: pipeline.merged says who allowed the merge: "auto" (ccd's engine merged the PR), "jay" (Jay's merge OK
+    for the reviewed head is recorded), or "unknown" (neither: a merge with no Jay OK on record)."""
+    B = "JayDalool/SamVisionAI#5"
+
+    def reviewed(self):
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1",
+                       pr={"ref": self.B, "head": HEAD, "ciGreen": True, "draft": False})
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="PR merged")
+        return k
+
+    def test_a_merge_with_no_jay_ok_is_unknown(self):
+        k = self.reviewed()
+        _, _, ev = self.pl.merged(k, self.B, "f" * 40)
+        merged = [e for e in ev if e[0] == "pipeline.merged"][0]
+        self.assertEqual(merged[2]["allowed_by"], "unknown")
+
+    def test_a_merge_with_jay_ok_for_the_reviewed_head_is_jay(self):
+        k = self.reviewed()
+        self.pl.confirm(k, "merge", "jay")
+        _, _, ev = self.pl.merged(k, self.B, "f" * 40)
+        merged = [e for e in ev if e[0] == "pipeline.merged"][0]
+        self.assertEqual(merged[2]["allowed_by"], "jay")
+
+    def test_an_engine_merge_is_auto(self):
+        k = self.reviewed()
+        self.pl.auto_merged(k, HEAD, self.B, "green")
+        _, _, ev = self.pl.merged(k, self.B, "f" * 40)
+        merged = [e for e in ev if e[0] == "pipeline.merged"][0]
+        self.assertEqual(merged[2]["allowed_by"], "auto")
