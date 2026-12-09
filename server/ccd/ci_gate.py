@@ -46,22 +46,35 @@ def parse_jobs(text):
     return data["jobs"]
 
 
-def decide(sha, runs, jobs_of):
-    """Return (ok, reason). runs: the workflow runs for the sha; jobs_of(run_id): that run's jobs."""
+def latest_push_main(sha, runs):
+    """The newest push run of ci.yml on main for sha, or None. Newest = highest run_number, then run_attempt."""
     on_sha = [r for r in runs if r.get("head_sha") == sha]
     push_main = [r for r in on_sha if r.get("event") == "push" and r.get("head_branch") == "main"]
-    if not push_main:
+    return max(push_main, key=lambda r: (r.get("run_number") or 0, r.get("run_attempt") or 0)) if push_main else None
+
+
+def decide(sha, runs, jobs_of, recheck=None):
+    """Return (ok, reason). runs: the workflow runs for the sha; jobs_of(run_id, attempt): that attempt's jobs.
+    recheck(): the runs list read again after the jobs, so an attempt that changed in between refuses (CC-129 review)."""
+    latest = latest_push_main(sha, runs)
+    if latest is None:
         return False, f"no push run of {WORKFLOW} on main for {sha[:12]}"
     # The newest attempt decides: a re-run's latest attempt is what the commit's CI says now.
-    latest = max(push_main, key=lambda r: (r.get("run_number") or 0, r.get("run_attempt") or 0))
     if latest.get("status") != "completed":
         return False, f"run {latest.get('id')} on {sha[:12]} is {latest.get('status')}; wait for it"
     if latest.get("conclusion") != "success":
         return False, f"run {latest.get('id')} on {sha[:12]} concluded {latest.get('conclusion')}"
     try:
-        jobs = jobs_of(latest.get("id"))
+        jobs = jobs_of(latest.get("id"), latest.get("run_attempt") or 1)
     except GateError as e:
         return False, str(e)
+    if recheck is not None:
+        try:
+            again = latest_push_main(sha, recheck())
+        except GateError as e:
+            return False, str(e)
+        if again is None or (again.get("id"), again.get("run_attempt")) != (latest.get("id"), latest.get("run_attempt")):
+            return False, f"run {latest.get('id')} changed while it was read (a rerun started); run the gate again"
     names = [j.get("name") for j in jobs]
     for name in REQUIRED:
         if names.count(name) != 1:
@@ -81,8 +94,8 @@ def gh_runs(slug, sha):
     return parse_runs(out)
 
 
-def gh_jobs(slug, run_id):
-    out = _gh(f"repos/{slug}/actions/runs/{run_id}/jobs?per_page=100")
+def gh_jobs(slug, run_id, attempt):
+    out = _gh(f"repos/{slug}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
     return parse_jobs(out)
 
 
@@ -109,7 +122,8 @@ def main(argv=None, runs_of=None, jobs_of=None, out=print):
         return 1
     try:
         runs = (runs_of or (lambda s: gh_runs(a.repo_slug, s)))(a.sha)
-        ok, reason = decide(a.sha, runs, jobs_of or (lambda rid: gh_jobs(a.repo_slug, rid)))
+        ok, reason = decide(a.sha, runs, jobs_of or (lambda rid, att: gh_jobs(a.repo_slug, rid, att)),
+                            recheck=lambda: (runs_of or (lambda s: gh_runs(a.repo_slug, s)))(a.sha))
     except GateError as e:
         ok, reason = False, str(e)
     out(("ci gate: " if ok else "ci gate: refused: ") + reason)

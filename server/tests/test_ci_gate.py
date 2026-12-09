@@ -21,7 +21,7 @@ def job(name, status="completed", conclusion="success"):
 class Gate(unittest.TestCase):
     def decide(self, runs, jobs):
         """jobs maps run id -> list of job dicts."""
-        return ci_gate.decide(SHA, runs, lambda rid: jobs.get(rid, []))
+        return ci_gate.decide(SHA, runs, lambda rid, att: jobs.get(rid, []))
 
     def green(self, rid=1, **kw):
         return [run(rid, **kw)], {rid: [job("backend"), job("web")]}
@@ -105,8 +105,23 @@ class Gate(unittest.TestCase):
         with self.assertRaises(ci_gate.GateError):
             ci_gate.parse_runs('{"message": "Not Found"}')
 
+    def test_c1_an_attempt_that_changes_between_the_reads_refuses(self):   # CC-129 review: a rerun mid-read
+        runs = [run(1, number=7, attempt=1)]
+        jobs = {1: [job("backend"), job("web")]}
+        newer = [run(1, number=7, attempt=1), run(2, number=7, attempt=2, status="in_progress", conclusion=None)]
+        ok, reason = ci_gate.decide(SHA, runs, lambda rid, att: jobs.get(rid, []), recheck=lambda: newer)
+        self.assertFalse(ok, reason)
+        self.assertIn("changed", reason)
+
+    def test_c1_the_jobs_are_read_for_the_selected_attempt(self):
+        seen = []
+        runs = [run(1, number=7, attempt=3)]
+        ci_gate.decide(SHA, runs, lambda rid, att: seen.append((rid, att)) or [job("backend"), job("web")],
+                       recheck=lambda: runs)
+        self.assertEqual(seen, [(1, 3)])
+
     def test_c3_a_gh_failure_refuses_with_a_reason(self):
-        def broken(rid):
+        def broken(rid, att):
             raise ci_gate.GateError("gh timed out")
         ok, reason = ci_gate.decide(SHA, [run(1)], broken)
         self.assertFalse(ok)
@@ -116,15 +131,15 @@ class Gate(unittest.TestCase):
     def test_main_exits_zero_only_on_green_and_one_on_refusal(self):
         def fake_runs(sha):
             return [run(1, conclusion="failure")]
-        code = ci_gate.main(["--sha", SHA], runs_of=fake_runs, jobs_of=lambda rid: [job("backend"), job("web")],
+        code = ci_gate.main(["--sha", SHA], runs_of=fake_runs, jobs_of=lambda rid, att: [job("backend"), job("web")],
                             out=lambda s: None)
         self.assertEqual(code, 1)
-        code = ci_gate.main(["--sha", SHA], runs_of=lambda s: [run(1)], jobs_of=lambda rid: [job("backend"), job("web")],
+        code = ci_gate.main(["--sha", SHA], runs_of=lambda s: [run(1)], jobs_of=lambda rid, att: [job("backend"), job("web")],
                             out=lambda s: None)
         self.assertEqual(code, 0)
 
     def test_main_refuses_a_malformed_sha(self):
-        code = ci_gate.main(["--sha", "not-a-sha"], runs_of=lambda s: [], jobs_of=lambda r: [], out=lambda s: None)
+        code = ci_gate.main(["--sha", "not-a-sha"], runs_of=lambda s: [], jobs_of=lambda r, att: [], out=lambda s: None)
         self.assertEqual(code, 1)
 
 
