@@ -15,6 +15,8 @@
 #   2. fetches, prints the target sha, the new commits and the commits leaving live (live = the commit named by
 #      the UI release ccd serves, else HEAD), and refuses if the local branch has diverged
 #      (--dry-run stops here and writes nothing)
+#      CC-129: then the CI gate (server/ccd/ci_gate.py) refuses unless main's CI is a green backend+web pair on
+#      that exact sha; --i-know does not skip it. The switch fast-forwards to that sha and nothing else.
 #   3. backs up tasks.db with SQLite's backup API (~/command-center/backups/tasks.db.pre-<branch>-<stamp>;
 #      CCD_BACKUP_DIR names another absolute folder for a rehearsal)
 #   4. frees the branch if another worktree (e.g. ~/cc-preview) has it checked out (that worktree is
@@ -153,6 +155,14 @@ if git show-ref -q --verify "refs/heads/$BRANCH" && ! git merge-base --is-ancest
   exit 1
 fi
 
+# CC-129: deploy only what main's CI says is green on this exact sha. The gate runs for every branch (a
+# non-main branch never has a main CI run, so --i-know cannot get it past the gate), before the dry-run exit, so a
+# dry run gives the same verdict a real run would. It is read-only; see server/ccd/ci_gate.py.
+if ! python3 -I "$REPO/server/ccd/ci_gate.py" --sha "$TARGET"; then
+  echo "go-live: main CI is not green on ${TARGET:0:12} (nothing was changed)" >&2
+  exit 1
+fi
+
 if [ "$DRY_RUN" = 1 ]; then
   echo
   echo "Rollback would be:"
@@ -209,9 +219,15 @@ trap on_err ERR
 echo "== switch to $BRANCH"
 if git show-ref -q --verify "refs/heads/$BRANCH"; then
   git switch -q "$BRANCH"
-  git merge -q --ff-only "origin/$BRANCH"
+  # CC-129: fast-forward to the sha the gate checked, not to whatever origin/$BRANCH says by now.
+  git merge -q --ff-only "$TARGET"
 else
   git switch -q -c "$BRANCH" --track "origin/$BRANCH"
+  git merge -q --ff-only "$TARGET"
+fi
+if [ "$(git rev-parse HEAD)" != "$TARGET" ]; then
+  echo "go-live: the checkout is not at the checked sha ${TARGET:0:12} (nothing was deployed)" >&2
+  exit 1
 fi
 echo "   now at $(git rev-parse --short HEAD)"
 
