@@ -75,8 +75,8 @@ export function TaskCheckDialog({ onClose, mode = "check" }: { onClose: () => vo
 
   return <Dialog title={night ? "Night shift" : "Check tasks"} onClose={onClose}>
     {night ? <p className="text2">Each project's Claude works every task that doesn't wait for you, end to end: plan, build,
-      fresh review, <b>merge where no gate is open</b> (SamVision and GauzeMate stop at Ready to Merge for you), verify. With
-      nothing free left it looks for showstoppers only. It <b>never deploys or goes live</b>. Command Center keeps it going
+      fresh review, verify. Agents never merge without Jay's own “merge it”. With nothing free left it looks for
+      showstoppers only. It <b>never deploys or goes live</b>. Command Center keeps it going
       until its report says complete; the report is a release candidate for Go Live. In any Claude you can also type
       <code> /night-shift</code>.</p>
       : <p className="text2">Each project's Claude compares its open tasks with the repo and every .md file that held tasks.
