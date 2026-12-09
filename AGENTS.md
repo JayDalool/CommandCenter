@@ -58,8 +58,10 @@ CI configuration is never changed without Jay's explicit approval.
 
 - One ticket, one branch, one worktree, one PR. Branch names start with the ticket key (`CC-123-short-name`).
 - PR title starts with the ticket key; the body lists each acceptance criterion and how it is met.
-- Never force-push a shared branch, rewrite main's history, merge, tag or release. Jay merges (ADR 0007's low-risk
-  policy is the only exception, and it is off: CC-080 keeps `auto_merge` off until its retarget slice lands).
+- Never force-push a shared branch, rewrite main's history, merge, tag or release. Jay decides every merge. Only
+  the lead runs it after Jay's own "merge it" for that PR and head, with the full SHA as `--match-head-commit`.
+  A stricter repository rule takes precedence. A new head needs a new "merge it". ADR 0007's low-risk
+  policy is off. CC-080 keeps `auto_merge` off until its retarget slice lands.
 - Feature flags stay off unless Jay turns them on: `auto_merge`, `onboarding_groundwork`, `phase2_*`, `chat_start_leads`.
 
 ## Who decides

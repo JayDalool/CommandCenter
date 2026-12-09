@@ -174,8 +174,7 @@ SLACK_DEPLOY_GO_TEMPLATE = (
     "infrastructure config."
 )
 
-# Merge: Jay's one press to merge a project's Ready-to-Merge PRs. ccd merges nothing itself; it approves exactly
-# the reviewed, green heads listed and the coordinator merges them one at a time in that order.
+# CC-057: a push after the coordinator's check could merge a head Jay had not approved.
 MERGE_TEMPLATE = (
     "Merge from Jay via {via}: merge {project}'s ready PRs now, one at a time, in this order:\n"
     "{items}\n"
@@ -192,8 +191,12 @@ MERGE_TEMPLATE = (
     "can merge it into main without a new commit on the branch. If not — the head changed, CI is not green, there "
     "is a conflict, or GitHub wants the branch updated first — skip it and say why. Never rebase, update or push "
     "to the branch: a new head needs a new review.\n"
-    "2. Merge it the way this repository merges (its existing convention, e.g. gh pr merge <n> --merge). Never "
-    "--admin, never force.\n"
+    "2. Follow this repository's merge rules. Merge it only with the command listed under that ticket, with "
+    "exactly that SHA. Add only this repository's own merge method flag. Never drop or change --match-head-commit, "
+    "take the SHA from GitHub or the branch, use --admin, --auto or force, or use the merge button or API instead. "
+    "If GitHub refuses because the head does not match, nothing is merged for that PR. Do not retry it at any other "
+    "head. Report the refusal and go on with the next. The new head needs its own review and a new 'merge it' "
+    "from Jay. After a timeout or unclear error, read the PR's state before anything else.\n"
     "3. Wait for CI on main for that merge commit. If main goes red: stop merging this repository, say which merge "
     "broke main, and leave the rest for Jay. Do not revert unless this repository's workflow says to.\n"
     "After the last merge, verify main by this repository's own verification workflow and record each merged "
@@ -202,6 +205,19 @@ MERGE_TEMPLATE = (
     "going live, pushing to main, force-push, --admin, editing any branch, merging anything else.\n"
     "Report in one line: {project} merge: <n> merged, <n> skipped (why), main CI <green|red>."
 )
+
+
+def _merge_item(i, r):
+    ref, head = r.get("pr"), r.get("head")
+    if not isinstance(ref, str) or not tasks_mod.PR_REF_RE.fullmatch(ref) \
+            or not isinstance(head, str) or not pipeline_mod.SHA_RE.fullmatch(head):
+        raise ActionError(409, "a merge command needs a PR reference and its approved full head")
+    repo, number = ref.rsplit("#", 1)
+    # CC-057: titles may contain line separators, but only ccd supplies command lines.
+    title = " ".join(r["title"].split())
+    return (f"{i}. {r['key']} — {ref} — head {head} — {title}\n"
+            f"   command: gh pr merge {number} --repo {repo} --match-head-commit {head}")
+
 
 # Night shift: the same instructions as Claude's /night-shift skill (scripts/install-claude-commands.sh links
 # ~/.claude/skills/night-shift to this folder). Only the project key is filled in.
@@ -3927,7 +3943,7 @@ class Daemon(LeadChat, HqDaemon):
 
     async def act_night_shift(self, project, actor="jay", developer=False, copy=False):
         """Night shift: the project's idle coordinator works its open tasks under the pipeline until morning —
-        plan, implement, review, merge where no gate is open, verify; never deploy (skills/night-shift/SKILL.md). Jay with
+        plan, implement, review, verify; never merge or deploy (skills/night-shift/SKILL.md). Jay with
         Developer Unlock. With copy, nothing is sent: the message comes back to paste by hand."""
         if actor != "jay" or not developer:
             raise ActionError(403, "Developer Unlock required: the night shift sends a message to Claude")
@@ -4272,8 +4288,7 @@ class Daemon(LeadChat, HqDaemon):
         if not ready:
             why = "; ".join(f"{x['key']}: {x['reason']}" for x in skipped)[:300]
             raise ActionError(409, f"{project} has nothing ready to merge" + (f" ({why})" if why else ""))
-        lines = "\n".join(f"{i}. {r['key']} — {r['pr']} — head {r['head'][:12]} — {r['title']}"
-                           for i, r in enumerate(ready, 1))
+        lines = "\n".join(_merge_item(i, r) for i, r in enumerate(ready, 1))
         text = MERGE_TEMPLATE.format(project=project, items=lines,
                                      via="Slack (his own reply in his DM)" if via == "slack" else "command-center")
         for r in ready:
