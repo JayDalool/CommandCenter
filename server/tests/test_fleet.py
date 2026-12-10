@@ -98,6 +98,18 @@ class FleetTest(unittest.TestCase):
         self.assertIn("contract", reasons["samvision"])
         self.assertEqual(reasons["perm"], "token file must be 0600")
 
+    def test_active_window_requires_an_integer(self):
+        app = FakeApp(json.dumps({**GOOD, "active_window_days": 30.0}).encode())
+        row = fleet.build({"samvision": self.entry(app)})["apps"][0]
+        self.assertFalse(row["answered"])
+
+    def test_invalid_token_file_does_not_break_other_app_rows(self):
+        broken = self.entry(FakeApp(), "broken")
+        Path(broken["token_file"]).write_bytes(bytes([255]))
+        report = fleet.build({"samvision": broken, "mfe": self.entry(FakeApp(), "mfe")})
+        self.assertEqual(report["answered"], ["mfe"])
+        self.assertEqual(report["didNotRespond"], ["samvision"])
+
     def test_partial_answer_names_who_answered(self):
         apps = {"samvision": self.entry(FakeApp(), "sv"), "mfe": self.entry(FakeApp(status=500), "mfe")}
         r = fleet.build(apps)

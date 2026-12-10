@@ -49,7 +49,8 @@ def _token(entry):
         return None, "token file must be 0600"
     try:
         return path.read_text().strip(), None
-    except OSError:
+    except (OSError, UnicodeError):
+        # CC-079: a broken local credential must leave the other apps in the report.
         return None, "token file unreadable"
 
 
@@ -82,7 +83,8 @@ def _fetch(entry):
     if not isinstance(data, dict) or set(data) != KEYS or not _count(data["accounts"]) \
             or not _count(data["active"]) or data["active"] > data["accounts"]:
         return None, "reply does not match the contract"
-    if data["active_window_days"] != ACTIVE_DAYS:
+    window = data["active_window_days"]
+    if type(window) is not int or window != ACTIVE_DAYS:
         return None, "reply uses a different active definition"
     return {"accounts": data["accounts"], "active": data["active"]}, None
 
