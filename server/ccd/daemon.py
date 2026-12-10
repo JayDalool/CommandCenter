@@ -3018,7 +3018,10 @@ class Daemon(LeadChat, HqDaemon):
         if actor == "jay" or not self.budget_holds_on:
             return
         fields = fields or {}
-        if op in ("edit", "criteria"):
+        # CC-086 R1: without a pipeline record, PATCH can otherwise make new work look already started at 95%.
+        starts_work = (op == "edit" and fields.get("status") in workmode_mod.STARTED
+                       and ticket.get("status") not in workmode_mod.STARTED)
+        if op in ("edit", "criteria") and not starts_work:
             # Most edits are result steps. Read the budget only for a possible priority or exemption change.
             if not fields.keys() & {"priority", "type", "labels", "flags", "needs_jay"}:
                 return
@@ -3041,10 +3044,12 @@ class Daemon(LeadChat, HqDaemon):
         )
         if op == "create" or escalating:
             allowed = False
-        elif op in ("edit", "criteria") or workmode_mod.budget_exempt(ticket):
+        elif workmode_mod.budget_exempt(ticket):
             allowed = True
-        elif level >= 95 and op in ("intake", "start"):
+        elif level >= 95 and (starts_work or op in ("intake", "start")):
             allowed = False
+        elif op in ("edit", "criteria"):
+            allowed = True
         else:
             allowed = workmode_mod.budget_movable(ticket, level)
             if allowed and op == "role" and isinstance(model, str):
@@ -4577,12 +4582,14 @@ class Daemon(LeadChat, HqDaemon):
             raise ActionError(409, f"{task} belongs to another project")
         if not isinstance(note, str) or not NOTE_RE.match(note):
             raise ActionError(400, "note must be printable, one line, at most 500 characters")
-        if actor == "jay":
-            approval = self.budget_press("dispatch", project, over_budget_ok)
-            if approval:
-                return approval
-        else:
-            self.budget_gate("dispatch", project, self.tasks.get(task) if is_ticket else {}, actor)
+        # CC-086 R1: stopping work must remain possible during a hold for both Jay and agents.
+        if verb != "stop":
+            if actor == "jay":
+                approval = self.budget_press("dispatch", project, over_budget_ok)
+                if approval:
+                    return approval
+            else:
+                self.budget_gate("dispatch", project, self.tasks.get(task) if is_ticket else {}, actor)
         self._throttle(f"dispatch:{project}", 5.0)
         name = coordinators.canonical(proj)
         # The one resolver decides which Claude is the coordinator (a session binding, not a name).

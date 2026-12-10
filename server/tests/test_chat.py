@@ -339,6 +339,17 @@ class ChatApi(ApiBase):
         self.assertFalse(r.json()["started"])
         self.assertEqual(len(self.started), 2)
 
+    def test_switch_off_starts_a_stopped_lead_with_weekly_and_legacy_holds(self):
+        self.assertFalse(self.daemon.budget_holds_on)
+        self.daemon.cfg["chat_start_leads"] = True
+        self.daemon.cfg["budgets"] = {"company": {"monthly_usd": 0}}
+        self.tickets.add_budget_change("jay", "hq", "settings", settings())
+        use(self.tickets.db, time.time(), 100)
+        r = self.post("/api/chat/cto/start", {})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["started"])
+        self.assertNotIn("needsApproval", r.json())
+
     def test_a_paused_project_or_a_lead_waiting_for_adoption_is_never_started(self):
         self.daemon.cfg["chat_start_leads"] = True
         self.assertEqual(self.post("/api/chat/gauzemate/start", {}).status_code, 409)

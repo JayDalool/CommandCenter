@@ -451,15 +451,16 @@ At 80%, agents cannot create tickets or start LOW, MEDIUM or unprioritized work.
 for Opus on tickets outside the risky and needs-Jay exceptions are refused. At 95%, ordinary intake and start are
 refused, and remaining gated work requires an already-started URGENT or HIGH ticket. At 100%, gated agent work is
 limited to SECURITY tickets and tickets labeled `live` or `incident`. Those tickets are exempt at every level.
-An agent cannot raise a priority or add a hold exemption during a hold. Refusals return 409 before recording
-usage or the step. Merge ready, Go Live, and safety and result-recording steps continue. Work-mode reminders name
-eligible tickets, with exempt tickets first during a hold. Night-shift reminders are skipped from 80%.
+An agent cannot raise a priority or add a hold exemption during a hold. At 95% or higher, an agent also cannot
+PATCH an ordinary ticket into an already-started status from an earlier status. Refusals return 409 before
+recording usage or the step. Merge ready, Go Live, stop dispatches, and safety and result-recording steps continue.
+Work-mode reminders name eligible tickets, with exempt tickets first during a hold. Night-shift reminders are skipped from 80%.
 
 Task check, night shift, UI test, dispatch by Jay, and Messages lead start return 409 with
 `{ok: false, needsApproval: true, overBudget, error, releasePath}` when a weekly hold applies. Repeat the press
-with `overBudgetOk: true` to approve that press and record `budget.over_budget_press`. The hold continues to
-govern subsequent agent work and reminders. Copy requests for task check, night shift and UI test skip the
-confirmation.
+with `overBudgetOk: true` to approve that press and record `budget.over_budget_press`. Stop dispatches skip
+confirmation. The hold continues to govern subsequent agent work and reminders. Copy requests for task check,
+night shift and UI test skip confirmation.
 
 
 **Release email (CC-078)** adds no route. It rides on the notify routes, which stay Jay + Developer Unlock to change:

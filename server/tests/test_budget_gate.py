@@ -3,7 +3,7 @@ import tempfile
 import time
 from unittest import mock
 
-from ccd import budgets, config, nightshift, security
+from ccd import budgets, config, nightshift, security, workmode
 from ccd.daemon import ActionError
 
 from .test_api import ApiBase, JSON
@@ -151,7 +151,9 @@ class BudgetGate(ApiBase):
         events = [e for e in self.store.since(0) if e["kind"] == "budget.over_budget_press"]
         self.assertEqual(len(events), 4)
 
-    def test_result_steps_do_not_read_the_hold(self):
+    def test_result_steps_do_not_read_the_100_percent_hold(self):
+        self.budget(100)
+        self.assertEqual(self.daemon.budget_level("samvision"), 100)
         ticket, _ = self.tickets.create("samvision", "Existing")
         with mock.patch.object(self.daemon, "budget_lines", side_effect=AssertionError("unexpected read")):
             self.daemon.task_work_op(ticket["key"], "finding", {"finding": {"summary": "Recorded"}}, "agent:reviewer")
@@ -175,4 +177,82 @@ class BudgetGate(ApiBase):
                 self.assertEqual(night.get("samvision")["nudges"], 0)
                 self.assertEqual([params for method, params in self.fake.calls if method == "agent.prompt"], prompts)
             self.assertTrue(night.active("samvision"))
+            self.daemon.night = None
+
+    def test_researching_urgent_ticket_cannot_open_an_agent_seat_at_95_percent(self):
+        use(self.tickets.db, time.time(), 95, project="commandcenter")
+        self.tickets.add_budget_change("jay", "hq", "settings", settings())
+        self.assertEqual(self.daemon.budget_level("samvision"), 95)
+        agent = dict(JSON, **{"x-ccd-actor": "agent:coordinator"})
+        ticket, _ = self.tickets.create("samvision", "Urgent", status="RESEARCHING", priority="URGENT")
+        route = f"/api/tasks/{ticket['key']}"
+        self.assertFalse(self.daemon.pipeline.participating(ticket["key"]))
+        for status in ("IN_PROGRESS", "IN_REVIEW", "READY_TO_MERGE", "VERIFYING"):
+            with self.subTest(status=status):
+                r = self.client.patch(route, json={"status": status}, headers=agent)
+                self.assertEqual(r.status_code, 409, r.text)
+                self.assertIn("Estimate", r.json()["error"])
+        self.assertEqual(self.tickets.get(ticket["key"])["status"], "RESEARCHING")
+        for op, body in (("role", {"role": "implementer"}), ("rework", {"reason": "Fix"}),
+                         ("replan", {"reason": "New finding"})):
+            with self.subTest(op=op):
+                r = self.post(f"{route}/work/{op}", body, agent)
+                self.assertEqual(r.status_code, 409, r.text)
+                self.assertIn("Estimate", r.json()["error"])
+        self.assertEqual(self.client.patch(route, json={"status": "IN_PROGRESS"}, headers=self.dev()).status_code, 200)
+        r = self.post(f"{route}/work/role", {"role": "implementer"}, agent)
+        self.assertEqual(r.status_code, 200, r.text)
+
+    def test_stop_dispatch_is_a_safety_step_for_jay_and_agents_at_100_percent(self):
+        self.budget(100)
+        route = "/api/action/dispatch"
+        agent = dict(JSON, **{"x-ccd-actor": "agent:coordinator"})
+        with mock.patch.object(self.daemon, "budget_lines", side_effect=AssertionError("stop read the budget")):
+            for headers in (JSON, agent):
+                with mock.patch.object(self.daemon, "_throttle"):
+                    r = self.post(route, {"project": "samvision", "taskId": "SV-056", "verb": "stop"}, headers)
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertNotIn("needsApproval", r.json())
+        prompts = [params["text"] for method, params in self.fake.calls if method == "agent.prompt"]
+        self.assertEqual(len(prompts), 2)
+        self.assertTrue(all("stop SV-056" in text for text in prompts))
+        self.assertFalse(any(e["kind"] == "budget.over_budget_press" for e in self.store.since(0)))
+
+    def test_switch_off_allows_agent_starts_jay_presses_and_reminders_at_100_percent(self):
+        self.daemon.budget_holds_on = False
+        self.budget(100)
+        self.daemon.cfg["budgets"] = {"company": {"monthly_usd": 0}}
+        agent = dict(JSON, **{"x-ccd-actor": "agent:coordinator"})
+        r = self.post("/api/tasks", {"project": "samvision", "title": "Low", "priority": "LOW"}, agent)
+        self.assertEqual(r.status_code, 201, r.text)
+        key = r.json()["key"]
+        r = self.post(f"/api/tasks/{key}/work/role", {"role": "implementer", "model": "fable-5"}, agent)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.tickets.create("samvision", "Other low", number=56, priority="LOW")
+        dev = self.dev()
+        with tempfile.TemporaryDirectory() as root:
+            self.daemon.work = workmode.WorkMode(root + "/work.json")
+            self.daemon.night = nightshift.NightShift(root)
+            with mock.patch.object(self.daemon, "_to_coordinator", return_value="lead"):
+                for path in ("check", "ui-test"):
+                    r = self.post(f"/api/tasks/{path}", {"project": "samvision"}, dev)
+                    self.assertEqual(r.status_code, 200, r.text)
+                    self.assertNotIn("needsApproval", r.json())
+            prompt = "╭" + "─" * 20 + "╮\n│ > " + " " * 16 + "│\n╰" + "─" * 20 + "╯"
+            self.fake.tails["wE:p2"] = prompt
+            self.assertEqual(self.client.put("/api/work-mode/projects/samvision", json={"on": True},
+                                             headers=dev).status_code, 200)
+            self.daemon.work.state["samvision"]["idleSince"] = time.time() - 3600
+            self.client.portal.call(self.daemon.work_tick)
+            r = self.post("/api/tasks/night-shift", {"project": "samvision"}, dev)
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertNotIn("needsApproval", r.json())
+            self.daemon.night.state["samvision"]["idleSince"] = time.time() - 3600
+            self.client.portal.call(self.daemon.night_tick)
+            r = self.post("/api/action/dispatch", {"project": "samvision", "taskId": "SV-056", "verb": "verify"})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertNotIn("needsApproval", r.json())
+            prompts = [params["text"] for method, params in self.fake.calls if method == "agent.prompt"]
+            self.assertTrue(any("Work mode" in text and "SV-056" in text for text in prompts))
+            self.assertTrue(any("Night shift continues" in text for text in prompts))
             self.daemon.night = None

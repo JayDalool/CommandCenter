@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from ccd.pipeline import Pipeline, needs_acceptance, visible_stage  # noqa: F401
 from ccd.tasks import TaskError
 
 from .test_api import JSON
+from .test_budget_week import settings, use
 from .test_pipeline import HEAD, PLAN, Base
 from .test_tasks_api import PipelineApi
 
@@ -554,6 +556,12 @@ class TaskCheck(Base):
 
 class ControlRoomApi(PipelineApi):
     """Over HTTP with a fake herdr: answers go to the SAME task Claude session, never a new one."""
+    def enable_full_budget_hold(self):
+        self.daemon.budget_holds_on = True
+        self.tickets.add_budget_change("jay", "hq", "settings", settings())
+        use(self.tickets.db, time.time(), 100)
+        self.assertEqual(self.daemon.budget_level("samvision"), 100)
+
     def task_agent(self, status="idle"):
         self.fake.add_agent("w7:p1", "/srv/server/apps/samvisionai", name="sv-056", status=status)
         self.client.portal.call(self.daemon.resync, "test")
@@ -1097,6 +1105,7 @@ class ControlRoomApi(PipelineApi):
     def test_go_live_approves_pending_live_deploys_and_asks_only_for_a_prepared_deploy(self):
         self.night()
         self.ticket("VERIFYING")
+        self.enable_full_budget_hold()
         self.step("deploy-request", {"env": "live", "what": "valuation v2", "verification": "verifier pass"})
         self.assertEqual(self.get("/api/tasks/SV-056/work").json()["gate"], "deploy")
         body = json.dumps({"project": "samvision"})
@@ -1123,6 +1132,7 @@ class ControlRoomApi(PipelineApi):
 
     def test_ticket_deploy_gate_approval_asks_claude_to_prepare_and_wait_for_jay_in_the_pane(self):
         self.ticket("VERIFYING")
+        self.enable_full_budget_hold()
         self.step("deploy-request", {"env": "live", "what": "valuation v2", "verification": "verifier pass"})
         self.task_agent()
         self.assertEqual(self.get("/api/tasks/SV-056/work").json()["gate"], "deploy")
@@ -1368,6 +1378,7 @@ class ControlRoomApi(PipelineApi):
         a = self.ready_pr(130, 80, "a1" * 20)
         self.tickets.relate(a, "blocked_by", b, "jay")                               # b must go first anyway
         c = self.ready_pr(129, 79, "c1" * 20)
+        self.enable_full_budget_hold()
         for k in (a, b, c):
             self.assertEqual(self.tickets.get(k)["status"], "READY_TO_MERGE")
             self.assertEqual(self.get(f"/api/tasks/{k}/work").json()["gate"], "merge")   # SamVision: Jay merges
