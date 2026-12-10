@@ -4,6 +4,12 @@ name: web-e2e
 # runner. Read-only, no secrets. Every route must load clean in Dark and Light, and on a pull request every screen
 # must look exactly as it does on the base branch. See web/app/e2e/README.md.
 on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag, or commit SHA to test
+        type: string
+        default: main
   pull_request:
     branches: [main]
     # labeled/unlabeled: adding or removing classic-ui-change re-runs this check (only this workflow, never ci.yml).
@@ -33,6 +39,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || '' }}
           # A pull request is checked out as its merge commit; its first parent is the base it is compared with.
           fetch-depth: 2
       - uses: actions/setup-node@v4
@@ -43,8 +50,10 @@ jobs:
       - run: npm ci
       - run: npx playwright install --with-deps --only-shell chromium
       - run: npm run build
-      - name: every route loads clean
-        run: npm run test:e2e -- --grep-invert @parity
+      - name: every route loads clean (list reporter)
+        env:
+          PLAYWRIGHT_HTML_OPEN: "never"
+        run: npm run test:e2e -- --grep-invert @parity --reporter=list,github,html
 
       - name: build the base branch
         if: github.event_name == 'pull_request'
