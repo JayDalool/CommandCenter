@@ -4,8 +4,9 @@ import datetime
 import json
 import unittest
 from unittest import mock
+from zoneinfo import ZoneInfo
 
-from ccd import flow, pipeline, pipeline_cli
+from ccd import flow, pipeline, pipeline_cli, tasks
 from ccd.pipeline import Pipeline
 from ccd.tasks import TaskError, TaskStore
 
@@ -157,6 +158,13 @@ class PriorityAndDue(Base):
             self.refused(400, self.pl.intake, k, "small", ["works"], "agent:coordinator", priority="LOW", due=bad)
         self.assertEqual(self.status(k), "INBOX")
 
+    def test_leap_day_saves_at_2359_in_winnipeg(self):
+        key = self.ticket()
+        self.pl.define(key, "agent:coordinator", due="2028-02-29")
+        timezone = ZoneInfo("America/Winnipeg")
+        saved = datetime.datetime.fromtimestamp(self.ts.get(key)["dueAt"], timezone)
+        self.assertEqual(saved, datetime.datetime(2028, 2, 29, 23, 59, tzinfo=timezone))
+
     def test_the_lead_sets_priority_and_due_at_any_open_stage_but_not_the_criteria(self):
         k = self.sized("small")
         self.ts.update(k, {"status": "IN_REVIEW"}, "jay")
@@ -201,6 +209,172 @@ class Criteria(Base):
         crit = self.pl.work(k)["criteria"]
         self.assertEqual([(c["id"], c["state"]) for c in crit], [("c1", "pass"), ("c2", "open")])
 
+    def test_the_history_names_changed_criteria_by_id_and_ids_are_never_reused(self):      # CC-100
+        k = self.sized()                                                    # c1, c2
+        self.pl.define(k, "agent:coordinator", criteria=["Five comps show", "Sold dates are used", "Third"])   # c3
+        self.pl.role(k, "planner", "agent:planner", session="inv-1")
+        self.pl.plan(k, PLAN, "agent:planner", session="inv-1")
+        # Jay edits c1, removes c2 and c3 (the highest), adds one, and changes requirements and size.
+        _, _, events = self.pl.define(k, "jay", criteria=[{"id": "c1", "text": "Five recent comps show"}, "Fresh one"],
+                                      requirements=["keep the URL"], size="risky", developer=True)
+        kind, text, data = events[0]
+        self.assertEqual(kind, "pipeline.criteria")
+        self.assertEqual(text, "criteria updated: c1 edited, c4 added, c2 removed, c3 removed, 1 requirements, size risky")
+        self.assertEqual((data["criteria"], data["added"], data["edited"], data["removed"], data["requirements"]),
+                         (2, ["c4"], ["c1"], ["c2", "c3"], 1))                  # data.criteria stays the count
+        # Remove the highest id again; a later add must not become c4 once more.
+        crit = self.pl.work(k)["criteria"]
+        self.assertEqual([c["id"] for c in crit], ["c1", "c4"])
+        self.pl.define(k, "jay", criteria=[{"id": "c1", "text": crit[0]["text"]}], developer=True)
+        self.pl.define(k, "jay", criteria=[{"id": "c1", "text": crit[0]["text"]}, "Another"], developer=True)
+        self.assertEqual([c["id"] for c in self.pl.work(k)["criteria"]], ["c1", "c5"])
+
+    def test_a_new_row_with_the_words_of_a_removed_passed_criterion_is_a_new_criterion(self):      # CC-100
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        _, _, events = self.pl.define(k, "jay", criteria=["Five comps show", {"new": True, "text": "Sold dates are used"}],
+                                      developer=True)
+        crit = self.pl.work(k)["criteria"]
+        self.assertEqual([(c["id"], c["state"]) for c in crit], [("c1", "pass"), ("c3", "open")])
+        self.assertEqual(events[0][2]["removed"], ["c2"])
+        # a bare text keeps matching, for older callers
+        self.pl.define(k, "jay", criteria=["Five comps show", "Sold dates are used"], developer=True)
+        self.assertEqual([c["id"] for c in self.pl.work(k)["criteria"]], ["c1", "c3"])
+
+    def test_intake_after_an_early_edit_never_reuses_a_retired_id(self):                         # CC-100
+        k = self.ticket()
+        self.pl.define(k, "agent:coordinator", criteria=["A", "B", "C"])             # c1 c2 c3, still in the inbox
+        self.pl.define(k, "agent:coordinator", criteria=[{"id": "c2", "text": "B"}])          # c1 and c3 retired
+        _, _, events = self.pl.intake(k, "standard", ["B", "Z"], "agent:coordinator", priority="MEDIUM")
+        self.assertEqual([(c["id"], c["text"]) for c in self.pl.work(k)["criteria"]], [("c2", "B"), ("c4", "Z")])
+        self.assertEqual(events[0][2].get("removed"), None)                                 # nothing dropped by intake itself
+        k = self.ticket()
+        self.pl.define(k, "agent:coordinator", criteria=["A", "B"])
+        _, _, events = self.pl.intake(k, "standard", ["X"], "agent:coordinator", priority="MEDIUM")   # drops c1 and c2
+        self.assertEqual(events[0][2]["removed"], ["c1", "c2"])
+        self.assertEqual([c["id"] for c in self.pl.work(k)["criteria"]], ["c3"])
+
+    def test_a_save_that_changes_no_criterion_keeps_the_count_text(self):
+        k = self.sized()
+        _, _, events = self.pl.define(k, "agent:coordinator", criteria=["Five comps show", "Sold dates are used"])
+        self.assertEqual(events[0][1], "criteria updated: 2 criteria")
+        self.assertNotIn("added", events[0][2])
+
+    # CC-100: a save carries the values its draft started from; ccd refuses it, writing nothing, when a field the save
+    # changes has moved since.
+    def events(self, k):
+        return self.ts.db.execute("SELECT COUNT(*) FROM ticket_events WHERE ticket_id=?", (self.ts._id_of(k),)).fetchone()[0]
+
+    def snapshot(self, k):
+        return json.dumps([self.pl.work(k), self.ts.get(k)["dueAt"], self.events(k)], sort_keys=True, default=str)
+
+    def base_of(self, k):
+        w, t = self.pl.work(k), self.ts.get(k)
+        due = datetime.datetime.fromtimestamp(t["dueAt"], pipeline.DUE_TZ).date().isoformat() if t["dueAt"] else ""
+        return {"criteria": [{"id": c["id"], "text": c["text"]} for c in w["criteria"]],
+                "requirements": list(w["requirements"]), "size": w["size"] or "", "due": due}
+
+    # Each field, edited by the lead (an agent), by "someone else", and by Jay in another tab, between draft and save.
+    CHANGES = {"criteria": {"criteria": ["Moved underneath"]}, "requirements": {"requirements": ["moved"]},
+               "size": {"size": "risky"}, "due": {"due": "2999-01-01"}}
+    MINE = {"criteria": {"criteria": [{"id": "c1", "text": "My wording"}, {"id": "c2", "text": "Sold dates are used"}]},
+            "requirements": {"requirements": ["mine"]}, "size": {"size": "risky"}, "due": {"due": "2999-02-02"}}
+    EDITORS = (("agent:coordinator", False), ("jay", True))
+
+    def test_a_save_is_refused_when_a_field_it_changes_moved_since_the_draft(self):
+        for field in self.CHANGES:
+            for actor, dev in self.EDITORS:
+                with self.subTest(field=field, by=actor):
+                    k = self.sized("standard")
+                    base = self.base_of(k)
+                    mine = dict(self.MINE[field])
+                    self.pl.define(k, actor, developer=dev, **self.CHANGES[field])
+                    before = self.snapshot(k)
+                    msg = self.refused(409, self.pl.define, k, "jay", developer=True, base=base, **mine)
+                    self.assertIn(field, msg)
+                    self.assertIn("nothing was saved", msg)
+                    self.assertEqual(self.snapshot(k), before)               # no partial save, no event
+
+    def test_a_refused_save_writes_none_of_its_other_fields(self):
+        k = self.sized("standard")
+        base = self.base_of(k)
+        self.pl.define(k, "agent:coordinator", requirements=["moved"])
+        before = self.snapshot(k)
+        self.refused(409, self.pl.define, k, "agent:coordinator", criteria=["Brand new"], requirements=["mine"],
+                     size="risky", due="2999-01-01", priority="URGENT", base=base)
+        self.assertEqual(self.snapshot(k), before)
+        self.assertNotEqual(self.ts.get(k)["priority"], "URGENT")
+
+    def test_an_unchanged_base_saves_and_a_resumed_draft_with_its_old_base_is_refused(self):
+        k = self.sized("standard")
+        base = self.base_of(k)
+        self.pl.define(k, "jay", criteria=["First", "Second"], developer=True, base=base)
+        self.assertEqual([c["text"] for c in self.pl.work(k)["criteria"]], ["First", "Second"])
+        # Resume after Unlock sends the same draft and the same base, never a re-read one: an edit between is refused.
+        stale = self.base_of(k)
+        self.pl.define(k, "agent:coordinator", criteria=[{"id": c["id"], "text": c["text"]} for c in self.pl.work(k)["criteria"]]
+                       + ["Added meanwhile"])
+        before = self.snapshot(k)
+        self.refused(409, self.pl.define, k, "jay", criteria=["Overwrite"], developer=True, base=stale)
+        self.assertEqual(self.snapshot(k), before)
+
+    def test_only_the_fields_a_save_changes_are_compared(self):
+        k = self.sized("standard")
+        base = self.base_of(k)
+        self.pl.define(k, "agent:coordinator", due="2999-01-01")           # someone moves the due date
+        self.pl.define(k, "agent:coordinator", criteria=["Five comps show", "Sold dates, newest first"], base=base)
+        self.assertEqual(self.pl.work(k)["criteria"][1]["text"], "Sold dates, newest first")
+        self.assertEqual(self.ts.get(k)["dueAt"], datetime.datetime(2999, 1, 1, 23, 59, tzinfo=pipeline.DUE_TZ).timestamp())     # untouched by the criteria save
+
+    def test_a_changed_field_the_base_leaves_out_is_written_uncompared(self):       # as docs/API.md says
+        k = self.sized("standard")
+        base = {"size": "standard"}                                       # names size only
+        self.pl.define(k, "agent:coordinator", criteria=["Moved underneath"])
+        self.pl.define(k, "agent:coordinator", criteria=["Mine"], requirements=["mine"], base=base)
+        w = self.pl.work(k)
+        self.assertEqual(([c["text"] for c in w["criteria"]], w["requirements"]), (["Mine"], ["mine"]))
+
+    def test_two_saves_from_the_same_draft_the_second_is_refused(self):
+        k = self.sized("standard")
+        base = self.base_of(k)
+        self.pl.define(k, "agent:coordinator", criteria=["Winner"], base=base)
+        before = self.snapshot(k)
+        self.refused(409, self.pl.define, k, "agent:coordinator", criteria=["Loser"], base=base)
+        self.assertEqual(self.snapshot(k), before)
+        self.assertEqual([c["text"] for c in self.pl.work(k)["criteria"]], ["Winner"])
+
+    def test_a_write_landing_after_the_check_but_before_the_lock_is_still_caught(self):
+        k = self.sized("standard")
+        base = self.base_of(k)
+        real = self.pl._clean_base
+
+        def clean_then_race(b):                                           # the other writer commits just before our BEGIN
+            out = real(b)
+            self.pl._clean_base = real
+            self.pl.define(k, "agent:coordinator", criteria=["Raced in"])
+            return out
+        self.pl._clean_base = clean_then_race
+        self.refused(409, self.pl.define, k, "agent:coordinator", criteria=["Mine"], base=base)
+        self.assertEqual([c["text"] for c in self.pl.work(k)["criteria"]], ["Raced in"])
+
+    def test_no_base_behaves_as_before(self):
+        k = self.sized("standard")
+        self.pl.define(k, "agent:coordinator", criteria=["One"])
+        self.pl.define(k, "agent:coordinator", criteria=["Two"], base=None)
+        self.assertEqual([c["text"] for c in self.pl.work(k)["criteria"]], ["Two"])
+
+    def test_a_malformed_base_is_refused_and_writes_nothing(self):
+        k = self.sized("standard")
+        before = self.snapshot(k)
+        good = self.base_of(k)
+        for bad in ("c1", [], {}, {"criteria": "x"}, {"criteria": [{"id": "c1"}]}, {"criteria": [{"id": "x", "text": "t"}]},
+                    {"criteria": [{"id": "c1", "text": 5}]}, {"requirements": [1]}, {"size": "huge"},
+                    {"due": "tomorrow"}, {"due": "2026-13-45"}, {"due": 5}, dict(good, extra=1)):
+            with self.subTest(base=bad):
+                self.refused(400, self.pl.define, k, "agent:coordinator", criteria=["Mine"], base=bad)
+                self.assertEqual(self.snapshot(k), before)
+
     def test_only_jay_lowers_a_risky_ticket(self):
         k = self.sized("risky")
         self.refused(403, self.pl.define, k, "agent:coordinator", size="standard")
@@ -220,6 +394,133 @@ class Criteria(Base):
     def test_twenty_criteria_at_most(self):
         k = self.ticket()
         self.refused(400, self.pl.intake, k, "small", [f"c{i}" for i in range(21)], "agent:coordinator")
+
+
+class CriteriaSaveLimits(Base):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(self.ts.close)
+
+    def seed_criteria(self, key, *criteria):
+        self.pl._flow_set(self.ts._id_of(key), 1, criteria=[
+            {"id": cid, "text": text, "state": "open", "by": None, "at": None, "head": None}
+            for cid, text in criteria
+        ])
+
+    def assert_refuses_before_writing(self, status, key, fn, *args, **kwargs):
+        before = list(self.ts.db.iterdump())
+        statements = []
+        self.ts.db.set_trace_callback(statements.append)
+        try:
+            message = self.refused(status, fn, key, *args, **kwargs)
+        finally:
+            self.ts.db.set_trace_callback(None)
+        writes = [sql.split(None, 2)[:2] for sql in statements
+                  if sql.lstrip().upper().startswith(("INSERT ", "UPDATE ", "DELETE ", "REPLACE "))]
+        self.assertEqual(writes, [], f"Refusal executed DML: {writes}")
+        self.assertEqual(list(self.ts.db.iterdump()), before)
+        return message
+
+    def test_c999_is_usable_but_additions_cannot_cross_it(self):
+        lead = "agent:coordinator"
+        key = self.ticket()
+        self.seed_criteria(key, ("c998", "Existing"))
+        keep = {"id": "c998", "text": "Existing"}
+        message = self.assert_refuses_before_writing(400, key, self.pl.define, lead,
+                                                     criteria=[keep, "Fits", "Overflows"])
+        self.assertIn("c999", message)
+        self.pl.define(key, lead, criteria=[keep, "Fits"])
+        self.assertEqual([c["id"] for c in self.pl.work(key)["criteria"]], ["c998", "c999"])
+        self.pl.define(key, lead, criteria=[dict(keep, text="Edited")])
+        self.assertEqual([c["text"] for c in self.pl.work(key)["criteria"]], ["Edited"])
+        self.assert_refuses_before_writing(400, key, self.pl.define, lead, criteria=["Edited", "Another"])
+        self.assert_refuses_before_writing(400, key, self.pl.intake, "standard", ["Edited", "Another"], lead,
+                                           priority="HIGH")
+
+    def test_retaining_c999_and_adding_one_refuses_before_writing(self):
+        key = self.ticket()
+        self.seed_criteria(key, ("c999", "Existing"))
+        message = self.assert_refuses_before_writing(
+            400, key, self.pl.define, "agent:coordinator", criteria=[{"id": "c999", "text": "Existing"}, "Extra"])
+        self.assertEqual(message, "This ticket cannot add criteria with IDs above c999.")
+
+    def test_a_legacy_id_can_be_removed_with_its_base_and_is_never_reused(self):
+        lead = "agent:coordinator"
+        key = self.ticket()
+        self.seed_criteria(key, ("c1", "Keep"), ("c1000", "Legacy"))
+        base = {"criteria": [{"id": "c1", "text": "Keep"}, {"id": "c1000", "text": "Legacy"}]}
+        self.assertIn("c999", self.assert_refuses_before_writing(
+            400, key, self.pl.define, lead, criteria=["Keep", "Legacy"], base=base))
+        self.pl.define(key, lead, criteria=["Keep"], base=base)
+        self.assertEqual([c["id"] for c in self.pl.work(key)["criteria"]], ["c1"])
+        self.assert_refuses_before_writing(400, key, self.pl.define, lead, criteria=["Keep", "New"])
+        key = self.ticket()
+        self.seed_criteria(key, ("c1000", "Legacy"))
+        self.assert_refuses_before_writing(400, key, self.pl.define, lead, criteria=["Replacement"])
+
+    def test_nonexistent_dates_refuse_the_whole_save_before_dml(self):
+        lead = "agent:coordinator"
+        now = datetime.datetime(2026, 12, 4, 10, tzinfo=pipeline.DUE_TZ)
+        with mock.patch.object(pipeline, "_now", return_value=now.timestamp()):
+            for bad in ("2027-02-29", "2028-04-31"):
+                for op in ("define-due", "define-mixed", "intake"):
+                    with self.subTest(due=bad, op=op):
+                        key = self.ticket()
+                        if op == "intake":
+                            msg = self.assert_refuses_before_writing(400, key, self.pl.intake, "standard",
+                                                                    ["New"], lead, due=bad, priority="HIGH")
+                        else:
+                            fields = {"criteria": ["New"], "priority": "HIGH"} if op == "define-mixed" else {}
+                            msg = self.assert_refuses_before_writing(400, key, self.pl.define, lead, due=bad, **fields)
+                        self.assertIn("calendar date", msg)
+            key = self.ticket()
+            past = self.assert_refuses_before_writing(400, key, self.pl.define, lead, due="2026-12-03")
+            self.assertIn("already past", past)
+            for date in (datetime.date(2028, 2, 29), datetime.date(2028, 3, 1)):
+                self.pl.define(key, lead, due=date.isoformat(), criteria=["New"], priority="HIGH")
+                due = datetime.datetime.combine(date, datetime.time(23, 59), tzinfo=pipeline.DUE_TZ)
+                self.assertEqual(self.ts.get(key)["dueAt"], due.timestamp())
+
+    def test_stale_base_without_a_work_row_is_refused_before_dml(self):
+        lead = "agent:coordinator"
+        key = self.ticket()
+        self.seed_criteria(key, ("c1", "Newer"))
+        msg = self.assert_refuses_before_writing(
+            409, key, self.pl.define, lead, criteria=["Mine"], requirements=["Mine"], priority="URGENT",
+            due="2999-02-28", base={"criteria": [{"id": "c1", "text": "Original"}]})
+        self.assertIn("criteria changed since your draft", msg)
+        self.pl.define(key, lead, criteria=["Newer"], base={"criteria": [{"id": "c1", "text": "Newer"}]})
+        self.pl.define(key, lead, due="2999-01-01")
+        self.pl.define(key, lead, criteria=[{"id": "c1", "text": "Mine"}],
+                       base={"criteria": [{"id": "c1", "text": "Newer"}], "due": ""})
+        self.assertEqual(self.pl.work(key)["criteria"][0]["text"], "Mine")
+        self.assertIsNotNone(self.ts.get(key)["dueAt"])
+
+
+    def test_success_creates_one_work_row_before_settlement(self):
+        lead = "agent:coordinator"
+        settle = self.pl._settle
+        for op in ("define", "intake", "role"):
+            with self.subTest(op=op):
+                key = self.ticket()
+                tid = self.ts._id_of(key)
+                self.assertIsNone(self.pl._row(tid))
+
+                def settle_with_work(row_id, *args):
+                    self.assertEqual(row_id, tid)
+                    self.assertIsNotNone(self.pl._row(tid))
+                    return settle(row_id, *args)
+
+                with mock.patch.object(self.pl, "_settle", side_effect=settle_with_work) as called:
+                    if op == "define":
+                        self.pl.define(key, lead, criteria=["New"])
+                    elif op == "intake":
+                        self.pl.intake(key, "standard", ["New"], lead, priority="HIGH")
+                    else:
+                        self.pl.role(key, "planner", "agent:planner", session="investigator")
+                    called.assert_called_once()
+                count = self.ts.db.execute("SELECT count(*) FROM ticket_work WHERE ticket_id=?", (tid,)).fetchone()[0]
+                self.assertEqual(count, 1)
 
 
 class TechReview(Base):
@@ -273,6 +574,23 @@ class TechReview(Base):
         k = self._blocked_in_plan("small")
         self.assertEqual(self.status(k), "READY_TO_IMPLEMENT")
         self.assertEqual(self.pl.start(k, f"{k}-x", WT + k, "agent:coordinator")[0]["status"], "IN_PROGRESS")
+
+    def test_a_blocked_small_ticket_is_triaged_until_it_names_a_next_step_and_unblocks_to_ready(self):
+        # CC-076 meets CC-099: the triage mark (c20) and the small-ticket unblock route work on the same ticket.
+        triage = lambda k: self.pl.needs_triage(self.ts.get(k), self.pl.work(k))  # noqa: E731
+        k = self.sized("small")
+        self.pl.block(k, "stuck", "agent:coordinator")
+        self.assertTrue(triage(k))                                               # no next step, no owner
+        self.pl.handoff(k, {"next": "Fix the fixture", "owner": "developer"}, "agent:coordinator")
+        self.assertFalse(triage(k))
+        self.pl.confirm(k, "failure", "jay")
+        self.assertEqual(self.status(k), "READY_TO_IMPLEMENT")
+        self.assertFalse(triage(k))
+        k2 = self.sized("small")
+        self.pl.block(k2, "stuck", "agent:coordinator", explain={"action": "Fix the fixture"}, owner="developer")
+        self.assertFalse(triage(k2))                                             # named on the block itself
+        self.pl.confirm(k2, "failure", "jay")
+        self.assertEqual(self.pl.start(k2, f"{k2}-x", WT + k2, "agent:coordinator")[0]["status"], "IN_PROGRESS")
 
     def test_small_blocked_before_intake_is_not_sent_to_build(self):
         # CC-099 review: a small-sized ticket still in INBOX/PROPOSED must not skip intake on unblock. It goes back
@@ -462,6 +780,207 @@ class UserCheck(Base):
         self.refused(409, self.pl.user_check, k, "pass", HEAD, "agent:user-reviewer", "ok", pr=self.pr(), session="u")
 
 
+class ReviewedMerge(Base):
+    """CC-075: after a ticket's reviewed PR merged, a review or user check on another PR is refused (409) and
+    the message names the anchor and the intake route. A stray unreviewed merge does not anchor anything, and a
+    failed verification of the anchor is the one exception (the fix stays on the ticket)."""
+    B = "JayDalool/SamVisionAI#2"
+
+    def pr_b(self, head=HEAD2):
+        return {"ref": self.B, "head": head, "ciGreen": True, "draft": False}
+
+    def refused_by_guard(self, fn, *a, **kw):
+        msg = self.refused(409, fn, *a, **kw)
+        self.assertIn(self.pr()["ref"], msg)
+        self.assertIn("intake --parent", msg)
+        return msg
+
+    def merged_reviewed(self, k):
+        self.in_review(k)
+        self.passed(k)
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr=self.pr())
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="PR merged")
+        self.pl.merged(k, self.pr()["ref"], "f" * 40)
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="rework")
+
+    def merge_row(self, k):
+        return self.pl._row(self.ts._id_of(k))["merge"]
+
+    def test_a_second_pr_after_the_reviewed_merge_is_refused_and_names_the_anchor(self):
+        k = self.approved()
+        self.merged_reviewed(k)
+        self.refused_by_guard(self.pl.user_check, k, "pass", HEAD2, "agent:user-reviewer", "ok", pr=self.pr_b(),
+                              session="ur-1")
+        self.refused_by_guard(self.pl.review, k, "APPROVE", HEAD2, "agent:reviewer", session="cr-2", pr=self.pr_b())
+
+    def test_request_changes_on_the_second_pr_is_refused_and_changes_nothing(self):
+        k = self.approved()
+        self.merged_reviewed(k)
+        before = self.pl.work(k)
+        self.refused_by_guard(self.pl.review, k, "REQUEST_CHANGES", HEAD2, "agent:reviewer",
+                              [{"summary": "fix the row", "category": "code"}], session="cr-2", pr=self.pr_b())
+        after = self.pl.work(k)
+        for key in ("review", "criteria", "userCheck", "roles", "findings"):
+            self.assertEqual(after.get(key), before.get(key), key)
+        self.assertEqual(self.merge_row(k)["reviewedPr"], self.pr()["ref"])
+
+    def test_no_visible_pr_is_refused_after_the_reviewed_merge(self):
+        k = self.approved()
+        self.merged_reviewed(k)
+        self.refused_by_guard(self.pl.review, k, "APPROVE", HEAD2, "agent:reviewer", session="cr-2", pr=None)
+
+    def test_the_anchor_survives_a_stray_unreviewed_merge(self):
+        k = self.approved()
+        self.merged_reviewed(k)
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="stray merged")
+        self.pl.merged(k, self.B, "e" * 40)
+        m = self.merge_row(k)
+        self.assertEqual((m["pr"], m["reviewed"], m["reviewedPr"]), (self.B, False, self.pr()["ref"]))
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="rework")
+        self.refused_by_guard(self.pl.review, k, "APPROVE", HEAD2, "agent:reviewer", session="cr-2", pr=self.pr_b())
+
+    def test_an_unreviewed_merge_anchors_nothing_and_the_next_pr_is_accepted(self):
+        k = self.approved()
+        self.in_review(k)
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="PR merged")
+        self.pl.merged(k, self.pr()["ref"], "f" * 40)
+        m = self.merge_row(k)
+        self.assertFalse(m["reviewed"])
+        self.assertIsNone(m["reviewedPr"])
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="rework")
+        t, _, _ = self.pl.review(k, "REQUEST_CHANGES", HEAD2, "agent:reviewer",
+                                 [{"summary": "fix the row", "category": "code"}], session="cr-2", pr=self.pr_b())
+        self.assertEqual(t["status"], "IN_REVIEW")     # accepted (not 409): the unreviewed merge anchored nothing
+
+    def test_a_legacy_merge_record_with_the_reviewed_pr_still_anchors(self):
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr=self.pr())
+        self.pl.db.execute("UPDATE ticket_work SET merge=? WHERE ticket_id=?",
+                           (json.dumps({"pr": self.pr()["ref"], "sha": "f" * 40, "at": "2026-12-04T10:00:00Z"}),
+                            self.ts._id_of(k)))
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="rework")
+        self.refused_by_guard(self.pl.review, k, "APPROVE", HEAD2, "agent:reviewer", session="cr-2", pr=self.pr_b())
+
+    def test_a_legacy_merge_record_with_a_stray_merge_carries_the_legacy_anchor(self):
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr=self.pr())
+        self.pl.db.execute("UPDATE ticket_work SET merge=? WHERE ticket_id=?",
+                           (json.dumps({"pr": self.pr()["ref"], "sha": "f" * 40, "at": "2026-12-04T10:00:00Z"}),
+                            self.ts._id_of(k)))
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="stray merged")
+        self.pl.merged(k, self.B, "e" * 40)
+        self.assertEqual(self.merge_row(k)["reviewedPr"], self.pr()["ref"])
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="rework")
+        self.refused_by_guard(self.pl.review, k, "APPROVE", HEAD2, "agent:reviewer", session="cr-2", pr=self.pr_b())
+
+    def test_a_legacy_merge_record_for_another_pr_anchors_nothing(self):
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr=self.pr())
+        self.pl.db.execute("UPDATE ticket_work SET merge=? WHERE ticket_id=?",
+                           (json.dumps({"pr": self.B, "sha": "e" * 40, "at": "2026-12-04T10:00:00Z"}),
+                            self.ts._id_of(k)))
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="rework")
+        t, _, _ = self.pl.review(k, "REQUEST_CHANGES", HEAD2, "agent:reviewer",
+                                 [{"summary": "fix the row", "category": "code"}], session="cr-2", pr=self.pr_b())
+        self.assertEqual(t["status"], "IN_REVIEW")
+
+    def test_a_failed_verification_of_the_anchor_lets_the_fix_stay_on_the_ticket(self):
+        k = self.approved()
+        self.merged_reviewed(k)
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="verify")
+        t, _, _ = self.pl.verify(k, "fail", "health 500", "agent:verifier")
+        self.assertEqual(t["status"], "BLOCKED")
+        self.pl.rework(k, "fix the 500", "agent:coordinator")
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="fix PR open")
+        t, _, _ = self.pl.review(k, "REQUEST_CHANGES", HEAD2, "agent:reviewer",
+                                 [{"summary": "fix the row", "category": "code"}], session="cr-2", pr=self.pr_b())
+        self.assertEqual(t["status"], "IN_REVIEW")     # accepted: the failed verification lifts the guard
+
+    def test_a_later_reviewed_fix_pr_becomes_the_anchor_so_the_exception_expires(self):
+        k = self.approved()
+        self.merged_reviewed(k)
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="verify")
+        t, _, _ = self.pl.verify(k, "fail", "health 500", "agent:verifier")
+        self.assertEqual(t["status"], "BLOCKED")
+        self.pl.rework(k, "fix the 500", "agent:coordinator")
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="fix PR open")
+        ids = [c["id"] for c in self.pl.work(k)["criteria"]]
+        self.pl.user_check(k, "pass", HEAD2, "agent:user-reviewer", "tried both", {i: "pass" for i in ids},
+                           pr=self.pr_b(), session="ur-2")
+        self.pl.review(k, "APPROVE", HEAD2, "agent:reviewer", session="cr-3", pr=self.pr_b())
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="fix PR merged")
+        self.pl.merged(k, self.B, "d" * 40)
+        self.assertEqual(self.merge_row(k)["reviewedPr"], self.B)
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="rework")
+        self.refused_by_guard_for(self.pl.review, k, "APPROVE", "JayDalool/SamVisionAI#3", HEAD2,
+                                  "agent:reviewer", session="cr-4", pr={"ref": "JayDalool/SamVisionAI#3",
+                                  "head": HEAD2, "ciGreen": True, "draft": False}, anchor=self.B)
+
+    def refused_by_guard_for(self, fn, k, verdict, ref, head, actor, session, pr, anchor):
+        msg = self.refused(409, fn, k, verdict, head, actor, session=session, pr=pr)
+        self.assertIn(anchor, msg)
+        self.assertIn("intake --parent", msg)
+        return msg
+
+    def test_a_later_passing_verification_ends_the_exception(self):
+        k = self.approved()
+        self.merged_reviewed(k)
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="verify")
+        t, _, _ = self.pl.verify(k, "fail", "health 500", "agent:verifier")
+        self.assertEqual(t["status"], "BLOCKED")
+        self.pl.rework(k, "fix the 500", "agent:coordinator")
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="fix PR merged")
+        t, _, _ = self.pl.verify(k, "pass", "looks fine", "agent:verifier")
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="rework")
+        self.refused_by_guard_for(self.pl.review, k, "REQUEST_CHANGES", "JayDalool/SamVisionAI#2", HEAD2,
+                                  "agent:reviewer", session="cr-5", pr=self.pr_b(), anchor=self.pr()["ref"])
+
+    def test_a_pinned_reviewed_merge_moves_the_anchor(self):
+        k = self.approved()
+        self.merged_reviewed(k)                                    # anchor: PR A
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="verify")
+        self.pl.verify(k, "fail", "health 500", "agent:verifier")  # the exception applies to the fix PR
+        self.pl.rework(k, "fix the 500", "agent:coordinator")
+        with mock.patch.object(self.pl, "_pin_of", return_value=self.B), \
+                mock.patch.object(self.pl, "pins", return_value={self.B.lower(): k}):
+            self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="fix PR open")
+            ids = [c["id"] for c in self.pl.work(k)["criteria"]]
+            self.pl.user_check(k, "pass", HEAD2, "agent:user-reviewer", "tried both", {i: "pass" for i in ids},
+                               pr=self.pr_b(), session="ur-2")
+            self.pl.review(k, "APPROVE", HEAD2, "agent:reviewer", session="cr-3", pr=self.pr_b())
+            self.pl.pin_merged(k, self.B, HEAD2, "d" * 40)
+        self.assertEqual(self.merge_row(k)["reviewedPr"], self.B)
+
+    def test_a_plain_block_in_verifying_keeps_the_refusal(self):
+        k = self.approved()
+        self.merged_reviewed(k)
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="verify")
+        self.pl.block(k, "waiting on Jay", "agent:coordinator")
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="unblocked")
+        self.refused_by_guard(self.pl.review, k, "APPROVE", HEAD2, "agent:reviewer", session="cr-2", pr=self.pr_b())
+
+    def test_a_child_names_its_parent_in_the_refusal(self):
+        parent = self.ticket()
+        child = self.approved()
+        self.ts.update(child, {"parent": parent}, "jay")
+        self.in_review(child)
+        self.passed(child)
+        self.pl.review(child, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr=self.pr())
+        self.ts.update(child, {"status": "VERIFYING"}, "system:automation", trigger="PR merged")
+        self.pl.merged(child, self.pr()["ref"], "f" * 40)
+        self.ts.update(child, {"status": "IN_REVIEW"}, "system:automation", trigger="rework")
+        msg = self.refused(409, self.pl.review, child, "APPROVE", HEAD2, "agent:reviewer", session="cr-2",
+                           pr=self.pr_b())
+        self.assertIn(f"intake --parent {parent}", msg)
+        self.assertNotIn(f"intake --parent {child}", msg)
+
+
 class Closing(Base):
     def verified(self, k):
         self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="PR merged")
@@ -597,6 +1116,132 @@ class Stale(Base):
         self.assertEqual(self.pl.sweep_stale(now=pipeline._now() + 49 * 3600), [])
 
 
+class StillNeeded(Base):
+    """CC-085: the weekly quiet-ticket list. The pipeline side only reads; the daemon sends it (test_control_room)."""
+    DAY = 86400
+
+    def quiet(self, at):
+        return [t["key"] for t in self.pl.quiet_tickets(now=at)]
+
+    def test_the_five_day_cutoff(self):
+        """c17: exactly 5 days is quiet, one second less is not; days says 5."""
+        k = self.sized()
+        t0 = self.ts.db.execute("SELECT MAX(at) FROM ticket_events WHERE kind LIKE 'pipeline.%'").fetchone()[0]
+        self.ts.db.execute("UPDATE tickets SET created_at=0 WHERE key=?", (k,))
+        self.assertEqual(self.quiet(t0 + 5 * self.DAY - 1), [])
+        self.assertEqual(self.quiet(t0 + 5 * self.DAY), [k])
+        self.assertEqual(self.pl.quiet_tickets(now=t0 + 5 * self.DAY)[0]["days"], 5)
+
+    def at_day(self, day, fn):
+        """Record something on the ticket as if it were `day` days from now (both stores keep their own clock)."""
+        t = pipeline._now() + day * self.DAY
+        with mock.patch.object(pipeline, "_now", return_value=t), mock.patch("ccd.tasks._now", return_value=t):
+            fn()
+
+    def test_each_ccd_record_is_progress_and_nothing_else_is(self):
+        """c17 (answer 457: progress = ccd's records): a step, a handoff, Jay's answer or a status change at day 4 keeps a
+        ticket off the list at day 8 and it is listed at day 9; a comment, a link, a title edit and a stale mark are not."""
+        t0 = pipeline._now()
+
+        def mk():
+            k = self.sized()
+            self.ts.db.execute("UPDATE tickets SET status='IN_PROGRESS' WHERE key=?", (k,))
+            return k
+        kinds = {}
+        k = kinds["step"] = mk()
+        self.at_day(4, lambda: self.pl.role(k, "planner", "agent:planner", session="i"))
+        k = kinds["handoff"] = mk()
+        self.at_day(4, lambda: self.pl.handoff(k, {"next": "x"}, "agent:coordinator"))
+        k = kinds["answer"] = mk()
+        self.pl.ask(k, ["Which format?"], "agent:coordinator")
+        qid = self.pl.work(k)["questions"][-1]["id"]
+        self.at_day(4, lambda: self.pl.answer(k, [{"id": qid, "answer": "CSV"}], "jay"))
+        k = kinds["status"] = mk()
+        self.at_day(4, lambda: self.ts.update(k, {"status": "IN_REVIEW"}, "jay"))
+        for name, k in kinds.items():
+            self.assertNotIn(k, self.quiet(t0 + 8 * self.DAY), name)
+            self.assertIn(k, self.quiet(t0 + 9 * self.DAY + 60), name)
+        nothing = {}
+        k = nothing["comment"] = mk()
+        self.at_day(4, lambda: self.ts.comment(k, "a note", "jay"))
+        k = nothing["url"] = mk()
+        self.at_day(4, lambda: self.ts.link(k, "url", "url", "https://example.com/x", "https://example.com/x", None, "jay"))
+        k = nothing["legacy"] = mk()
+        self.at_day(4, lambda: self.ts.link(k, "legacy", "legacy_id", "OLD-1", None, None, "jay"))
+        k = nothing["github pr link"] = mk()
+        self.at_day(4, lambda: self.ts.link(k, "github", "pr", "o/r#9", None, None, "jay"))
+        k = nothing["title"] = mk()
+        self.at_day(4, lambda: self.ts.update(k, {"title": "A new title"}, "jay"))
+        k = nothing["stale mark"] = mk()
+        self.pl.sweep_stale(now=t0 + 3 * self.DAY)                                # the first sweep marks without events
+        nothing["stale mark 2"] = mk()
+        self.at_day(4, lambda: self.pl.sweep_stale(now=t0 + 4 * self.DAY))
+        self.assertTrue(self.ts.db.execute("SELECT 1 FROM ticket_events WHERE kind=?", (flow.STALE_KIND,)).fetchone())
+        for name, k in nothing.items():
+            self.assertIn(k, self.quiet(t0 + 5.5 * self.DAY), name)
+
+    def test_an_open_question_skips_a_ticket_and_an_answered_one_does_not(self):
+        k = self.sized()
+        far = pipeline._now() + 30 * self.DAY
+        self.assertEqual(self.quiet(far), [k])
+        self.pl.ask(k, ["Which format?"], "agent:coordinator")                    # waiting on Jay: skipped
+        self.assertEqual(self.quiet(far), [])
+        qid = self.pl.work(k)["questions"][-1]["id"]
+        self.pl.answer(k, [{"id": qid, "answer": "CSV"}], "jay")
+        self.assertEqual(self.quiet(pipeline._now() + 30 * self.DAY), [k])
+
+    def test_every_open_status_is_listed_oldest_first_without_a_title(self):
+        keys = {}
+        for st in tasks.ALL_STATUSES:
+            keys[st] = self.ticket(description="d")
+            self.ts.db.execute("UPDATE tickets SET status=? WHERE key=?", (st, keys[st]))
+        arch = self.ticket(description="d")
+        self.ts.db.execute("UPDATE tickets SET archived=1 WHERE key=?", (arch,))
+        got = self.pl.quiet_tickets(now=pipeline._now() + 30 * self.DAY)
+        self.assertEqual({t["key"] for t in got}, {k for st, k in keys.items() if st not in ("DONE", "DENIED", "CANCELLED")})
+        self.assertEqual(len(got), 9)
+        self.assertTrue(all(set(t) == {"key", "status", "days"} for t in got))     # no title
+        a, b = self.ticket(), self.ticket()
+        now = pipeline._now()
+        self.ts.db.execute("UPDATE tickets SET created_at=? WHERE key=?", (now - 5 * 86400 - 20 * 3600, b))
+        self.ts.db.execute("UPDATE tickets SET created_at=? WHERE key=?", (now - 5 * 86400 - 3600, a))
+        got = [t for t in self.pl.quiet_tickets(now=now) if t["key"] in (a, b)]
+        self.assertEqual([t["key"] for t in got], [b, a])                          # 5 d 20 h before 5 d 1 h, both "5"
+        self.assertEqual({t["days"] for t in got}, {5})
+
+    def test_a_gate_and_a_paused_project_are_skipped_and_a_ticket_without_work_is_listed(self):
+        k = self.sized()
+        tid = self.ts.db.execute("SELECT id FROM tickets WHERE key=?", (k,)).fetchone()[0]
+        far = pipeline._now() + 30 * self.DAY
+        self.assertEqual(self.quiet(far), [k])                                    # even with no ticket_work row
+        for gate in ("plan", "merge", "ui", "deploy", "failure"):
+            self.ts.db.execute("INSERT INTO ticket_work(ticket_id, gate, updated_at) VALUES (?, ?, 0) ON CONFLICT(ticket_id) "
+                               "DO UPDATE SET gate=excluded.gate", (tid, gate))
+            self.assertEqual(self.quiet(far), [], gate)
+        self.ts.db.execute("UPDATE ticket_work SET gate=NULL WHERE ticket_id=?", (tid,))
+        self.assertEqual(self.quiet(far), [k])
+        with mock.patch.object(pipeline.registry, "paused", lambda project: "paused"):
+            self.assertEqual(self.quiet(far), [])
+
+    def test_backlog_tickets_are_listed_and_reading_changes_nothing(self):
+        """C1 says every open ticket, so INBOX counts. Listing must write no question, hold, gate or event."""
+        k = self.ticket()                                                        # INBOX
+        k2 = self.sized("small")
+        before = [self.ts.db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                  for t in ("ticket_questions", "ticket_events")]
+        self.assertEqual(set(self.quiet(pipeline._now() + 30 * self.DAY)), {k, k2})
+        after = [self.ts.db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                 for t in ("ticket_questions", "ticket_events")]
+        self.assertEqual(before, after)
+        self.assertEqual(self.pl.held(k2), [])
+        self.assertEqual(self.pl.start(k2, f"{k2}-x", WT + k2, "agent:coordinator")[0]["status"], "IN_PROGRESS")
+
+    def test_a_cancelled_ticket_is_not_listed(self):
+        k = self.sized()
+        self.ts.update(k, {"status": "CANCELLED"}, "jay")
+        self.assertEqual(self.quiet(pipeline._now() + 30 * self.DAY), [])
+
+
 class Shapes(Base):
     def test_the_flow_object_has_nine_stages_and_a_holder(self):
         k = self.planned()
@@ -623,7 +1268,7 @@ class Shapes(Base):
         t = self.ts.get(k)
         m = self.pl.compact([t["id"]])[t["id"]]
         self.assertEqual(Pipeline.list_marks(t, m), {"size": "standard", "stage": "techReview", "stale": False,
-                                                     "route": list(flow.STAGES)})
+                                                     "route": list(flow.STAGES), "needsTriage": False})
         r = self.ticket(labels=["security"])                     # risky by policy, not sized: today's route
         t = self.ts.get(r)
         m = self.pl.compact([t["id"]]).get(t["id"]) or {"gate": None, "openQuestions": 0}
@@ -662,3 +1307,54 @@ class Cli(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BaseChangedAlert(Base):
+    """CC-110: a delivery PR (approved at its head, or pinned) whose base is not the project branch raises one
+    pipeline.base_changed per (PR, base, stage). Only the GitHub poll writes it; the merge decision is untouched."""
+    B = "JayDalool/SamVisionAI#5"
+
+    def test_approved_at_head_needs_the_latest_review_to_be_an_approve_at_that_head(self):
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        self.assertFalse(self.pl.approved_at_head(k, HEAD, self.B))
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr={"ref": self.B, "head": HEAD, "ciGreen": True, "draft": False})
+        self.assertTrue(self.pl.approved_at_head(k, HEAD, self.B))
+        self.assertFalse(self.pl.approved_at_head(k, "1" * 40, self.B), "a new head is not approved")
+        self.assertFalse(self.pl.approved_at_head(k, "", self.B), "no head, no approval")
+
+    def test_one_event_per_pr_base_and_stage(self):
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        _, _, ev = self.pl.base_changed(k, self.B, "feature/x", "main", "before_merge")
+        self.assertEqual([e[0] for e in ev], ["pipeline.base_changed"])
+        self.assertEqual(ev[0][2], {"pr": self.B, "base": "feature/x", "target": "main", "stage": "before_merge"})
+        _, _, again = self.pl.base_changed(k, self.B, "feature/x", "main", "before_merge")
+        self.assertEqual(again, [], "a second poll writes nothing")
+        _, _, after = self.pl.base_changed(k, self.B, "feature/x", "main", "after_merge")
+        self.assertEqual([e[2]["stage"] for e in after], ["after_merge"], "the merge stage is a separate event")
+
+    def test_a_repeat_poll_writes_nothing_and_leaves_the_ticket_untouched(self):
+        # CC-110 review: a repeat base-change poll must not open the write transaction (it used to touch updated_at
+        # and insert a work row on every poll).
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        self.pl.base_changed(k, self.B, "feature/x", "main", "before_merge")
+        before = self.ts.get(k)["updatedAt"] if "updatedAt" in self.ts.get(k) else None
+        before_row = self.ts.db.execute("SELECT COUNT(*) FROM ticket_work").fetchone()[0]
+        self.pl.base_changed(k, self.B, "feature/x", "main", "before_merge")
+        self.assertEqual(self.ts.db.execute("SELECT COUNT(*) FROM ticket_work").fetchone()[0], before_row)
+        if before is not None:
+            self.assertEqual(self.ts.get(k)["updatedAt"], before, "a repeat poll does not touch the ticket")
+
+    def test_the_merge_decision_is_unchanged_by_the_alert(self):
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr={"ref": self.B, "head": HEAD, "ciGreen": True, "draft": False})
+        self.pl.base_changed(k, self.B, "feature/x", "main", "before_merge")
+        self.assertEqual(self.pl.merged_pr(k), None, "an alert records no merge")
+        self.assertTrue(self.pl.approved_at_head(k, HEAD, self.B), "the approval itself is unchanged")

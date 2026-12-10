@@ -184,6 +184,10 @@ is no redactor on ticket text.
 so `X-CCD-Actor` is self-asserted: it keeps honest agents' writes from being
 filed under Jay; it is not authentication. Since PR 7 every write is also
 recorded with how far its actor is proven (below), but nothing is refused yet.
+CC-073 adds one actor-based refusal: `POST /api/tasks/{key}/links` refuses a `kind: pr` add or remove
+from any actor but `jay` and `agent:coordinator`. It stops an agent that names itself; it cannot stop one that omits the
+header (recorded as jay) or claims `agent:coordinator`. Only required actor tokens (Phase 2) close that. A refusal changes no
+ticket data, but the global request audit still records the refused request.
 
 **Read-only by design.** The import preview reads files and cached GitHub data
 on its own read-only SQLite connection; there is no apply endpoint. herdr's
@@ -267,7 +271,7 @@ browser does not copy `sessionStorage` into it.
   above.
 - **The terminal and file writes keep short limits.** A remembered session older than 8 hours since the token was
   last typed can still approve and answer, but the live terminal (`WS /api/pty/*`), typing a free-text prompt into a Claude pane
-  (`/api/action/prompt`, which can make that agent run anything) and every file write
+  (`/api/action/prompt`, which can make that agent run anything; `/api/task-room/ask`, which asks the project lead to start a task session) and every file write
   (`/api/files/save|upload|mkdir|rename|duplicate|remove`, `/api/scm/*`) refuse it: 403 `{reenter: true}`, and an
   open terminal closes with code 4412. Typing the token again (`POST /api/developer/unlock` with the same
   `X-CCD-Developer`) re-proves that session in place for another 8 hours. The page sends `reprove: true` for this, so a session locked
@@ -302,7 +306,7 @@ A page cannot mint a code: minting needs both tokens, which only a process runni
 address with a fresh code, which only Command Center's own origin can read.
 
 **What reaches a Claude pane.** Typing into Claude stays a Developer action:
-`POST /api/action/prompt` (DEVELOPER), the terminals (DEVELOPER), and Jay's
+`POST /api/action/prompt` (DEVELOPER), `POST /api/task-room/ask` (DEVELOPER; it asks the project lead to start a task session and never names a pane), the terminals (DEVELOPER), and Jay's
 answers to Claude's questions — `POST /api/tasks/{key}/answers` needs `jay`
 **and** Developer Unlock, and only ever goes to the ticket's EXISTING task
 session (named after the key, e.g. `sv-071`, via herdr `agent.prompt` on an
@@ -341,6 +345,19 @@ in code, refused when the setting is saved and checked again on every send. SamV
 never their names. Only a file the lead itself sent in that conversation is read, and a text file that `redact()`
 would change is not uploaded. The upload sends the file's bytes to the signed URL Slack returns (only an https
 `*.slack.com` host, no token) and needs the bot scope `files:write`.
+
+**What a Slack failure may record (CC-106).** A failed Slack or Socket Mode call is written to `lastError`, the
+`notify.failed` event, `GET /api/notify` and `ccd.log` as a line ccd chose, never as the error's own text: that text
+can carry Slack's one-time connection URL, a signed upload path, a server file path or the words of a message. Another
+exception is recorded as a name from a fixed table of the classes Slack, websockets, urllib/http, ssl, sockets and json raise (`notify.class_name`; any other class is "unexpected error", never its own name) and, when there is one, a number from a fixed place (the refusal's HTTP status,
+the close code, errno). Slack's own `error` code is shown only when it is in `notify.SLACK_CODES`, else "unknown error".
+`SlackWeb` turns every failure into a `SlackError` worded by ccd, with its cause suppressed; the socket's own library
+logger is replaced by one that drops its records; `Retry-After` is read as a number held to 0 to 30 seconds. A test reads
+the source of `notify.py`, `releasemail.py` and `milestone_cli.py` only: in them `_fail`'s second argument must be the
+caught exception or a listed fixed line, and a `SlackError` message may interpolate only a method, an HTTP code, a
+class, a file or a channel name. It does not see an alias made in another module, a new module, a nested function or
+lambda, or a shadowed name. Known gap, own ticket: five replies in Jay's Slack thread (to a question sent back, an
+unblock, an approval, a deploy confirmation and a message to the lead) still quote the exception's own words.
 
 **Worktree removal (CC-024).** ccd deletes a directory on its own in exactly one
 case: a DONE ticket's recorded worktree, at the end of ccd's git poll, and only when
@@ -598,6 +615,49 @@ Jay talks to the CTO and each project lead in HQ's Messages (docs/API.md, Messag
   --kind claude` in its root pane. It splits, moves, closes and stops nothing; a failed start leaves the workspace
   for Jay to see.
 
+## The weekly budget (CC-064 a, Jay 2026-11-23)
+
+- **Estimates only.** One weekly dollar amount for all apps, split into per-app shares. Every figure is a list-price
+  estimate of the usage ccd can see on this server, labelled "Estimate" and "Not your bill" in the API, the page and every
+  alert. No card data, no payment action, nothing bought or cancelled. Amounts are exact decimals in US dollars (cents,
+  half up); a share is a whole percent.
+- **No budget by default.** With no saved row there is no weekly line and no alert. A level (50, 80, 95, 100) holds and
+  stops nothing in this release; the holds are a later part behind their own switch.
+- **Who sets it.** `POST /api/budgets/week` is Jay with Developer Unlock; an agent actor is refused. Every save is one
+  row of the append-only `budget_changes` table (tasks.db v15: actor, route, time, body; triggers refuse update and delete;
+  rollback runbook `docs/runbooks/tasks-db-v15-rollback.md`). `ccd.db` events keep only 30 days and a body hash, so the table
+  is the durable record of who set the budget. `X-CCD-Actor` is self-asserted until Phase 2, like every Jay-only route; the
+  Developer Unlock secret is the real gate.
+- **Alerts** are Messages rows written by ccd (author `ccd`, shown as CommandCenter), one per line and level per week
+  (a change of amount, tokens or share never re-arms a level; changing the reset day starts a new week, so a level may
+  post again then; changing the reset hour on the reset day, between the old and the new hour, may post a level once
+  more for that week, Jay's answers 414 and 431), posted before they are recorded. A failed post is tried again on the
+  next tick, but only while the same week lasts (limit, Codex round 2, finding 2): each tick works out the current
+  week's alerts only, so if a post fails at the last reading before the weekly reset, that week's alert is lost and is
+  not posted after the reset. Once the row exists ccd keeps what it still owes (the `budget.alert` event, so Slack, and
+  the once-per-week marker in `kv`) in memory and retries only those on every tick, so while ccd keeps running a
+  failing event store or marker never repeats the row or the Slack message (a restart is the exception, below). Two
+  limits (Codex round 2, findings 1 and 3), stated rather than fixed: if the Messages row is saved but reading it back
+  fails, ccd takes the post for failed and the next tick posts the same alert again, so Jay can see it twice (and Slack
+  send it twice); and ccd keeps retrying the alert record (the `budget.alert` event) of a row already posted, even while the
+  meter is stale, because owed events are settled before the staleness check; Slack gets it only where ccd's Slack
+  routing sends that alert.
+  A ccd restart forgets that memory: an event still unwritten at the restart is lost, so Slack never gets that
+  alert, while its Messages row stays and, once the marker was written, is not posted again; and each restart while the
+  marker still cannot be written posts the row once more and, when that row's event is written, sends its Slack message
+  once more. No new alert is posted while the meter has not read the logs for 15 minutes. The event `budget.alert`
+  carries the conversation and message ids and the alert text (amounts and the app's name, no ticket content). Slack
+  gets it only where ccd's Slack routing sends that alert, and every mention of Slack above means that.
+- **Speed limit of the weekly sum** (CC-064, Codex round 3, Jay's answer 446). Once a budget is saved, ccd adds up
+  the week's spend synchronously on its event loop whenever the week's report is built (usage reads, a saved change, the
+  alert check); this is an accepted limit. Each priced usage row is read and added one by one
+  in Python, in exact decimals, and the tokens of unpriced rows are summed in SQL; this is done once for the account
+  line and once for each app line. Codex measured about 0.3 s with 100,000 usage rows in the week and about 3 s with
+  1,000,000; while it runs ccd answers nothing else. A faster grouped sum on a
+  thread was built and taken back: it could not be proven to give the same cents for every price (Decimal rounding at
+  28 digits), the thread opened new ordering questions with the meter's freshness and with settling owed events, and
+  Jay chose the exact old sum with this stated limit instead.
+
 ## Audit trail, actor identity and metering (v2 Phase 1, PR 7)
 
 **Audit trail** (`ccd/audit.py`, tasks.db v9 `audit_events`). One row for every write (`POST/PATCH/PUT/DELETE`)
@@ -704,3 +764,34 @@ the use to a project and ticket); **message text is never stored**. A work step 
 object; it is shown separately and never added to the totals (it is usually the same replies again). Costs are estimates at Anthropic list prices (a subscription is not billed per token; Codex is counted in
 tokens only). Profile budgets (`target.budget`) are displayed against month-to-date use; nothing is stopped when one
 is passed. Set `"meter": {"enabled": false}` in config to turn reading the logs off.
+
+## The user check gate (CC-116)
+
+One function, `flow.user_check_owed`, decides whether a ticket's user check counts. The code review, the merge gate,
+Jay's merge OK (`confirm merge`), Merge ready, Slack's merge reply, ccd's auto-merge and the lists all ask it. A pass
+counts only for the criteria, requirements and size it checked. A real change of any of them drops the check, the
+code approval and `merge:<head>`; a ticket moved back from Verifying with no recorded merge of its reviewed PR drops
+only the code approval and Jay's merge OK (`merge:<head>`), and the user check stays (D2: it still counts for the same
+head and scope). Both happen in the same transaction, for every writer of `ticket_flow` and `tickets.status`
+(`Pipeline._settle`). A row an older build already returned from Verifying is left alone by polls and handoffs; an
+explicit fresh APPROVE on it consumes the spent merge OK before the new approval is written, so the ticket gets a new
+merge gate.
+
+What it does **not** hold, said plainly:
+
+- **Merging by hand.** ccd cannot stop a merge Jay or an agent does with a GitHub login outside ccd; the gate only
+  governs what ccd records and offers.
+- **Labels.** A label, flag or type that changes the route is not a scope edit and drops nothing (only Jay, with
+  Developer Unlock, changes them on a ticket in the pipeline); it makes the check owed, so the merge paths refuse.
+- **Scope edited while a check or review is running.** A pass or an APPROVE sent for the head the reviewer read counts
+  for the scope stored at the moment it is recorded: an edit made after the reviewer read the criteria and before the
+  pass/APPROVE lands is not seen by that reviewer. The pass marks the criteria of that moment, so the text nobody read
+  can count. Follow-up on CC-104.
+- **A merge recorded for one PR of a ticket with several.** `merge.pr` keeps only the last merge, so a ticket with two
+  merged PRs can lose its check and approval on a scope edit in Verifying (harmless: verify, deploy and close do not
+  read them).
+- **Pinned tickets after a drop.** `pin_merged` records nothing while a ticket is in Verifying or In Review without an
+  approval, so a pinned ticket whose PR then merges waits for Jay's one move to Verifying. Follow-up on CC-104.
+- **Who can write a pass.** Every seat runs as the same operating-system user; any process running as that user can
+  write a stored pass without a `scope` key straight into tasks.db, and it counts as a pass written before CC-116. The
+  API never writes one without it.
