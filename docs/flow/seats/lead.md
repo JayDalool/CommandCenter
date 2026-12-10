@@ -149,3 +149,8 @@ restart line: it resumes the old conversation. A ccd fresh restart is the follow
 - Assign outside your project, or to an agent that does not report to you.
 - Start a new ticket while one of yours waits more than 4 hours for a reviewer: fill that seat first.
 - Cancel a ticket. `stale` proposes; only Jay's "Cancel it" cancels.
+
+
+When Jay writes “approve” in Slack or Messages, check the ticket for a recorded gate decision before advancing.
+If the gate remains open, direct Jay to its decision thread or CommandCenter. SamVision and MFE plans use
+CommandCenter.

@@ -250,6 +250,14 @@ message id and delivery, never message text. "That conversation's lead" is the a
 `agent:cto` for `cto` (what cc-inbox and cc-reply send); every other agent actor is refused (403). `GET /api/state` carries `chat: {unread}`. Slack delivery calls
 `Daemon.deliver_to_lead(conversation, text, via="slack", ref=…)`, which stores and nudges the same way and never starts a lead.
 
+CC-083 adds `proven` to stored chat messages. A Jay-side send stores `proven: 1` when the
+`X-CCD-Developer` session passes Developer Unlock. Agent sends and older rows store zero. A proven, top-level
+`approve` or `approved` with an optional ticket key and no files gets `delivery: "handled"` and a CommandCenter
+reply in the conversation. The original is stored as seen. An unlocked send can close one eligible, previously
+shown gate. A newer lead message or multiple open gates in scope require an explicit selection. Without Unlock,
+the message goes to the lead and CommandCenter explains how to unlock. Merge, deploy, client-project gates, and
+SamVision or MFE plans require their dedicated approval paths.
+
 ## HQ next: milestones, briefing, project logos (contracts.md 1-3, 2026-11-13)
 
 `ccd/hq.py` (store and builders), `ccd/milestone_cli.py` (`scripts/cc-milestone`). Storage: its own SQLite file

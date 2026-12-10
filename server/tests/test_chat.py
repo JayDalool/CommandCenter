@@ -4,6 +4,7 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -11,7 +12,9 @@ from unittest import mock
 
 from ccd import chat as chat_mod
 from ccd import chat_cli
-from ccd import leadchat
+from ccd import leadchat, notify, security
+
+from .test_notify import FakeSlack
 
 from .test_api import ApiBase, JSON, AUTH
 
@@ -39,6 +42,32 @@ class Store(unittest.TestCase):
 
     def up(self, data, name, side="jay", conv="samvision"):
         return asyncio.run(self.chat.upload(conv, side, "jay" if side == "jay" else "agent:lead", name, _chunks(data)))
+
+    def test_proof_migration_on_a_backup_and_old_queries(self):
+        old = sqlite3.connect(os.path.join(self.base, "v0.db"))
+        with old:
+            old.executescript(chat_mod.SCHEMA)
+            old.execute("INSERT INTO messages(conversation,side,author,text,at) VALUES ('cto','jay','jay','hi',1)")
+        for has_column in (False, True):
+            with self.subTest(has_column=has_column):
+                path = os.path.join(self.base, f"copy-{has_column}.db")
+                with sqlite3.connect(path) as copy:
+                    old.backup(copy)
+                    if has_column:
+                        copy.execute("ALTER TABLE messages ADD COLUMN proven INTEGER NOT NULL DEFAULT 0")
+                for _ in range(2):
+                    migrated = chat_mod.Chat(path, self.chat.blob_dir, 4096)
+                    try:
+                        self.assertEqual(migrated.db.execute("PRAGMA user_version").fetchone(), (1,))
+                        row = migrated.get(1)
+                        self.assertEqual(row["proven"], 0)
+                        self.assertFalse(migrated.is_proven(row))
+                        self.assertEqual(migrated.db.execute("SELECT text,seen_at FROM messages").fetchone(),
+                                         ("hi", None))
+                    finally:
+                        migrated.close()
+        self.assertEqual(old.execute("PRAGMA user_version").fetchone(), (0,))
+        old.close()
 
     def test_last_at_finds_only_the_lead_side_row_of_that_author_and_ref(self):
         """CC-085: the weekly quiet list is its own stamp, so a lookalike must never count."""
@@ -175,9 +204,11 @@ class Store(unittest.TestCase):
 
 
 class ChatApi(ApiBase):
+    DEV = "d" * 43
     LEAD = dict(JSON, **{"x-ccd-actor": "agent:lead-samvision"})
 
     def equip(self, daemon):
+        daemon.dev_gate = security.DeveloperGate(self.DEV)
         self.base = tempfile.mkdtemp(prefix="chatapi-")
         daemon.chat = chat_mod.Chat(os.path.join(self.base, "chat.db"), os.path.join(self.base, "files"), 1 << 20)
         self.started = []
@@ -208,6 +239,123 @@ class ChatApi(ApiBase):
     def upload(self, conv, name, data, headers=AUTH):
         return self.client.post(f"/api/chat/files?conversation={conv}&name={name}", content=data,
                                 headers=dict(headers, **{"content-type": "application/octet-stream"}))
+
+    def bare_fixture(self):
+        daemon = self.daemon
+        clock = [1000.]
+        daemon.chat.clock = lambda: clock[0]
+        daemon.notifier = notify.Notifier(daemon, {"notify": {"slack": {"jay_member_id": "U1"}}},
+                                          slack=FakeSlack(), clock=lambda: clock[0])
+        daemon.notifier.update_settings({"slack": True, "replyScope": "all"})
+        sid = self.post("/api/developer/unlock", {"token": self.DEV}).json()["session"]
+        return clock, dict(JSON, **{"x-ccd-developer": sid})
+
+    def shown_plan(self, *, show=True):
+        t, _ = self.tickets.create("commandcenter", "Test decision", needs_jay=True)
+        key = t["key"]
+        self.daemon.pipeline.plan(key, {"summary": "Decision", "risk": "high"}, "agent:planner")
+        if show:
+            notifier = self.daemon.notifier
+            item = next(n for n in notifier.needs() if n["ref"] == key)
+            asyncio.run(notifier.send_need(item))
+        return key
+
+    def test_only_unlocked_jay_proves_a_bare_approval(self):
+        clock, headers = self.bare_fixture()
+        key = self.shown_plan()
+        conv = "commandcenter"
+        lead = dict(headers, **{"x-ccd-actor": "agent:lead-commandcenter"})
+        daemon = self.daemon
+
+        def boundaries():
+            work = daemon.task_work(key)
+            return (dict(daemon.notifier.settings), daemon.actor_tokens.list(), dict(daemon.work.get(conv)),
+                    work["size"], work["policy"])
+
+        before = boundaries()
+        clock[0] += 1
+        raw = self.send(conv, "approve", proven=1).json()["message"]
+        self.assertEqual(raw["proven"], 0)
+        self.assertIsNone(raw["seenAt"])
+        self.assertEqual(self.daemon.task_work(key)["gate"], "plan")
+        history = self.get(f"/api/chat/{conv}").json()["messages"]
+        self.assertIn("unlock CommandCenter", history[-1]["text"])
+        self.get(f"/api/chat/{conv}/inbox", headers=lead)
+        result = self.send(conv, "approve", headers=headers).json()
+        msg = result["message"]
+        self.assertEqual((msg["proven"], msg["seenAt"], result["delivery"]), (1, msg["at"], "handled"))
+        self.assertIsNone(self.daemon.task_work(key)["gate"])
+        self.assertEqual(self.get(f"/api/chat/{conv}/inbox", headers=lead).json()["messages"], [])
+        history = self.get(f"/api/chat/{conv}").json()["messages"]
+        self.assertEqual(history[-1]["author"], "ccd")
+        self.assertIn(f"{key} · plan · Test decision", history[-1]["text"])
+        relay_event = {"data": {"messageId": history[-1]["id"]}}
+        asyncio.run(self.daemon.notifier.relay_reply(relay_event))
+        self.assertIn("CommandCenter", self.daemon.notifier.slack().posts[-1]["text"])
+        record = self.tickets.db.execute("SELECT data FROM ticket_events WHERE kind='pipeline.gate_confirmed'").fetchone()
+        self.assertEqual(json.loads(record[0])["approvedBy"], "jay:messages")
+        forged = self.send(conv, "approve", headers=lead, author="ccd", proven=1).json()["message"]
+        self.assertEqual((forged["side"], forged["author"], forged["proven"]),
+                         ("lead", "agent:lead-commandcenter", 0))
+        self.assertEqual(boundaries(), before)
+
+    def test_ambiguous_approvals_are_seen_but_chat_and_replies_reach_the_lead(self):
+        clock, headers = self.bare_fixture()
+        conv = "commandcenter"
+        lead = dict(JSON, **{"x-ccd-actor": "agent:lead-commandcenter"})
+        self.assertEqual(self.send(conv, "approve", headers=headers).json()["delivery"], "handled")
+        self.assertEqual(self.get(f"/api/chat/{conv}/inbox", headers=lead).json()["messages"], [])
+        first = self.shown_plan()
+        second = self.shown_plan(show=False)
+        clock[0] += 1
+        self.assertEqual(self.send(conv, "approve", headers=headers).json()["delivery"], "handled")
+        self.assertEqual(self.get(f"/api/chat/{conv}/inbox", headers=lead).json()["messages"], [])
+        for key in (first, second):
+            self.assertIn(key, self.get(f"/api/chat/{conv}").json()["messages"][-1]["text"])
+            self.assertEqual(self.daemon.task_work(key)["gate"], "plan")
+        self.daemon.pipeline.confirm(second, "plan", "jay")
+        ccd_reply = self.get(f"/api/chat/{conv}").json()["messages"][-1]
+        attachment = self.upload(conv, "proof.pdf", PDF).json()["file"]["id"]
+        for text, extra in [("approve", {"replyTo": ccd_reply["id"]}), ("approve", {"files": [attachment]}),
+                            *((word, {}) for word in ("yes", "ok", "go", "lgtm", "👍"))]:
+            msg = self.send(conv, text, headers=headers, **extra).json()["message"]
+            self.assertIsNone(msg["seenAt"])
+        self.assertEqual(self.daemon.task_work(first)["gate"], "plan")
+
+    def test_messages_refuses_a_shown_plan_without_a_digest(self):
+        clock, headers = self.bare_fixture()
+        key = self.shown_plan()
+        conv = "commandcenter"
+        notifier = self.daemon.notifier
+        item = next(n for n in notifier.threads.values() if n.get("ref") == key)
+        item["planHash"] = None
+        clock[0] += 1
+        self.assertEqual(self.send(conv, "approve", headers=headers).json()["delivery"], "handled")
+        self.assertEqual(self.daemon.task_work(key)["gate"], "plan")
+        reply = self.get(f"/api/chat/{conv}").json()["messages"][-1]["text"]
+        self.assertIn(f"{key} · plan", reply)
+        self.assertNotIn(f"approve {key}", reply)
+
+    def test_timestamps_and_newer_lead_messages_block_both_channels(self):
+        clock, headers = self.bare_fixture()
+        key = self.shown_plan()
+        conv = "commandcenter"
+        notifier = self.daemon.notifier
+        clock[0] -= 1
+        self.send(conv, "approve", headers=headers)
+        self.assertEqual(self.daemon.task_work(key)["gate"], "plan")
+        clock[0] += 2
+        self.daemon.chat.add(conv, "lead", "agent:lead-commandcenter", "Please approve this other idea")
+        clock[0] += 1
+        self.send(conv, "approve", headers=headers)
+        event = {"type": "message", "user": "U1", "text": "approve", "ts": "99.0", "channel": "CCC"}
+        self.assertEqual(asyncio.run(notifier.on_slack({"event": event}))["did"], "bare_approval_choice")
+        self.assertEqual(self.daemon.task_work(key)["gate"], "plan")
+        item = next(n for n in notifier.needs() if n["ref"] == key)
+        asyncio.run(notifier.send_need(item))
+        clock[0] += 1
+        self.send(conv, "approve", headers=headers)
+        self.assertIsNone(self.daemon.task_work(key)["gate"])
 
     def test_a_forged_post_never_becomes_the_quiet_lists_stamp(self):
         """CC-085: author and ref come from ccd's own call, never from a request body or a header."""

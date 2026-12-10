@@ -1187,7 +1187,9 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
                                    request.state.actor)
 
     async def chat_send(request, body):
-        return await daemon.chat_send(request.path_params["conv"], body, request.state.actor)
+        """Only the existing Developer Unlock can prove a Jay-side Messages send."""
+        dev = gate is not None and gate.check(request.headers.get(DEV_HEADER) or "")
+        return await daemon.chat_send(request.path_params["conv"], body, request.state.actor, dev=dev)
 
     async def chat_seen(request, body):
         return daemon.chat_seen(request.path_params["conv"], body, request.state.actor)
