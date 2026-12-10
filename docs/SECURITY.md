@@ -588,7 +588,7 @@ Jay talks to the CTO and each project lead in HQ's Messages (docs/API.md, Messag
   for that, and nothing else. Markdown is shown as plain text, never rendered as HTML.
 - **Starting a lead** (C7) is the one place ccd starts a Claude. Only Jay, only from Messages, only while
   `chat_start_leads` is true, never for a paused project, and never when an unidentified Claude already sits in the
-  lead's folder. A budget at its hold refuses the start until Jay confirms it; the confirmation is recorded. It runs
+  lead's folder. An enabled weekly hold asks Jay to confirm the start and records his confirmation. It runs
   herdr's own CLI: `workspace create --no-focus` (a new workspace at the lead's folder) and `agent start <name>
   --kind claude` in its root pane. It splits, moves, closes and stops nothing; a failed start leaves the workspace
   for Jay to see.
@@ -599,13 +599,19 @@ Jay talks to the CTO and each project lead in HQ's Messages (docs/API.md, Messag
   estimate of the usage ccd can see on this server, labelled "Estimate" and "Not your bill" in the API, the page and every
   alert. No card data, no payment action, nothing bought or cancelled. Amounts are exact decimals in US dollars (cents,
   half up); a share is a whole percent.
-- **No budget by default.** With no saved row there is no weekly line and no alert. A level (50, 80, 95, 100) holds and
-  stops nothing in this release; the holds are a later part behind their own switch.
+- **No budget by default.** With no saved row there is no weekly line, alert or hold. Weekly holds start at 80%
+  when the startup flag `budget_holds` is on. The flag defaults to off.
 - **Who sets it.** `POST /api/budgets/week` is Jay with Developer Unlock; an agent actor is refused. Every save is one
   row of the append-only `budget_changes` table (tasks.db v15: actor, route, time, body; triggers refuse update and delete;
   rollback runbook `docs/runbooks/tasks-db-v15-rollback.md`). `ccd.db` events keep only 30 days and a body hash, so the table
   is the durable record of who set the budget. `X-CCD-Actor` is self-asserted until Phase 2, like every Jay-only route; the
   Developer Unlock secret is the real gate.
+- **Weekly holds (CC-086).** The gate only checks recorded agent starts, dispatch and edits that could bypass a
+  hold. Model checks apply to `role --model`. Panes launched outside the pipeline remain outside this gate, and
+  a hold never interrupts a running pane. Security and live incident tickets stay eligible at every level.
+  The actor header is self-declared until Phase 2. A confirmed Jay press under a hold records
+  `budget.over_budget_press`. A release requires Jay and Developer Unlock, is appended to the existing
+  `budget_changes` table and applies to one named line for one week.
 - **Alerts** are Messages rows written by ccd (author `ccd`, shown as CommandCenter), one per line and level per week
   (a change of amount, tokens or share never re-arms a level; changing the reset day starts a new week, so a level may
   post again then; changing the reset hour on the reset day, between the old and the new hour, may post a level once

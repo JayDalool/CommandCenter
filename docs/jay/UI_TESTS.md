@@ -5,6 +5,7 @@ Screens Jay must check. Newest first. Delete a line when it's done.
 - [ ] CC-122 · QC: pass a shipped card, and fail one with a note (a fail goes to the lead once) · http://127.0.0.1:7777/#/qc
 - [ ] CC-085 · Weekly quiet-ticket list in Messages: keys and links, no titles · http://127.0.0.1:7777/#/messages
 - [ ] CC-064 · Budgets: set weekly amount, move sliders, save · http://127.0.0.1:7777/#/budgets
+- [ ] CC-086 · After the budget hold screens ship, check that a confirmed press leaves the weekly hold in place and that Release applies only to the chosen line · http://127.0.0.1:7777/#/budgets
 - [ ] CC-100 · HQ ticket page: edit criteria, Unlock past investigation · http://127.0.0.1:7777/#/tasks/CC-100
 - [ ] CC-103 · After deploy: message each lead in Messages and Slack; each answers · http://127.0.0.1:7777/#/messages
 - [ ] CC-078 · Settings > Notifications: Release email row, off; test email after mail.env · http://127.0.0.1:7777/#/settings?tab=notifications

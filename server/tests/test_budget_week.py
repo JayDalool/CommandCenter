@@ -625,7 +625,8 @@ class WeekApi(ApiBase):
         bw = self.get("/api/usage").json()["budgetWeek"]
         for line in bw["lines"]:
             self.assertEqual(set(line) - {"scope", "key", "name", "share", "limitUsd", "limitTokens", "spentUsd", "spentTokens",
-                                           "pct", "level", "reached", "currency", "estimate", "weekKey"}, set())
+                                           "pct", "level", "reached", "currency", "estimate", "weekKey",
+                                   "holdLevel", "release"}, set())
 
     def test_a_new_app_has_no_share_until_jay_saves_again(self):
         self.save()

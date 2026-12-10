@@ -25,7 +25,6 @@ import shutil
 import subprocess
 import time
 
-from . import budgets as budgets_mod
 from . import chat as chat_mod
 from . import coordinators, registry, sources
 from . import herdr as herdr_mod
@@ -352,17 +351,7 @@ class LeadChat:
     # ---------- starting a stopped lead (C7) ----------
 
     def chat_budget_check(self, conv):
-        """The budget lines a new lead session would run against that are at their hold now (company, and the
-        project's own). Empty = within budget, or no budget set."""
-        company = (self.cfg.get("budgets") or {}).get("company") if isinstance(self.cfg.get("budgets"), dict) else None
-        db = getattr(self.tasks, "db", None)
-        if db is None:
-            return []
-        report = budgets_mod.report(db, time.time(), company, self._profile_budgets(), None,
-                                    meter_at=self.meter_read_at)
-        mine = {("company", "*")} | ({("project", conv)} if conv != chat_mod.CTO else set())
-        return [{k: line.get(k) for k in ("scope", "key", "period", "limitUsd", "assessedUsd", "pct", "holdReason")}
-                for line in report["lines"] if (line["scope"], line["key"]) in mine and line["state"] == "hold"]
+        return self.budget_lines(self._proj_key(conv))
 
     def _herdr_cli(self, argv):
         if self.chat_starter is not None:
@@ -395,13 +384,10 @@ class LeadChat:
         if not os.path.isdir(lead["root"]):
             raise ActionError(409, f"{lead['name']}'s folder is not on this server")
         over = self.chat_budget_check(conv)
-        if over and body.get("overBudgetOk") is not True:
-            return {"ok": False, "needsApproval": True, "overBudget": over,
-                    "error": f"starting {lead['name']} would run over budget"}
+        approval = self.budget_press("lead start", self._proj_key(conv), body.get("overBudgetOk"), lines=over)
+        if approval:
+            return approval
         self._throttle(f"chat-start:{conv}", 30.0)
-        if over:
-            self._event("chat", "chat.over_budget_start", f"Jay approved starting {lead['name']} over budget",
-                        project=self._proj_key(conv), severity="warn", data={"conversation": conv, "count": len(over)})
         label = f"lead {lead['name']}"
         code, out, err = await asyncio.to_thread(self._herdr_cli, ["workspace", "create", "--cwd", lead["root"],
                                                                    "--label", label, "--no-focus"])
