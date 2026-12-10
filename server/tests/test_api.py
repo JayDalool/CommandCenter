@@ -9,9 +9,10 @@ import time
 import unittest
 from unittest import mock
 
+from httpx import ASGITransport, AsyncClient
 from starlette.testclient import TestClient
 
-from ccd import security
+from ccd import coordinators, coordid, security
 from ccd.api import create_app
 from ccd.daemon import DISPATCH_TEMPLATE, Daemon
 from ccd.herdr import Herdr
@@ -19,6 +20,7 @@ from ccd.config import task_projects
 from ccd.store import Store
 from ccd.tasks import TaskStore
 
+from . import ZAYLOLABS_ROOT
 from .fake_herdr import FakeHerdr
 from .helpers import PROJECTS, WORKTREES, FakeGitHub, cfg, fake_git, fake_host, new_db, wait_sync
 
@@ -40,6 +42,8 @@ ALLOWED = {
     ("GET", "/api/night-shift"), ("POST", "/api/night-shift/end"),
     ("POST", "/api/tasks/ui-test"), ("GET", "/api/ui-tests"), ("POST", "/api/ui-tests/decide"),
     ("GET", "/api/jay/merge"), ("POST", "/api/jay/merge"), ("POST", "/api/jay/go-live"),
+    # HQ QC (CC-122): read the cards; Jay AND Developer Unlock records a pass or fail (a fail also reaches the lead)
+    ("GET", "/api/qc/cards"), ("POST", "/api/qc/decide"),
     ("GET", "/api/tasks/{key}"), ("PATCH", "/api/tasks/{key}"), ("GET", "/api/tasks/{key}/context"),
     ("POST", "/api/tasks/{key}/comments"), ("POST", "/api/tasks/{key}/relations"),
     ("POST", "/api/tasks/{key}/links"),
@@ -59,8 +63,12 @@ ALLOWED = {
     ("POST", "/api/scm/stage"), ("POST", "/api/scm/unstage"), ("POST", "/api/scm/stage-all"),
     ("POST", "/api/scm/discard"), ("POST", "/api/scm/commit"), ("POST", "/api/scm/branch"),
     ("POST", "/api/action/prompt"), ("POST", "/api/action/key"),
+    # CC-109: resolve the current lead in ccd so a stale Task Room cannot address a reused pane.
+    ("POST", "/api/task-room/ask"),
     ("POST", "/api/coordinators/adopt"),
     ("GET", "/api/tasks/{key}/work"), ("POST", "/api/tasks/{key}/work/{op}"), ("GET", "/api/flow"), ("GET", "/api/release"), ("PUT", "/api/release/window"), ("PUT", "/api/release/projects/{project}"), ("GET", "/api/work-mode"), ("PUT", "/api/work-mode/projects/{project}"),
+    # CC-064 (a): Jay with Developer Unlock saves the weekly budget and the per-app shares; nothing is held
+    ("POST", "/api/budgets/week"),
     # Control room: Jay answers Claude's questions (resumes the same task session); the readable record
     ("POST", "/api/tasks/{key}/answers"), ("GET", "/api/tasks/{key}/record"),
     # SSH sign-in: cc-session (over Jay's SSH login) mints a one-time code; the page redeems it once
@@ -99,16 +107,25 @@ FORBIDDEN_WORDS = ("merge", "deploy", "prod", "docker", "secret", "config", "rul
 LIVE_ROOTS = tuple(sorted({os.path.realpath(p) for p in
                            [q["path"] for q in PROJECTS] + [w for ws in WORKTREES.values() for w in ws]
                            + ["/srv/server/worktrees", os.path.expanduser("~/command-center")]}))
+# CC-105: the Zaylo Labs checkout is a live root too. Kept as an unresolved string (no realpath, which would stat it)
+# and matched before any realpath, so the tripwire itself never touches that folder.
+ZL_LIVE = os.path.abspath(ZAYLOLABS_ROOT)
 _WATCH = {"on": False, "hits": []}
 _PATH_EVENTS = {"open", "os.listdir", "os.scandir", "os.mkdir", "os.remove", "os.rename"}
 
 
 def _is_live(path):
     try:
-        path = os.path.realpath(os.fsdecode(path))
+        path = os.fsdecode(path)
+        # abspath only for the early ZL match (no stat of that checkout). The realpath below runs on the ORIGINAL
+        # path: realpath(abspath(p)) would collapse link/../x lexically and miss a symlink into a live root.
+        raw = os.path.abspath(path)
+        if raw == ZL_LIVE or raw.startswith(ZL_LIVE + os.sep):
+            return True
+        path = os.path.realpath(path)
     except (TypeError, ValueError):
         return False
-    return any(path == r or path.startswith(r + os.sep) for r in LIVE_ROOTS)
+    return any(path == r or path.startswith(r + os.sep) for r in LIVE_ROOTS + (ZL_LIVE,))
 
 
 def _live_data_hook(event, args):
@@ -328,6 +345,48 @@ class Reads(NoLiveData, ApiBase):
         self.assertIn("calls", h)
         self.assertNotIn("token", json.dumps(h).lower())
 
+    def _release(self, share, name):
+        """A throwaway UI release folder named like deploy-web.sh's, with `current` pointing at it (CC-125)."""
+        rel = os.path.join(share, "web", "releases", name)
+        os.makedirs(rel, exist_ok=True)
+        with open(os.path.join(rel, "index.html"), "w") as f:
+            f.write("<!doctype html>")
+        link = os.path.join(share, "web", "current")
+        if os.path.islink(link):
+            os.remove(link)
+        os.symlink(rel, link)
+
+    def _started(self, share):
+        """A client for an app created now, as a daemon start does: the build is read at this moment (CC-125)."""
+        guarded, _ = create_app(self.daemon, TOKEN, PORT)
+        return TestClient(guarded, base_url=f"http://127.0.0.1:{PORT}")
+
+    def test_health_reports_the_live_build_id_and_commit(self):
+        with tempfile.TemporaryDirectory() as share, mock.patch.dict(os.environ, {"CCD_SHARE_DIR": share}):
+            self._release(share, "20261207T114320Z-b153d3f")
+            raw = self._started(share).get("/api/health", headers=HOST)
+            self.assertEqual(raw.json()["build"], {"id": "20261207T114320Z-b153d3f", "commit": "b153d3f"})
+            self.assertNotIn(share, raw.text, "the response names the folder, never its path")
+            self.assertNotIn("/", json.dumps(raw.json()["build"]))
+
+    def test_health_keeps_the_build_the_process_started_with_when_the_link_moves(self):
+        # CC-125 review P1: the link moves at deploy, before the daemon restarts; health must still name the old build.
+        with tempfile.TemporaryDirectory() as share, mock.patch.dict(os.environ, {"CCD_SHARE_DIR": share}):
+            self._release(share, "20261207T114320Z-b153d3f")
+            running = self._started(share)
+            self.assertEqual(running.get("/api/health", headers=HOST).json()["build"]["commit"], "b153d3f")
+            self._release(share, "20261207T074334Z-7a6b784")
+            self.assertEqual(running.get("/api/health", headers=HOST).json()["build"]["commit"], "b153d3f",
+                             "the running process still reports the commit it started with")
+            restarted = self._started(share)
+            self.assertEqual(restarted.get("/api/health", headers=HOST).json()["build"]["commit"], "7a6b784")
+
+    def test_health_build_is_null_when_no_release_names_one(self):
+        with tempfile.TemporaryDirectory() as share, mock.patch.dict(os.environ, {"CCD_SHARE_DIR": share}):
+            self.assertEqual(self._started(share).get("/api/health", headers=HOST).json()["build"], {"id": None, "commit": None})
+            self._release(share, "manual-HEAD")
+            self.assertEqual(self._started(share).get("/api/health", headers=HOST).json()["build"], {"id": None, "commit": None})
+
     def test_health_gates_are_two_integers_and_nothing_else(self):
         self.assertEqual(self.client.get("/api/health", headers=HOST).json()["gates"], {"open": 0, "last": 0})
         k = self.tickets.create("gyst", "Risky change", labels=["migration"])[0]["key"]
@@ -518,6 +577,174 @@ class Actions(NoLiveData, ApiBase):
         self.fake = FakeHerdr().start_in_thread()  # for tearDown
 
 
+class TaskRoomAsk(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from pathlib import Path
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = str(root)
+        self.enterContext(mock.patch.object(coordinators, "root_of", return_value=self.root))
+        self.enterContext(mock.patch.object(coordid, "BINDINGS", root / "bindings.json"))
+        config = cfg()
+        store = Store(root / "ccd.db")
+        self.addCleanup(store.close)
+        tickets = TaskStore(root / "tasks.db", task_projects(config))
+        self.addCleanup(tickets.close)
+        self.ticket = tickets.create("samvision", "Test task room")[0]["key"]
+        self.other_ticket = tickets.create("gyst", "Test another project")[0]["key"]
+        self.prompt = mock.AsyncMock()
+        herdr = mock.Mock(prompt=self.prompt)
+        self.daemon = Daemon(config, store, herdr, tasks=tickets, policy={})
+        self.daemon.herdr_state["ok"] = True
+        self.daemon.files = self.daemon.attachments = object()
+        self.daemon.dev_gate = security.DeveloperGate("d" * 43)
+        sid, _ = self.daemon.dev_gate.unlock("d" * 43)
+        self.dev = dict(AUTH, **{"x-ccd-developer": sid})
+        guarded, self.app = create_app(self.daemon, TOKEN, PORT)
+        self.client = await self.enterAsyncContext(AsyncClient(transport=ASGITransport(app=guarded),
+                                                              base_url=f"http://127.0.0.1:{PORT}"))
+        self.lead = self.agent("wE:p2", "lead-session", "samvision")
+        self.sync([self.lead])
+
+    def agent(self, pane, session, name, status="idle"):
+        return {"pane_id": pane, "session_id": session, "agent_name": name, "status": status,
+                "agent": "claude", "live": True, "cwd": self.root}
+
+    def sync(self, first, second=None):
+        snapshots = iter((first, first if second is None else second))
+
+        async def resync(_):
+            self.daemon.panes = next(snapshots)
+
+        self.daemon.resync = mock.AsyncMock(side_effect=resync)
+
+    async def ask(self, headers=None, **body):
+        return await self.client.post("/api/task-room/ask", headers=self.dev if headers is None else headers,
+                                      json={"project": "samvision", "ticket": self.ticket, **body})
+
+    async def test_moved_lead_gets_the_exact_cc107_message(self):
+        self.daemon.panes = [self.lead]
+        coordinators.resolution(self.daemon._project("samvision"), self.daemon.panes)
+        moved = dict(self.lead, pane_id="wE:p9", agent_name="renamed")
+        other = self.agent("wE:p2", "another-session", "another-claude")
+        self.sync([other, moved])
+        response = await self.ask()
+        self.assertEqual(response.status_code, 200, response.text)
+        key = self.ticket.lower()
+        message = (
+            f"Start the Claude task session for {self.ticket}. Start Claude in a new herdr pane, then name that new "
+            f"agent {key} (herdr agent rename <new pane> {key}); Command Center's Task Room attaches to that name. "
+            "The project lead (canonical name samvision) never renames its own agent or pane: Command Center "
+            f"finds it by its recorded session, then by that name. Then continue {self.ticket} in that new session "
+            f"from its recorded work state (python -m ccd.pipeline_cli work {self.ticket})."
+        )
+        self.prompt.assert_awaited_once_with("wE:p9", message)
+        # CC-107's wording guarantees, from the old UI test: a new pane and the new agent's name, never a pane named
+        # after the key, and no bare "pane rename" target.
+        self.assertIn(f"(herdr agent rename <new pane> {key})", message)
+        self.assertIn("in a new herdr pane, then name that new agent", message)
+        self.assertNotIn("pane rename", message)
+        self.assertNotIn("a herdr pane named", message)
+
+    async def test_a_failed_delivery_records_action_failed(self):
+        # CC-130: a herdr failure on the ask is logged as action.failed (the audit trail shows the failed ask), not only
+        # answered with a 502 that nothing records.
+        self.daemon.panes = [self.lead]
+        coordinators.resolution(self.daemon._project("samvision"), self.daemon.panes)
+        self.prompt.side_effect = OSError("herdr socket gone; remote text SECRET-XYZ")
+        response = await self.ask()
+        self.assertEqual(response.status_code, 502, response.text)
+        failed = self.daemon.store.recent(kind="action.failed")
+        self.assertTrue(failed, "action.failed is recorded for the failed ask")
+        self.assertEqual(failed[0]["data"].get("kind"), "task_room_ask")
+        # CC-130 review: the exception's own text (which can carry the remote's message) never reaches the audit event.
+        self.assertEqual(failed[0]["data"].get("error"), "OSError")
+        self.assertNotIn("SECRET-XYZ", json.dumps(failed[0]))
+
+    async def test_canonical_name_differs_from_the_key(self):
+        # CC-107's "lead-x" guarantee: the message names the canonical lead, not the project key. Here the two differ.
+        from unittest import mock
+        with mock.patch.dict(coordid.CANONICAL, {"samvision": "lead-x"}):
+            response = await self.ask()
+        self.assertEqual(response.status_code, 200, response.text)
+        message = self.prompt.await_args.args[1]
+        self.assertIn("(canonical name lead-x)", message)
+        self.assertNotIn("(canonical name samvision)", message)
+
+    async def test_base_alert_is_one_action_event_on_the_activity_feed(self):
+        # CC-110 API-level: the alert the poll writes reaches /api/activity as one action event, with its PR, base,
+        # target and stage, and a second write for the same PR, base and stage adds nothing.
+        k = self.daemon.tasks.create("samvision", "Base alert")[0]["key"]
+        ref = "JayDalool/SamVisionAI#9"
+        self.daemon._base_alert(k, ref, "feature/x", "before_merge")
+        self.daemon._base_alert(k, ref, "feature/x", "before_merge")
+        self.daemon._base_alert(k, ref, None, "before_merge")   # an unknown base records nothing
+        events = (await self.client.get("/api/activity?limit=200", headers=self.dev)).json()["events"]
+        rows = [e for e in events if (e.get("data") or {}).get("kind") == "pipeline.base_changed"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["severity"], "action")
+        timeline = [e for e in self.daemon.tasks.get(k)["timeline"] if e["kind"] == "pipeline.base_changed"]
+        self.assertEqual(len(timeline), 1, "the ticket records it once too")
+        self.assertEqual(timeline[0]["data"], {"pr": ref, "base": "feature/x", "target": "main", "stage": "before_merge"})
+
+    async def test_none_found_or_multiple_refuses_without_prompting(self):
+        unnamed = self.agent("wE:p8", "other-session", "")
+        named = self.agent("wE:p8", "other-session", "samvision")
+        for panes, reason in (([], "No project lead"), ([unnamed], "No project lead"),
+                              ([self.lead, named], "Several possible project leads")):
+            with self.subTest(reason=reason, panes=len(panes)):
+                self.daemon._last_action.clear()
+                self.sync(panes)
+                response = await self.ask()
+                self.assertEqual(response.status_code, 409, response.text)
+                self.assertTrue(response.json()["error"].startswith(reason))
+                self.prompt.assert_not_awaited()
+
+    async def test_a_lead_gone_or_replaced_on_the_second_snapshot_refuses(self):
+        replacement = self.agent("wE:p2", "other-session", "samvision")
+        for panes in ([], [replacement], [replacement, dict(self.lead, pane_id="wE:p9")]):
+            with self.subTest(panes=len(panes)):
+                self.daemon._last_action.clear()
+                self.sync([self.lead], panes)
+                response = await self.ask()
+                self.assertEqual(response.status_code, 409, response.text)
+                self.assertEqual(response.json()["error"], "The project lead moved or left its pane. Try again.")
+                self.prompt.assert_not_awaited()
+
+    async def test_working_or_blocked_lead_refuses(self):
+        for status in ("working", "blocked"):
+            with self.subTest(status=status):
+                self.daemon._last_action.clear()
+                self.sync([self.lead], [dict(self.lead, status=status)])
+                response = await self.ask()
+                self.assertEqual(response.status_code, 409, response.text)
+                self.prompt.assert_not_awaited()
+
+    async def test_requires_unlock_and_a_ticket_of_the_project(self):
+        for headers, args, expected in (
+            (AUTH, {}, 403),
+            (None, {"ticket": "SV-999999"}, 404),
+            (None, {"ticket": self.other_ticket}, 409),
+            (None, {"paneId": "wE:p2"}, 400),
+            (None, {"text": "custom prompt"}, 400),
+        ):
+            with self.subTest(args=args, expected=expected):
+                response = await self.ask(headers, **args)
+                self.assertEqual(response.status_code, expected, response.text)
+                self.daemon.resync.assert_not_awaited()
+                self.prompt.assert_not_awaited()
+
+    async def test_requests_are_throttled_per_project(self):
+        first = await self.ask()
+        self.assertEqual(first.status_code, 200, first.text)
+        second_ticket = self.daemon.tasks.create("samvision", "Another task room")[0]["key"]
+        self.sync([dict(self.lead, pane_id="wE:p9")])
+        second = await self.ask(ticket=second_ticket)
+        self.assertEqual(second.status_code, 429, second.text)
+        self.daemon.resync.assert_not_awaited()
+        self.prompt.assert_awaited_once()
+
+
 class NoSecrets(NoLiveData, ApiBase):
     # Credential-SHAPED values. The bare word "password" is allowed: checklist
     # lines like "create restic password" are instructions, not secrets.
@@ -601,6 +828,24 @@ class NoLiveDataTripwire(unittest.TestCase):
         for argv in (["git", "-C", live, "status"], ["git", f"--git-dir={live}/.git", "log"],
                      ["git", "--work-tree", live, "diff"], ["ls", live]):
             self.assertTrue(self.attempt(lambda _p, a=argv: subprocess.run(a, capture_output=True), live), argv)
+
+    def test_the_zaylolabs_checkout_is_caught_without_touching_it(self):
+        # sys.audit raises the event only; nothing opens, lists or stats the checkout (CC-105).
+        for event, args in (("open", (ZL_LIVE,)), ("os.listdir", (ZL_LIVE + "/src",)),
+                            ("subprocess.Popen", ("git", ["git", "-C", ZL_LIVE, "status"], None, None))):
+            self.assertTrue(self.tripwire(lambda e=event, a=args: sys.audit(e, *a)), event)
+
+    def test_a_symlink_into_a_live_root_is_caught_even_with_dotdot_after_it(self):
+        # Hermetic (CC-105 review): a stand-in live root in a temp folder, never a real checkout. link -> <live>/docs,
+        # so link/../x really is <live>/x. realpath on the ORIGINAL path sees that; collapsing the ".." lexically
+        # first (abspath) lands beside the stand-in, outside it, and misses. Only the audit event is raised.
+        with tempfile.TemporaryDirectory(prefix="tripwire-link-") as d:
+            live = os.path.join(os.path.realpath(d), "live")
+            os.makedirs(os.path.join(live, "docs"))
+            link = os.path.join(d, "link")
+            os.symlink(os.path.join(live, "docs"), link)
+            with mock.patch.object(sys.modules[__name__], "LIVE_ROOTS", (live,)):
+                self.assertTrue(self.tripwire(lambda: sys.audit("open", os.path.join(link, "..", "x"))))
 
     def test_git_in_a_temp_root_is_not_flagged(self):
         import subprocess

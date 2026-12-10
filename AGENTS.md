@@ -38,6 +38,12 @@ CI (`.github/workflows/ci.yml`) runs both on every PR; `web-e2e.yml` runs the br
 
 ## Protected paths: Jay approves every change
 
+> **Recovery delegation in effect (ADR 0010, temporary).** While ADR 0010 is in effect, its merge, deploy and
+> protected-path rules replace "Jay merges", "Jay approves every change" (except the rails) and "every merge, every
+> live deploy" below, for the recovery teams only. It ends after 14 days, on Jay's acceptance of the recovery report,
+> or on his revocation; then the rules below apply unchanged. See `docs/adr/0010-recovery-delegation.md`.
+
+
 D-007 names the rails: `server/ccd/autonomy.py`, `broker.py`, `security.py`, `profiles.py`, `merge_policy.py`,
 `policy/**` and agent permission rules. This project's target policy (`policy/projects/commandcenter.toml`,
 `self_protection`, evaluated in shadow, not enforced by ccd yet) widens that to the list below. Treat the whole list as
@@ -63,6 +69,12 @@ plan gate, never the code review, user check or Jay's merge; unclear is Tier 2.
 - Feature flags stay off unless Jay turns them on: `auto_merge`, `onboarding_groundwork`, `phase2_*`, `chat_start_leads`.
 
 ## Who decides
+
+> **Recovery delegation in effect (ADR 0010, temporary).** While ADR 0010 is in effect, its merge, deploy and
+> protected-path rules replace "Jay merges", "Jay approves every change" (except the rails) and "every merge, every
+> live deploy" below, for the recovery teams only. It ends after 14 days, on Jay's acceptance of the recovery report,
+> or on his revocation; then the rules below apply unchanged. See `docs/adr/0010-recovery-delegation.md`.
+
 
 Jay decides anything the project profile, D-005 or D-007 sends to him, every merge, every live deploy, and every
 staffing change. Ask with a multiple-choice question (2 or 3 options, one recommended, one-line why) through

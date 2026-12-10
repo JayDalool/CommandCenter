@@ -40,6 +40,20 @@ class Store(unittest.TestCase):
     def up(self, data, name, side="jay", conv="samvision"):
         return asyncio.run(self.chat.upload(conv, side, "jay" if side == "jay" else "agent:lead", name, _chunks(data)))
 
+    def test_last_at_finds_only_the_lead_side_row_of_that_author_and_ref(self):
+        """CC-085: the weekly quiet list is its own stamp, so a lookalike must never count."""
+        self.assertIsNone(self.chat.last_at("quiet-list", "ccd"))
+        self.chat.add("cto", "lead", "agent:cto", "x", via="cli", ref="quiet-list")        # another author
+        self.chat.add("cto", "lead", "ccd", "x", via="cli", ref="other")                   # another ref
+        self.chat.add("cto", "jay", "ccd", "x", via="cli", ref="quiet-list")               # another side
+        self.chat.add("cto", "lead", "ccd", "x", via="cli")                                # no ref
+        self.assertIsNone(self.chat.last_at("quiet-list", "ccd"))
+        self.now[0] = 2000.0
+        self.chat.add("cto", "lead", "ccd", "list", via="cli", ref="quiet-list")
+        self.now[0] = 3000.0
+        self.chat.add("cto", "lead", "agent:cto", "later", via="cli", ref="quiet-list")
+        self.assertEqual(self.chat.last_at("quiet-list", "ccd"), 2000.0)
+
     def test_files_are_private_and_typed_from_their_bytes(self):
         self.assertEqual(os.stat(os.path.join(self.base, "chat.db")).st_mode & 0o777, 0o600)
         self.assertEqual(os.stat(os.path.join(self.base, "files")).st_mode & 0o777, 0o700)
@@ -194,6 +208,15 @@ class ChatApi(ApiBase):
     def upload(self, conv, name, data, headers=AUTH):
         return self.client.post(f"/api/chat/files?conversation={conv}&name={name}", content=data,
                                 headers=dict(headers, **{"content-type": "application/octet-stream"}))
+
+    def test_a_forged_post_never_becomes_the_quiet_lists_stamp(self):
+        """CC-085: author and ref come from ccd's own call, never from a request body or a header."""
+        ccd = dict(JSON, **{"x-ccd-actor": "ccd"})
+        self.assertEqual(self.send("cto", "x", headers=ccd, author="ccd", ref="quiet-list").status_code, 400)
+        r = self.send("cto", "x", headers=dict(JSON, **{"x-ccd-actor": "agent:cto"}), author="ccd", ref="quiet-list")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["message"]["author"], "agent:cto")
+        self.assertIsNone(self.daemon.chat.last_at("quiet-list", "ccd"))
 
     def test_conversations_are_the_cto_and_each_project(self):
         body = self.get("/api/chat").json()

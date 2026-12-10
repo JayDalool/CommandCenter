@@ -1,6 +1,6 @@
 """The HTTP and WebSocket surface. This file IS the list of what ccd can do.
 
-    GET  /api/health                 no token; booleans, ages and counters only
+    GET  /api/health                 no token; booleans, ages, counters and the live build id and commit (CC-125)
     GET  /api/state                  full bootstrap
     GET  /api/activity               event history
     GET  /api/agents/{id}/tail       on-demand pane output, redacted, never stored
@@ -87,6 +87,10 @@
     PUT   /api/release/window        Jay AND Developer Unlock. {weekday 0=Sunday..6, time "HH:MM"} (Winnipeg time)
     PUT   /api/release/projects/{project}  Jay AND Developer Unlock. {live: true|false}
     GET   /api/work-mode             work mode per project: on/off, why nothing was sent, the tickets that move next
+    POST  /api/budgets/week         Jay AND Developer Unlock. {weekUsd, weekTokens?, shares {app: whole %}, week? {weekday
+                                     0=Sunday..6, hour 0..23, tz}}: the weekly estimated-dollar budget (US dollars, cents) and
+                                     each app's share (every app, summing to 100). Appends a budget_changes row. Holds nothing.
+                                     GET /api/usage then carries `budgetWeek`.
     PUT   /api/work-mode/projects/{project}  Jay AND Developer Unlock. {on: true|false}: ccd reminds the project's
                                      idle lead of tickets it can move without Jay (ccd/workmode.py)
     POST  /api/tasks/check           Jay AND Developer Unlock. the task check: a fixed message asks the project's
@@ -100,6 +104,9 @@
                                      the project's idle coordinator (Playwright tests of the UI merged since the
                                      last run, kept as a suite; findings reported) ({copy: true} as above)
     GET   /api/ui-tests              per project: latest run (report, findings with Jay's decisions), fix mode
+    GET   /api/qc/cards              HQ QC cards: tickets shipped to live (newest release first), Jay's latest pass or fail
+    POST  /api/qc/decide             Jay AND Developer Unlock. {key, result: pass|fail, note}: a pass closes the card; a fail (note
+                                     required, at most 500 characters) goes to the project's lead once with the ticket link
     POST  /api/ui-tests/decide       Jay AND Developer Unlock. {project, run, finding, decision: fix|skip}: fix makes
                                      a BUG ticket labelled ui-finding (it enters the pipeline); skip is recorded
     GET   /api/profiles              Project Operating Profiles (policy/): per project mode, [enforced] (today, mirrors
@@ -228,6 +235,8 @@ import os
 import re
 from pathlib import Path
 from urllib.parse import parse_qs
+
+_QC_LOCKS: dict = {}   # one asyncio lock per QC card key; see qc_decide
 
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
@@ -475,9 +484,31 @@ def ui_dir():
     return Path(__file__).resolve().parents[2] / "web" / "app" / "dist"
 
 
+def release_build():
+    """CC-125: which UI build is live, for /api/health. deploy-web.sh names each release <stamp>-<rev>[-dirty], and
+    the `current` link points at it; the rev is the commit the build was made from. The response carries only the
+    folder name and the commit, never a path. Both are null when the link is missing or does not name a build, so a
+    deploy that did not record one shows null rather than a guess."""
+    share = Path(os.environ.get("CCD_SHARE_DIR", Path.home() / ".local" / "share" / "command-center"))
+    try:
+        target = (share / "web" / "current").resolve(strict=True)
+    except OSError:
+        return {"id": None, "commit": None}
+    m = re.fullmatch(r"(\d{8}T\d{6}Z)-([0-9a-f]{7,40})(-dirty)?", target.name)
+    if not m:
+        return {"id": None, "commit": None}
+    return {"id": target.name, "commit": m.group(2)}
+
+
 def create_app(daemon, token, port, lifespan=None, ui=None):
+    # CC-125 (review P1): health reports the build this process started with. The `current` link moves at deploy,
+    # before the daemon restarts, so reading it per request would name a build the running code is not. Read once here.
+    build_at_start = release_build()
+
     async def health(request):
-        return _json(daemon.health())
+        body = daemon.health()
+        body["build"] = build_at_start
+        return _json(body)
 
     async def state(request):
         if daemon.snap is None:
@@ -614,6 +645,10 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
         return daemon.release_set("project", body, request.state.actor, developer=dev,
                                   project=request.path_params["project"])
 
+    async def budget_settings(request, body):
+        dev = gate is not None and gate.check(request.headers.get(DEV_HEADER) or "")
+        return daemon.budget_settings_set(body, request.state.actor, developer=dev)
+
     async def work_mode_state(request, _):
         return daemon.work_state()
 
@@ -691,6 +726,50 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
         dev = gate is not None and gate.check(request.headers.get(DEV_HEADER) or "")
         return daemon.act_ui_decide(str(body.get("project") or ""), body.get("run"), str(body.get("finding") or ""),
                                     str(body.get("decision") or ""), request.state.actor, developer=dev)
+
+    async def qc_cards(request, _):
+        return await asyncio.to_thread(daemon.qc_state)
+
+    async def qc_decide(request, body):
+        # Jay AND Developer Unlock (act_qc checks both). A fail goes to the project's lead, and is recorded as sent only
+        # when the lead got it (lead-offline and lead-paused do not count): a second fail is refused only after that.
+        # The lock spans the check, the delivery and the record: two fails on one card must not both pass the check
+        # while the first is still on its way to the lead (CC-122 review).
+        key_in = str(body.get("key") or "")
+        async with _QC_LOCKS.setdefault(key_in.upper(), asyncio.Lock()):
+            return await _qc_decide(request, body, key_in)
+
+    async def _qc_decide(request, body, key_in):
+        from . import qc as qc_mod
+        dev = gate is not None and gate.check(request.headers.get(DEV_HEADER) or "")
+        out = daemon.act_qc(key_in, str(body.get("result") or ""), body.get("note"),
+                            request.state.actor, developer=dev)
+        out["sent"] = False
+        if out["result"] != "fail":
+            return out
+        key = out["key"]
+        card = next((c for c in (await asyncio.to_thread(daemon.qc_state, None, key))["cards"] if c["key"] == key), None)
+        ticket_link = f"http://127.0.0.1:{port}/#/tasks/{key}"
+        text = qc_mod.fail_message(dict(card or {"key": key, "note": str(body.get("note") or "")},
+                                        ticketLink=ticket_link))
+        if getattr(daemon, "chat", None) is None:
+            out["lead"] = "not delivered: Messages is off"
+            return out
+        try:
+            r = await daemon.deliver_to_lead(out["project"], text, via="app", ref=ticket_link, author="jay")
+        except ActionError as e:
+            out["lead"] = f"not delivered: {e.message}"
+            return out
+        except Exception:
+            logging.getLogger("ccd").exception("QC fail on %s: delivery to the lead failed", key)
+            out["lead"] = "not delivered: the lead could not be reached (see the ccd log)"
+            return out
+        delivery = str(r.get("delivery") or "")
+        out["lead"] = delivery or "not reported"
+        if delivery in qc_mod.DELIVERED:
+            daemon.qc_sent(key, delivery, request.state.actor)
+            out["sent"] = True
+        return out
 
     async def profiles_state(request, _):
         return daemon.policy.summary()
@@ -1350,6 +1429,12 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
         body = await _body(request)
         return await daemon.act_prompt(str(body.get("agentId", "")), body.get("text"))
 
+    async def task_room_ask(request):
+        body = await _body(request)
+        if set(body) != {"project", "ticket"} or not isinstance(body["project"], str):
+            raise ActionError(400, "Send only the project and ticket.")
+        return await daemon.act_task_room_ask(body["project"], body["ticket"])
+
     async def claude_key(request):
         body = await _body(request)
         return await daemon.act_key(str(body.get("agentId", "")), body.get("key"))
@@ -1589,6 +1674,8 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
         Route("/api/tasks/ui-test", guarded(ui_test), methods=["POST"]),
         Route("/api/ui-tests", guarded(ui_tests_state), methods=["GET"]),
         Route("/api/ui-tests/decide", guarded(ui_decide), methods=["POST"]),
+        Route("/api/qc/cards", guarded(qc_cards), methods=["GET"]),
+        Route("/api/qc/decide", guarded(qc_decide), methods=["POST"]),
         Route("/api/night-shift/end", guarded(night_end), methods=["POST"]),
         # Jay's presses (/api/jay/…): Jay with Developer Unlock approves exactly what is listed and asks the
         # project's coordinator to act by the repository's own workflow. ccd itself merges and deploys nothing.
@@ -1605,6 +1692,7 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
         Route("/api/release/projects/{project}", guarded(release_live), methods=["PUT"]),
         Route("/api/work-mode", guarded(work_mode_state), methods=["GET"]),
         Route("/api/work-mode/projects/{project}", guarded(work_mode_set), methods=["PUT"]),
+        Route("/api/budgets/week", guarded(budget_settings), methods=["POST"]),
         Route("/api/tasks/{key}/work/{op}", guarded(task_work_op), methods=["POST"]),
         Route("/api/tasks/{key}/answers", guarded(task_answers), methods=["POST"]),
         Route("/api/tasks/{key}/record", guarded(task_record), methods=["GET"]),
@@ -1657,6 +1745,7 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
         *[Route(f"/api/scm/{op}", ws_route(scm_op, dev=True, fresh=True), methods=["POST"])
           for op in SCM_OPS],
         Route("/api/action/prompt", ws_route(claude_prompt, dev=True, fresh=True), methods=["POST"]),
+        Route("/api/task-room/ask", ws_route(task_room_ask, dev=True, fresh=True), methods=["POST"]),
         Route("/api/action/key", ws_route(claude_key, dev=True), methods=["POST"]),
         Route("/api/pty", ws_route(pty_list), methods=["GET"]),
         Route("/api/coordinators/adopt", ws_route(coord_adopt, dev=True), methods=["POST"]),

@@ -87,6 +87,12 @@ PROJECTS = {
                           # Migrations, agent permissions and the D-005 data, auth and crypto paths (Jay, q218).
                           "**/migrations/**", ".claude/**", "**/models/**", "**/schema*", "**/auth/**",
                           "**/crypto/**")}},   # Jay accepts every GYST merge (2026-10-09)
+    "zaylolabs":     {"name": "Zaylo Labs Website", "prefix": "ZL", "legacy": (),
+                      "root": "/srv/server/repos/Zaylolabs-Web",    "github": "JayDalool/Zaylolabs-Web",
+                      "pipeline": {"merge": "owner"},
+                      # CC-105 and its plan gate: registered paused (Jay's answer 262). Lifting it is a PR Jay
+                      # merges, which also changes the profile's mode: docs/runbooks/zaylolabs-onboarding.md.
+                      "paused": "Onboarding: Jay confirms the steps in MY_ACTIONS.md"},
 }
 
 # Ticket pipeline defaults (plans/TICKET-PIPELINE-V1.md), the one place they live.

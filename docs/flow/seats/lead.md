@@ -37,9 +37,21 @@ At the end: the closing note.
     python -m ccd.pipeline_cli handoff SV-082 --role coordinator --done "…" --next "…"
     python -m ccd.pipeline_cli ask SV-082 --role coordinator --question "Export which columns?" \
         --option "Same as the table" --option "All fields" --recommend 1 --why "matches what they see"
-    python -m ccd.pipeline_cli block SV-082 --role coordinator --reason "…" --what "…" --action "…"
+    python -m ccd.pipeline_cli block SV-082 --role coordinator --reason "…" --what "…" --action "…" --next-owner developer
     python -m ccd.pipeline_cli stale SV-071 --role coordinator --reason "superseded by SV-082"   # Jay decides
     python -m ccd.pipeline_cli close SV-082 --role coordinator --note "What changed, why, how it was checked"  # (flow PR)
+
+## Each session: triage blocked tickets first
+
+Start with `pipeline_cli tasks PROJECT`. A line marked `TRIAGE TODAY` is a blocked ticket that names no next step and
+owner. Do one of these today: `handoff --next "…" --next-owner SEAT`, `rework` (an ordinary fix inside the plan),
+`replan` (the assumptions or scope changed), or `ask` Jay with options and a recommendation.
+
+## Finish first
+
+Take work closest to done first (code review, user check, release, then build fixing review findings, other builds,
+technical review, investigation), the lowest ticket number first inside a step. A new idea waits in intake; never
+drop it or push current work aside for it. Priority and due date do not reorder work.
 
 ## A PR whose branch does not lead with the ticket key, or lives in another repo
 
@@ -57,6 +69,12 @@ or merges the ticket; every other PR for it, key-led included, is ignored.
   one `pipeline.unreviewed_merge` note and you move the ticket by hand. ccd never auto-merges a pinned PR, and Merge
   ready skips one in another repository: Jay merges it there by hand.
 - The actor on `link` is self-asserted, as on `intake`: only you or Jay run it.
+
+## Split multi-PR work at plan time (CC-075)
+
+- Work that needs several PRs is split into child tickets when it is planned, not after the first merge. The parent keeps the last slice.
+- After a ticket's reviewed PR merges, a review or user check on another PR of that ticket returns 409. Open a new ticket with `intake --parent <KEY>` (a child uses its parent's key).
+- The one exception is a fix after a failed verification of that merge, which stays on the same ticket. It ends when a later verification passes, or when a later reviewed fix merges and becomes the new anchor.
 
 ## When a review sends it back (round 1)
 

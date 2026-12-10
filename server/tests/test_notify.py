@@ -171,6 +171,7 @@ class FakeDaemon:
         self.reviews = {}
         self.work = {}
         self.merged = []
+        self.ready = {}         # project -> merge_batch's ready rows, in the production shape
         self.deploys = []
         self._stopping = False
         self.tasks = None
@@ -183,6 +184,9 @@ class FakeDaemon:
 
     def _projects(self):
         return [{"key": k} for k in ("commandcenter", "samvision", "gyst", "mfe", "gauzemate")]
+
+    def merge_batch(self, project, keys=None):
+        return list(self.ready.get(project, [])), []
 
     def usage_state(self):
         return {"available": True, "budgets": [{"project": "samvision", "monthlyUsd": 200, "spentUsd": 41.2}],
@@ -471,6 +475,130 @@ class Summaries(unittest.TestCase):
         self.assertEqual(len(slack.posts), 5)
 
 
+def ready_row(key="CC-1", title="Evening list", pr="JayDalool/CommandCenter#141"):
+    """merge_batch's production row: the ticket's real title, not the merge-gate reason."""
+    return {"key": key, "title": title, "pr": pr, "head": "a" * 40, "gate": "merge"}
+
+
+class MergeList(unittest.TestCase):
+    """CC-084: one DM at 18:00 Winnipeg listing the PRs ready to merge."""
+
+    def setUp(self):
+        self.now = [at(18, 1)]
+        self.n, self.d, self.slack, _ = make(clock=lambda: self.now[0], settings={"slack": True})
+        self.n.daily = {"summary": notify.local_day(self.n.settings, self.now[0])}
+        self.n.seen = set()     # the first tick's baseline is not what this test is about
+        # Needs Jay carries the gate reason as its text and swaps a gate for an open question; neither may leak in.
+        self.d.needs_list = [need("CC-1", text="Ready to merge: PR approved and green"),
+                             need("CC-2", "questions", None, text="Claude needs 1 answer: x"),
+                             need("CC-3", kind="gate", gate="plan", text="Plan needs approval: y")]
+        self.d.ready = {"commandcenter": [ready_row()]}
+
+    def lists(self):
+        return [p for p in self.slack.posts if "ready to merge:" in p["text"]]
+
+    def test_lists_ready_prs_with_key_title_and_link(self):
+        run(self.n.merge_list())
+        self.assertEqual(len(self.lists()), 1)
+        text = self.lists()[0]["text"]
+        self.assertIn("1 PR ready to merge", text)
+        self.assertIn("CC-1 Evening list", text)
+        self.assertIn("https://github.com/JayDalool/CommandCenter/pull/141", text)
+        self.assertNotIn("CC-2", text)
+        self.assertNotIn("CC-3", text)
+        self.assertNotIn("approved and green", text)
+
+    def test_a_ready_ticket_with_no_merge_gate_in_needs_jay_is_listed(self):
+        self.d.needs_list = []      # e.g. an open question replaced its gate
+        run(self.n.merge_list())
+        self.assertIn("CC-1 Evening list", self.lists()[0]["text"])
+
+    def test_a_client_project_keeps_its_details_out(self):
+        # An active client project (GauzeMate is paused, so it cannot stand in for one).
+        self.n.conf["client_projects"] = ["samvision"]
+        self.d.ready = {"samvision": [ready_row("SV-1", "Secret client work", "JayDalool/SV#5")]}
+        run(self.n.merge_list())
+        text = self.lists()[0]["text"]
+        self.assertIn("SV-1 (client project: details in CommandCenter)", text)
+        self.assertNotIn("Secret", text)
+        self.assertNotIn("github.com", text)
+
+    def test_a_day_with_only_paused_project_prs_sends_nothing(self):
+        """The Merge ready dialog hides paused projects; a digest listing them offers what Jay cannot merge."""
+        self.d.ready = {"gauzemate": [ready_row("GM-1", "Paused work", "JayDalool/GM#5")]}
+        run(self.n.merge_list())
+        self.assertEqual(self.lists(), [])
+
+    def test_a_paused_project_is_left_out_of_a_list_with_other_prs(self):
+        self.d.ready["gauzemate"] = [ready_row("GM-1", "Paused work", "JayDalool/GM#5")]
+        run(self.n.merge_list())
+        text = self.lists()[0]["text"]
+        self.assertIn("1 PR ready to merge", text)
+        self.assertNotIn("GM-1", text)
+
+    def test_it_runs_at_18_winnipeg_whatever_the_notification_timezone(self):
+        self.n.update_settings({"timezone": "Asia/Tokyo"})
+        self.n.daily = {}
+        self.now[0] = at(17, 59)
+        run(self.n.merge_list())
+        self.assertEqual(self.lists(), [])
+        self.now[0] = at(18, 1)
+        run(self.n.merge_list())
+        run(self.n.merge_list())
+        self.assertEqual(len(self.lists()), 1)
+        self.assertEqual(self.n.daily["mergeList"], "2026-11-12")
+
+    def test_a_long_queue_is_one_dm_of_whole_lines_that_counts_the_rest(self):
+        self.d.ready = {"commandcenter": [ready_row(f"CC-{i}", "T" * 90, f"JayDalool/CommandCenter#{i}")
+                                          for i in range(100, 160)]}
+        run(self.n.merge_list())
+        self.assertEqual(len(self.lists()), 1)
+        text = self.lists()[0]["text"]
+        self.assertTrue(text.startswith("60 PRs ready to merge:"))
+        self.assertLess(len(text), notify.POST_LIMIT)
+        shown = [x for x in text.split("\n") if x.startswith("- ")]
+        self.assertTrue(all(x.count("<") == x.count(">") == 1 for x in shown))
+        self.assertIn(f"+{60 - len(shown)} more", text)
+
+    def test_nothing_ready_sends_nothing(self):
+        self.d.ready = {}
+        run(self.n.merge_list())
+        self.assertEqual(self.slack.posts, [])
+
+    def test_before_18_sends_nothing(self):
+        self.now[0] = at(17, 59)
+        run(self.n.merge_list())
+        self.assertEqual(self.slack.posts, [])
+
+    def test_once_per_evening_even_after_a_restart(self):
+        run(self.n.merge_list())
+        run(self.n.merge_list())
+        self.now[0] = at(18, 30)
+        run(self.n.merge_list())
+        self.assertEqual(len(self.lists()), 1)
+        # A new Notifier over the same store is a ccd restart: the day is remembered.
+        again = notify.Notifier(self.d, {"notify": {"slack": {"jay_member_id": JAY}}}, slack=self.slack,
+                                clock=lambda: self.now[0], env_path=self.n.env_path)
+        again.settings["slack"] = True
+        run(again.merge_list())
+        self.assertEqual(len(self.lists()), 1)
+
+    def test_next_evening_sends_again(self):
+        run(self.n.merge_list())
+        self.now[0] = at(18, 0, day=13)
+        run(self.n.merge_list())
+        self.assertEqual(len(self.lists()), 2)
+
+    def test_slack_off_sends_nothing(self):
+        self.n.update_settings({"slack": False})
+        run(self.n.merge_list())
+        self.assertEqual(self.slack.posts, [])
+
+    def test_tick_sends_it(self):
+        run(self.n.tick())
+        self.assertEqual(len(self.lists()), 1)
+
+
 class ReplyBase(unittest.TestCase):
     def setUp(self):
         self.n, self.d, self.slack, _ = make(settings={"slack": True})
@@ -581,7 +709,8 @@ class Replies(ReplyBase):
         self.d.ask_back_result = {"delivered": False, "reason": "the agent is working"}
         r = self.reply("why not both?", ts)
         self.assertEqual(r["did"], "ask_back_undelivered")
-        self.assertIn("the agent is working", self.slack.posts[-1]["text"])
+        # CC-120: the daemon's reason is not written to Slack (it can carry herdr text); the reply says a fixed line.
+        self.assertIn("Not delivered: the task session was not reached", self.slack.posts[-1]["text"])
         self.assertEqual(self.d.answered, [])
 
     def test_an_agent_reply_for_a_client_project_or_with_no_thread(self):
@@ -683,6 +812,21 @@ class Replies(ReplyBase):
         self.assertEqual((self.d.merged, self.d.confirmed), ([], []))
         self.assertEqual(self.reply("Merge it.", ts)["did"], "approved_merge")
         self.assertEqual(self.d.merged, [("SV-39", self.HEAD)])
+
+    def test_a_ticket_in_errors_after_the_send_is_never_reported_as_merging(self):
+        # CC-116 condition 7: the ticket was dropped (scope edit, hand move) while the message was being sent.
+        self.n.update_settings({"replyScope": "all"})
+        self.d.work["SV-43"] = {"review": {"verdict": "APPROVE", "head": self.HEAD, "pr": "o/r#8"}}
+
+        async def dropped(key, head):
+            return {"merging": [{"key": key, "head": head}], "skipped": [],
+                    "errors": [{"key": key, "error": "it is no longer ready to merge: In Review; not approved"}]}
+        self.d.slack_merge = dropped
+        ts = self.send(need("SV-43", "gate", "merge", text="Ready to merge: PR o/r#8 approved and green"))
+        r = self.reply("merge", ts)
+        self.assertEqual(r["did"], "merge_skipped")
+        self.assertIn("no longer ready to merge", r["say"])
+        self.assertNotIn("Merging", r["say"])
 
     def test_a_merge_reply_after_a_new_head_merges_nothing(self):
         self.n.update_settings({"replyScope": "all"})
@@ -1086,6 +1230,27 @@ class TeamThreads(ReplyBase):
         self.assertEqual(code["as"], ("Code reviewer", ":eyes:"))
         self.assertEqual(len([p for p in self.channel_posts() if p["thread"] is None]), 1)      # still one thread
 
+    def test_handoff_and_blocker_state_explain_the_next_action(self):
+        self.d.task_work = lambda key: {
+            "handoff": {"done": "Portion tests passed", "next": "Check the review screen", "owner": "user-reviewer"},
+            "blocked": {"action": "Check the missing fixture", "owner": "developer"},
+        }
+        self.step("SV-44", "pipeline.handoff", "handoff updated", "agent:implementer")
+        self.step("SV-44", "pipeline.blocked", "Preview data missing", "agent:coordinator")
+        _, handoff, blocker = self.channel_posts()
+        self.assertIn("Completed: Portion tests passed\nNext: Check the review screen (owner: user-reviewer)",
+                      handoff["text"])
+        # Jay's answer 422: the blocked post's Next line left #147; it reads as on main, the block text alone.
+        self.assertTrue(blocker["text"].endswith("Preview data missing"))
+        self.assertNotIn("Next:", blocker["text"])
+
+    def test_user_check_says_what_was_tested(self):
+        self.d.task_work = lambda key: {"userCheck": {"note": "Tried the export on 375px", "at": 1}}
+        self.step("SV-47", "pipeline.user_checked", "user check passed", "agent:user-reviewer")
+        post = self.channel_posts()[-1]
+        self.assertIn("user check passed\nChecked: Tried the export on 375px", post["text"])
+        self.assertIn("User reviewer", post["text"])                      # the seat label on the post
+
     def test_milestones_also_show_in_the_channel_and_small_records_stay_out(self):
         self.step("SV-41", "pipeline.criteria", "criteria updated: 3 criteria", "agent:coordinator")
         self.step("SV-41", "pipeline.evidence", "evidence: screenshot", "agent:user-reviewer")
@@ -1094,6 +1259,59 @@ class TeamThreads(ReplyBase):
         root, merged = self.channel_posts()
         self.assertEqual((merged["thread"], merged["broadcast"], merged["as"]), (root["ts"], True, None))
         self.assertEqual(merged["text"], "merged: PR #12")                 # ccd's own step: the app's name
+
+    def test_merge_notices_are_one_line(self):
+        for kind, text, expected in (
+            ("pipeline.merged", "PR #12\n\r\tmerged", "PR #12 merged"),
+            ("pipeline.auto_merged", "PR #12\nmerged by ccd\r\tat abc1234", "PR #12 merged by ccd at abc1234"),
+            ("pipeline.auto_merge_failed", "auto-merge\nfailed\r\tat abc1234", "auto-merge failed at abc1234"),
+        ):
+            with self.subTest(kind=kind):
+                self.step("SV-41", kind, text)
+                post = self.channel_posts()[-1]
+                self.assertTrue(post["broadcast"])
+                self.assertEqual(post["text"], expected)
+                self.assertEqual(self.n.alert_text({"kind": "task.pipeline", "project": "samvision", "text": text,
+                                                   "data": {"kind": kind}}), expected)
+
+    def test_auto_merge_failure_drops_paths(self):
+        kind = "pipeline.auto_merge_failed"
+        text = ("auto-merge failed at abc1234: gh could not merge /srv/server/repos/CommandCenter/x\n"
+                "fatal: cannot read C:\\Client\\project")
+        expected = "auto-merge failed at abc1234"
+        self.step("SV-41", kind, text)
+        post = self.channel_posts()[-1]
+        self.assertTrue(post["broadcast"])
+        self.assertEqual(post["text"], expected)
+        self.assertEqual(self.n.alert_text({"kind": "task.pipeline", "project": "samvision", "text": text,
+                                           "data": {"kind": kind}}), expected)
+
+    def test_client_merge_posts_nothing(self):
+        title = "/srv/server/repos/GauzeMate/x"
+        self.d.tasks.get = lambda key: {"key": key, "title": title}
+        self.n.conf["channels"]["gauzemate"] = "gauzemate"
+        before = list(self.slack.posts)
+        self.step("GM-3", "pipeline.merged", "GauzeMate#12 merged", project="gauzemate")
+        self.assertEqual(self.slack.posts, before)
+        self.assertEqual(self.n.alert_text({"kind": "task.pipeline", "project": "gauzemate", "ref": "GM-3",
+                                           "text": title, "data": {"kind": "pipeline.merged"}}), "GM-3 merged")
+
+    def test_own_merge_notice_unchanged(self):
+        self.d.tasks.get = lambda key: {"key": key, "title": "/srv/server/repos/CommandCenter/x"}
+        for kind, text in (
+            ("pipeline.auto_merged", "JayDalool/CommandCenter#7 merged by ccd at abc1234 (green)"),
+            ("pipeline.merged", "merged: PR #12"),
+        ):
+            with self.subTest(kind=kind):
+                self.step("CC-7", kind, text, project="commandcenter")
+                post = self.channel_posts("CCC")[-1]
+                self.assertTrue(post["broadcast"])
+                self.assertEqual(post["text"], text)
+
+    def test_handoff_keeps_its_lines(self):
+        self.d.task_work = lambda key: {"handoff": {"done": "Tests passed", "next": "Review the screen"}}
+        self.step("SV-41", "pipeline.handoff", "handoff updated")
+        self.assertEqual(self.channel_posts()[-1]["text"], "Completed: Tests passed\nNext: Review the screen")
 
     def test_agent_text_is_escaped_and_a_client_project_gets_nothing(self):
         self.step("SV-42", "pipeline.blocked", "blocked: <!channel> <https://evil|Open>", "agent:implementer")
@@ -1749,3 +1967,33 @@ class OverHttp(unittest.TestCase):
         with mock.patch.object(releasemail.smtplib, "SMTP_SSL", fake_smtp_for(server)):
             t = self.c.post("/api/notify/test", content="{}", headers=dev)
         self.assertEqual((t.status_code, t.json()["mail"], len(server.sent)), (200, True, 1))
+
+
+class QuietListNeverReachesSlack(unittest.IsolatedAsyncioTestCase):
+    """CC-085 (answer 457, tech review C3): the weekly quiet-ticket list is a Messages row only. Run through the real
+    daemon and notifier, not a hand-built event: main relays chat.reply to Slack, so the event the daemon really emits must
+    be one the notifier ignores."""
+
+    async def test_the_real_event_posts_nothing_and_dms_nobody(self):
+        from ccd import chat as chat_mod
+        base = tempfile.mkdtemp()
+        store = Store(os.path.join(base, "ccd.db"))
+        ts = TaskStore(":memory:", [{"key": "samvision", "name": "SamVision", "prefix": "SV"}])
+        d = Daemon(cfg(meter={"enabled": False}), store, None, tasks=ts)
+        d.chat = chat_mod.Chat(os.path.join(base, "chat.db"), os.path.join(base, "files"), 1 << 20)
+        self.addCleanup(d.chat.close)
+        slack = FakeSlack()
+        d.notifier = n = notify.Notifier(d, {"notify": {"slack": {"jay_member_id": JAY}}}, slack=slack,
+                                         ntfy=lambda *a, **k: None, env_path=os.path.join(base, "none.env"))
+        n.update_settings({"slack": True})
+        ts.create("samvision", "Valuation")
+        far = d.chat.clock() + 30 * 86400
+        d.chat.clock = lambda: far
+        d.started = far - 3600
+        before = len(slack.posts)                                    # the baseline comes before the sweep can post
+        self.assertIsNotNone(d.weekly_quiet_list())                  # the row is written, with an event for Messages
+        events = [e for e in store.since(0) if e["kind"].startswith("chat.")]
+        self.assertEqual([e["kind"] for e in events], ["chat.quiet_list"])
+        for e in events:
+            await n.on_event(e)
+        self.assertEqual((len(slack.posts), slack.uploads), (before, []))
