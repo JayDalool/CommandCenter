@@ -117,12 +117,16 @@ DEPLOY_RE = re.compile(r"^\s*(deploy|deploy it|deploy now|go live|ship it)\s*[.!
 FIX_RE = re.compile(r"^\s*(?:fix(?:\s+and\s+continue)?|rework)\b[\s:,.!-]*(.*)$", re.I | re.S)
 REPLAN_RE = re.compile(r"^\s*re-?plan\b[\s:,.!-]*(.*)$", re.I | re.S)
 POST_LIMIT = 3900   # characters of one Slack post ccd sends; longer text is cut
-# Projects whose Messages files are never uploaded to Slack, whatever slackFiles says (client projects too).
+# CC-083 c5: SamVision and MFE plans are approved only in CommandCenter, where Jay sees the full review; a Slack
+# reply never confirms them.
 NO_PLAN_REPLY = frozenset({"samvision", "mfe"})
+# CC-083: the bare trigger is strict ("approve" or "approve KEY", nothing else) so a casual "ok" or a longer sentence
+# never confirms a gate; it only counts when exactly one gate was shown (match_bare_approve).
 BARE_APPROVE_RE = re.compile(
     r"\s*approved?(?:\s+(" + KEY_RE.pattern[1:-1] + r"))?\s*[.!]?\s*", re.I | re.ASCII
 )
 
+# Projects whose Messages files are never uploaded to Slack, whatever slackFiles says (client projects too).
 NO_SLACK_FILES = frozenset({"samvision", "cto"})
 FILES_SCOPE = "files:write"     # the scope Slack needs before the bot may upload a file
 SECRET_FILE = "this file looks like it holds a password, token or key"
@@ -1996,6 +2000,11 @@ class Notifier:
         chat = getattr(self.d, "chat", None)
         last_lead = max((chat.last_lead_at(conversation) if chat is not None else None) or 0,
                         self.lead_posts.get(conversation, 0), self.lead_posts.get(f"slack:{channel}", 0))
+        if via == "messages" and conversation == "cto":
+            # The CTO conversation spans every project: a newer message from the candidate project's own lead
+            # also supersedes what Jay was shown (board finding 5).
+            last_lead = max(last_lead, (chat.last_lead_at(project) if chat is not None else None) or 0,
+                            self.lead_posts.get(project, 0))
         digest = None
         if gate in PLAN_GATES:
             plan = self._plan(key)

@@ -683,6 +683,33 @@ class BareApprovals(ReplyBase):
         self.assertEqual(self.reply("approve")["did"], "bare_approval_choice")
         self.assertEqual(self.d.confirmed, [("CC-83", "plan")])
 
+    def test_cto_messages_checks_the_candidate_projects_newer_lead_message(self):
+        item = self.plan()
+        self.send(item)
+        self.d.chat = mock.Mock()
+        now = self.n.clock()
+        self.d.chat.last_lead_at.side_effect = lambda conv: now + 1 if conv == "commandcenter" else None
+        self.d.messages_confirm = mock.AsyncMock(return_value={"delivered": True})
+        result = run(self.n.match_bare_approve("approve CC-83", "cto", at=now + 2, via="messages"))
+        self.assertEqual(result["did"], "bare_approval_choice")
+        self.d.messages_confirm.assert_not_awaited()
+
+    def test_a_lead_relay_stamps_lead_posts_and_a_ccd_relay_does_not(self):
+        # Board finding 4: this stamp is what makes a later bare "approve" refuse; prove it end to end.
+        self.send(self.plan())
+        rows = {1: {"id": 1, "conversation": "commandcenter", "author": "ccd", "text": "pointer"},
+                2: {"id": 2, "conversation": "commandcenter", "author": "agent:lead-commandcenter",
+                    "text": "new decision"}}
+        self.d.chat = mock.Mock()
+        self.d.chat.get.side_effect = rows.get
+        self.d.chat.last_lead_at.return_value = None
+        run(self.n.on_event({"source": "chat", "kind": "chat.reply", "data": {"messageId": 1}}))
+        self.assertEqual(self.n.lead_posts, {})
+        run(self.n.on_event({"source": "chat", "kind": "chat.reply", "data": {"messageId": 2}}))
+        self.assertIn("commandcenter", self.n.lead_posts)
+        self.assertEqual(self.reply("approve", channel="CCC")["did"], "bare_approval_choice")
+        self.assertEqual(self.d.confirmed, [])
+
     def test_no_plan_hash_or_shipping_or_client_gate_can_be_approved(self):
         self.n.update_settings({"replyScope": "all"})
         for gate in ("merge", "deploy", "plan"):
