@@ -781,6 +781,20 @@ class PipelineApi(Automation):
         r = self.step("confirm", {"gate": "plan"}, "jay", dev)
         self.assertEqual((r.status_code, r.json()["status"]), (200, "READY_TO_IMPLEMENT"))
 
+    def test_samvision_and_mfe_plan_approvals_stay_on_the_original_ticket(self):
+        headers = dict(JSON, **self.unlock())
+        for project in ("samvision", "mfe"):
+            t, _ = self.tickets.create(project, "Test decision", needs_jay=True)
+            key = t["key"]
+            self.daemon.pipeline.plan(key, {"summary": "Decision", "risk": "high"}, "agent:planner")
+            path = f"/api/tasks/{key}/work/confirm"
+            self.assertEqual(self.post(path, {"gate": "plan"}).status_code, 403)
+            r = self.post(path, {"gate": "plan"}, headers=headers)
+            self.assertEqual(r.status_code, 200, r.text)
+            work = self.daemon.task_work(key)
+            self.assertEqual((work["key"], work["gate"], work["planState"]), (key, None, "accepted"))
+
+
     def test_review_refuses_a_ticket_with_several_open_prs(self):
         self.ticket("IN_REVIEW")
         for n in (94, 95):

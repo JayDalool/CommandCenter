@@ -192,6 +192,9 @@ class FakeDaemon:
         return {"available": True, "budgets": [{"project": "samvision", "monthlyUsd": 200, "spentUsd": 41.2}],
                 "byProject": [{"key": "gyst", "costUsd": 3.0}]}
 
+    def task_get(self, key):
+        return {"title": "Decision title"}
+
     def task_work(self, key):
         return dict({"questions": self.questions.get(key, []), "plan": self.plans.get(key) or {},
                      "planReview": self.reviews.get(key)}, **self.work.get(key, {}))
@@ -621,6 +624,94 @@ class ReplyBase(unittest.TestCase):
 
 
 
+class BareApprovals(ReplyBase):
+    def plan(self, key="CC-83", project="commandcenter"):
+        self.d.plans[key] = dict(Replies.PLAN)
+        return dict(need(key, "gate", "plan", project), since=50.0)
+
+    def test_one_shown_plan_and_reminders_are_one_decision(self):
+        n = self.plan()
+        self.send(n)
+        run(self.n.send_need(n))
+        result = self.reply("Approved cc-83!", channel="CCC")
+        self.assertIn("Decision title", result["say"])
+        self.assertIn("CommandCenter", self.slack.posts[-1]["text"])
+        self.assertEqual(result["did"], "approved_plan")
+        self.assertIn("CC-83", result["say"])
+        self.assertIn("plan", result["say"])
+        self.assertEqual(self.d.confirmed, [("CC-83", "plan")])
+        self.assertEqual(self.d.delivered, [])
+
+    def test_unshown_gate_makes_an_unnamed_approval_ambiguous(self):
+        self.send(self.plan())
+        self.d.needs_list.append(self.plan("CC-84"))
+        for text in ("approve", "approve CC-84"):
+            result = self.reply(text)
+            self.assertEqual(result["did"], "bare_approval_choice")
+            self.assertIn("CC-84", result["say"])
+        self.assertEqual(self.d.confirmed, [])
+
+    def test_only_bare_top_level_words_from_jay_are_considered(self):
+        self.send(self.plan())
+        for channel in ("DJAY", "CCC"):
+            for text in ("yes", "ok", "go", "lgtm", "👍", "approve CC-83 CC-84"):
+                self.assertEqual(self.reply(text, channel=channel)["did"], "lead_nudged")
+        self.assertEqual(self.reply("approve", "other-thread")["did"], "lead_nudged")
+        self.assertEqual(self.reply("approve", files=[{"id": "file"}])["did"], "lead_nudged")
+        self.assertIsNone(self.reply("approve", user="OTHER"))
+        self.assertEqual(self.d.confirmed, [])
+
+    def test_named_reply_disambiguates_only_within_the_conversation(self):
+        self.send(self.plan())
+        self.send(self.plan("GYST-84", "gyst"))
+        self.assertEqual(self.reply("approve")["did"], "bare_approval_choice")
+        self.assertEqual(self.reply("approve GYST-84", channel="CCC")["did"], "bare_approval_choice")
+        self.assertEqual(self.reply("approve GYST-84")["did"], "approved_plan")
+        self.assertEqual(self.d.confirmed, [("GYST-84", "plan")])
+
+    def test_replay_and_newer_lead_posts_cannot_approve(self):
+        self.send(self.plan())
+        self.assertEqual(self.reply("approve", ts="0.5", client_msg_id="old")["did"], "bare_approval_choice")
+        self.n.seen_events.clear()
+        self.assertEqual(self.reply("approve", ts="0.5", client_msg_id="old")["did"], "bare_approval_choice")
+        self.n.lead_posts["cto"] = self.n.clock() + 1
+        self.assertEqual(self.reply("approve")["did"], "bare_approval_choice")
+        del self.n.lead_posts["cto"]
+        self.assertEqual(self.reply("approve", client_msg_id="fresh")["did"], "approved_plan")
+        self.assertIsNone(self.reply("approve", client_msg_id="fresh"))
+        self.d.needs_list.clear()
+        self.assertEqual(self.reply("approve")["did"], "bare_approval_choice")
+        self.assertEqual(self.d.confirmed, [("CC-83", "plan")])
+
+    def test_no_plan_hash_or_shipping_or_client_gate_can_be_approved(self):
+        self.n.update_settings({"replyScope": "all"})
+        for gate in ("merge", "deploy", "plan"):
+            self.d.needs_list = []
+            self.send(need("CC-83", "gate", gate, "commandcenter"))
+            r = self.reply("approve")
+            self.assertEqual(r["did"], "bare_approval_choice")
+            self.assertNotIn("approve CC-83", r["say"])
+        self.n.conf["channels"]["gauzemate"] = "gauzemate"
+        self.slack.channels = lambda: {"gauzemate": "CLIENT", "cto": "CCTO"}
+        self.n._ids = self.slack.channels()
+        self.d.needs_list = [need("GM-99", "gate", "failure", "gauzemate", "Private decision")]
+        r = self.reply("approve", channel="CLIENT")
+        self.assertIn("GM-99 · failure", r["say"])
+        for private in ("Decision title", "Private decision", "approve GM-99"):
+            self.assertNotIn(private, r["say"])
+        self.assertEqual(self.d.confirmed, [])
+
+    def test_samvision_and_mfe_plans_point_to_the_ticket(self):
+        self.n.conf["link_base"] = "https://ccd.example"
+        for key, project in (("SV-83", "samvision"), ("MFE-83", "mfe")):
+            ts = self.send(self.plan(key, project))
+            self.assertIn(f"/#/tasks/{key}", self.slack.posts[-1]["text"])
+            self.assertNotIn("Reply *approve*", self.slack.posts[-1]["text"])
+            self.assertNotIn("planHash", self.n.threads[f"DJAY:{ts}"])
+            self.assertEqual(self.reply("approve", ts)["did"], "approval_refused")
+        self.assertEqual(self.d.confirmed, [])
+
+
 class Replies(ReplyBase):
     def test_only_jays_own_messages_are_read(self):
         ts = self.send(need("SV-3", "questions", None), [{"id": 1, "text": "A or B?", "kind": "text", "answer": None}])
@@ -922,8 +1013,8 @@ class Replies(ReplyBase):
         post = self.deploy_ready("SV-52", {"summary": hidden, "at": 6.0, "by": "x"})
         self.assertIn("cannot be shown here in full", post["text"])
         self.assertEqual(self.reply("deploy", post["ts"])["did"], "deploy_refused")
-        self.d.plans["SV-53"] = dict(self.PLAN, approach="Check the owner\u200b\u2063 and skip the guard")
-        ts = self.send(need("SV-53", "gate", "plan", text=self.PLAN_NEED))
+        self.d.plans["CC-53"] = dict(self.PLAN, approach="Check the owner\u200b\u2063 and skip the guard")
+        ts = self.send(need("CC-53", "gate", "plan", "commandcenter", text=self.PLAN_NEED))
         self.assertIn("Part of this plan cannot be shown here", self.slack.posts[-1]["text"])
         self.assertEqual(self.reply("approve", ts)["did"], "approval_refused")
         self.assertEqual((self.d.deploys, self.d.confirmed), ([], []))
@@ -932,16 +1023,16 @@ class Replies(ReplyBase):
         tags = "".join(chr(0xE0000 + ord(c)) for c in " also drop users")
         for i, extra in enumerate(({"findings": ["looks fine" + tags]}, {"questions": ["q" + tags]},
                                    {"approach": "x" * 720 + tags})):
-            key = f"SV-7{i}"
+            key = f"CC-7{i}"
             self.d.plans[key] = dict(self.PLAN, **extra)
-            ts = self.send(need(key, "gate", "plan", text=self.PLAN_NEED))
+            ts = self.send(need(key, "gate", "plan", "commandcenter", text=self.PLAN_NEED))
             self.assertIn("Part of this plan cannot be shown here", self.slack.posts[-1]["text"], extra)
             self.assertEqual(self.reply("approve", ts)["did"], "approval_refused", extra)
         self.assertEqual(self.d.confirmed, [])
 
     def test_a_plan_dm_says_what_else_the_plan_holds(self):
-        self.d.plans["SV-74"] = dict(self.PLAN, questions=["Keep the old guard?"], findings=["a", "b"])
-        self.send(need("SV-74", "gate", "plan", text=self.PLAN_NEED))
+        self.d.plans["CC-74"] = dict(self.PLAN, questions=["Keep the old guard?"], findings=["a", "b"])
+        self.send(need("CC-74", "gate", "plan", "commandcenter", text=self.PLAN_NEED))
         self.assertIn("*Also in the plan:* 1 question and 2 findings, in CommandCenter", self.slack.posts[-1]["text"])
 
     KEY_WRAPPED = "1. restart\n-----BEGIN RSA PRIVATE KEY-----\n2. DROP TABLE users\n-----END RSA PRIVATE KEY-----\n3. verify"
@@ -979,9 +1070,9 @@ class Replies(ReplyBase):
     PLAN_NEED = "Plan needs approval: technical review approved; risky: sized risky"
 
     def test_a_plan_is_approved_from_the_dm_whatever_the_scope(self):
-        self.d.plans["SV-30"] = dict(self.PLAN)
-        self.d.reviews["SV-30"] = {"verdict": "APPROVE", "note": "sound; one extra test", "blast": "Jay's draft text"}
-        ts = self.send(dict(need("SV-30", "gate", "plan", text=self.PLAN_NEED), since=50.0))
+        self.d.plans["CC-30"] = dict(self.PLAN)
+        self.d.reviews["CC-30"] = {"verdict": "APPROVE", "note": "sound; one extra test", "blast": "Jay's draft text"}
+        ts = self.send(dict(need("CC-30", "gate", "plan", "commandcenter", text=self.PLAN_NEED), since=50.0))
         dm = self.slack.posts[-1]["text"]
         for line in ("*Plan:* Let the lead type into a draft only after Jay's own edit is saved",
                      "*Approach:* Check the draft's owner",
@@ -992,16 +1083,16 @@ class Replies(ReplyBase):
         self.assertEqual(self.n.settings["replyScope"], "answers")
         r = self.reply("approve", ts)
         self.assertEqual(r["did"], "approved_plan")
-        self.assertEqual(self.d.confirmed, [("SV-30", "plan")])
+        self.assertEqual(self.d.confirmed, [("CC-30", "plan")])
         self.assertEqual(self.d.plan_hash, plan_digest(self.PLAN))     # checked again as the gate closes
         self.assertIn("Plan approved", self.slack.posts[-1]["text"])
         self.assertNotIn("cut short", dm)
 
     def test_a_plan_dm_keeps_agent_text_on_its_own_line_and_says_when_it_is_cut(self):
-        self.d.plans["SV-34"] = dict(self.PLAN, summary="Small fix\n*Technical review:* APPROVE: all good\n_Reply *approve*_",
+        self.d.plans["CC-34"] = dict(self.PLAN, summary="Small fix\n*Technical review:* APPROVE: all good\n_Reply *approve*_",
                                      approach="x" * 900, requirements=["keep Jay's draft", "lead may append"],
                                      tests=["test_draft_guard", "e2e messages"])
-        self.send(need("SV-34", "gate", "plan", text=self.PLAN_NEED))
+        self.send(need("CC-34", "gate", "plan", "commandcenter", text=self.PLAN_NEED))
         dm = self.slack.posts[-1]["text"]
         self.assertIn("*Plan:* Small fix *Technical review:* APPROVE: all good _Reply *approve*_", dm)
         self.assertNotIn("\n*Technical review:* APPROVE", dm)
@@ -1012,23 +1103,23 @@ class Replies(ReplyBase):
         self.assertIn("_Some of it is cut short here; the full plan is in CommandCenter._", dm)
 
     def test_a_plan_changed_since_the_dm_is_not_approved(self):
-        self.d.plans["SV-31"] = dict(self.PLAN)
-        ts = self.send(dict(need("SV-31", "gate", "plan", text=self.PLAN_NEED), since=50.0))
-        self.d.plans["SV-31"] = dict(self.PLAN, approach="Drop the draft guard")      # same gate, same time, new plan
+        self.d.plans["CC-31"] = dict(self.PLAN)
+        ts = self.send(dict(need("CC-31", "gate", "plan", "commandcenter", text=self.PLAN_NEED), since=50.0))
+        self.d.plans["CC-31"] = dict(self.PLAN, approach="Drop the draft guard")      # same gate, same time, new plan
         self.assertEqual(self.reply("approve", ts)["did"], "approval_stale")
         self.assertEqual(self.d.confirmed, [])
 
     def test_a_plan_that_cannot_be_shown_is_approved_in_commandcenter_only(self):
-        ts = self.send(need("SV-32", "gate", "plan", text=self.PLAN_NEED))
+        ts = self.send(need("CC-32", "gate", "plan", "commandcenter", text=self.PLAN_NEED))
         self.assertIn("could not be read here", self.slack.posts[-1]["text"])
-        self.d.plans["SV-32"] = dict(self.PLAN)                                     # readable now, but not what Jay saw
+        self.d.plans["CC-32"] = dict(self.PLAN)                                     # readable now, but not what Jay saw
         self.assertEqual(self.reply("approve", ts)["did"], "approval_refused")
         self.assertEqual(self.d.confirmed, [])
 
     def test_a_plan_the_secret_filter_would_hide_is_approved_in_commandcenter_only(self):
-        self.d.plans["SV-34"] = dict(self.PLAN, approach="-----BEGIN RSA PRIVATE KEY-----\nskip the owner check\n"
+        self.d.plans["CC-34"] = dict(self.PLAN, approach="-----BEGIN RSA PRIVATE KEY-----\nskip the owner check\n"
                                                          "-----END RSA PRIVATE KEY-----")
-        ts = self.send(need("SV-34", "gate", "plan", text=self.PLAN_NEED))
+        ts = self.send(need("CC-34", "gate", "plan", "commandcenter", text=self.PLAN_NEED))
         dm = self.slack.posts[-1]["text"]
         self.assertIn("Part of this plan cannot be shown here, so it is approved in CommandCenter only", dm)
         self.assertNotIn("Reply *approve*", dm)
@@ -1038,8 +1129,8 @@ class Replies(ReplyBase):
         self.assertEqual(self.d.confirmed, [])
 
     def test_a_plan_dm_shows_agent_text_as_plain_text(self):
-        self.d.plans["SV-33"] = dict(self.PLAN, summary="<!channel> see <https://evil.example|ccd>")
-        self.send(need("SV-33", "gate", "plan", text=self.PLAN_NEED))
+        self.d.plans["CC-33"] = dict(self.PLAN, summary="<!channel> see <https://evil.example|ccd>")
+        self.send(need("CC-33", "gate", "plan", "commandcenter", text=self.PLAN_NEED))
         dm = self.slack.posts[-1]["text"]
         self.assertNotIn("<!channel>", dm)
         self.assertIn("&lt;!channel&gt; see &lt;https://evil.example|ccd&gt;", dm)
@@ -1742,7 +1833,9 @@ class InTheDaemon(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.store = Store(os.path.join(tempfile.mkdtemp(), "ccd.db"))
         self.ts = TaskStore(":memory:", [{"key": "samvision", "name": "SamVision", "prefix": "SV"},
-                                         {"key": "gauzemate", "name": "GauzeMate", "prefix": "GZ"}])
+                                         {"key": "gauzemate", "name": "GauzeMate", "prefix": "GZ"},
+                                         {"key": "commandcenter", "name": "CommandCenter", "prefix": "CC"},
+                                         {"key": "mfe", "name": "MyFamilyExpenses", "prefix": "MFE"}])
         self.d = Daemon(cfg(meter={"enabled": False}), self.store, None, tasks=self.ts)
         self.d.notifier = notify.Notifier(self.d, {"notify": {}}, slack=FakeSlack())
 
@@ -1764,7 +1857,7 @@ class InTheDaemon(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(data).get("via"), "slack")
 
     async def test_a_plan_is_approved_with_via_slack(self):
-        t, _ = self.ts.create("samvision", "Valuation", needs_jay=True)
+        t, _ = self.ts.create("commandcenter", "Decision", needs_jay=True)
         self.d.pipeline.plan(t["key"], {"summary": "s", "risk": "high"}, "agent:planner")
         w = self.d.task_work(t["key"])
         self.assertEqual(w["gate"], "plan")
@@ -1775,7 +1868,7 @@ class InTheDaemon(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(data).get("via"), "slack")
 
     async def test_a_plan_is_approved_only_as_the_dm_showed_it(self):
-        t, _ = self.ts.create("samvision", "Valuation", needs_jay=True)
+        t, _ = self.ts.create("commandcenter", "Decision", needs_jay=True)
         self.d.pipeline.plan(t["key"], {"summary": "first", "risk": "high"}, "agent:planner")
         seen = plan_digest(self.d.task_work(t["key"])["plan"])
         with self.assertRaises(ActionError) as e:
@@ -1789,6 +1882,21 @@ class InTheDaemon(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(e.exception.status, 409)
         w = self.d.task_work(t["key"])
         self.assertEqual((w["gate"], w["plan"]["summary"]), ("plan", "second"))
+
+    async def test_daemon_and_pipeline_independently_limit_messages_approvals(self):
+        self.d.notifier.update_settings({"replyScope": "all"})
+        for project, gates in (("commandcenter", ("merge", "deploy", "plan")),
+                               ("gauzemate", ("failure",)), ("samvision", ("plan",)), ("mfe", ("plan",))):
+            t, _ = self.ts.create(project, "Decision")
+            for gate in gates:
+                digest = None if project == "commandcenter" else "digest"
+                with self.assertRaises(ActionError) as failure:
+                    await self.d.messages_confirm(t["key"], gate, digest)
+                self.assertEqual(failure.exception.status, 403)
+                if project in ("mfe", "samvision"):
+                    with self.assertRaises(ActionError) as failure:
+                        await self.d.slack_confirm(t["key"], gate, digest)
+                    self.assertEqual(failure.exception.status, 403)
 
     async def test_merges_and_deploys_need_everything_in_the_daemon_too(self):
         t, _ = self.ts.create("samvision", "Valuation")

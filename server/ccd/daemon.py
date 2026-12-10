@@ -2169,18 +2169,20 @@ class Daemon(LeadChat, HqDaemon):
         why = {"lead-offline": "the lead is not running", "lead-paused": "the project is paused"}.get(d, d or "not delivered")
         return False, f"saved in Messages for the {project} lead, but {why}; it reads them when it runs", "lead"
 
-    def _slack_ticket(self, key, gate):
-        """The checks every Slack approval repeats here, whatever the notifier checked: a gate Slack may close at
-        all (notify.SLACK_GATES, fixed in code), a merge or deploy only while Jay's reply setting is "all" (changed
-        only in CommandCenter with Developer Unlock), and never a client project. Returns the ticket."""
+    def _reply_ticket(self, key, gate, via="slack"):
+        """Repeat the channel's fixed gate and project restrictions independently of the notifier."""
         from . import notify as notify_mod
-        if gate not in notify_mod.SLACK_GATES:
-            raise ActionError(403, f"a {gate} gate is approved in CommandCenter, not from Slack")
+        gates = (notify_mod.PLAN_GATES | notify_mod.LOW_RISK_GATES if via == "messages"
+                 else notify_mod.SLACK_GATES)
+        if gate not in gates:
+            raise ActionError(403, f"a {gate} gate is approved in CommandCenter")
         if gate in notify_mod.SHIP_GATES and (self.notifier is None or self.notifier.settings["replyScope"] != "all"):
             raise ActionError(403, f"a {gate} from Slack needs your Slack replies set to Everything in CommandCenter")
         t = self._wrap(self._need_tasks().get, key)
         if self.notifier is None or self.notifier.client(t["project"]):
             raise ActionError(403, "client projects are approved in CommandCenter")
+        if gate in notify_mod.PLAN_GATES and t["project"] in notify_mod.NO_PLAN_REPLY:
+            raise ActionError(403, "this project's plans are approved in CommandCenter")
         return t
 
     async def slack_confirm(self, key, gate, plan_hash=None):
@@ -2193,9 +2195,16 @@ class Daemon(LeadChat, HqDaemon):
             raise ActionError(403, "a merge from Slack goes through the Merge path, not a bare gate approval")
         if gate in notify_mod.PLAN_GATES and not plan_hash:
             raise ActionError(403, "a plan is approved from Slack only as the DM showed it")
-        self._slack_ticket(key, gate)
-        self._pipeline_result(*self._wrap(self.pipeline.confirm, key, gate, "jay", "slack",
-                                          plan_digest_seen=plan_hash if gate in notify_mod.PLAN_GATES else None),
+        return await self._confirm_reply(key, gate, "slack", plan_hash)
+
+    async def messages_confirm(self, key, gate, plan_hash=None):
+        """Close a gate matched to Jay's proven Messages send."""
+        return await self._confirm_reply(key, gate, "messages", plan_hash)
+
+    async def _confirm_reply(self, key, gate, via, plan_hash):
+        self._reply_ticket(key, gate, via)
+        self._pipeline_result(*self._wrap(self.pipeline.confirm, key, gate, "jay", via,
+                                          plan_digest_seen=plan_hash if gate == "plan" else None),
                               actor="jay")
         work = self.task_work(key)
         text = self._nudge_text(work["key"], "confirm", {"gate": gate}, work)
@@ -2211,7 +2220,7 @@ class Daemon(LeadChat, HqDaemon):
         (notify.allows: UNBLOCK_PROJECTS, or replyScope), and never a client project."""
         if op not in ("rework", "replan"):
             raise ActionError(403, f"{op} is not a Slack unblock step")
-        t = self._slack_ticket(key, "failure")
+        t = self._reply_ticket(key, "failure")
         if not self.notifier.allows("failure", t["project"]):
             raise ActionError(403, "blockers in this project are cleared in CommandCenter")
         w = self.task_work(key)
@@ -2321,13 +2330,13 @@ class Daemon(LeadChat, HqDaemon):
     async def slack_merge(self, key, head):
         """Jay's "merge" reply to a Ready-to-merge DM: exactly what the Merge button does for that one ticket, at the
         head the DM showed (act_merge refuses it if the head, the review, CI or another gate moved)."""
-        t = self._slack_ticket(key, "merge")
+        t = self._reply_ticket(key, "merge")
         return await self.act_merge(t["project"], [{"key": t["key"], "head": head}], actor="jay", via="slack")
 
     async def slack_deploy(self, key, plan_hash):
         """Jay's "deploy" reply to a deploy plan in his DM: the confirmation a Slack-approved deploy waits for. Bound to
         the plan that DM showed; the task session is told to deploy by it (SLACK_DEPLOY_GO_TEMPLATE)."""
-        t = self._slack_ticket(key, "deploy")
+        t = self._reply_ticket(key, "deploy")
         self._pipeline_result(*self._wrap(self.pipeline.deploy_go, t["key"], "jay", "slack", plan_hash), actor="jay")
         work = self.task_work(t["key"])
         delivered, reason = await self._nudge_task(work["key"], SLACK_DEPLOY_GO_TEMPLATE.format(key=work["key"]))

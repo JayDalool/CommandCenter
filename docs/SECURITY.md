@@ -773,3 +773,16 @@ What it does **not** hold, said plainly:
 - **Who can write a pass.** Every seat runs as the same operating-system user; any process running as that user can
   write a stored pass without a `scope` key straight into tasks.db, and it counts as a pass written before CC-116. The
   API never writes one without it.
+
+
+### Bare approvals (CC-083)
+
+A top-level Slack approval uses the existing Slack member and team checks for Jay. A Messages approval uses
+the existing Developer Unlock session and a Jay-side message. ccd records that proof at send time. Only one
+eligible open gate whose decision DM predates the approval can close. Any newer lead message in the conversation
+forces the decision list. A plan approval is tied to the digest of the shown plan. Merge, deploy, client projects,
+and SamVision or MFE plans are excluded from bare approvals. SamVision and MFE plan approvals use CommandCenter.
+
+Developer Unlock and these databases share the daemon's Unix-user trust boundary. A process running as Jay can
+mint a Developer Unlock session or write the chat database and notification state directly, as it can write the
+tasks database. The stored proof records what ccd verified through its normal ingress.

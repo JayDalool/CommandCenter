@@ -616,8 +616,8 @@ class Pipeline:
             out.append({"stage": s, "state": state})
         return out
 
-    def needs(self):
-        """Open owner gates, for the one Needs Jay queue."""
+    def needs(self, *, include_hidden_gates=False):
+        """Open owner gates and questions, with questions taking precedence in the Needs Jay queue."""
         rows = self.db.execute(
             "SELECT t.key, t.project, t.title, t.status, w.gate, w.gate_reason, w.updated_at FROM ticket_work w "
             "JOIN tickets t ON t.id=w.ticket_id WHERE w.gate IS NOT NULL AND t.archived=0 "
@@ -637,7 +637,7 @@ class Pipeline:
             item = {"project": p, "ref": k, "text": text[:300], "kind": "questions", "gate": None, "questions": n,
                     "stale": bool(stale), "url": None, "flags": ["questions"] + (["stale"] if stale else []),
                     "status": st, "since": at}
-            if k in gated:   # one item per ticket: the questions come first, they are what unblocks it
+            if k in gated and not include_hidden_gates:   # one item per ticket: the questions come first, they are what unblocks it
                 out = [o for o in out if o["ref"] != k]
             out.append(item)
         return out
@@ -1539,6 +1539,10 @@ class Pipeline:
             raise TaskError(403, "only Jay closes an owner gate")
         if gate not in GATES:
             raise TaskError(400, f"gate must be one of {', '.join(GATES)}")
+        # CC-083: the deploy fallback below treats other sources as full live approvals.
+        if via == "messages" and (gate not in {"plan", "failure", "ui"} or urgent
+                                  or (gate == "plan" and not plan_digest_seen)):
+            raise TaskError(403, "Messages approvals are limited to a shown plan, blocker or UI gate")
         by = f"{actor}:{via}" if via else actor
         said = ("approved for a prepared deploy (Jay confirms in the pane)" if via in ("go-live", "gate")
                 else "approved for a prepared deploy (Jay confirms it from Slack)" if via == "slack"
@@ -1565,6 +1569,8 @@ class Pipeline:
             confirmed = sorted(set(w["confirmed"]) | add)
             work = {"confirmed": confirmed, "gate": None, "gate_reason": None}
             events = [("pipeline.gate_confirmed", f"Jay confirmed the {gate} gate", {"gate": gate, "via": via or "ui"})]
+            if via == "messages":
+                events[0][2]["approvedBy"] = by
             if urgent:
                 events.append(("pipeline.deploy_urgent", "Jay approved it as urgent: no release window", {}))
             if gate == "plan":

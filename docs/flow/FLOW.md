@@ -163,6 +163,11 @@ multiple-choice question with 2 or 3 options, one recommended with a one-line wh
 (`pipeline_cli ask … --option … --recommend N --why "…"`). Jay always also gets "Something else" and "Talk it
 through". Asking does not end your session; the answer comes back to it, or to the lead when it has ended.
 
+A lead acts on the recorded gate decision in the ticket. If Jay writes “approve” in Slack or Messages,
+the lead checks the gate record before proceeding. CommandCenter matches a bare approval only to an eligible
+decision shown to Jay and lists the open gates when it needs him to choose. SamVision and MFE plan approvals
+are recorded on the original ticket through CommandCenter.
+
 ## Releases
 
 Each project is **Live** or **Not live**; only Jay changes it. Not live: no release window, no banner. Live: one release

@@ -154,18 +154,36 @@ class Chat:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
+        self._migrate()
         self.sweep_orphans()
+
+    def _migrate(self):
+        # CC-083: serialize concurrent opens and commit the proof column with its version.
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            if self.db.execute("PRAGMA user_version").fetchone()[0] < 1:
+                if not any(r[1] == "proven" for r in self.db.execute("PRAGMA table_info(messages)")):
+                    self.db.execute("ALTER TABLE messages ADD COLUMN proven INTEGER NOT NULL DEFAULT 0")
+                self.db.execute("PRAGMA user_version=1")
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+
+    @staticmethod
+    def is_proven(msg):
+        return msg["side"] == "jay" and (msg["via"] == "slack" or msg.get("proven") == 1)
 
     def close(self):
         self.db.close()
 
     # ---------- messages ----------
 
-    _MCOLS = "id, conversation, side, author, text, via, ref, reply_to, at, seen_at"
+    _MCOLS = "id, conversation, side, author, text, via, ref, reply_to, at, seen_at, proven"
 
     def _msg(self, r, files):
         return {"id": r[0], "conversation": r[1], "side": r[2], "author": r[3], "text": r[4], "via": r[5],
-                "ref": r[6], "replyTo": r[7], "at": r[8], "seenAt": r[9], "files": files.get(r[0], [])}
+                "ref": r[6], "replyTo": r[7], "at": r[8], "seenAt": r[9], "proven": r[10], "files": files.get(r[0], [])}
 
     def _files_for(self, ids):
         out = {}
@@ -188,7 +206,7 @@ class Chat:
             raise ChatError(404, "no such message")
         return self._rows([r])[0]
 
-    def add(self, conversation, side, author, text, *, via="app", ref=None, reply_to=None, file_ids=()):
+    def add(self, conversation, side, author, text, *, via="app", ref=None, reply_to=None, file_ids=(), proven=False, seen=False):
         """Store one message, attaching files this side uploaded to this conversation and not yet sent."""
         file_ids = list(dict.fromkeys(file_ids or ()))
         if len(file_ids) > FILES_PER_MESSAGE:
@@ -208,9 +226,11 @@ class Chat:
                 raise ChatError(400, "a file must be uploaded to this conversation by the sender and not sent yet")
         self.db.execute("BEGIN IMMEDIATE")
         try:
-            cur = self.db.execute("INSERT INTO messages(conversation, side, author, text, via, ref, reply_to, at) "
-                                  "VALUES (?,?,?,?,?,?,?,?)",
-                                  (conversation, side, author, text, via, ref, reply_to, self.clock()))
+            at = self.clock()
+            cur = self.db.execute("INSERT INTO messages(conversation, side, author, text, via, ref, reply_to, at, "
+                                  "seen_at, proven) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                                  (conversation, side, author, text, via, ref, reply_to, at, at if seen else None,
+                                   int(side == "jay" and proven)))
             mid = cur.lastrowid
             for fid in file_ids:
                 n = self.db.execute("UPDATE files SET message_id=? WHERE id=? AND message_id IS NULL",
@@ -228,6 +248,10 @@ class Chat:
         list is its own once-a-week stamp (a row, so a failed write is no stamp and a restart cannot resend it)."""
         return self.db.execute("SELECT MAX(at) FROM messages WHERE ref=? AND author=? AND side='lead'",
                                (ref, author)).fetchone()[0]
+
+    def last_lead_at(self, conversation):
+        return self.db.execute("SELECT MAX(at) FROM messages WHERE conversation=? AND side='lead' AND author!='ccd'",
+                               (conversation,)).fetchone()[0]
 
     def history(self, conversation, before=None, limit=50):
         limit = max(1, min(int(limit), LIST_MAX))
