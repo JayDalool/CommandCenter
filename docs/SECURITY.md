@@ -137,7 +137,7 @@ restarted. The reviewer's "fresh review" is self-reported: ccd checks the record
 the exact head, not who really read the diff. Details and the missing separation (a second GitHub identity or
 branch protection): ADR 0007. CC-080 keeps `auto_merge` off until it also detects a PR retargeted after approval.
 
-**Automatic release, slice 1: a dry run that only records (CC-081, ADR 0010 proposed).** `ccd/autorelease.py`
+**Automatic release, slice 1: a dry run that only records (CC-081, ADR 0011 proposed).** `ccd/autorelease.py`
 records, for GYST and Command Center only (a constant, `ALLOWED`), what each weekly release window would ship (the
 emailed CC-078 manifest), whether it would be eligible and why not. It records nothing about what was deployed. It
 deploys, restarts, approves, rolls back and changes no gate or ticket status, whatever the config says: the release

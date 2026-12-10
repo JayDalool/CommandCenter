@@ -1,4 +1,4 @@
-# ADR 0010: Automatic weekly release, in slices (dry run first)
+# ADR 0011: Automatic weekly release, in slices (dry run first)
 
 Date: 2026-11-26 · Status: proposed (slice 1 approved by Jay, question 230; slices 2 and 3 not decided) · Ticket:
 CC-081

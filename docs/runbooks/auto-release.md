@@ -2,7 +2,7 @@
 
 A dry run that only records. For GYST and Command Center it notes what a weekly release window would ship and why
 anything would be held. It never deploys, restarts, approves or rolls back; releases stay Jay's Go Live press.
-Design and later slices: [ADR 0010](../adr/0010-automatic-release.md).
+Design and later slices: [ADR 0011](../adr/0011-automatic-release.md).
 
 ## The flag
 

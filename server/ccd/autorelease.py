@@ -1,4 +1,4 @@
-"""Automatic release, slice 1: the dry run (CC-081; docs/adr/0010-automatic-release.md, proposed).
+"""Automatic release, slice 1: the dry run (CC-081; docs/adr/0011-automatic-release.md, proposed).
 
 At each weekly release window it RECORDS, for GYST and Command Center only, what an automatic release would ship (the
 emailed manifest of CC-078) and whether it would be eligible and why not. It records no deploy outcome: that is
