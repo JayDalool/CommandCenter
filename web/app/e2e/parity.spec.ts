@@ -81,7 +81,7 @@ async function shoot(page: Page, route: string, theme: Theme, tag = "") {
   await expect(page).toHaveScreenshot(`${slug(route)}${tag}-${theme}.png`, { fullPage: true });
   if (await scrollPanels(page)) {
     await settle(page);
-    await expect(page, "with every scrolling panel at its end").toHaveScreenshot(`${slug(route)}-${theme}-end.png`, { fullPage: true });
+    await expect(page, "with every scrolling panel at its end").toHaveScreenshot(`${slug(route)}${tag}-${theme}-end.png`, { fullPage: true });
   }
 }
 
