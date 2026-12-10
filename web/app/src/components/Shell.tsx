@@ -1,4 +1,4 @@
-import { Component, Suspense, lazy, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Component, Suspense, lazy, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { app } from "../store/app";
 import { useSelector, shallowEqual } from "../lib/store";
 import { prefs, usePrefs } from "../lib/prefs";
@@ -16,6 +16,7 @@ import { HqPreviewTag } from "./HqPreview";
 import { hasUnsavedWork, staleBuild } from "../lib/stale";
 import { TITLES } from "../lib/titles";
 import { hqMedia } from "../hq/layout";
+import { NavDrawerContext, NavButton, RAIL_ID } from "./NavDrawer";
 
 // The six primary destinations of the control room (spec §3), in Jay's order. Everything that used to
 // be primary (Projects, Development, Agents, Server, Alerts, Pull requests) keeps its route and is one
@@ -69,7 +70,7 @@ function Rail() {
     tasks: <span className="nav-n">{counts.tasks || ""}</span>,
     activity: counts.alerts ? <span className="nav-n is-warn" title="unacknowledged alerts">{counts.alerts}</span> : null,
   };
-  return <aside className="rail" aria-label="Navigation">
+  return <aside className="rail" id={RAIL_ID} aria-label="Navigation">
     <div className="brand"><span className="brand-mark" aria-hidden><i /><i /><i /><i /></span>
       <span className="brand-name">Command Center</span></div>
     <nav className="nav" aria-label="Screens">
@@ -97,6 +98,7 @@ function TopBar() {
   const title = NAV.find((s) => s.id === route.screen)?.title ?? TITLES[route.screen] ?? "Dashboard";
   const projName = useSelector(app.store, (d) => d.state?.projects.find((p) => p.key === route.id)?.name ?? null);
   return <header className="top">
+    <NavButton />
     <div className="top-title">
       <h1 className="page-title">{route.screen === "projects" && projName ? projName : route.id && route.screen === "tasks" ? route.id : title}</h1></div>
     <div className="top-right">
@@ -208,6 +210,31 @@ export function AppShell({ children, flush = false, bare = false, chrome = "full
       setReenterAsker(null); unlockDialogGone(); };
   }, []);
   const route = useRoute();
+  const [navOpen, setNavOpen] = useState(false);
+  const navCtx = useMemo(() => ({ open: navOpen, toggle: () => setNavOpen((v) => !v) }), [navOpen]);
+  const navRoute = `${route.screen}/${route.id ?? ""}`;
+  const navWasOpen = useRef(false);
+  // A new screen closes the drawer; a link tap in it is a route change, so this covers that too.
+  useEffect(() => { setNavOpen(false); }, [navRoute]);
+  useEffect(() => {
+    if (navOpen) {
+      navWasOpen.current = true;
+      document.querySelector<HTMLElement>(`#${RAIL_ID} .nav a`)?.focus();
+    } else if (navWasOpen.current) {
+      navWasOpen.current = false;
+      document.querySelector<HTMLElement>("[data-nav-button]")?.focus();
+    }
+  }, [navOpen]);
+  useEffect(() => {
+    if (!navOpen) return;
+    const onEsc = (e: KeyboardEvent) => {
+      // Same rule as the shell keys above: the palette and every dialog own Escape while they are open (CC-135).
+      if (e.key !== "Escape" || document.querySelector("[role=dialog]")) return;
+      e.preventDefault(); setNavOpen(false);
+    };
+    window.addEventListener("keydown", onEsc);
+    return () => window.removeEventListener("keydown", onEsc);
+  }, [navOpen]);
   const railCollapsed = usePrefs((p) => p.railCollapsed);
   const wsFocus = usePrefs((p) => p.wsFocus);
   // Focus (the Workspace only): no rail, no top bar — the tree and the terminals get the whole window.
@@ -226,16 +253,17 @@ export function AppShell({ children, flush = false, bare = false, chrome = "full
     {newTask && <NewTicket onClose={() => setNewTask(false)} defaults={newProject ? { project: newProject } : undefined} />}
     {unlock && <UnlockDialog onClose={() => setUnlock(false)} />}
   </>;
-  const classic = <div className={`shell${noChrome ? " is-bare" : ""}${chrome === "dash" ? " is-dash" : ""}${railCollapsed ? " is-rail-mini" : ""}`}>
+  const classic = <NavDrawerContext.Provider value={navCtx}><div className={`shell${noChrome ? " is-bare" : ""}${chrome === "dash" ? " is-dash" : ""}${railCollapsed ? " is-rail-mini" : ""}${navOpen ? " is-nav-open" : ""}`}>
     <a className="sr" href="#main">Skip to content</a>
     {!noChrome && <Rail />}
+    {!noChrome && <div className="nav-veil" onClick={() => setNavOpen(false)} aria-hidden />}
     <div className="main">
       {!noChrome && chrome !== "dash" && <TopBar />}
       {banners}
       {screen}
     </div>
     {overlays}
-  </div>;
+  </div></NavDrawerContext.Provider>;
   // The HQ preview puts its own frame around the same screen. Pop-outs have no frame in either mode. Workspace Focus
   // keeps the frame mounted with its chrome hidden, so the screen (and every live terminal in it) is not remounted.
   if (ui !== "hq" || bare) return classic;

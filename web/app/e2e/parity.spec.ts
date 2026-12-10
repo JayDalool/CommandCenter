@@ -77,8 +77,8 @@ async function blankDiffers(page: Page, route: string) {
 
 const hq = (page: Page) => expect(page.locator("html"), "the HQ preview is on").toHaveAttribute("data-ui", "hq");
 
-async function shoot(page: Page, route: string, theme: Theme) {
-  await expect(page).toHaveScreenshot(`${slug(route)}-${theme}.png`, { fullPage: true });
+async function shoot(page: Page, route: string, theme: Theme, tag = "") {
+  await expect(page).toHaveScreenshot(`${slug(route)}${tag}-${theme}.png`, { fullPage: true });
   if (await scrollPanels(page)) {
     await settle(page);
     await expect(page, "with every scrolling panel at its end").toHaveScreenshot(`${slug(route)}-${theme}-end.png`, { fullPage: true });
@@ -93,6 +93,16 @@ for (const theme of ["dark", "light"] as Theme[]) {
       await open(page, "dashboard");
       expect(await tokens(page)).toMatchSnapshot(`tokens-${theme}.json`);
     });
+
+    // CC-135: the phone rules must not move a desktop pixel; 1280 is the laptop width Jay's desktop uses.
+    for (const route of ["dashboard", "needs", "tasks", "tasks/SV-056"]) {
+      test(`#/${route} looks unchanged at 1280`, { tag: "@parity" }, async ({ page }, info) => {
+        await page.setViewportSize({ width: 1280, height: 800 });
+        await open(page, route);
+        if (!writing(info)) await hideAdded(page, ADDED[route] ?? []);
+        await shoot(page, route, theme, "-1280");
+      });
+    }
 
     for (const route of PARITY) {
       test(`#/${route} looks unchanged`, { tag: "@parity" }, async ({ page }, info) => {
