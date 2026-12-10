@@ -19,7 +19,10 @@ from .test_notify import FakeSlack, JAY
 class BudgetSharesCli(unittest.TestCase):
     def test_sends_the_cite_under_the_cto_actor_and_prints_refusal(self):
         output = io.StringIO()
-        with patch.object(chat_cli, "call", return_value=(1, {"error": "that message already moved shares"})) as call, +                contextlib.redirect_stderr(output):
+        with (
+            patch.object(chat_cli, "call", return_value=(1, {"error": "that message already moved shares"})) as call,
+            contextlib.redirect_stderr(output),
+        ):
             result = chat_cli.main(["--message", "48", "samvision=40%", "gyst=40"], prog="cc-shares")
         self.assertEqual(result, 1)
         self.assertIn("that message already moved shares", output.getvalue())
