@@ -69,7 +69,7 @@ class BudgetSharesApi(ApiBase):
     def count(self):
         return self.tickets.db.execute("SELECT COUNT(*) FROM budget_changes").fetchone()[0]
 
-    def test_unlock_proof_records_the_change_once_without_copying_the_message(self):
+    def test_c1_cto_change_records_jays_proven_message_id_once(self):
         self.save()
         mid = self.message()
         r = self.shares(mid)
@@ -93,14 +93,19 @@ class BudgetSharesApi(ApiBase):
             self.tickets.add_budget_change("agent:cto", "cto", "settings", row["body"], jay_message_id=mid)
         self.assertEqual(self.count(), 2)
 
-    def test_refuses_unproven_or_unbound_messages_and_a_zero_transition(self):
+    def test_c2_refuses_missing_unproven_or_agent_messages_with_a_reason(self):
         self.save()
+        missing = self.shares(None)
+        self.assertEqual(missing.status_code, 400, missing.text)
+        self.assertIn("cite Jay's CTO instruction", missing.text)
         for text, kw, reason in (
             (self.ASK, {"headers": JSON}, "not proven"),
             ("Thanks", {}, "must ask for a share change"),
             ("Please change GYST shares", {}, "samvision"),
             (self.ASK, {"conv": "samvision"}, "CTO conversation"),
             (self.ASK, {"headers": dict(self.unlocked(), **{"x-ccd-actor": "agent:cto"})}, "not proven"),
+            (self.ASK, {"conv": "samvision", "headers": dict(JSON, **{"x-ccd-actor": "agent:lead-samvision"})},
+             "CTO conversation"),
         ):
             with self.subTest(reason=reason):
                 response = self.shares(self.message(text, **kw))
@@ -121,14 +126,19 @@ class BudgetSharesApi(ApiBase):
         self.assertEqual(self.shares(mid).status_code, 409)
         self.assertEqual(self.count(), 2)
 
-    def test_totals_and_cap_match_the_approved_limits(self):
+    def test_c4_shares_must_sum_to_100_before_they_can_be_saved(self):
         self.save()
         mid = self.message()
+        original = self.tickets.latest_budget_change()
         good = self.settings(samvision=25, gyst=55)["shares"]
         for bad in ({"gyst": 100}, dict(good, extra=0), dict(good, gyst=55.0),
                     dict(good, gyst=54), dict(good, samvision=24, gyst=56)):
             self.assertEqual(self.shares(mid, changes=bad).status_code, 400, bad)
+            self.assertEqual(self.tickets.latest_budget_change(), original)
         self.assertEqual(self.shares(mid, changes=good).status_code, 200)
+        saved = self.tickets.latest_budget_change()["body"]["shares"]
+        self.assertEqual(saved, good)
+        self.assertEqual(sum(saved.values()), 100)
         self.assertEqual(self.count(), 2)
 
     def test_two_requests_for_one_message_commit_only_one_change(self):

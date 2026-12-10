@@ -42,10 +42,23 @@ for (const [name, width, height] of [["desktop", 1440, 900], ["phone", 390, 844]
     await expect(panel.locator(".hq-bud-total")).toContainText("Shares add up to 100%");
     // Saving is behind Developer Unlock and nothing is written by this test.
     await expect(panel).toContainText("Saving needs Developer Unlock");
-    const history = panel.getByRole("region", { name: "Recent changes" });
-    await expect(history.getByRole("link", { name: "The CTO, on your message #48" })).toHaveAttribute("href", "#/messages?c=cto");
-    await expect(history).toContainText("SamVision 40% → 50%, GYST 40% → 30%");
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), name).toBe(true);
+    expect(await problems(page, watch)).toEqual([]);
+  });
+}
+
+for (const [width, height] of [[1280, 800], [375, 812]] as const) {
+  test(`CC-087 c3: Recent changes shows the CTO share change and its cited message at ${width} px`, async ({ page, watch }) => {
+    await page.setViewportSize({ width, height });
+    await page.route("**/api/usage*", (route) => route.fulfill({ json: { available: false, budgetWeek: BUDGET_WEEK } }));
+    await open(page, "budgets");
+    const history = page.getByRole("region", { name: "Recent changes" });
+    await expect(history).toBeVisible();
+    const cite = history.getByRole("link", { name: "The CTO, on your message #48" });
+    await expect(cite).toBeVisible();
+    await expect(cite).toHaveAttribute("href", "#/messages?c=cto");
+    await expect(history).toContainText("SamVision 40% → 50%, GYST 40% → 30%");
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     expect(await problems(page, watch)).toEqual([]);
   });
 }
