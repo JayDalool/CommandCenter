@@ -6,6 +6,7 @@ deploy step (pip, deploy-web.sh, ccd restart) ever runs.
 """
 import os
 import shutil
+import sys
 import subprocess
 import tempfile
 import unittest
@@ -27,7 +28,28 @@ def git(cwd, *args):
     return r.stdout.strip()
 
 
-class GoLiveTest(unittest.TestCase):
+CI_GATE = Path(__file__).resolve().parent.parent / "ccd" / "ci_gate.py"
+
+
+GH_STUB = r"""#!/bin/sh
+echo "$@" >> "${CI_STUB_LOG:-/dev/null}"
+case "$*" in
+  *"/runs?"*)
+    sha=$(printf '%s' "$*" | sed -n 's/.*head_sha=\([0-9a-f]*\).*/\1/p')
+    if [ "${CI_STUB_MODE:-green}" = none ]; then echo '{"workflow_runs":[]}'; exit 0; fi
+    concl=success; [ "${CI_STUB_MODE:-green}" = red ] && concl=failure
+    printf '{"workflow_runs":[{"id":1,"head_sha":"%s","event":"push","head_branch":"main","status":"completed","conclusion":"%s","run_number":1,"run_attempt":1}]}' "$sha" "$concl"
+    ;;
+  *"/jobs?"*)
+    bc=success; [ "${CI_STUB_MODE:-green}" = red ] && bc=failure
+    printf '{"jobs":[{"name":"backend","status":"completed","conclusion":"%s"},{"name":"web","status":"completed","conclusion":"success"}]}' "$bc"
+    ;;
+  *) exit 1 ;;
+esac
+"""
+
+
+class GoLiveBase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="go-live-test-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
@@ -43,6 +65,11 @@ class GoLiveTest(unittest.TestCase):
             f = self.shims / name
             f.write_text(f'#!/bin/sh\necho "$@" >> "{self.markers}/{name}"\nexit 1\n')
             f.chmod(0o755)
+        # CC-129: a gh stub for the CI gate. CI_STUB_MODE: green (default: a backend+web pair on the asked sha),
+        # red (backend failed), none (no run). Only GET reads; anything else fails.
+        gh = self.shims / "gh"
+        gh.write_text(GH_STUB)
+        gh.chmod(0o755)
         # bare origin, the live checkout (CC_REPO) and a second clone that plays "the reviewers merging"
         self.origin = self.tmp / "origin.git"
         git(self.tmp, "init", "-q", "--bare", "-b", "main", str(self.origin))
@@ -55,12 +82,16 @@ class GoLiveTest(unittest.TestCase):
             f = scripts / name
             f.write_text(f'#!/bin/sh\necho ran >> "{self.markers}/{name}"\n')
             f.chmod(0o755)
+        # CC-129: the gate runs from the live checkout before the switch, so the clone carries the real ci_gate.py.
+        (self.repo / "server" / "ccd").mkdir(parents=True)
+        (self.repo / "server" / "ccd" / "ci_gate.py").write_text(CI_GATE.read_text())
         (self.repo / "app.txt").write_text("one\n")
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "initial")
         git(self.repo, "push", "-q", "-u", "origin", "main")
         self.other = self.tmp / "other"
         git(self.tmp, "clone", "-q", str(self.origin), str(self.other))
+        self.release(self.head())   # a previous release is recorded unless a test removes it (CC-063)
 
     def push_main(self, subject):
         git(self.other, "checkout", "-q", "main")
@@ -83,6 +114,7 @@ class GoLiveTest(unittest.TestCase):
             "CCD_LAUNCHER_DIR": str(self.tmp / "launcher"),
         }
         env.update(GIT_ENV)
+        env.update(getattr(self, "extra_env", {}))
         return subprocess.run(["bash", str(SCRIPT), *args], env=env, cwd=self.tmp,
                               capture_output=True, text=True, timeout=60)
 
@@ -94,6 +126,20 @@ class GoLiveTest(unittest.TestCase):
         self.assertEqual(os.listdir(self.markers), [], "a deploy step or shim ran")
         self.assertFalse((self.home / "command-center").exists(), "go-live wrote under HOME")
 
+    def refs(self):
+        return git(self.repo, "for-each-ref"), git(self.origin, "for-each-ref")
+
+    def release(self, sha, suffix=""):
+        """Point the UI release ccd serves at <sha>, named the way deploy-web.sh names it, with its index.html."""
+        web = self.home / ".local" / "share" / "command-center" / "web"
+        name = f"20261012T000000Z-{sha[:7]}{suffix}"
+        (web / "releases" / name).mkdir(parents=True, exist_ok=True)
+        (web / "releases" / name / "index.html").write_text("<html></html>")
+        (web / "current").unlink(missing_ok=True)
+        (web / "current").symlink_to(f"releases/{name}")
+
+
+class GoLiveTest(GoLiveBase):
     def test_syntax(self):
         r = subprocess.run(["bash", "-n", str(SCRIPT)], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -115,6 +161,82 @@ class GoLiveTest(unittest.TestCase):
         r = self.run_script("--dry-run")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("(already at target)", r.stdout)
+        self.assert_untouched(before)
+
+    def test_e_backup_dir_override_is_used_and_default_is_unchanged(self):
+        # CC-063: a rehearsal names its own backup folder; with nothing set, the live default is kept.
+        before = self.head()
+        custom = self.tmp / "rehearsal-backups"
+        self.extra_env = {"CCD_BACKUP_DIR": str(custom)}
+        r = self.run_script("--dry-run")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(str(custom), r.stdout)
+        self.assertNotIn(str(self.home / "command-center" / "backups"), r.stdout)
+        self.extra_env = {}
+        r = self.run_script("--dry-run")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(str(self.home / "command-center" / "backups"), r.stdout)
+        self.assert_untouched(before)
+
+    def _real_run_setup(self):
+        """A real run reaches the backup and the release check. The venv python is a symlink to this interpreter;
+        pip and python3 are shims that record their arguments (the release check is never run for real)."""
+        import sqlite3
+        db = sqlite3.connect(str(self.data / "tasks.db"))
+        db.execute("create table t (x)")
+        db.commit()
+        db.close()
+        venv = self.repo / "server" / ".venv" / "bin"
+        venv.mkdir(parents=True)
+        os.symlink(sys.executable, venv / "python")
+        # go-live runs server/.venv/bin/pip by path; release_check runs `python3` from PATH.
+        pip = venv / "pip"
+        pip.write_text(f'#!/bin/sh\necho "$@" >> "{self.markers}/pip"\nexit 0\n')
+        pip.chmod(0o755)
+        f = self.shims / "python3"
+        f.write_text(f'#!/bin/sh\necho "$@" >> "{self.markers}/python3"\nexit 0\n')
+        f.chmod(0o755)
+
+    def test_f_real_run_writes_the_backup_only_to_the_override(self):
+        # CC-063 review: a real run reaches the backup step and writes it to CCD_BACKUP_DIR; the default folder must
+        # not appear. The run goes on past the backup to the release-check shim (python3), then exits 1 because the
+        # restart failed (the systemctl shim fails); the test checks that exit, not the restart.
+        self._real_run_setup()
+        custom = self.tmp / "rehearsal-backups"
+        self.extra_env = {"CCD_BACKUP_DIR": str(custom)}
+        r = self.run_script()
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(any(custom.glob("tasks.db.pre-main-*")), list(custom.glob("*")) if custom.exists() else "none")
+        self.assertFalse((self.home / "command-center" / "backups").exists())
+        self.extra_env = {}
+
+    def test_h_release_log_uses_the_deploy_dir_override_or_the_default(self):
+        # CC-123 review: --log-file must be the override when CCD_DEPLOY_DIR is set, and the live default when not.
+        self._real_run_setup()
+        custom = self.tmp / "rehearsal-deploys"
+        self.extra_env = {"CCD_DEPLOY_DIR": str(custom), "CCD_BACKUP_DIR": str(self.tmp / "b1")}
+        r = self.run_script()
+        self.assertTrue((self.markers / "python3").exists(), r.stdout + r.stderr)
+        log = (self.markers / "python3").read_text()
+        self.assertIn(f"--log-file {custom}/releases.jsonl", log)
+        self.assertNotIn(str(self.home / "command-center" / "deploys"), log)
+        (self.markers / "python3").unlink()
+        self.extra_env = {"CCD_BACKUP_DIR": str(self.tmp / "b2")}
+        self.run_script()
+        log = (self.markers / "python3").read_text()
+        self.assertIn(f"--log-file {self.home / 'command-center' / 'deploys' / 'commandcenter'}/releases.jsonl", log)
+        self.extra_env = {}
+
+    def test_g_empty_or_relative_backup_dir_is_refused(self):
+        before = self.head()
+        for name in ("CCD_BACKUP_DIR", "CCD_DEPLOY_DIR"):
+            for value in ("", "relative/dir"):
+                with self.subTest(name=name, value=value):
+                    self.extra_env = {name: value}
+                    r = self.run_script("--dry-run")
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                    self.assertIn(f"{name} must be an absolute path", r.stderr)
+        self.extra_env = {}
         self.assert_untouched(before)
 
     def test_b_bare_word_is_usage_error(self):
@@ -148,21 +270,24 @@ class GoLiveTest(unittest.TestCase):
         self.assertIn("risky change", r.stdout)
         self.assert_untouched(before)
 
-    def test_e_rollback_text_from_main_and_detached(self):
+    def test_e_rollback_is_a_runbook_pointer_never_commands(self):
+        # Q220: printed rollback commands were unsafe (an old release on a newer database, a failing step not
+        # stopping the rest), so go-live names the runbook and nothing else.
         full = self.head()
         r = self.run_script("--dry-run")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(f"git switch --detach {full} && server/.venv/bin/pip install -q -r server/requirements.txt "
-                      "&& scripts/deploy-web.sh", r.stdout)
-        self.assertIn("Rollback (back to main @", r.stdout)
-        self.assertIn("(then git switch main once fixed)", r.stdout)
-        self.assertIn("cp ", r.stdout)  # the tasks.db restore line stays
-        git(self.repo, "switch", "-q", "--detach")
-        r = self.run_script("--dry-run")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(f"git switch --detach {full} &&", r.stdout)
-        self.assertIn("Rollback (back to HEAD @", r.stdout)
+        text = r.stdout.split("Rollback would be:")[1]
+        self.assertIn("docs/runbooks/", text)
+        self.assertIn("https://github.com/JayDalool/CommandCenter/tree/main/docs/runbooks", text)
+        self.assertTrue((SCRIPT.parents[1] / "docs" / "runbooks").is_dir())
+        for banned in ("git switch", "ln -sfn", "pip install", "migration_safety", "systemctl", "deploy-web.sh", "cp "):
+            self.assertNotIn(banned, text)
         self.assert_untouched(full)
+
+    def test_the_script_source_prints_no_rollback_commands(self):
+        script = SCRIPT.read_text()
+        for banned in ("switch --detach", "ln -sfn $PREV", "stop ccd", "migration_safety rollback", "PREV_SCHEMA"):
+            self.assertNotIn(banned, script)
 
     def test_f_diverged_local_main_is_refused(self):
         self.push_main("origin side")
@@ -181,9 +306,6 @@ class GoLiveTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("uncommitted changes", r.stderr)
         self.assert_untouched(before)
-
-    def refs(self):
-        return git(self.repo, "for-each-ref"), git(self.origin, "for-each-ref")
 
     def test_h_refspec_branch_values_are_refused_and_change_no_refs(self):
         self.push_feature("feature work")
@@ -213,6 +335,7 @@ class GoLiveTest(unittest.TestCase):
         git(self.repo, "switch", "-q", "-c", "work")
         git(self.repo, "commit", "-q", "--allow-empty", "-m", "only on the live checkout")
         before = self.head()
+        self.release(before)
         new = self.push_main("arriving from main")
         r = self.run_script("--dry-run")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -231,13 +354,6 @@ class GoLiveTest(unittest.TestCase):
         self.assertIn("leaving live:\n(none)\n", r.stdout)
         self.assert_untouched(before)
 
-    def release(self, sha, suffix=""):
-        """Point the UI release ccd serves at <sha>, named the way deploy-web.sh names it."""
-        web = self.home / ".local" / "share" / "command-center" / "web"
-        (web / "releases").mkdir(parents=True, exist_ok=True)
-        (web / "current").unlink(missing_ok=True)
-        (web / "current").symlink_to(f"releases/20261012T000000Z-{sha[:7]}{suffix}")
-
     def test_m_rollback_names_what_is_live_when_the_checkout_was_pulled_ahead(self):
         # CC-051: a git pull in the live checkout moved HEAD past what ccd serves; the rollback named HEAD
         live = self.head()
@@ -248,26 +364,41 @@ class GoLiveTest(unittest.TestCase):
         r = self.run_script("--dry-run")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f"note: the checkout is at {pulled[:12]} but live is {live[:12]}", r.stdout)
-        self.assertIn(f"Rollback (back to live @ {live[:12]}):", r.stdout)
-        self.assertIn(f"git switch --detach {live} &&", r.stdout)
         arriving = r.stdout.split("leaving live:")[0]
         self.assertIn("merged and pulled, never deployed", arriving)  # not live yet, so it arrives
         self.assertIn("merged since", arriving)
         self.assertIn(f"== deploying main @ {new}", r.stdout)
         self.assert_untouched(pulled)
 
-    def test_n_live_release_matching_head_or_unknown_falls_back_quietly(self):
+    def test_n_no_previous_release_is_said_never_guessed_from_head(self):
+        # CC-063: web/current naming no commit used to fall back to HEAD, a guess that could roll back to the wrong code
+        before = self.head()
+        web = self.home / ".local" / "share" / "command-center" / "web"
+        for label, setup in (
+            ("no web/current", lambda: (web / "current").unlink()),
+            ("a rev this checkout does not have", lambda: self.release("0" * 40)),
+            ("a release with no index.html", lambda: (self.release(before), (web / "current").resolve().joinpath("index.html").unlink())),
+            # Codex r4: a ref name in the revision slot (HEAD) used to resolve to the current commit, a made-up previous
+            ("a ref name instead of a hex revision", lambda: ((web / "current").unlink(), (web / "releases" / "x-HEAD").mkdir(parents=True, exist_ok=True),
+                                                              (web / "releases" / "x-HEAD" / "index.html").write_text("<html></html>"),
+                                                              (web / "current").symlink_to("releases/x-HEAD"))),
+            ("a name with no commit in it", lambda: ((web / "current").unlink(), (web / "current").symlink_to("releases/odd"))),
+        ):
+            with self.subTest(label):
+                self.release(before)
+                setup()
+                r = self.run_script("--dry-run")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("no previous release is recorded", r.stdout)
+                self.assertNotIn("git switch --detach", r.stdout)
+        self.assert_untouched(before)
+
+    def test_n_dirty_release_of_head_is_the_previous_release(self):
         before = self.head()
         self.release(before, "-dirty")
         r = self.run_script("--dry-run")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("note:", r.stdout)
-        self.assertIn("Rollback (back to main @", r.stdout)
-        self.release("0" * 40)  # a rev this checkout does not have
-        r = self.run_script("--dry-run")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(f"note: cannot tell the live version", r.stdout)
-        self.assertIn(f"git switch --detach {before} &&", r.stdout)
         self.assert_untouched(before)
 
     def test_l_feature_branch_fetch_updates_only_its_tracking_ref(self):
@@ -281,5 +412,246 @@ class GoLiveTest(unittest.TestCase):
         self.assert_untouched(before)
 
 
+class GoLiveRunTest(GoLiveBase):
+    """A REAL go-live run (CC-063) in a throw-away clone, HOME and PATH of shims: systemctl, curl and the venv's
+    pip and python record what they are asked and change nothing. The release check itself is a stub committed into
+    the clone's server/ccd/, so these tests are about go-live's wiring (steps, exit codes, what it never does);
+    test_release_check.py covers the check."""
+
+    def setUp(self):
+        super().setUp()
+        t = self.tmp
+        for name in ("systemctl", "curl", "go"):
+            (self.shims / name).unlink()
+        write(self.shims / "systemctl", f"""#!/bin/sh
+echo "$@" >> "{self.markers}/systemctl"
+case "$*" in
+  *show*) cat "{t}/oldpid" 2>/dev/null; exit 0 ;;
+  *restart*) exit "$(cat "{t}/restart_rc" 2>/dev/null || echo 0)" ;;
+esac
+exit 0
+""")
+        write(self.shims / "curl", f"""#!/bin/sh
+echo "$@" >> "{self.markers}/curl"
+cat "{t}/health.json" 2>/dev/null || exit 22
+""")
+        # committed into the clone, so "git switch" to a new main brings them along
+        web = "$HOME/.local/share/command-center/web"
+        write(self.repo / "scripts" / "deploy-web.sh", f"""#!/bin/sh
+echo ran >> "{self.markers}/deploy-web.sh"
+d="releases/20261101T000000Z-$(git rev-parse --short=7 HEAD)"
+mkdir -p "{web}/$d" && echo '<html>new</html>' > "{web}/$d/index.html"
+[ -f "{t}/noindex" ] && rm "{web}/$d/index.html"
+ln -sfn "$d" "{web}/current"
+""")
+        (self.repo / "server" / "ccd").mkdir(parents=True, exist_ok=True)
+        write(self.repo / "server" / "ccd" / "release_check.py", """import os, sys
+args = sys.argv[1:]
+with open(os.environ["STUB_MARKER"], "a") as f:
+    f.write(" ".join(args) + "\\n")
+with open(os.environ["STUB_MARKER"] + ".steps", "w") as f:
+    f.write(open(args[args.index("--steps-file") + 1]).read())
+print(os.environ.get("STUB_OUT", "release check: healthy"))
+sys.exit(int(os.environ.get("STUB_EXIT", "0")))
+""")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "deploy stubs")
+        git(self.repo, "push", "-q", "origin", "main")
+        git(self.other, "pull", "-q", "origin", "main")
+        self.release(self.head())          # the live release is this commit
+        # untracked venv shims
+        venv = self.repo / "server" / ".venv" / "bin"
+        venv.mkdir(parents=True)
+        write(venv / "pip", f'#!/bin/sh\necho "$@" >> "{self.markers}/pip"\nexit "$(cat "{t}/pip_rc" 2>/dev/null || echo 0)"\n')
+        write(venv / "python", f'#!/bin/sh\ncat "{t}/new_schema" 2>/dev/null; exit 0\n')
+        (t / "oldpid").write_text("400\n")
+        (t / "new_schema").write_text("15\n")
+        (t / "health.json").write_text('{"tasks": {"schemaVersion": 14}, "herdr": {"ok": true}}')
+        self.stub_marker = self.markers.parent / "stub-args"
+        self.extra_env = {"STUB_MARKER": str(self.stub_marker)}
+
+    def go(self, **env):
+        self.extra_env.update({k: str(v) for k, v in env.items()})
+        new = self.push_main("a new reviewed change")
+        return new, self.run_script()
+
+    def restarts(self):
+        return [l for l in (self.markers / "systemctl").read_text().splitlines() if "restart" in l]
+
+    def check_args(self):
+        return self.stub_marker.read_text()
+
+    def steps(self):
+        return Path(str(self.stub_marker) + ".steps").read_text()
+
+    def test_c1_healthy_deploys_as_before_and_runs_the_check_once(self):
+        live = self.head()
+        new, r = self.go()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("release check: healthy", r.stdout)
+        self.assertIn(f"Live is on main ({new[:7]})", r.stdout)
+        self.assertEqual(self.head(), new)
+        self.assertEqual(len(self.restarts()), 1)
+        args = self.check_args()
+        self.assertEqual(len(args.splitlines()), 1)
+        self.assertIn("--old-pid 400", args)
+        self.assertNotIn("herdr", args)
+        self.assertNotIn("--new-dir", args)
+        self.assertIn(f"--from {live}", args)
+        self.assertIn(f"--to {new}", args)
+        self.assertNotIn("do not record", r.stdout + r.stderr)
+
+    def test_c8_failed_check_alerts_and_changes_nothing(self):
+        new, r = self.go(STUB_EXIT=3, STUB_OUT="Release check FAILED: api")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("do not record deployed as pass", r.stderr)
+        self.assertNotIn("Live is on", r.stdout)
+        # nothing was rolled back: the checkout is the target, web/current is the new release, one restart only
+        self.assertEqual(self.head(), new)
+        web = self.home / ".local" / "share" / "command-center" / "web"
+        self.assertIn(new[:7], os.readlink(web / "current"))
+        self.assertEqual(len(self.restarts()), 1)
+        # the text the check shows links the runbook and holds no command, and never copies the backup
+        steps = self.steps()
+        self.assertIn("docs/runbooks/", steps)
+        for banned in ("git switch", "ln -sfn", "pip install", "migration_safety rollback", "systemctl", "cp "):
+            self.assertNotIn(banned, steps)
+
+    def test_exit_2_passes_through_with_the_warning(self):
+        # Was "2 and 5": the checker no longer emits 5 (Q426), so 5 is a stray code, see the test below
+        _, r = self.go(STUB_EXIT=2)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("do not record deployed as pass", r.stderr)
+
+    def test_a_stray_exit_4_is_failed_never_healthy_and_never_could_not_run(self):
+        # Q296 removed "unclear"; Q415: an old checker's 4 must not read as healthy (0) or as could-not-run (2)
+        _, r = self.go(STUB_EXIT=4)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("treated as failed", r.stderr)
+        self.assertIn("do not record deployed as pass", r.stderr)
+        self.assertNotIn("inconclusive", SCRIPT.read_text())
+
+    def test_old_ccd_down_before_the_restart_still_gives_the_old_pid(self):
+        (self.tmp / "health.json").unlink()
+        self.go()
+        args = self.check_args()
+        self.assertIn("--old-pid 400", args)        # still taken from systemctl's MainPID
+
+    def test_c9_no_previous_release_is_said_in_the_steps_and_never_a_head_guess(self):
+        web = self.home / ".local" / "share" / "command-center" / "web"
+        (web / "current").unlink()
+        _, r = self.go()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("--from  --to", self.check_args())
+        self.assertIn("No previous release is recorded", self.steps())
+        self.assertNotIn("--restart-failed", self.check_args())
+
+    def test_a_failing_restart_still_runs_the_check(self):
+        (self.tmp / "restart_rc").write_text("1\n")
+        _, r = self.go(STUB_EXIT=3)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertTrue(self.stub_marker.exists())
+        self.assertIn("systemctl restart ccd failed", r.stderr)
+
+    def test_exit_a_failed_restart_is_never_exit_0_even_when_the_check_looks_healthy(self):
+        # Codex r3: the restart failure was discarded, so a healthy-looking sample (the old ccd still up) gave exit 0
+        (self.tmp / "restart_rc").write_text("1\n")
+        _, r = self.go()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("--restart-failed", self.check_args())   # so the release log says failed, not healthy
+        self.assertIn("do not record deployed as pass", r.stderr)
+        self.assertIn("docs/runbooks/", r.stderr)
+        self.assertNotIn("Live is on", r.stdout)
+
+    def test_exit_5_is_a_stray_code_like_any_other_never_healthy(self):
+        # Was "healthy but not logged passes through": the checker no longer emits 5 (Q426); an old checker's 5 is
+        # handled like every other unknown code
+        _, r = self.go(STUB_EXIT=5)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("could not run (exit 5)", r.stderr)
+        self.assertIn("do not record deployed as pass", r.stderr)
+        self.assertNotIn("5 healthy", SCRIPT.read_text())
+
+    def test_exit_a_checker_that_cannot_start_is_cannot_run_with_the_runbook(self):
+        # Codex r3: a missing or crashing checker leaked 1 or 127 and printed no recovery text
+        for label, setup in (("crash", lambda: None), ("missing", lambda: (self.repo / "server/ccd/release_check.py").unlink())):
+            with self.subTest(label):
+                self.setUp()
+                if label == "missing":
+                    (self.repo / "server/ccd/release_check.py").unlink()
+                    git(self.repo, "commit", "-qam", "drop the checker")
+                    git(self.repo, "push", "-q", "origin", "main")
+                    git(self.other, "pull", "-q", "origin", "main")
+                    _, r = self.go()
+                else:
+                    _, r = self.go(STUB_EXIT=1)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("could not run", r.stderr)
+                self.assertIn("docs/runbooks/", r.stderr)
+                self.assertIn("do not record deployed as pass", r.stderr)
+
+    def test_a_failing_step_after_the_switch_prints_where_and_the_steps(self):
+        (self.tmp / "pip_rc").write_text("1\n")
+        new, r = self.go()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("go-live stopped at: server requirements", r.stderr)
+        self.assertIn("docs/runbooks/", r.stderr)
+        self.assertIn("do not record deployed as pass", r.stderr)
+        self.assertFalse(self.stub_marker.exists())     # the check never ran
+        self.assertEqual(self.restarts(), [])
+
+    def test_c9_the_check_is_a_stdlib_file_run_isolated(self):
+        script = SCRIPT.read_text()
+        # Codex r4: the one systemctl read before the restart is time-bounded, so a missing user bus cannot stall go-live
+        self.assertIn("timeout 5 systemctl --user show ccd -p MainPID", script)
+        self.assertIn('python3 -I "$REPO/server/ccd/release_check.py"', script)
+        # the live script never rolls back itself: no stop/start of ccd and no git switch outside the printed steps
+        deploy_part = script.split('echo "== restart ccd"')[1].split("cat <<EOF")[0]
+        self.assertNotIn("stop ccd", deploy_part)
+        self.assertNotIn("switch --detach", deploy_part)
+        self.assertNotIn("migration_safety", deploy_part)
+
+
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    path.chmod(0o755)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class GoLiveGateTest(GoLiveBase):
+    """CC-129: go-live deploys only what main's CI says is green on the exact sha. The gate runs before the dry-run
+    exit, for every branch, so --i-know cannot get a non-main commit past it (no main CI run exists for it)."""
+
+    def test_red_main_refuses_a_real_run_and_changes_nothing(self):
+        self.extra_env = {"CI_STUB_MODE": "red"}
+        before = self.head()
+        self.push_main("new commit with red CI")
+        r = self.run_script()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("main CI is not green", r.stderr)
+        self.assert_untouched(before)
+
+    def test_missing_main_ci_refuses_the_dry_run_too(self):
+        self.extra_env = {"CI_STUB_MODE": "none"}
+        self.push_main("new commit with no CI run")
+        r = self.run_script("--dry-run")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("main CI is not green", r.stderr)
+
+    def test_i_know_cannot_bypass_the_gate(self):
+        self.extra_env = {"CI_STUB_MODE": "none"}
+        before = self.head()
+        self.push_feature("feature commit: no main CI run exists")
+        r = self.run_script("--branch", "feature", "--i-know")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("main CI is not green", r.stderr)
+        self.assert_untouched(before)
+
+    def test_green_main_passes_the_gate_for_the_checked_sha(self):
+        target = self.push_main("new commit with green CI")
+        r = self.run_script()
+        self.assertIn(f"ci gate: main CI is green on {target[:12]}", r.stdout + r.stderr)

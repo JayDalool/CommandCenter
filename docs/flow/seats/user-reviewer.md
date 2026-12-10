@@ -31,7 +31,9 @@ branch (the project's dev server or preview), never production.
 ## Fail it when
 
 Any criterion is not met, a nearby workflow broke, text is cut off or overlaps at 375 wide, or an error shows in the
-browser console. A pass needs every criterion passed. A new commit after your pass clears it; check again.
+browser console. A pass needs every criterion marked `pass` in that one command (marks from an earlier call do not
+count, one id twice is refused, and a ticket with no criteria cannot pass: tell the lead, who replans it). A new commit
+after your pass clears it, and so does a change of the criteria, requirements or size: check again.
 
 ## Never
 

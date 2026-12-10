@@ -66,7 +66,7 @@ describe("HQ tab bar", () => {
     expect(sheet()).toHaveAttribute("role", "dialog");
     expect(document.activeElement).toBe(dlg.getByRole("button", { name: "Done" }));
     expect(dlg.getAllByRole("link").map((a) => a.getAttribute("href"))).toEqual(["#/agents", "#/projects", "#/tasks", "#/revenue",
-      "#/budgets", "#/workspace", "#/activity", "#/files", "#/settings", "#/settings?tab=help"]);
+      "#/budgets", "#/qc", "#/workspace", "#/activity", "#/files", "#/settings", "#/settings?tab=help"]);
 
     fireEvent.keyDown(sheet()!, { key: "Escape" });
     expect(sheet()).toBeNull();
