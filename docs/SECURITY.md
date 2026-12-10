@@ -606,6 +606,19 @@ Jay talks to the CTO and each project lead in HQ's Messages (docs/API.md, Messag
   rollback runbook `docs/runbooks/tasks-db-v15-rollback.md`). `ccd.db` events keep only 30 days and a body hash, so the table
   is the durable record of who set the budget. `X-CCD-Actor` is self-asserted until Phase 2, like every Jay-only route; the
   Developer Unlock secret is the real gate.
+- **CTO share changes (CC-087).** Only `agent:cto` can submit `POST /api/budgets/shares`. A cited message
+  must be Jay's own top-level CTO instruction, proven when it was stored by Developer Unlock or by the Slack
+  member and team checks. Token-only messages, relays and mismatched proof/transport are refused. The text must
+  name shares and every affected app. The message must be unused, at most 24 hours old and newer than the last
+  settings save. The transaction consumes it once, moves at most 25 points with no zero transition, and keeps
+  amount, token limit and reset unchanged. Budgets keeps the durable change with its message ID. The note and
+  Slack event carry only that ID and the app/percent changes. A failed notification does not undo the recorded change.
+  Actor identity remains self-asserted. A token holder posing as the CTO can spend a qualifying unused instruction
+  within these limits. Processes sharing Jay's account can read developer credentials, and control of Jay's Slack
+  login is also in scope for this trust model. Revisit the limit and zero rule before enabling budget holds.
+  Proof is in the additive `chat.db` table `jay_proofs`. To roll back, stop ccd and revert the code. Leaving the
+  table in place preserves provenance. If Jay opts to remove it after backup, remove only `jay_proofs` while ccd
+  is stopped. Leave Messages and the append-only budget history intact.
 - **Alerts** are Messages rows written by ccd (author `ccd`, shown as CommandCenter), one per line and level per week
   (a change of amount, tokens or share never re-arms a level; changing the reset day starts a new week, so a level may
   post again then; changing the reset hour on the reset day, between the old and the new hour, may post a level once

@@ -152,6 +152,11 @@ def clean_settings(body, apps, paused=()):
             "week": clean_week(body.get("week"))}
 
 
+def share_diff(before, after):
+    return [{"app": app, "from": before.get(app, 0), "to": after.get(app, 0)}
+            for app in sorted(before.keys() | after.keys()) if before.get(app, 0) != after.get(app, 0)]
+
+
 def level_of(pct):
     """0, 50, 80, 95 or 100: the highest alert level a percentage of the limit has reached. A level is reached AT its
     percentage (exactly 50.00 is 50; 49.99 is 0)."""

@@ -138,6 +138,20 @@ describe("shares after the roster changed (CC-064, Codex round 1)", () => {
 });
 
 describe("Budgets: the weekly budget", () => {
+  it("shows recent Jay and CTO changes and links to the CTO conversation", async () => {
+    load();
+    const c = await show(WEEK({ changes: [
+      { at: 1795500000, actor: "agent:cto", via: "cto", jayMessageId: 48,
+        moved: [{ app: "samvision", from: 50, to: 40 }, { app: "gyst", from: 30, to: 40 }] },
+      { at: 1795400000, actor: "jay", via: "hq", jayMessageId: null, moved: [] },
+    ] }));
+    const history = within(c).getByRole("region", { name: "Recent changes" });
+    expect(within(history).getByRole("link", { name: "The CTO, on your message #48" }))
+      .toHaveAttribute("href", "#/messages?c=cto");
+    expect(history).toHaveTextContent("SamVision 50% → 40%, GYST 30% → 40%");
+    expect(history).toHaveTextContent("You, on Budgets");
+  });
+
   it("says no budget is set and nothing is held, with the groundwork off", async () => {
     load();
     const c = await show(NONE());

@@ -961,16 +961,28 @@ class TaskStore:
     def add_budget_change(self, actor, via, kind, body, jay_message_id=None, at=None):
         """Append one row and return it. There is no update or delete path (the table's triggers refuse both)."""
         at = time.time() if at is None else at
-        cur = self.db.execute("INSERT INTO budget_changes(at, actor, via, jay_message_id, kind, body) VALUES (?,?,?,?,?,?)",
-                              (at, actor, via, jay_message_id, kind, json.dumps(body, sort_keys=True)))
+        # CC-087: also enforce one use in the append itself, even outside the route's write transaction.
+        cur = self.db.execute("INSERT INTO budget_changes(at, actor, via, jay_message_id, kind, body) "
+                              "SELECT ?,?,?,?,?,? WHERE ? IS NULL OR NOT EXISTS "
+                              "(SELECT 1 FROM budget_changes WHERE jay_message_id=?)",
+                              (at, actor, via, jay_message_id, kind, json.dumps(body, sort_keys=True),
+                               jay_message_id, jay_message_id))
+        if cur.rowcount != 1:
+            raise TaskError(409, "that message already moved shares; ask Jay for a new instruction")
         return {"id": cur.lastrowid, "at": at, "actor": actor, "via": via, "jayMessageId": jay_message_id,
                 "kind": kind, "body": body}
 
+    def list_budget_changes(self, kind="settings", limit=10):
+        rows = self.db.execute("SELECT id, at, actor, via, jay_message_id, kind, body FROM budget_changes "
+                               "WHERE kind = ? ORDER BY id DESC LIMIT ?", (kind, limit))
+        return [{"id": r[0], "at": r[1], "actor": r[2], "via": r[3], "jayMessageId": r[4],
+                 "kind": r[5], "body": json.loads(r[6])} for r in rows]
+
     def latest_budget_change(self, kind="settings"):
-        r = self.db.execute("SELECT id, at, actor, via, jay_message_id, kind, body FROM budget_changes "
-                            "WHERE kind = ? ORDER BY id DESC LIMIT 1", (kind,)).fetchone()
-        return None if r is None else {"id": r[0], "at": r[1], "actor": r[2], "via": r[3], "jayMessageId": r[4],
-                                       "kind": r[5], "body": json.loads(r[6])}
+        return next(iter(self.list_budget_changes(kind, limit=1)), None)
+
+    def budget_message_used(self, mid):
+        return self.db.execute("SELECT 1 FROM budget_changes WHERE jay_message_id=? LIMIT 1", (mid,)).fetchone() is not None
 
     # One transaction around several writes (the import): while a batch is open,
     # create/link/relate join it instead of opening their own, and any error

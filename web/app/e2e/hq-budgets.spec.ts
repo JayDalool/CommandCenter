@@ -16,6 +16,8 @@ const BUDGET_WEEK = {
   lines: [line("*", "All apps", null, 100, 55, 50), line("samvision", "SamVision", 50, 50, 42.5, 80), line("gyst", "GYST", 30, 30, 3, 0),
     line("mfe", "MFE", 20, 20, 0, 0)],
   changedAt: 1795400000, changedBy: "jay",
+  changes: [{ at: 1795500000, actor: "agent:cto", via: "cto", jayMessageId: 48,
+    moved: [{ app: "samvision", from: 40, to: 50 }, { app: "gyst", from: 40, to: 30 }] }],
 };
 
 for (const [name, width, height] of [["desktop", 1440, 900], ["phone", 390, 844]] as const) {
@@ -40,6 +42,9 @@ for (const [name, width, height] of [["desktop", 1440, 900], ["phone", 390, 844]
     await expect(panel.locator(".hq-bud-total")).toContainText("Shares add up to 100%");
     // Saving is behind Developer Unlock and nothing is written by this test.
     await expect(panel).toContainText("Saving needs Developer Unlock");
+    const history = panel.getByRole("region", { name: "Recent changes" });
+    await expect(history.getByRole("link", { name: "The CTO, on your message #48" })).toHaveAttribute("href", "#/messages?c=cto");
+    await expect(history).toContainText("SamVision 40% → 50%, GYST 40% → 30%");
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), name).toBe(true);
     expect(await problems(page, watch)).toEqual([]);
   });

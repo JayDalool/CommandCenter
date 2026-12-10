@@ -283,6 +283,22 @@ function WeeklyBudget({ week, onSaved }: { week: BudgetWeek; onSaved: (w: Budget
         {note && <span className={cx("hq-note", `t-${note.tone}`)} role="status">{note.text}</span>}
       </div>
     </form>
+    {!!week.changes?.length && <section aria-label="Recent changes" className="hq-bud-changes">
+      <h4>Recent changes</h4>
+      <ul>
+        {week.changes.map((change, i) => {
+          const time = new Date(change.at * 1000);
+          return <li key={i}>
+            {change.via === "cto"
+              ? <a className="hq-link" href="#/messages?c=cto">The CTO, on your message #{change.jayMessageId}</a>
+              : <span>You, on Budgets</span>}
+            <time dateTime={time.toISOString()}>{time.toLocaleString()}</time>
+            {change.moved.length > 0 && <span>{change.moved.map((m) =>
+              `${names[m.app] ?? m.app} ${m.from}% → ${m.to}%`).join(", ")}</span>}
+          </li>;
+        })}
+      </ul>
+    </section>}
   </section>;
 }
 

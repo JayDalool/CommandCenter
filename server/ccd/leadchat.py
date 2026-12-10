@@ -169,7 +169,7 @@ class LeadChat:
         q.append(now)
         recent[conv] = q
 
-    async def chat_send(self, conv, body, actor):
+    async def chat_send(self, conv, body, actor, developer=False):
         """POST /api/chat/{conv}/messages. Jay: store and deliver. An agent: the lead's reply (cc-reply)."""
         from .daemon import ActionError
         self._need_chat(conv)
@@ -187,15 +187,16 @@ class LeadChat:
                               "files": len(msg["files"])})
             return {"ok": True, "message": msg}
         self._jay_rate(conv)
+        proof = "developer" if developer and actor == "jay" and conv == chat_mod.CTO else None
         msg = self._chat_add(conv, "jay", "jay", body.get("text") or "", via="app", reply_to=reply_to,
-                             file_ids=files)
+                             file_ids=files, proof=proof)
         delivery = await self._chat_deliver(conv)
         self._event("chat", "chat.sent", f"Jay messaged {self.chat_lead(conv)['name']} ({delivery})",
                     project=self._proj_key(conv), data={"conversation": conv, "messageId": msg["id"],
                                                         "delivery": delivery, "files": len(msg["files"])})
         return {"ok": True, "message": msg, "delivery": delivery}
 
-    async def deliver_to_lead(self, conversation, text, *, via="slack", ref=None, author="jay"):
+    async def deliver_to_lead(self, conversation, text, *, via="slack", ref=None, author="jay", slack_verified=False):
         """Jay's words for a lead from somewhere other than HQ (Slack). Stored and delivered like an HQ message;
         never starts a lead (that needs Jay's press and budget check in HQ). Returns {ok, message, delivery}."""
         from .daemon import ActionError
@@ -205,7 +206,9 @@ class LeadChat:
         if via not in ("slack", "app"):
             raise ActionError(400, "via must be slack or app")
         self._jay_rate(conversation)
-        msg = self._chat_add(conversation, "jay", "jay", text, via=via, ref=ref)
+        # CC-087: the transport, by itself, cannot distinguish Jay's words from a relay.
+        proof = "slack" if slack_verified and via == "slack" and ref is None and conversation == chat_mod.CTO else None
+        msg = self._chat_add(conversation, "jay", "jay", text, via=via, ref=ref, proof=proof)
         delivery = await self._chat_deliver(conversation)
         self._event("chat", "chat.sent", f"Jay messaged {self.chat_lead(conversation)['name']} from {via} ({delivery})",
                     project=self._proj_key(conversation), data={"conversation": conversation, "messageId": msg["id"],
