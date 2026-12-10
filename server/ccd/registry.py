@@ -74,10 +74,11 @@ PROJECTS = {
 }
 
 # Ticket pipeline defaults (plans/TICKET-PIPELINE-V1.md), the one place they live.
-# merge: "owner" (the default) — Jay accepts and merges every PR. "low-risk" — ccd itself merges a PR that
+# merge: "owner" (the default) — Jay decides every merge. The lead runs it only after Jay's own "merge it"
+# for that PR and head, subject to the repository's rules. "low-risk" — ccd itself merges a PR that
 # merge_policy.classify calls low-risk (tests and docs only, small, reviewed at its exact head), and only while
 # config.json `auto_merge` is true and ~/command-center/state/auto-merge.stop does not exist; anything else
-# opens a merge gate for Jay (CC-025, docs/adr/0007-auto-merge-policy.md). Agents never merge. Any other value
+# opens a merge gate for Jay (CC-025, docs/adr/0007-auto-merge-policy.md). Any other value
 # (including the retired "auto") is read as "owner" (pipeline.policy). A live deployment always waits for Jay.
 # jay_first: a ticket does not start (pipeline `start`) while it — or an open ticket it is blocked by — has an
 # open question for Jay, a plan waiting on his approval or a blocker only he can clear (Pipeline.held). Every

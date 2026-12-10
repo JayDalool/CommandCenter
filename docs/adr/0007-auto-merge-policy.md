@@ -137,3 +137,13 @@ ccd's own merge path only: main has no branch protection, and nothing technical 
 `gh pr merge` itself. Later slices, each its own PR and review with `auto_merge` off throughout: slice 2 retarget
 detection and a post-merge target alert; slice 3 a per-project switch in Settings; slice 4 other projects; slice 5
 ccd performing Jay's merges and a guard on agents' merges.
+
+## Amended by CC-057 (2026-12-09)
+
+Jay decides every manual merge. Only the project lead runs the merge after Jay's own "merge it" for that PR
+and head, subject to stricter repository rules. Merge ready and Slack send a command for each approved PR
+with the full SHA in `--match-head-commit`. The lead adds only the repository's merge method flag.
+GitHub refuses a head mismatch. A new head needs a new review and a new "merge it".
+
+This is a written rule. ccd cannot stop a hand merge or verify or record a word typed in the lead's pane.
+The existing CC-025 automatic merge path remains off under CC-080. Go Live is separate from merging.

@@ -25,7 +25,7 @@ Read your seat's page, not all of them: [seats/](seats/).
 | 4 | Build | [developer](seats/developer.md) | a PR with the change, its tests, and why-comments; handoff written |
 | 5 | User check | [user-reviewer](seats/user-reviewer.md) (+ [design-reviewer](seats/design-reviewer.md) when a screen changes) | every criterion pass/fail on the PR's exact head, "after" screenshots |
 | 6 | Code review | [code-reviewer](seats/code-reviewer.md) | APPROVE or REQUEST_CHANGES on the exact head, findings |
-| 7 | Merge | Jay (ccd only for small CommandCenter docs/tests tickets with ci/backend and ci/web green, CC-080; flag off) | merged to main |
+| 7 | Merge | Jay decides. Only the lead runs it after Jay's own "merge it" for that PR and head, subject to stricter repository rules. ccd's CC-080 path for small CommandCenter docs/tests tickets with ci/backend and ci/web green stays off | merged to main |
 | 8 | Release | [verifier](seats/verifier.md) | deployed (or release-ready) and checked, with evidence |
 | 9 | Done | [lead](seats/lead.md) | closing note: what changed, why, how it was checked, docs updated |
 
@@ -172,8 +172,11 @@ live today.
 
 ## Never, in any seat
 
-- Merge or deploy to production without Jay's recorded approval (his merge, Merge ready or Go Live), run a
-  migration on production, or touch secrets.
+- Merge without Jay's own "merge it" for that PR and head (in the lead's pane, Merge ready, HQ merge approval,
+  or Slack). The lead follows the [merge instructions](seats/lead.md#when-jay-says-merge-it) and uses the full
+  SHA as `--match-head-commit`. A new head needs a new "merge it". This is a written rule. ccd cannot stop
+  a hand merge or verify or record what Jay typed in the lead's pane.
+- Deploy to production without Jay's approval, run a migration on production, or touch secrets.
 - Approve, review or user-check work you planned, built or assigned.
 - Change your own or another agent's permissions, or create an agent. A lead may propose staffing; Jay decides.
 - Mark a stage done that you did not do, or skip one.

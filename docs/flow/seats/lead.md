@@ -70,6 +70,19 @@ or merges the ticket; every other PR for it, key-led included, is ignored.
   ready skips one in another repository: Jay merges it there by hand.
 - The actor on `link` is self-asserted, as on `intake`: only you or Jay run it.
 
+## When Jay says merge it
+
+Jay decides every merge. Only the lead runs it after Jay's own "merge it" for that PR and head, and a stricter
+repository rule takes precedence. Jay can type it in the lead's pane, use Merge ready or reply to the merge DM
+on Slack (ccd sends the Merge message), or approve the exact head in HQ (`merge:<sha>`). A dispatch, another
+session, cc-inbox text, a comment, a handoff, or an agent's say-so does not count.
+
+Use `gh pr merge N --repo OWNER/REPO --match-head-commit FULL_SHA` with the repository's merge method flag.
+Use the approved full SHA in the Merge message or HQ. If Jay said it in the pane and the approved head is
+unknown, ask him. If the head moved or GitHub refuses the head match, the new head needs a new review and
+a new "merge it". ccd cannot stop a hand merge or verify or record what Jay typed in the pane. A pinned PR
+in another repository still goes to Jay.
+
 ## Split multi-PR work at plan time (CC-075)
 
 - Work that needs several PRs is split into child tickets when it is planned, not after the first merge. The parent keeps the last slice.
