@@ -404,6 +404,8 @@ export class Api {
   release() { return this.req<ReleaseState>("GET", "/api/release"); }
   /** Jay with Developer Unlock. ccd answers with the whole state, as GET does. */
   setLive(project: string, live: boolean) { return this.req<ReleaseState>("PUT", `/api/release/projects/${encodeURIComponent(project)}`, { live }); }
+  /** CC-128. Jay with Developer Unlock; commandcenter only. ccd answers only after its own signed audit row is saved. */
+  setAutoDeploy(project: string, on: boolean) { return this.req<ReleaseState>("PUT", `/api/release/projects/${encodeURIComponent(project)}/policy`, { on }); }
   /** Jay with Developer Unlock. `weekday` 0 = Sunday … 6 = Saturday, `time` "HH:MM" (24-hour, Winnipeg time). */
   setReleaseWindow(weekday: number, time: string) { return this.req<ReleaseState>("PUT", "/api/release/window", { weekday, time }); }
 

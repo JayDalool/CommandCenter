@@ -4,6 +4,7 @@ Every run is against a throw-away clone (CC_REPO), a temp HOME and CCD_DATA_DIR,
 systemctl, curl and go that leave a marker and fail. Only --dry-run and refusal paths are exercised, so no
 deploy step (pip, deploy-web.sh, ccd restart) ever runs.
 """
+import json
 import os
 import shutil
 import sys
@@ -501,6 +502,108 @@ sys.exit(int(os.environ.get("STUB_EXIT", "0")))
 
     def steps(self):
         return Path(str(self.stub_marker) + ".steps").read_text()
+
+    def ship_launch_context(self):
+        """The real launch_context.py, committed into the clone so go-live finds it where it does in production."""
+        src = Path(__file__).resolve().parent.parent / "ccd" / "launch_context.py"
+        (self.repo / "server" / "ccd" / "launch_context.py").write_text(src.read_text())
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "launch context")
+        git(self.repo, "push", "-q", "origin", "main")
+        git(self.other, "pull", "-q", "origin", "main")
+
+    def context_path(self):
+        return self.home / "command-center" / "deploys" / "commandcenter" / "launch-context.json"
+
+    def test_cc128_the_launch_context_names_the_branch_the_new_commit_the_old_one_and_the_web_release(self):
+        # CC-128: ccd's auto-deploy policy reads this file at startup; a wrong field only costs the automatic records,
+        # but a right one is what lets them happen, so go-live's arguments are pinned here.
+        self.ship_launch_context()
+        live = self.head()
+        self.release(live)          # the live web release is the commit that carries launch_context.py
+        new, r = self.go()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        ctx = json.loads(self.context_path().read_text())
+        self.assertEqual((ctx["v"], ctx["branch"], ctx["to"], ctx["from"]), (1, "main", new, live))
+        self.assertEqual(ctx["web"], f"20261101T000000Z-{new[:7]}")
+        self.assertEqual(self.context_path().stat().st_mode & 0o777, 0o600)
+
+    def test_cc128_a_launch_context_that_cannot_be_written_never_stops_the_release(self):
+        # The checkout carries no launch_context.py here: the release still goes, says so, and leaves no stale file.
+        stale = self.context_path()
+        stale.parent.mkdir(parents=True)
+        stale.write_text("{}")
+        new, r = self.go()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("the launch context was not written", r.stderr)
+        self.assertFalse(stale.exists())
+        self.assertEqual(self.head(), new)
+
+    def test_cc128_a_stalled_launch_context_writer_is_cut_off_and_the_release_still_restarts(self):
+        # Codex review P1: a writer that never returns must not hold the release before the restart.
+        (self.repo / "server" / "ccd" / "launch_context.py").write_text("import time\ntime.sleep(300)\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "stalling writer")
+        git(self.repo, "push", "-q", "origin", "main")
+        git(self.other, "pull", "-q", "origin", "main")
+        self.release(self.head())
+        new, r = self.go(LAUNCH_CONTEXT_TIMEOUT=1)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("the launch context was not written", r.stderr)
+        self.assertEqual(self.head(), new)
+        self.assertEqual(len(self.restarts()), 1)
+        self.assertIn("release check: healthy", r.stdout)
+
+    def test_cc128_a_zero_or_odd_timeout_override_still_bounds_the_writer(self):
+        # Codex review of c615b11, P2: GNU timeout treats 0 as "no limit". Anything but 1..120 falls back to 10 s.
+        import time
+        (self.repo / "server" / "ccd" / "launch_context.py").write_text("import time\ntime.sleep(300)\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "stalling writer")
+        git(self.repo, "push", "-q", "origin", "main")
+        git(self.other, "pull", "-q", "origin", "main")
+        self.release(self.head())
+        t0 = time.monotonic()
+        new, r = self.go(LAUNCH_CONTEXT_TIMEOUT=0)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertLess(time.monotonic() - t0, 45)
+        self.assertIn("the launch context was not written", r.stderr)
+        self.assertEqual(len(self.restarts()), 1)
+
+    def test_cc128_the_timeout_override_is_a_whole_number_from_1_to_120(self):
+        text = SCRIPT.read_text()
+        self.assertIn('LC_TIMEOUT="${LAUNCH_CONTEXT_TIMEOUT:-10}"', text)
+        invalid = ("0", "00", "-1", "1.5", "abc", "121", "1e3", "18446744073709551617",
+                   "18446744073709551736", "00000000000000000000000121", "1000")
+        for bad in invalid:
+            result = subprocess.run(["bash", "-c", self.snippet(text), "x", bad],
+                                    capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout.strip(), "10", bad)
+            self.assertIn("invalid LAUNCH_CONTEXT_TIMEOUT", result.stderr, bad)
+        valid = (("1", "1"), ("30", "30"), ("120", "120"), ("010", "10"), ("", "10"),
+                 ("0000000000000000000000120", "120"))
+        for good, want in valid:
+            result = subprocess.run(["bash", "-c", self.snippet(text), "x", good],
+                                    capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout.strip(), want, good)
+            self.assertEqual(result.stderr, "", good)
+
+    @staticmethod
+    def snippet(text):
+        a = text.index('LC_TIMEOUT="${LAUNCH_CONTEXT_TIMEOUT:-10}"')
+        b = text.index('timeout -k 2 "$LC_TIMEOUT"')
+        return 'LAUNCH_CONTEXT_TIMEOUT="$1"\n' + text[a:b] + '\necho "$LC_TIMEOUT"'
+
+    def test_cc128_a_failing_warning_with_stderr_closed_does_not_stop_the_release(self):
+        # Codex review P2: the fallback's own message is best effort; the ERR trap must not fire before the restart.
+        new = self.push_main("a new reviewed change")
+        env = {"PATH": f"{self.shims}:{os.environ['PATH']}", "HOME": str(self.home), "CCD_DATA_DIR": str(self.data),
+               "CC_REPO": str(self.repo), "CCD_LAUNCHER_DIR": str(self.tmp / "launcher"), **GIT_ENV, **self.extra_env}
+        r = subprocess.run(["bash", "-c", f'exec 2>&-; exec bash "{SCRIPT}"'], env=env, cwd=self.tmp,
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(self.head(), new)
+        self.assertEqual(len(self.restarts()), 1)
 
     def test_c1_healthy_deploys_as_before_and_runs_the_check_once(self):
         live = self.head()

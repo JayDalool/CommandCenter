@@ -1,0 +1,63 @@
+# Auto-deploy policy (CC-128): switch it on, off, and what to do when it says nothing
+
+What it does: after a Go Live you pressed, ccd records the release check's verdict (`deployed` pass or fail) on each
+CommandCenter ticket the release carried, so the verifier can verify without a per-ticket approval. It deploys,
+merges and rolls back nothing. It is off until you turn it on. Rules and limits: docs/SECURITY.md, "Auto-deploy policy".
+
+## Turn it on or off (Jay only)
+
+1. HQ, Settings, Live projects and release day.
+2. Unlock Developer mode, then press **On** (or **Off**) on "Automatic deploy records".
+3. The row shows the state ccd read back. If it says the stored record is not valid, it stays off. Pressing On signs a
+   new record (see "A stray or invalid switch record" below); look at the audit rows with method `SWITCH` first if you
+   do not know why it is invalid.
+
+It reads the switch when ccd starts, so turn it on before the Go Live you want recorded, not during it.
+
+## Turn it off in a hurry
+
+Press **Off**. Later writes stop at once, even between two tickets of one release. Nothing already recorded is rolled
+back: correct a wrong record by hand through the usual ticket steps (`deployed`, `verify`).
+
+## When ccd records nothing
+
+A note in Messages (the Command Center conversation) says why. Common reasons: the release was a branch release or
+had no launch context, no Go Live press was on record, ccd restarted during the 3-minute release check, main moved,
+CI was not green, or the first release after rollout (no previous start on record), or go-live could not write its launch context (the writer is cut off after 10 s, `LAUNCH_CONTEXT_TIMEOUT`; the release still restarts and is checked, and go-live says so on stderr). Record each carried ticket by
+hand with `deployed`, as before.
+
+## After an upgrade that changes the row format
+
+Rows written before the `prev=` link existed do not match the current format, so after such an upgrade the switch reads
+**off** and ccd posts the "stored switch record is not valid" note at start. Jay presses **On** (Developer Unlock) once; that
+writes a new, linked row and nothing is deleted. Until then record each carried ticket by hand with `deployed`.
+
+## Rotate the developer token (the switch goes off)
+
+Every switch row is signed with `developer.token` (`~/.config/command-center/developer.token`, 0600). Changing the
+token makes every old row fail its signature, so the stored record is "not valid" and the policy reads **off**. That is
+deliberate: nothing signed by the old token is believed. It also ends every Developer Unlock session.
+
+1. Rotate the token as you do for any developer.token change and restart ccd. Never paste the token into a ticket,
+   chat or log.
+2. At startup ccd posts the "stored switch record is not valid" note in Messages. Automatic records stay off; record
+   each carried ticket by hand with `deployed` until step 3.
+3. Jay unlocks Developer mode with the new token and presses **On** (HQ, Settings, Live projects and release day). That
+   writes a new switch row signed with the new token and starting a new record; the old rows stay in the audit trail and
+   read as off history. Nothing is restored or deleted.
+4. Check the row shows On. It takes effect for the next ccd start, as always.
+
+## A stray or invalid switch record (fails closed)
+
+Cause: a `SWITCH` audit row that Jay did not make through the Settings button (a stray insert, a replayed old row, a
+row taken out of the middle), or a rotated developer.token (above). ccd fails closed: the policy is **off**, no ticket
+is recorded automatically, and a note names this runbook at every start.
+
+Recovery is the same as after a rotation: Jay presses **On** with Developer Unlock, which signs a new record; the
+stray or old rows are then history. **Off** over an invalid record writes nothing. No audit row is ever edited or
+deleted.
+
+One case is different: if the note says the audit chain is broken, **On** is refused (409) because a new row cannot repair
+the chain. Ask the lead to look at it first.
+
+Not detected: a same-user process that deletes the newest switch rows restores the earlier state (docs/SECURITY.md).

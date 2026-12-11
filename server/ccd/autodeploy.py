@@ -1,0 +1,455 @@
+"""CC-128: Jay's standing auto-deploy policy for CommandCenter (off by default).
+
+It deploys nothing. With the switch on, after a Go Live Jay pressed, ccd turns the release check's single verdict
+(ccd/release_check.py writes it to the release journal) into one `deployed` pass or fail record on each CommandCenter
+ticket the release carried, as system:auto-deploy, so the verifier seat can verify without a per-ticket approval.
+What it trusts, and how far, is in docs/SECURITY.md ("Auto-deploy policy"); the trust model is the same Unix user.
+
+Two parts:
+  Switch      the on/off state. Its only authority is signed `audit_events` rows (method SWITCH), each carrying an HMAC
+              under developer.token made by DeveloperGate.sign inside ccd (F2, F4). The row is committed before the
+              PUT answers; a bad, missing or out-of-order row, a broken chain, or no gate to check with reads as off.
+  AutoDeploy  one decision per ccd process (F1): take the journal cursor and the running commit at startup, wait for
+              the checker's budget, then prepare() (state checks, on the event loop), check_external() (git and GitHub
+              reads, in a thread) and write_records() (recheck, then one transaction per ticket, no await between).
+"""
+import hmac
+import json
+import os
+import re
+import subprocess
+import calendar
+import time
+
+from . import ci_gate, launch_context, release_check
+from .tasks import TaskError
+
+PROJECT = "commandcenter"
+ACTOR = "system:auto-deploy"
+POLICY_ID = "commandcenter-auto-deploy-v1"
+METHOD = "SWITCH"                  # a method ccd's routes never use; the HMAC in the row is what makes it count
+SWITCH_PATH = "/api/release/projects/commandcenter/policy"
+PRESS_PATH = "/api/jay/go-live"    # Jay's audited Go Live press (daemon.act_go_live, via the generic audit row)
+SWITCH_RE = re.compile(r"auto-deploy (on|off) seq=([1-9][0-9]{0,8}) at=([0-9]{1,12}) prev=([0-9a-f]{64}) sig=([0-9a-f]{64})")
+GENESIS = "0" * 64                 # the prev of a row that starts a record (the first ever, or Jay's re-sign after a rotation)
+SWITCH_ACTOR = "jay"
+SHA_RE = re.compile(r"[0-9a-f]{40}")
+WEB_RE = re.compile(r"[A-Za-z0-9._-]{1,120}")
+MAX_RANGE = 5000
+MAX_JOURNAL_BYTES = 1_000_000
+MAX_LINE_BYTES = 4000
+CONTEXT_SLACK_S = 900              # go-live writes the context just before the restart; older is not this release
+MARGIN_S = 60
+RUN_KEY = "autodeploy:run"
+CONVERSATION = "commandcenter"
+
+
+class SwitchError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status, self.message = status, message
+
+
+class Switch:
+    """The on/off record. `signer(str) -> hex` is DeveloperGate.sign; None means ccd has no gate to check with."""
+
+    def __init__(self, audit, signer, profile_hash=None):
+        self.audit, self.signer, self.profile_hash = audit, signer, profile_hash
+
+    @staticmethod
+    def message(seq, on, actor, at, prev=GENESIS):
+        # The signature covers every field the reader trusts (sequence, state, actor, time) and the link to the row
+        # before it, so a row cannot be re-stamped or moved to another place in the record (L2).
+        return f"auto-deploy|{seq}|{'on' if on else 'off'}|{actor}|{int(at)}|{prev}"
+
+    def _link(self, row_id, summary):
+        """What the next row's `prev=` must be: an HMAC (developer.token) of the row before it, by its audit id and its
+        text, whatever it says. The id is what stops a replay of a whole stretch of old rows: a copy has a new id, so
+        the row after it cannot carry the link its original carried. No parse of the old row is needed, so Jay's
+        re-sign works after a stray row or a rotated token too."""
+        return self.signer(f"auto-deploy-link|{int(row_id)}|{summary}")
+
+    @staticmethod
+    def _seq_of(summary):
+        m = SWITCH_RE.fullmatch(summary or "")
+        return int(m.group(2)) if m else 0
+
+    def read(self, full=False):
+        """{on, auditId, invalid}. `full` walks the whole audit chain (startup, GET, PUT) so an edit to a row that was
+        valid before is caught; the per-ticket read inside a write transaction walks only what is new.
+
+        The state comes only from the NEWEST switch row, and only if it is Jay's, signed with the current token, written
+        when it says, numbered exactly one after the row immediately before it, and linked to that row's HMAC. A copy of
+        an old row inserted later carries its old number and link, so it cannot match (CC-128 L2, CTO delta on c615b11)."""
+        def off(why):
+            return {"on": False, "auditId": None, "invalid": why}
+        try:
+            rows = self.audit.db.execute("SELECT id, actor, verified, status, summary, at FROM audit_events "
+                                         "WHERE method=? ORDER BY id DESC LIMIT 2", (METHOD,)).fetchall()
+            if not rows:
+                return {"on": False, "auditId": None, "invalid": None}
+            if self.signer is None:
+                return off("ccd has no developer token to check the signature with")
+            if not self.audit.verify(full=full)["ok"]:
+                return off("the audit chain is broken")
+            rid, actor, verified, status, summary, row_at = rows[0]
+            before = rows[1] if len(rows) > 1 else None
+            m = SWITCH_RE.fullmatch(summary or "")
+            if not m or actor != SWITCH_ACTOR or not verified or status != 200:
+                return off(f"audit row {rid} is not a switch row Jay made")
+            state, seq, at, row_prev, sig = m.group(1) == "on", int(m.group(2)), int(m.group(3)), m.group(4), m.group(5)
+            want_seq, want_prev = (self._seq_of(before[4]) + 1, self._link(before[0], before[4])) if before else (1, GENESIS)
+            if seq != want_seq or not hmac.compare_digest(row_prev, want_prev):
+                return off(f"audit row {rid} is out of order")
+            if abs(float(row_at) - at) > 5:
+                return off(f"audit row {rid} was not written when it says")
+            if not hmac.compare_digest(sig, self.signer(self.message(seq, state, actor, at, row_prev))):
+                return off(f"audit row {rid} has a wrong signature")
+            return {"on": state, "auditId": rid if state else None, "invalid": None}
+        except Exception:  # noqa: BLE001 — an unreadable record is off
+            return off("the stored record could not be read")
+
+    def turn(self, on):
+        """Jay's change. The audit row is committed (Audit.record owns its transaction) before this returns, and so
+        before the API's 200; if it cannot be written the state is unchanged and the caller answers 500 (F2)."""
+        if self.signer is None:
+            raise SwitchError(503, "ccd has no developer token to sign the switch with")
+        cur = self.read(full=True)
+        if cur["invalid"]:
+            if not on:
+                return cur          # already off; there is nothing to write over a record Jay has not looked at
+            if cur["invalid"] == "the audit chain is broken":
+                raise SwitchError(409, "the audit chain is broken; a new switch row cannot fix that. "
+                                       "Look at docs/runbooks/auto-deploy-policy.md")
+            # Jay's On over a record that is not valid (a rotated developer.token, a stray row, rows from before
+            # `prev=`) re-signs: the new row links to whatever row is newest, so it is a normal next row.
+        elif cur["on"] == on:
+            return cur
+        newest = self.audit.db.execute("SELECT id, summary FROM audit_events WHERE method=? ORDER BY id DESC LIMIT 1",
+                                       (METHOD,)).fetchone()
+        seq, prev = (self._seq_of(newest[1]) + 1, self._link(newest[0], newest[1])) if newest else (1, GENESIS)
+        at = int(self.audit.clock())
+        sig = self.signer(self.message(seq, on, SWITCH_ACTOR, at, prev))
+        try:
+            self.audit.record(actor=SWITCH_ACTOR, verified=True, via="developer", method=METHOD, path=SWITCH_PATH, status=200,
+                              project=PROJECT, summary=f"auto-deploy {'on' if on else 'off'} seq={seq} at={at} prev={prev} sig={sig}",
+                              profile_hash=self.profile_hash)
+        except Exception:  # noqa: BLE001
+            raise SwitchError(500, "the audit row could not be saved; the switch is unchanged")
+        return self.read(full=True)
+
+
+def git_runner(repo):
+    """git(args) -> stdout, raising on any failure. Read commands only; the callers pass them."""
+    def run(args):
+        done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=20, check=False)
+        if done.returncode != 0:
+            raise RuntimeError("git failed")
+        return done.stdout.strip()
+    return run
+
+
+def head_commit(git):
+    """The full commit this ccd process runs from, or None."""
+    try:
+        sha = git(["rev-parse", "--verify", "HEAD^{commit}"])
+    except Exception:  # noqa: BLE001
+        return None
+    return sha if SHA_RE.fullmatch(sha or "") else None
+
+
+def github_ci(sha, slug=ci_gate.SLUG):
+    """ccd's own read of the go-live CI gate (ccd/ci_gate.py, read only): (ok, reason, run id, attempt)."""
+    try:
+        runs = ci_gate.gh_runs(slug, sha)
+        ok, reason = ci_gate.decide(sha, runs, lambda rid, att: ci_gate.gh_jobs(slug, rid, att),
+                                    recheck=lambda: ci_gate.gh_runs(slug, sha))
+        latest = ci_gate.latest_push_main(sha, runs) or {}
+    except ci_gate.GateError as e:
+        return False, str(e), None, None
+    return ok, reason, latest.get("id"), latest.get("run_attempt")
+
+
+class AutoDeploy:
+    def __init__(self, *, switch, store, pipeline, audit, chat, releases, event, on_result, git, journal_path,
+                 context_path, web_link, ci=github_ci, clock=time.time, mono=time.monotonic, margin=MARGIN_S):
+        self.switch, self.store, self.pipeline, self.audit, self.chat = switch, store, pipeline, audit, chat
+        self.releases, self.event, self.on_result, self.git = releases, event, on_result, git
+        self.journal_path, self.context_path, self.web_link = str(journal_path), str(context_path), str(web_link)
+        self.ci, self.clock, self.mono, self.margin = ci, clock, mono, margin
+        self.commit = self.prev_commit = self.prev_at = self.start_at = self.auth = self.cursor = self.ctx = None
+        self.deadline = 0.0
+        self.blockers = []
+        self.done = True
+
+    # ---- notices ----
+    def _notice(self, text, severity="warn"):
+        """One Messages note in the project's conversation (Jay and the lead read it) and one event. Keys, commit ids,
+        web names and CI numbers only: no journal text, no reason from a file (F5 of the plan)."""
+        try:
+            self.event("auto_deploy.notice", text[:300], severity)
+        except Exception:  # noqa: BLE001
+            pass
+        if self.chat is not None:
+            try:
+                self.chat.add(CONVERSATION, "lead", "ccd", text[:1500], via="cli")
+            except Exception:  # noqa: BLE001 — a note that cannot be posted is still an event
+                pass
+
+    def _stop(self, why, notice=True):
+        """The one decision ended with no record. `why` is a fixed phrase written here, never copied from a file."""
+        self._run("finished", note=why[:120])
+        if notice:
+            self._notice(f"Automatic deploy records: nothing was recorded for release {self._rel()}: {why}. "
+                         "Record its tickets by hand with `deployed`.")
+        return {"done": True}
+
+    def _rel(self):
+        return (self.commit or "unknown")[:12]
+
+    def _run(self, state, **more):
+        try:
+            self.store.put(RUN_KEY, {"state": state, "commit": self.commit, "enable": (self.auth or {}).get("auditId"),
+                                     **more})
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    # ---- startup ----
+    def begin(self, commit, prev, now):
+        """At startup, before any journal line of this release exists: log the state, alert about an interrupted run,
+        take the journal cursor and the deadline. `prev` is (commit, at) of the previous startup."""
+        self.commit, (self.prev_commit, self.prev_at), self.start_at = commit, prev, now
+        self.blockers = []
+        # F1: a ccd that died or restarted while a run was waiting or recording left the record in that state. Its
+        # verdict is never replayed: alert once and mark it.
+        try:
+            old = self.store.get(RUN_KEY)[0]
+            if isinstance(old, dict) and old.get("state") in ("waiting", "recording"):
+                self.blockers.append("interrupted")
+                self.store.put(RUN_KEY, dict(old, state="interrupted"))
+                self._notice(f"Automatic deploy records: ccd restarted while its step for release "
+                             f"{str(old.get('commit') or 'unknown')[:12]} was {old['state']}. Nothing was replayed; "
+                             "record that release's tickets by hand with `deployed`.")
+        except Exception:  # noqa: BLE001
+            pass
+        self.auth = self.switch.read(full=True)
+        self.cursor = self._journal_stat()
+        # Snapshot with the journal cursor (F1-F3, Codex review P3): the file is replaced by the next Go Live, so what
+        # prepare() matches against the verdict is the context this process started under, not whatever is on disk later.
+        self.ctx = launch_context.read(self.context_path)
+        self.deadline = self.mono() + release_check.GRACE_S + release_check.WINDOW_S + release_check.SLACK_S + self.margin
+        self.done = True
+        if self.auth["invalid"]:
+            self.blockers.append("invalid switch record")
+            self._notice("Automatic deploy records are off: the stored switch record is not valid. Nothing is recorded "
+                         "until Jay has looked at it (docs/runbooks/auto-deploy-policy.md).")
+        elif self.auth["on"]:
+            if not commit or not self.cursor["ok"]:
+                self.blockers.append("no startup evidence")
+                self._notice("Automatic deploy records: ccd could not take its startup evidence (its commit or the "
+                             "release journal), so it records nothing for this start. Record tickets by hand.")
+            else:
+                self.done = False
+                self._run("waiting")
+        return self.auth
+
+    def _journal_stat(self):
+        try:
+            st = os.stat(self.journal_path)
+        except FileNotFoundError:
+            return {"ok": True, "id": None, "offset": 0}     # the first release: every line it writes is new
+        except OSError:
+            return {"ok": False, "id": None, "offset": 0}
+        return {"ok": True, "id": (st.st_dev, st.st_ino), "offset": st.st_size}
+
+    # ---- step 1, on the event loop: what was written, and is it this release ----
+    def _read_journal(self):
+        """(lines, problems): complete JSON verdict lines appended after startup; problems name what was refused."""
+        c, problems = self.cursor, []
+        try:
+            st = os.stat(self.journal_path)
+        except FileNotFoundError:
+            return [], (["the release journal is missing"] if c["id"] is not None else [])
+        except OSError:
+            return [], ["the release journal could not be read"]
+        if c["id"] is not None and ((st.st_dev, st.st_ino) != c["id"] or st.st_size < c["offset"]):
+            return [], ["the release journal was replaced or truncated"]
+        if st.st_size - c["offset"] > MAX_JOURNAL_BYTES:
+            return [], ["the release journal had too much appended"]
+        try:
+            with open(self.journal_path, "rb") as f:
+                f.seek(c["offset"])
+                data = f.read(MAX_JOURNAL_BYTES + 1)
+        except OSError:
+            return [], ["the release journal could not be read"]
+        lines = []
+        chunks = data.split(b"\n")
+        if chunks and chunks[-1] != b"":
+            problems.append("a partial journal line")
+        for raw in chunks[:-1]:
+            try:
+                d = json.loads(raw.decode("utf-8")) if 0 < len(raw) <= MAX_LINE_BYTES else None
+            except (ValueError, UnicodeDecodeError):
+                d = None
+            ok = (isinstance(d, dict) and d.get("result") in ("healthy", "failed") and isinstance(d.get("to"), str)
+                  and isinstance(d.get("from"), str) and isinstance(d.get("web"), str))
+            if ok:
+                lines.append({k: d[k] for k in ("result", "to", "from", "web")} | {"at": d.get("at")})
+            else:
+                problems.append("an invalid journal line")
+        return lines, problems
+
+    def _press(self):
+        """Jay's audited Go Live press for this project, after the previous startup and before this one."""
+        if self.prev_at is None:
+            return False
+        row = self.audit.db.execute(
+            "SELECT 1 FROM audit_events WHERE method='POST' AND path=? AND project=? AND actor='jay' AND verified=1 "
+            "AND status BETWEEN 200 AND 299 AND at > ? AND at < ? LIMIT 1",
+            (PRESS_PATH, PROJECT, self.prev_at, self.start_at)).fetchone()
+        return row is not None
+
+    def prepare(self):
+        """One decision per process. {done: True} when nothing is to be recorded (a note was posted if Jay should
+        know), else the facts to check outside the loop."""
+        if self.done:
+            return {"done": True}
+        self.done = True
+        try:
+            cur = self.switch.read()
+            if not cur["on"] or cur["auditId"] != self.auth["auditId"]:
+                return self._stop("the policy was switched off or switched again during the release check", notice=False)
+            lines, problems = self._read_journal()
+            if any(p.startswith("the release journal") for p in problems):
+                return self._stop(problems[0])
+            if not lines:
+                return self._stop("no release check verdict was written (the check did not run, or ccd restarted)")
+            idents = {(l["to"], l["from"], l["web"]) for l in lines}
+            if len(idents) > 1:
+                return self._stop("the journal holds more than one release")
+            to, from_, web = next(iter(idents))
+            failed = any(l["result"] == "failed" for l in lines)
+            healthy = [l for l in lines if l["result"] == "healthy"]
+            if not failed and (len(healthy) != 1 or problems):
+                return self._stop("the verdict is not one clean healthy line")
+            if to != self.commit:
+                return self._stop("the verdict is not for the commit ccd is running")
+            if not SHA_RE.fullmatch(from_ or "") or from_ != self.prev_commit or not WEB_RE.fullmatch(web or ""):
+                return self._stop("the verdict's previous release does not match ccd's previous start")
+            ctx = self.ctx
+            if (ctx is None or ctx["branch"] != "main" or ctx["to"] != to or ctx["from"] != from_ or ctx["web"] != web
+                    or not (self.start_at - CONTEXT_SLACK_S <= ctx["at"] <= self.start_at + 5)):
+                return self._stop("it was not launched by a main Go Live (no matching launch context)")
+            if not self._press():
+                return self._stop("Jay's Go Live press is not on record for this release")
+            at = next((l["at"] for l in lines if isinstance(l.get("at"), str)), None)
+            try:
+                released = calendar.timegm(time.strptime(at, "%Y-%m-%dT%H:%M:%SZ"))
+            except (TypeError, ValueError):
+                released = int(self.clock())
+            return {"done": False, "result": "fail" if failed else "pass", "to": to, "from": from_, "web": web,
+                    "releasedAt": released, "problems": bool(problems)}
+        except Exception:  # noqa: BLE001
+            return self._stop("the step failed while it checked the release")
+
+    # ---- step 2, in a thread: git and GitHub only; nothing here touches tasks.db ----
+    def check_external(self, p):
+        f = {"ok": False, "why": "", "shas": [], "origin": None, "ci": None}
+        try:
+            to, from_ = p["to"], p["from"]
+            self.git(["merge-base", "--is-ancestor", from_, to])
+            shas = self.git(["rev-list", f"{from_}..{to}"]).split()
+            if not shas or len(shas) > MAX_RANGE or not all(SHA_RE.fullmatch(s) for s in shas):
+                f["why"] = "the release range is empty or too large"
+                return f
+            f["shas"] = shas
+            if os.path.basename(os.readlink(self.web_link)) != p["web"]:
+                f["why"] = "the live UI release is not the verdict's"
+                return f
+            f["origin"] = self.git(["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"])
+            if p["result"] == "pass" and f["origin"] == to:
+                ok, _reason, run, attempt = self.ci(to)
+                f["ci"] = {"ok": bool(ok), "run": run, "attempt": attempt}
+            f["ok"] = True
+        except Exception:  # noqa: BLE001
+            f["ok"], f["why"] = False, f["why"] or "git or the live link could not be read"
+        return f
+
+    # ---- step 3, on the event loop, no await between recheck and writes ----
+    def write_records(self, p, facts):
+        to = p["to"]
+        if not facts["ok"]:
+            return self._stop(facts["why"])
+        moved = facts["origin"] != to
+        if p["result"] == "pass":
+            if moved:
+                return self._stop("main moved during the wait, so a pass is refused")
+            if not (facts["ci"] or {}).get("ok"):
+                return self._stop("main's CI is not a green backend and web pair on this commit")
+        # Read everything again after the slow checks; any change refuses.
+        try:
+            cur = self.switch.read()
+            if not cur["on"] or cur["auditId"] != self.auth["auditId"]:
+                return self._stop("the policy was switched off or switched again during the checks", notice=False)
+            if self.git(["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"]) != facts["origin"]:
+                return self._stop("main moved during the checks")
+            if os.path.basename(os.readlink(self.web_link)) != p["web"]:
+                return self._stop("the live UI release changed during the checks")
+        except Exception:  # noqa: BLE001
+            return self._stop("the final recheck could not be read")
+        if not self._run("recording"):
+            return self._stop("the run record could not be written")
+        release = {"policy": POLICY_ID, "enableAuditId": self.auth["auditId"], "from": p["from"], "to": to,
+                   "web": p["web"], "shas": set(facts["shas"]), "releasedAt": p["releasedAt"],
+                   "ci": facts["ci"] and {"run": facts["ci"]["run"], "attempt": facts["ci"]["attempt"]},
+                   "outsideWindow": bool(self.releases is not None and self.releases.hold(PROJECT, None, self.clock()))}
+        recorded, skipped, stopped = [], 0, False
+        for key in self._candidates(release["shas"]):
+            try:
+                t, changes, events = self.pipeline.auto_deployed(key, p["result"], release, audit=self._system_audit)
+            except TaskError:
+                skipped += 1
+                now = self.switch.read()
+                if not now["on"] or now["auditId"] != self.auth["auditId"]:
+                    stopped = True                      # off between two tickets: the rest are not written
+                    break
+                continue
+            recorded.append(key)
+            self.on_result(t, changes, events)
+        self._run("finished", recorded=len(recorded))
+        text = (f"Automatic deploy records for release {to[:12]} (web {p['web']}): {p['result']} recorded on "
+                f"{len(recorded)} CommandCenter ticket(s){': ' + ', '.join(recorded[:30]) if recorded else ''}; "
+                f"{skipped} skipped as not eligible.")
+        if stopped:
+            text += " The policy was switched off part-way; the rest were not written."
+        if p["result"] == "fail":
+            text += " The release check failed: those tickets are blocked for the lead."
+            if moved:
+                text += " Main moved during the wait."
+        if p.get("problems"):
+            text += " The journal also held lines ccd did not use."
+        if release["outsideWindow"]:
+            text += " This release was outside the weekly window."
+        self._notice(text, "action" if p["result"] == "fail" else "info")
+        return {"done": True, "recorded": recorded}
+
+    def _candidates(self, shas):
+        rows = self.pipeline.db.execute(
+            "SELECT t.key, w.merge FROM tickets t JOIN ticket_work w ON w.ticket_id=t.id "
+            "WHERE t.project=? AND w.merge IS NOT NULL ORDER BY t.id", (PROJECT,)).fetchall()
+        out = []
+        for key, merge in rows:
+            try:
+                if (json.loads(merge) or {}).get("sha") in shas:
+                    out.append(key)
+            except (ValueError, AttributeError):
+                continue
+        return out
+
+    def _system_audit(self, ticket, kind, text):
+        """F5: the system audit row is written inside the ticket's own transaction (Audit.record joins it), so a row
+        that cannot be written rolls the ticket write back too."""
+        self.audit.record(actor=ACTOR, verified=True, via="system", method="EVENT", path=str(kind), status=0,
+                          project=ticket.get("project"), ref=ticket.get("key"), summary=text,
+                          profile_hash=self.switch.profile_hash)
