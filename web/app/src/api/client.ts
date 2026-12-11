@@ -83,8 +83,10 @@ export class Api {
   focusTab(tabId: string) { return this.req<{ ok: true }>("POST", "/api/action/focus", { tabId }); }
   answer(agentId: string, text: string) { return this.req<{ ok: true }>("POST", "/api/action/answer", { agentId, text }); }
   ack(alertId: string) { return this.req<{ ok: true }>("POST", "/api/action/ack", { alertId }); }
-  dispatch(project: string, taskId: string, verb: string, note = "") {
-    return this.req<{ ok: true; coordinator: string }>("POST", "/api/action/dispatch", { project, taskId, verb, note });
+  dispatch(project: string, taskId: string, verb: string, note = "", overBudgetOk = false) {
+    return this.req<{ ok: true; coordinator: string }>("POST", "/api/action/dispatch", {
+      project, taskId, verb, note, ...(overBudgetOk ? { overBudgetOk: true } : {}),
+    });
   }
 
   development(project?: string) {
@@ -105,12 +107,16 @@ export class Api {
     return this.req<TicketWork>("POST", `/api/tasks/${encodeURIComponent(key)}/work/${encodeURIComponent(op)}`, body);
   }
   /** The task check (Developer Unlock): the project's idle coordinator Claude proposes stale tasks and adds missing ones. */
-  taskCheck(project: string, copy = false) {
-    return this.req<TaskCheckResult>("POST", "/api/tasks/check", copy ? { project, copy: true } : { project });
+  taskCheck(project: string, copy = false, overBudgetOk = false) {
+    return this.req<TaskCheckResult>("POST", "/api/tasks/check", {
+      project, ...(copy ? { copy: true } : overBudgetOk ? { overBudgetOk: true } : {}),
+    });
   }
   /** Night shift (Developer Unlock): the project's idle coordinator works its open tasks until morning; never deploys. */
-  nightShift(project: string, copy = false) {
-    return this.req<TaskCheckResult>("POST", "/api/tasks/night-shift", copy ? { project, copy: true } : { project });
+  nightShift(project: string, copy = false, overBudgetOk = false) {
+    return this.req<TaskCheckResult>("POST", "/api/tasks/night-shift", {
+      project, ...(copy ? { copy: true } : overBudgetOk ? { overBudgetOk: true } : {}),
+    });
   }
   /** Every project's night shift: running?, coordinator, the newest morning report. */
   nightShiftState() {
@@ -121,8 +127,10 @@ export class Api {
     return this.req<{ ok: boolean; told: boolean }>("POST", "/api/night-shift/end", { project });
   }
   /** A UI test run, when Jay asks (Developer Unlock): the coordinator tests the UI merged since its last run. */
-  uiTest(project: string, copy = false) {
-    return this.req<TaskCheckResult>("POST", "/api/tasks/ui-test", copy ? { project, copy: true } : { project });
+  uiTest(project: string, copy = false, overBudgetOk = false) {
+    return this.req<TaskCheckResult>("POST", "/api/tasks/ui-test", {
+      project, ...(copy ? { copy: true } : overBudgetOk ? { overBudgetOk: true } : {}),
+    });
   }
   /** Every project's latest UI test run and Jay's decisions. */
   uiTests() {

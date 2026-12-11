@@ -7,6 +7,7 @@ import { app } from "../store/app";
 import { useSelector } from "../lib/store";
 import { byProjectOrder, initials, isActive, pjVar } from "../lib/control";
 import { Dialog } from "./Dialog";
+import { useOverBudgetConfirm } from "./OverBudgetConfirm";
 import { useNightShift } from "./NightShift";
 import { devOr, unlockDialogOpen, useDevActive } from "./DevMode";
 
@@ -34,7 +35,9 @@ export function NightShiftButton({ className = "btn" }: { className?: string }) 
 
 export function TaskCheckDialog({ onClose, mode = "check" }: { onClose: () => void; mode?: Mode }) {
   const night = mode === "night";
-  const send = (k: string, copy = false) => (night ? app.api.nightShift(k, copy) : app.api.taskCheck(k, copy));
+  const send = (k: string, copy = false, overBudgetOk = false) => (night
+    ? app.api.nightShift(k, copy, overBudgetOk) : app.api.taskCheck(k, copy, overBudgetOk));
+  const budget = useOverBudgetConfirm();
   const dev = useDevActive();
   const st = useSelector(app.store, (d) => d.state);
   const taskProjects = useSelector(app.store, (d) => d.taskProjects);
@@ -63,7 +66,8 @@ export function TaskCheckDialog({ onClose, mode = "check" }: { onClose: () => vo
     for (const k of keys) {
       setBusy(k);
       try {
-        const r = await send(k);
+        const r = await budget.run((confirmed) => send(k, false, confirmed));
+        if (!r) break;
         setRes((m) => ({ ...m, [k]: { ok: true, text: night ? `${r.coordinator} is on the night shift`
           : `Sent to ${r.coordinator} · ${r.openTasks} open tasks to check` } }));
       } catch (e) {
@@ -73,7 +77,7 @@ export function TaskCheckDialog({ onClose, mode = "check" }: { onClose: () => vo
     setBusy(null);
   };
 
-  return <Dialog title={night ? "Night shift" : "Check tasks"} onClose={onClose}>
+  return <><Dialog title={night ? "Night shift" : "Check tasks"} onClose={onClose}>
     {night ? <p className="text2">Each project's Claude works every task that doesn't wait for you, end to end: plan, build,
       fresh review, <b>merge where no gate is open</b> (SamVision and GauzeMate stop at Ready to Merge for you), verify. With
       nothing free left it looks for showstoppers only. It <b>never deploys or goes live</b>. Command Center keeps it going
@@ -111,5 +115,5 @@ export function TaskCheckDialog({ onClose, mode = "check" }: { onClose: () => vo
       <button type="button" className="btn is-quiet" onClick={onClose}>Close</button>
       {!dev && <span className="mono-xs muted">Needs Developer Mode (it sends a message to Claude).</span>}
     </div>
-  </Dialog>;
+  </Dialog>{budget.dialog}</>;
 }
