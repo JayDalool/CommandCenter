@@ -54,7 +54,7 @@ jobs:
       - name: every route loads clean (list reporter)
         env:
           PLAYWRIGHT_HTML_OPEN: "never"
-        run: npm run test:e2e -- --grep-invert @parity --reporter=list,github,html
+        run: npm run test:e2e -- --grep-invert @parity --reporter=list
 
       - name: build the base branch
         if: github.event_name == 'pull_request'
