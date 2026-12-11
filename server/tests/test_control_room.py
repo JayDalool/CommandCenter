@@ -1103,6 +1103,8 @@ class ControlRoomApi(PipelineApi):
         self.assertEqual(r.status_code, 200, r.text)
 
     def test_c4_steps_remain_available_during_a_full_budget_hold(self):
+        from .helpers import make_proof
+
         self.tickets.create("samvision", "Feature", number=56, description="Improve the results", priority="HIGH")
         intake = self.step("intake", {"size": "standard", "criteria": ["Show the results"]})
         self.assertEqual(intake.status_code, 200, intake.text)
@@ -1141,7 +1143,9 @@ class ControlRoomApi(PipelineApi):
         self.poll()
         check_steps((
             ("user-check", {"result": "pass", "head": head, "note": "Tried it", "session": "ur-1",
-                            "criteria": ["c1=pass"]}, "agent:user-reviewer"),
+                            "criteria": ["c1=pass:Opened the results view and saw all three fixture rows."],
+                            "proof": make_proof(self.daemon.pipeline.evidence_root, "samvision", self.key, head)},
+             "agent:user-reviewer"),
             ("review", {"verdict": "APPROVE", "head": head, "session": "cr-1"}, "agent:reviewer"),
         ))
         with self.subTest(step="merge"):
