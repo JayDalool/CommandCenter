@@ -125,6 +125,21 @@ test.describe("390px", () => {
     expect(f.page && f.main).toBe(true);
   });
 
+  test("CC-136: Task Manager fits and shows full titles", async ({ page }) => {
+    await open(page, "tasks");
+    const table = page.locator('.tasks-list table[aria-label="Tasks"]');
+    await expect(table.locator("tbody tr").first()).toBeVisible();
+    const title = table.locator("tbody td.is-title .t").first();
+    await title.evaluate((element, text) => { element.textContent = text; }, LONG + " " + "longidentifier".repeat(12));
+    const overflow = await page.locator(".tasks").evaluate((tasks) =>
+      [tasks, ...tasks.querySelectorAll(".tasks-bar, .filters, .tasks-list, .tbl, td, td .t")]
+        .filter((el) => el.scrollWidth > el.clientWidth + 1 || (el.matches("td .t") && el.scrollHeight > el.clientHeight + 1))
+        .map((el) => el.className));
+    expect(overflow).toEqual([]);
+    const f = await fits(page);
+    expect(f.page && f.main).toBe(true);
+  });
+
   test("the Dashboard fits, with the button in its header", async ({ page }) => {
     await open(page, "dashboard");
     const f = await fits(page);
