@@ -22,8 +22,9 @@ on:
 permissions:
   contents: read
 
+# Manual runs get their own group: a dispatch on main must never cancel main's push-to-main run (CC-134, Jay-approved).
 concurrency:
-  group: web-e2e-${{ github.ref }}
+  group: ${{ github.event_name == 'workflow_dispatch' && format('web-e2e-manual-{0}', github.run_id) || format('web-e2e-{0}', github.ref) }}
   cancel-in-progress: true
 
 jobs:
