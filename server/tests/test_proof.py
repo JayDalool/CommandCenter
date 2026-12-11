@@ -385,6 +385,16 @@ class Copy(unittest.TestCase):
         with self.assertRaises(ValueError):
             evidence.copy_in(self.root, SV, "SV-9", HEAD[:7], None, self.src / "a.txt")
 
+    def test_a_key_or_project_that_walks_out_of_the_root_is_refused(self):
+        (self.src / "a.txt").write_bytes(b"made up output\n")
+        for project, key in ((SV, "../x"), (SV, "SV-9/.."), (SV, "sv-9"), (SV, ""), ("..", "SV-9"), ("a/b", "SV-9"),
+                             ("", "SV-9")):
+            with self.subTest(project=project, key=key):
+                with self.assertRaises(ValueError) as e:
+                    evidence.copy_in(self.root, project, key, HEAD, None, self.src / "a.txt")
+                self.assertIn("ticket key", str(e.exception))
+        self.assertEqual(list(Path(self.root).iterdir()), [])
+
     def test_a_symlinked_head_folder_is_not_followed(self):
         (self.src / "a.txt").write_bytes(b"made up output\n")
         other = Path(self.root) / "elsewhere"
@@ -797,6 +807,90 @@ class Upgrade(Base):
         self.assertIsNone(self.pl._owed(self.ts._id_of(k), self.ts.get(k), head=HEAD))
 
 
+class LegacyApproval(Base):
+    """c8 (plan step 8): an approval older than a real criteria, requirements or size edit made before CC-116 existed
+    (CC-116 itself drops the approval at such an edit) must not survive the upgrade into Ready to Merge."""
+
+    def edit_event(self, k, data):
+        tid = self.ts._id_of(k)
+        self.ts._begin()
+        self.ts._audit(tid, "jay", "pipeline.criteria", trigger="criteria updated: 1 edited", data=data, at=2.0)
+        self.ts._commit()
+
+    def approved_then(self, data, edit_after=True):
+        """A ticket whose last review is APPROVE and whose edit event `data` came after (or before) it."""
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        if not edit_after:
+            self.edit_event(k, data)
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr=self.pr())
+        if edit_after:
+            self.edit_event(k, data)
+        return k
+
+    def verdict(self, k):
+        return self.pl.work(k)["review"]["verdict"]
+
+    def test_a_pre_cc116_pass_older_than_a_criteria_edit_cannot_return_to_ready_to_merge(self):
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr=self.pr())
+        tid = self.ts._id_of(k)
+        uc = {x: v for x, v in self.pl._flow(tid)["userCheck"].items() if x not in ("proof", "observations", "ui", "scope")}
+        self.pl._flow_set(tid, 1.0, user_check=uc)          # the pass as the old build wrote it
+        self.edit_event(k, {"criteria": 3})                 # an edit the old build let through after the approval
+        self.ts.update(k, {"status": "IN_REVIEW"}, "jay")   # Jay's way out of "proof owed"
+        self.assertIsNone(self.verdict(k))
+        self.assertFalse(any(g.startswith("merge") for g in self.pl.work(k)["confirmed"]))
+        self.passed(k)                                      # a fresh check with proof at the same head
+        for _ in range(2):
+            self.pl.sync_pr(k, self.pr())
+        self.assertEqual(self.status(k), "IN_REVIEW")       # no promotion on the old approval
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-2", pr=self.pr())
+        self.assertEqual(self.status(k), "READY_TO_MERGE")  # a fresh review restores it
+
+    def test_every_real_scope_kind_drops_it(self):
+        for data in ({"criteria": 3}, {"requirements": 2}, {"size": "standard"}, {"criteria": 3, "changed": ["criteria"]}):
+            with self.subTest(data):
+                k = self.approved_then(data)
+                self.ts.update(k, {"status": "IN_REVIEW"}, "jay")
+                self.assertIsNone(self.verdict(k))
+
+    def test_an_edit_before_the_approval_or_a_priority_or_due_edit_keeps_it(self):
+        for label, data, after in (("older edit", {"criteria": 3}, False), ("priority", {"priority": "P1"}, True),
+                                   ("due", {"dueAt": 99.0}, True),
+                                   ("resubmitted", {"criteria": 3, "changed": []}, True)):
+            with self.subTest(label):
+                k = self.approved_then(data, edit_after=after)
+                self.pl.sync_pr(k, self.pr())
+                self.assertEqual(self.verdict(k), "APPROVE")
+                self.assertEqual(self.status(k), "READY_TO_MERGE")
+
+    def test_a_pinned_merge_while_proof_is_owed_names_jay_and_leaves_the_row(self):
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr=self.pr())
+        tid = self.ts._id_of(k)
+        uc = {x: v for x, v in self.pl._flow(tid)["userCheck"].items() if x not in ("proof", "observations", "ui")}
+        self.pl._flow_set(tid, 1.0, user_check=uc)          # proof owed
+        ref = self.pr()["ref"]
+        before = (self.status(k), self.pl.work(k)["review"], self.pl.work(k)["userCheck"])
+        with mock.patch.object(self.pl, "_pin_of", return_value=ref), \
+                mock.patch.object(self.pl, "pins", return_value={ref.lower(): k}):
+            self.pl.pin_merged(k, ref, HEAD, "f" * 40)
+            self.pl.pin_merged(k, ref, HEAD, "f" * 40)      # a replay adds nothing
+        notes = [e for e in self.ts.get(k)["timeline"] if e["kind"] == "pipeline.unreviewed_merge"]
+        self.assertEqual(len(notes), 1)
+        text = json.dumps(notes[0])
+        self.assertIn("only Jay moves", text)
+        self.assertNotIn("the lead moves", text)
+        self.assertEqual((self.status(k), self.pl.work(k)["review"], self.pl.work(k)["userCheck"]), before)
+        self.assertIsNone(self.pl.work(k)["merge"])
+
+
 class Verifying(Base):
     """A scope edit after a hand move into Verifying (or Blocked from Verify) with no merge of the reviewed PR drops the
     check, the approval and the merge OK; a recorded merge of the reviewed PR keeps them (CC-116 settle, CC-104 7)."""
@@ -870,30 +964,69 @@ class Verifying(Base):
         self.assertEqual(w["review"]["verdict"], "APPROVE")
 
 
+def previous_user_check_owed(f, rt=None, head=None, pin=None):
+    """main's user_check_owed as it stood at 3b176a9 (before CC-104), copied here so the rollback check runs on CI:
+    ci.yml checks out depth 1, so reading it with `git show` skipped on every CI run."""
+    if rt is not None and "userCheck" not in rt:
+        return None
+    uc = (f or {}).get("userCheck")
+    if not isinstance(uc, dict) or uc.get("result") != "pass":
+        return "none"
+    if head is not None and uc.get("head") != head:
+        return "head"
+    if pin and str(uc.get("pr") or "").lower() != str(pin).lower():
+        return "pin"
+    if "scope" in uc:
+        if uc["scope"] != flow.scope_digest(f):
+            return "scope"
+        crit = (f or {}).get("criteria") or []
+        if not crit or any(not isinstance(c, dict) or c.get("state") != "pass" or c.get("head") != uc.get("head")
+                           for c in crit):
+            return "criteria"
+    return None
+
+
 class Rollback(unittest.TestCase):
     """A revert restores the previous eligibility and the enriched record still reads (no schema change): the rule as
     main had it before CC-104 counts a pass that carries proof, observations and ui keys."""
 
     def test_the_previous_rule_reads_an_enriched_pass(self):
-        repo = Path(__file__).resolve().parents[2]
-        r = subprocess.run(["git", "-C", str(repo), "show", "3b176a9b01699173ae243488b6955b98c9709509:server/ccd/flow.py"],
-                           capture_output=True, text=True)
-        if r.returncode:
-            self.skipTest("the pre-CC-104 flow.py is not in this clone")
-        old = {}
-        exec(compile(r.stdout, "old_flow.py", "exec"), old)      # noqa: S102 - our own repository's file, in a test
         crit = [{"id": "c1", "text": "works", "state": "pass", "by": "x", "at": 1.0, "head": HEAD}]
         f = {"criteria": crit, "requirements": []}
         uc = {"result": "pass", "head": HEAD, "pr": "o/r#1", "scope": flow.scope_digest(f),
               "proof": [{"ref": "o.txt", "kind": "file", "view": None, "bytes": 4, "sha256": "a" * 64}], "ui": False,
               "observations": {"c1": "clicked it and saw it work"}}
         f["userCheck"] = uc
-        self.assertIsNone(old["user_check_owed"](f, tuple(old["STAGES"]), head=HEAD))
+        self.assertIsNone(previous_user_check_owed(f, tuple(flow.STAGES), head=HEAD))
         self.assertIsNone(flow.user_check_owed(f, flow.STAGES, head=HEAD))
         json.loads(json.dumps(uc))                                  # plain JSON all the way
+        self.assertEqual(previous_user_check_owed({**f, "userCheck": {**uc, "head": HEAD2}}, head=HEAD), "head")
+
+    @unittest.skipUnless(os.path.exists(Path(__file__).resolve().parents[2] / ".git"), "no git checkout")
+    def test_the_copy_is_main_s_rule_where_the_history_is_there(self):
+        repo = Path(__file__).resolve().parents[2]
+        r = subprocess.run(["git", "-C", str(repo), "show", "3b176a9b01699173ae243488b6955b98c9709509:server/ccd/flow.py"],
+                           capture_output=True, text=True)
+        if r.returncode:
+            self.skipTest("the pre-CC-104 flow.py is not in this clone (a shallow CI checkout)")
+        old = {}
+        exec(compile(r.stdout, "old_flow.py", "exec"), old)      # noqa: S102 - our own repository's file, in a test
+        crit = [{"id": "c1", "text": "works", "state": "pass", "by": "x", "at": 1.0, "head": HEAD}]
+        for uc in ({"result": "pass", "head": HEAD}, {"result": "pass", "head": HEAD2}, {"result": "fail"}, None):
+            f = {"criteria": crit, "requirements": [], "userCheck": uc}
+            self.assertEqual(old["user_check_owed"](f, head=HEAD), previous_user_check_owed(f, head=HEAD))
 
 
 class NotAnAncestor(unittest.TestCase):
+    def test_the_forbidden_hunks_of_the_old_proof_branch_are_absent(self):
+        """History-free (a shallow CI clone cannot answer the ancestry question): 031822f's file and label
+        exemptions (policy().noBehaviour, CC-112 scope) are not in the tree."""
+        ccd = Path(__file__).resolve().parents[1] / "ccd"
+        for f in sorted(ccd.glob("*.py")):
+            text = f.read_text()
+            self.assertNotIn("noBehaviour", text, f.name)
+            self.assertNotIn("NO_BEHAVIOUR_LABELS", text, f.name)
+
     def test_the_old_proof_branch_was_ported_by_hand_not_merged(self):
         repo = Path(__file__).resolve().parents[2]
         r = subprocess.run(["git", "-C", str(repo), "cat-file", "-e", "031822f87935eaacee33f173f33e8f19190ffaf3"],

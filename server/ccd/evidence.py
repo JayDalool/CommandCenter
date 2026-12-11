@@ -39,6 +39,7 @@ MAX_DIMENSION = 20000
 MAX_TEXT_BYTES = 256 * 1024
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+KEY_RE = re.compile(r"^[A-Z][A-Z0-9]{0,9}-[0-9]{1,6}$")
 HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 VIEWS = {"desktop": 1280, "phone": 375}     # docs/flow/seats/user-reviewer.md
 SCALES = (1, 2, 3)                          # deviceScaleFactor 2 makes a 1280 view 2560 pixels wide
@@ -358,6 +359,9 @@ def copy_in(root, project, key, head, view, source):
     place only when complete, so ccd never sees a half-written proof."""
     if not SHA_RE.match(str(head or "")):
         raise ValueError("--head must be the full 40-character commit SHA")
+    # The key and project become folder names under the root: a slash or ".." would walk out of it (CC-104 review 1).
+    if not KEY_RE.match(str(key or "")) or not NAME_RE.match(str(project or "")) or ".." in str(project):
+        raise ValueError("the ticket key must look like CC-123 and the project must be a plain name")
     name = os.path.basename(str(source))
     if not NAME_RE.match(name):
         raise ValueError(f"{name[:40]!r} cannot be a proof name: letters, digits, dot, dash and underscore only")

@@ -873,6 +873,26 @@ class Pipeline:
         return self.db.execute("SELECT 1 FROM ticket_events WHERE ticket_id=? AND kind='status' AND field='status' "
                                "AND to_value='VERIFYING' AND id>? LIMIT 1", (tid, last)).fetchone() is not None
 
+    def _approval_predates_scope(self, tid, w):
+        """CC-104 c8: an APPROVE older than a real criteria, requirements or size edit. CC-116 drops the approval at
+        such an edit, so only an edit made before CC-116 existed can leave one: it must not survive the upgrade just
+        because a fresh user check now passes. A priority or due edit is no scope event, and a review newer than
+        the edit makes the approval current again."""
+        if w["review"]["verdict"] != "APPROVE":
+            return False
+        last = self.db.execute("SELECT MAX(id) FROM ticket_events WHERE ticket_id=? AND kind='pipeline.review'",
+                               (tid,)).fetchone()[0] or 0
+        for kind, data in self.db.execute("SELECT kind, data FROM ticket_events WHERE ticket_id=? AND id>? AND "
+                                          "kind IN ('pipeline.criteria','pipeline.intake')", (tid, last)).fetchall():
+            d = json.loads(data or "{}")
+            if kind == "pipeline.intake":
+                return True
+            # An event from before the "changed" key counts when it names a scope part: it may have been a no-op,
+            # but it is the one case where holding the approval for a fresh review is the safe error.
+            if d["changed"] if "changed" in d else any(k in d for k in ("criteria", "requirements", "size")):
+                return True
+        return False
+
     def _settle(self, tid, before, at, status_moved):
         """The post-step of every pipeline transaction (and, through TaskStore.update, every hand move): drops what
         no longer holds, in the same transaction. Returns (changes, events) to announce.
@@ -906,6 +926,10 @@ class Pipeline:
             return self._drop(tid, w, f, at, status, True,
                               f"scope changed ({', '.join(changed)}): {', '.join(gone)} dropped; a new user check "
                               f"and code review are needed", data)
+        if status in ("IN_REVIEW", "READY_TO_MERGE") and self._approval_predates_scope(tid, w):
+            return self._drop(tid, w, f, at, status, False,
+                              "the criteria, requirements or size changed after the approval; approval and merge OK "
+                              "dropped, a new code review is needed", {"scope": True, "legacy": True, "from": status})
         if status_moved and STAGE_OF.get(status) in ("PLAN", "BUILD", "REVIEW", "MERGE") and self._spent(tid, w):
             where = rv.get("pr") or "the reviewed PR"
             return self._drop(tid, w, f, at, status, False,
@@ -1316,6 +1340,10 @@ class Pipeline:
                 # A row old code already returned from Verifying on a spent approval: not promoted again. A fresh
                 # APPROVE (a new review event) makes it ordinary again.
                 return {}, {}, []
+            # CC-104 c8: not here but in _ready's review caller: the review event is not written yet at that point,
+            # so only the poll (an approval already on record) can ask whether a scope edit is newer than it.
+            if self._approval_predates_scope(tid, w):
+                return {}, {}, []
             return self._ready(t, w, pr)
         t = self.ts.get(key)
         if t["status"] not in ("IN_REVIEW", "READY_TO_MERGE"):
@@ -1436,8 +1464,7 @@ class Pipeline:
             # CC-071: a PR first seen already merged while the ticket is still IN_PROGRESS must never advance it,
             # but the lead still gets the unreviewed-merge note.
             # CC-104: a merge that happened while the ticket's user check was still owed (a pass with no proof, a
-            # scope edit) was not covered by a check that counts, so only Jay or the lead moves it, as for any
-            # unapproved merge. The row is left exactly as it is.
+            # scope edit) was not covered by a check that counts, so only Jay moves it. The row is left exactly as it is.
             owed = self._owed(tid, t, head=head) if t["status"] != "IN_PROGRESS" else None
             if t["status"] == "IN_PROGRESS" or rv["verdict"] != "APPROVE" or str(rv.get("pr") or "").lower() != pin.lower() or rv["head"] != head or owed:
                 if any(json.loads(r[0] or "{}").get("pr") == pin for r in self.db.execute(
@@ -1445,8 +1472,10 @@ class Pipeline:
                     return {}, {}, []
                 why = (f"while its user check was owed ({flow_mod.OWED.get(owed, owed)})" if owed
                        else "without an approval of that PR at that head")
+                # CC-104 plan step 6: a merge that outran an owed check is Jay's to move, not the lead's.
+                who = "only Jay moves" if owed else "the lead moves"
                 return {}, {}, [("pipeline.unreviewed_merge",
-                                 f"{pin} merged at {head[:7]} {why}; the lead moves {t['key']} by hand",
+                                 f"{pin} merged at {head[:7]} {why}; {who} {t['key']} by hand",
                                  {"pr": pin, "head": head})]
             # CC-075: this merge was approved at this head, so it becomes the anchor (a later reviewed fix replaces an older one).
             work = {"merge": {"pr": pin, "sha": sha, "at": at, "reviewed": True,
@@ -2288,6 +2317,12 @@ class Pipeline:
                 self._flow_set(tid, at, **cols)
             data = {k: (len(v) if isinstance(v, list) else v) for k, v in cols.items()}
             data.update({k: v for k, v in fields.items()})
+            # CC-104 c8: which scope parts really changed (a resubmitted or reordered list is no change), so the
+            # legacy-approval check can tell this event from a no-op. Events written before this key have none.
+            now = {"criteria": cols.get("criteria", f["criteria"]), "requirements": cols.get("requirements", f["requirements"])}
+            data["changed"] = [n for n, a_, b_ in zip(("criteria", "requirements"), flow_mod.scope_parts(f),
+                                                      flow_mod.scope_parts(now)) if a_ != b_] \
+                + (["size"] if cols.get("size", f["size"]) != f["size"] else [])
             if ids_changed:     # new keys beside data.criteria (still the count), so existing readers do not break
                 data.update({k: v for k, v in ids_changed.items() if v})
             # A priority or due date alone is no scope change, and the activity line says what it was.
