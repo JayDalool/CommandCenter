@@ -773,3 +773,67 @@ What it does **not** hold, said plainly:
 - **Who can write a pass.** Every seat runs as the same operating-system user; any process running as that user can
   write a stored pass without a `scope` key straight into tasks.db, and it counts as a pass written before CC-116. The
   API never writes one without it.
+
+## Auto-deploy policy (CC-128, Jay's Dec 6 and Dec 7 decisions; off by default)
+
+What it is: one standing, revocable switch, **CommandCenter only**, that only Jay can set (Developer Unlock). With it on,
+after a Go Live Jay pressed, ccd turns the release check's single verdict into a `deployed` pass or fail record on each
+CommandCenter ticket the release carried, as `system:auto-deploy`, so the verifier seat verifies without a per-ticket
+approval. **ccd deploys, rolls back, merges and restarts nothing**; the PUT route only flips a signed record
+(`PUT /api/release/projects/{project}/policy`, one route in the exact route-table test). GYST and every other project
+have no switch, no automatic write and no new behaviour. tasks.db has no new table or column.
+
+**This is not `policy/projects/commandcenter.toml`'s `deploy = auto` with `auto_rollback`.** That profile line (evaluated
+in shadow, `auto_rollback = false`, not enforced) describes a future policy that needs a working rollback. CC-128's policy
+is narrower: bookkeeping and a handoff to the verifier for a deploy Jay started. `policy/**` is unchanged and
+`auto_rollback` stays false. A policy pass also replaces, for CommandCenter tickets only, the per-ticket "Jay approved
+this live deploy" requirement that `deployed()` still asks of a person (`Pipeline._after_verify`; it counts only while
+the switch is on under the same enable that recorded it). The internal write skips the broker's `deploy.record` shadow
+record.
+
+Checks, and how strong each is (the trust model is the same Unix user, Q3 A: every agent, go-live and ccd run as one
+user, so these are checks against mistakes, stale files, wrong branches and a casual forger, **not against a process of
+that user that is set on forging**):
+
+- **The switch (F2, F4).** Its authority is only the signed audit rows `method=SWITCH` (a method ccd's routes never use; the signature is what
+  makes a row count), read back with the audit chain checked. Each row carries `sig` = HMAC under developer.token of its sequence number and
+  state, made by `DeveloperGate.sign` inside ccd (the token is never read, printed or returned by the code that
+  signs). The row is committed by `Audit.record` before the 200 is sent; if it cannot be written the answer is a 500 and
+  the state is unchanged. The generic audit row written after the response never counts. A row with a missing or wrong
+  signature, a wrong order, a broken chain (a previously valid row included) or no gate to check against reads as **off**
+  and alerts Jay once per start. An agent that can read developer.token can still sign a row: that is the residual
+  same-user risk. Off is also the default and the state after any doubt.
+- **Which release (F1, F3).** ccd records its running commit in its own `daemon.started` event and compares the verdict's
+  `from` with the previous startup's commit. The verdict must be a complete JSON line appended to the release journal
+  after ccd started (file identity and byte offset taken at start; truncation, replacement, a partial or foreign line,
+  more than one release, or more than one healthy line give no pass and alert Jay). The release must also have a launch
+  context file written by go-live.sh right before the restart (`launch_context.py`: branch `main`, the same `to` and
+  `from`, from just before this start) **and** Jay's audited Go Live press for CommandCenter after the previous startup
+  and before this one. A `--branch X --i-know` release, a legacy go-live that left no context and a hand restart are
+  ineligible: the miss alerts Jay and tickets are recorded by hand. A journal line alone proves nothing. Strength: the
+  context is a file the same user can write; the press is an audit row the same user could insert; together they stop
+  every ordinary mistake, not a deliberate forger.
+- **Independent identity.** ccd checks `to` is the commit it runs, `from` is an ancestor, the range is non-empty and at
+  most 5000 commits, the live UI link names the verdict's web release, and for a pass `origin/main` is `to` and main's CI
+  is a green backend and web pair on that exact sha (the same rules as the go-live gate, read again by ccd). It reads
+  refs, the link and the switch again after the slow checks and before writing.
+- **Main moved during the wait (Jay's Q1 A).** A written failure is recorded as `fail` when the launch context, the
+  startup target, the previous startup and the live web all still match, and Jay is told main moved; a pass is refused.
+  If any of those is unproven, ccd only alerts.
+- **Writes (F5).** For each ticket one transaction reads the switch, rechecks eligibility (CommandCenter ticket, merge
+  commit in the range, no existing deploy result, VERIFYING or closed), writes the deploy record and evidence, and
+  writes the `system:auto-deploy` audit row, so a failure writes none of them. A closed ticket keeps its status and gates.
+  An existing result is never overwritten and a replay is a no-op. Off between two tickets stops the second; turning it
+  off and on again is a new enable and never backfills an earlier verdict.
+- **Turned on late.** The policy reads the switch when ccd starts. Switched on after that start, it does nothing for the
+  release already running (no backfill); switched off during the wait, the step records nothing and says nothing (Jay
+  did it). Either way the lead records tickets by hand.
+- **Crash and restart (F1).** A run record (`autodeploy:run` in ccd.db's kv) says waiting, recording or finished. A ccd
+  that starts and finds a run left waiting or recording alerts Jay in Messages and never replays it; a decision that
+  crashes alerts instead of recording.
+- **What the records hold.** Ticket keys, commit ids, web release names, CI run and attempt numbers, the policy id and
+  Jay's enable audit row id. No journal text, no reason, no path.
+- **Turning it off.** `PUT .../policy {"on": false}` (Settings, Live projects and release day) stops later
+  writes at once (it is read inside each ticket's transaction). Nothing already
+  recorded is rolled back; correct a wrong record by hand through the usual ticket steps. A record that is not valid
+  stays off until Jay has looked at it (docs/runbooks/auto-deploy-policy.md).
