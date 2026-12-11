@@ -840,11 +840,11 @@ class LegacyApproval(Base):
         tid = self.ts._id_of(k)
         uc = {x: v for x, v in self.pl._flow(tid)["userCheck"].items() if x not in ("proof", "observations", "ui", "scope")}
         self.pl._flow_set(tid, 1.0, user_check=uc)          # the pass as the old build wrote it
-        self.edit_event(k, {"criteria": 3})                 # an edit the old build let through after the approval
+        self.edit_event(k, {"criteria": 3, "edited": ["c1"]})  # an edit the old build let through after the approval
         self.ts.update(k, {"status": "IN_REVIEW"}, "jay")   # Jay's way out of "proof owed"
+        self.passed(k)                                      # a fresh check with proof at the same head
         self.assertIsNone(self.verdict(k))
         self.assertFalse(any(g.startswith("merge") for g in self.pl.work(k)["confirmed"]))
-        self.passed(k)                                      # a fresh check with proof at the same head
         for _ in range(2):
             self.pl.sync_pr(k, self.pr())
         self.assertEqual(self.status(k), "IN_REVIEW")       # no promotion on the old approval
@@ -852,14 +852,18 @@ class LegacyApproval(Base):
         self.assertEqual(self.status(k), "READY_TO_MERGE")  # a fresh review restores it
 
     def test_every_real_scope_kind_drops_it(self):
-        for data in ({"criteria": 3}, {"requirements": 2}, {"size": "standard"}, {"criteria": 3, "changed": ["criteria"]}):
+        for data in ({"requirements": 2}, {"size": "standard"}, {"criteria": 3, "changed": ["criteria"]},
+                     {"criteria": 3, "edited": ["c1"]}, {"criteria": 3, "added": ["c3"]},
+                     {"criteria": 2, "removed": ["c2"]}):
             with self.subTest(data):
                 k = self.approved_then(data)
                 self.ts.update(k, {"status": "IN_REVIEW"}, "jay")
                 self.assertIsNone(self.verdict(k))
 
     def test_an_edit_before_the_approval_or_a_priority_or_due_edit_keeps_it(self):
-        for label, data, after in (("older edit", {"criteria": 3}, False), ("priority", {"priority": "P1"}, True),
+        for label, data, after in (("older edit", {"criteria": 3}, False),
+                                   ("legacy count alone", {"criteria": 3}, True),
+                                   ("legacy resubmit", {"criteria": 3, "added": [], "edited": [], "removed": []}, True), ("priority", {"priority": "P1"}, True),
                                    ("due", {"dueAt": 99.0}, True),
                                    ("resubmitted", {"criteria": 3, "changed": []}, True)):
             with self.subTest(label):
@@ -867,6 +871,25 @@ class LegacyApproval(Base):
                 self.pl.sync_pr(k, self.pr())
                 self.assertEqual(self.verdict(k), "APPROVE")
                 self.assertEqual(self.status(k), "READY_TO_MERGE")
+
+    def test_a_poll_never_demotes_a_legacy_ready_row_and_the_merge_guard_holds_it(self):
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr=self.pr())
+        tid = self.ts._id_of(k)
+        uc = {x: v for x, v in self.pl._flow(tid)["userCheck"].items() if x not in ("proof", "observations", "ui", "scope")}
+        self.pl._flow_set(tid, 1.0, user_check=uc)          # a pass from before CC-116
+        self.edit_event(k, {"requirements": 2})              # an edit after the approval, from before CC-116
+        before = (self.status(k), self.verdict(k), list(self.pl.work(k)["confirmed"]))
+        n = len(self.ts.get(k)["timeline"])
+        for _ in range(3):
+            self.pl.sync_pr(k, self.pr())
+        self.assertEqual((self.status(k), self.verdict(k), list(self.pl.work(k)["confirmed"])), before)
+        self.assertEqual(len(self.ts.get(k)["timeline"]), n)    # no gate event, no demotion note
+        msg = self.refused(409, self.pl.confirm, k, "merge", "jay")
+        self.assertIn("proof owed", msg)
+
 
     def test_a_pinned_merge_while_proof_is_owed_names_jay_and_leaves_the_row(self):
         k = self.approved()

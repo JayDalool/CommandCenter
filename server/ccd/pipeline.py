@@ -839,6 +839,8 @@ class Pipeline:
                 self.ts._audit(tid, actor, kind, trigger=text, data=data, at=at)
             # CC-116: after the op's own writes and events, so an op that rewrites `confirmed` (a failure gate
             # closing) cannot put a dropped merge OK back, and so a review written here is the "last review".
+            # Read by _settle (kept to its signature): this write recorded a user check.
+            self._fresh_check = any(e[0] == "pipeline.user_checked" for e in events)
             more, more_events = self._settle(tid, before, at, any(c["field"] == "status" for c in changes))
             self.ts._touch(tid, at)
             self.ts._commit()
@@ -887,11 +889,15 @@ class Pipeline:
             d = json.loads(data or "{}")
             if kind == "pipeline.intake":
                 return True
-            # An event from before the "changed" key counts when it names a scope part: it may have been a no-op,
-            # but it is the one case where holding the approval for a fresh review is the safe error.
-            if d["changed"] if "changed" in d else any(k in d for k in ("criteria", "requirements", "size")):
+            # An event from before the "changed" key: a criteria count alone is also written by a resubmitted or
+            # reordered list, so only CC-100's id lists (added, edited, removed) prove a criteria edit. Requirements
+            # and size carry no such evidence; their presence counts (size is only written when it differs).
+            if d["changed"] if "changed" in d else (
+                    any(d.get(k) for k in ("added", "edited", "removed")) or "requirements" in d or "size" in d):
                 return True
         return False
+
+    _fresh_check = False
 
     def _settle(self, tid, before, at, status_moved):
         """The post-step of every pipeline transaction (and, through TaskStore.update, every hand move): drops what
@@ -926,7 +932,11 @@ class Pipeline:
             return self._drop(tid, w, f, at, status, True,
                               f"scope changed ({', '.join(changed)}): {', '.join(gone)} dropped; a new user check "
                               f"and code review are needed", data)
-        if status in ("IN_REVIEW", "READY_TO_MERGE") and self._approval_predates_scope(tid, w):
+        # Only a hand move or a fresh user check drops it, never a poll or an agent's write: answer 291 says nothing
+        # is demoted at the upgrade. Until then the merge guards hold the row ("proof owed") and sync_pr does not
+        # promote it.
+        if (status_moved or self._fresh_check) and status in ("IN_REVIEW", "READY_TO_MERGE") \
+                and self._approval_predates_scope(tid, w):
             return self._drop(tid, w, f, at, status, False,
                               "the criteria, requirements or size changed after the approval; approval and merge OK "
                               "dropped, a new code review is needed", {"scope": True, "legacy": True, "from": status})
@@ -1329,7 +1339,7 @@ class Pipeline:
                 return {"status": "IN_REVIEW"}, work, [("pipeline.not_ready", f"back to review: {why}", {})]
             if t["status"] == "READY_TO_MERGE" and rv["verdict"] == "APPROVE" and pr.get("head") == rv["head"] \
                     and not w["gate"] and self._gate_due(t, w, rv["head"]) \
-                    and not self._owed(tid, t, head=rv["head"]):
+                    and not self._owed(tid, t, head=rv["head"]) and not self._approval_predates_scope(tid, w):
                 # Ready before the rules changed (or before auto-merge was switched off): the merge gate that
                 # `_ready` opens only on the IN_REVIEW → READY_TO_MERGE move is opened now, so it is in Needs Jay.
                 none = bool(pr.get("ciNone"))
