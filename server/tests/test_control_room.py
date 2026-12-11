@@ -9,7 +9,7 @@ import time
 import unittest
 from pathlib import Path
 
-from ccd import coordid, pty, records, registry
+from ccd import budgets, coordid, pty, records, registry
 from ccd.pipeline import Pipeline, needs_acceptance, visible_stage  # noqa: F401
 from ccd.tasks import TaskError
 
@@ -1101,6 +1101,88 @@ class ControlRoomApi(PipelineApi):
         r = self.client.post("/api/tasks/SV-057/work/deploy-request", headers=dict(JSON, **{"x-ccd-actor": "agent:coordinator"}),
                              content=json.dumps({"env": "live", "what": "second", "verification": "verifier pass"}))
         self.assertEqual(r.status_code, 200, r.text)
+
+    def test_c4_steps_remain_available_during_a_full_budget_hold(self):
+        self.tickets.create("samvision", "Feature", number=56, description="Improve the results", priority="HIGH")
+        intake = self.step("intake", {"size": "standard", "criteria": ["Show the results"]})
+        self.assertEqual(intake.status_code, 200, intake.text)
+        self.tickets.create("samvision", "Concurrent task", number=57, status="IN_PROGRESS")
+        self.tickets.create("samvision", "Unhealthy preview", number=58, status="VERIFYING")
+        self.enable_full_budget_hold()
+        dev = dict(JSON, **self.dev())
+        agent = dict(JSON, **{"x-ccd-actor": "agent:coordinator"})
+        head = "94" * 20
+        start = {"branch": "SV-056-feature", "worktree": "/srv/server/worktrees/sv/SV-056"}
+
+        def check_steps(cases, key="SV-056"):
+            for op, body, actor in cases:
+                with self.subTest(step=op):
+                    response = self.post(f"/api/tasks/{key}/work/{op}", body, dict(agent, **{"x-ccd-actor": actor}))
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertNotIn("needsApproval", response.json())
+
+        check_steps((
+            ("plan", {"plan": {"summary": "Show the results"}, "session": "inv-1"}, "agent:planner"),
+            ("plan-review", {"verdict": "APPROVE", "note": "ok", "session": "tr-1"}, "agent:tech-reviewer"),
+        ))
+        with self.subTest(step="start"):
+            response = self.step("start", start)
+            self.assertEqual(response.status_code, 409, response.text)
+            self.assertIn("Budget hold", response.json()["error"])
+            self.assertEqual(self.status(), "READY_TO_IMPLEMENT")
+        # An owner start lets the fixture reach the later stages without granting the agent a budget exception.
+        response = self.step("start", start, "jay")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.at_head(head)
+        self.poll()
+        check_steps((
+            ("user-check", {"result": "pass", "head": head, "note": "Tried it", "session": "ur-1",
+                            "criteria": ["c1=pass"]}, "agent:user-reviewer"),
+            ("review", {"verdict": "APPROVE", "head": head, "session": "cr-1"}, "agent:reviewer"),
+        ))
+        with self.subTest(step="merge"):
+            response = self.post("/api/jay/merge", {"project": "samvision", "items": [{"key": self.key, "head": head}]}, dev)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual([item["key"] for item in response.json()["merging"]], [self.key])
+            self.assertEqual(response.json()["errors"], [])
+        self.gh.data["samvision"]["prs"] = []
+        self.gh.data["samvision"]["merged"] = [{"number": 156, "title": "SV-056: Feature", "url": "u",
+                                                "baseRefName": "main", "mergedAt": "2026-10-03T00:00:00Z",
+                                                "mergeCommit": {"oid": "f" * 40}}]
+        self.poll()
+        check_steps((
+            ("deploy-request", {"env": "live", "what": "Feature", "verification": "Check health"}, "agent:coordinator"),
+        ))
+        with self.subTest(step="go-live"):
+            response = self.post("/api/jay/go-live", {"project": "samvision", "keys": [self.key]}, dev)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["approved"], [self.key])
+            self.assertEqual(response.json()["errors"], [])
+        check_steps((
+            ("deployed", {"env": "live", "result": "pass", "evidence": "Health check passed"}, "agent:coordinator"),
+            ("verify", {"result": "pass", "evidence": "Results rendered"}, "agent:verifier"),
+            ("close", {"note": "Verified the results after deploy"}, "agent:coordinator"),
+        ))
+        check_steps((
+            ("handoff", {"done": "Investigated", "next": "Review the evidence"}, "agent:coordinator"),
+            ("ask", {"questions": ["Which output format?"]}, "agent:coordinator"),
+            ("reply", {"text": "The preview also supports CSV."}, "agent:coordinator"),
+            ("evidence", {"kind": "test", "ref": "unit suite"}, "agent:implementer"),
+            ("writer", {"owner": "codex"}, "agent:implementer"),
+            ("block", {"reason": "Waiting for the output format"}, "agent:coordinator"),
+        ), key="SV-057")
+        with self.subTest(step="rollback"):
+            # Rollback is a safety kind. ccd records the failed deployment and restored health as evidence.
+            self.assertTrue(budgets.would_start({"kind": "rollback", "project": "samvision", "billable": True},
+                                               {("company", "*")})["start"])
+            response = self.post("/api/tasks/SV-058/work/deploy-request",
+                                 {"env": "preview", "what": "Preview", "verification": "Check health"}, agent)
+            self.assertEqual(response.status_code, 200, response.text)
+            response = self.post("/api/tasks/SV-058/work/deployed",
+                                 {"env": "preview", "result": "fail", "evidence": "Rolled back and restored health"}, agent)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["status"], "BLOCKED")
+        self.assertFalse(any(event["kind"] == "budget.over_budget_press" for event in self.store.since(0)))
 
     def test_go_live_approves_pending_live_deploys_and_asks_only_for_a_prepared_deploy(self):
         self.night()

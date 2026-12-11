@@ -3018,7 +3018,7 @@ class Daemon(LeadChat, HqDaemon):
         if actor == "jay" or not self.budget_holds_on:
             return
         fields = fields or {}
-        # CC-086 R1: without a pipeline record, PATCH can otherwise make new work look already started at 95%.
+        # CC-086: a legacy status edit can start work without going through the pipeline.
         starts_work = (op == "edit" and fields.get("status") in workmode_mod.STARTED
                        and ticket.get("status") not in workmode_mod.STARTED)
         if op in ("edit", "criteria") and not starts_work:
@@ -3048,7 +3048,7 @@ class Daemon(LeadChat, HqDaemon):
             allowed = True
         elif level >= 95 and (starts_work or op in ("intake", "start")):
             allowed = False
-        elif op in ("edit", "criteria"):
+        elif op in ("edit", "criteria") and not starts_work:
             allowed = True
         else:
             allowed = workmode_mod.budget_movable(ticket, level)

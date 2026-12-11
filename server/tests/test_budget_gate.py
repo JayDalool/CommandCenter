@@ -179,6 +179,31 @@ class BudgetGate(ApiBase):
             self.assertTrue(night.active("samvision"))
             self.daemon.night = None
 
+    def test_patch_start_obeys_the_80_percent_priority_rule(self):
+        self.budget(40)
+        self.assertEqual(self.daemon.budget_level("samvision"), 80)
+        agent = dict(JSON, **{"x-ccd-actor": "agent:coordinator"})
+        for priority, extra, expected in (
+            ("LOW", {}, 409),
+            ("MEDIUM", {}, 409),
+            ("NO_PRIORITY", {}, 409),
+            ("HIGH", {}, 200),
+            ("LOW", {"type": "SECURITY"}, 200),
+            ("LOW", {"labels": ["live"]}, 200),
+        ):
+            with self.subTest(priority=priority, fields=extra):
+                ticket, _ = self.tickets.create("samvision", "Work", status="RESEARCHING", priority=priority, **extra)
+                key = ticket["key"]
+                response = self.client.patch(f"/api/tasks/{key}", json={"status": "IN_PROGRESS"}, headers=agent)
+                self.assertEqual(response.status_code, expected, response.text)
+                stored = self.tickets.get(key)
+                if expected == 409:
+                    self.assertIn("Budget hold", response.json()["error"])
+                    self.assertEqual((stored["status"], stored["startedAt"]), (ticket["status"], ticket["startedAt"]))
+                else:
+                    self.assertEqual(stored["status"], "IN_PROGRESS")
+                    self.assertIsNotNone(stored["startedAt"])
+
     def test_researching_urgent_ticket_cannot_open_an_agent_seat_at_95_percent(self):
         use(self.tickets.db, time.time(), 95, project="commandcenter")
         self.tickets.add_budget_change("jay", "hq", "settings", settings())
@@ -192,7 +217,8 @@ class BudgetGate(ApiBase):
                 r = self.client.patch(route, json={"status": status}, headers=agent)
                 self.assertEqual(r.status_code, 409, r.text)
                 self.assertIn("Estimate", r.json()["error"])
-        self.assertEqual(self.tickets.get(ticket["key"])["status"], "RESEARCHING")
+        stored = self.tickets.get(ticket["key"])
+        self.assertEqual((stored["status"], stored["startedAt"]), ("RESEARCHING", ticket["startedAt"]))
         for op, body in (("role", {"role": "implementer"}), ("rework", {"reason": "Fix"}),
                          ("replan", {"reason": "New finding"})):
             with self.subTest(op=op):
