@@ -153,7 +153,7 @@ class AutoDeploy:
         self.releases, self.event, self.on_result, self.git = releases, event, on_result, git
         self.journal_path, self.context_path, self.web_link = str(journal_path), str(context_path), str(web_link)
         self.ci, self.clock, self.mono, self.margin = ci, clock, mono, margin
-        self.commit = self.prev_commit = self.prev_at = self.start_at = self.auth = self.cursor = None
+        self.commit = self.prev_commit = self.prev_at = self.start_at = self.auth = self.cursor = self.ctx = None
         self.deadline = 0.0
         self.blockers = []
         self.done = True
@@ -211,6 +211,9 @@ class AutoDeploy:
             pass
         self.auth = self.switch.read(full=True)
         self.cursor = self._journal_stat()
+        # Snapshot with the journal cursor (F1-F3, Codex review P3): the file is replaced by the next Go Live, so what
+        # prepare() matches against the verdict is the context this process started under, not whatever is on disk later.
+        self.ctx = launch_context.read(self.context_path)
         self.deadline = self.mono() + release_check.GRACE_S + release_check.WINDOW_S + release_check.SLACK_S + self.margin
         self.done = True
         if self.auth["invalid"]:
@@ -310,7 +313,7 @@ class AutoDeploy:
                 return self._stop("the verdict is not for the commit ccd is running")
             if not SHA_RE.fullmatch(from_ or "") or from_ != self.prev_commit or not WEB_RE.fullmatch(web or ""):
                 return self._stop("the verdict's previous release does not match ccd's previous start")
-            ctx = launch_context.read(self.context_path)
+            ctx = self.ctx
             if (ctx is None or ctx["branch"] != "main" or ctx["to"] != to or ctx["from"] != from_ or ctx["web"] != web
                     or not (self.start_at - CONTEXT_SLACK_S <= ctx["at"] <= self.start_at + 5)):
                 return self._stop("it was not launched by a main Go Live (no matching launch context)")

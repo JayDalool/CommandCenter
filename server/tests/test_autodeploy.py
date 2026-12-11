@@ -346,6 +346,24 @@ class Flow(Base):
         self.assertEqual(self.ad.prepare(), {"done": True})                # replay is a no-op
         self.assertEqual(self.ts.db.execute("SELECT COUNT(*) FROM ticket_evidence WHERE kind='deploy'").fetchone()[0], n)
 
+    def test_a_context_changed_after_startup_does_not_change_what_the_decision_uses(self):
+        # Codex review P3: the context is read once at startup; a later Go Live replacing or removing the file
+        # cannot turn a matching release into a refusal, nor a foreign one into a pass.
+        self.context_file()
+        self.start()
+        self.append(self.line())
+        self.context_file(branch="feature")                    # a later non-main Go Live at the same sha
+        r = self.decide()
+        self.assertEqual(r["recorded"], self.keys[:2])
+        # and the other way: no context at startup, a matching one written afterwards
+        os.unlink(self.context)
+        self.ad.done = False
+        self.start()
+        self.context_file()
+        self.append(self.line())
+        self.assertEqual(self.ad.prepare(), {"done": True})
+        self.assertIn("no matching launch context", self.notes())
+
     def test_a_written_failure_records_fail_and_alerts_even_when_main_moved(self):
         self.context_file()
         self.start()
