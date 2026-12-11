@@ -179,6 +179,35 @@ class BudgetGate(ApiBase):
             self.assertTrue(night.active("samvision"))
             self.daemon.night = None
 
+    def test_held_ticks_and_refused_start_send_no_pane_input(self):
+        self.budget(100)
+        ticket, _ = self.tickets.create("samvision", "Ordinary work", status="READY_TO_IMPLEMENT", priority="HIGH")
+        key = ticket["key"]
+        agent = dict(JSON, **{"x-ccd-actor": "agent:coordinator"})
+        self.fake.tails["wE:p2"] = "╭" + "─" * 20 + "╮\n│ > " + " " * 16 + "│\n╰" + "─" * 20 + "╯"
+        pane_writes = {"agent.prompt", "pane.send_text", "pane.send_keys", "pane.close", "agent.interrupt"}
+        with tempfile.TemporaryDirectory() as root:
+            work = self.daemon.work = workmode.WorkMode(root + "/work.json")
+            night = self.daemon.night = nightshift.NightShift(root)
+            self.addCleanup(setattr, self.daemon, "night", None)
+            work.set("samvision", True)
+            work.state["samvision"]["idleSince"] = time.time() - 3600
+            self.assertEqual([row["key"] for row in self.daemon.work_next("samvision")], [key])
+            self.assertEqual(self.daemon.budget_level("samvision"), 100)
+            before = len(self.fake.calls)
+
+            self.client.portal.call(self.daemon.work_tick)
+            self.assertEqual(work.get("samvision")["why"], "budget hold")
+            night.start("samvision")
+            night.state["samvision"]["idleSince"] = time.time() - 3600
+            self.client.portal.call(self.daemon.night_tick)
+            self.assertEqual(night.get("samvision")["lastSkip"], "budget hold")
+            response = self.post(f"/api/tasks/{key}/work/start",
+                                 {"branch": f"{key}-work", "worktree": f"/srv/w/{key}"}, agent)
+            self.assertEqual(response.status_code, 409, response.text)
+            self.assertIn("Budget hold", response.json()["error"])
+            self.assertEqual([method for method, _ in self.fake.calls[before:] if method in pane_writes], [])
+
     def test_patch_start_obeys_the_80_percent_priority_rule(self):
         self.budget(40)
         self.assertEqual(self.daemon.budget_level("samvision"), 80)
