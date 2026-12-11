@@ -2,6 +2,7 @@
 
 Screens Jay must check. Newest first. Delete a line when it's done.
 
+- [ ] CC-135 · Classic on the iPhone: Menu opens nav; Needs You, ticket fit · http://127.0.0.1:7777/#/dashboard
 - [ ] CC-122 · QC: pass a shipped card, and fail one with a note (a fail goes to the lead once) · http://127.0.0.1:7777/#/qc
 - [ ] CC-085 · Weekly quiet-ticket list in Messages: keys and links, no titles · http://127.0.0.1:7777/#/messages
 - [ ] CC-064 · Budgets: set weekly amount, move sliders, save · http://127.0.0.1:7777/#/budgets
