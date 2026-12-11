@@ -355,6 +355,9 @@ class Pipeline:
         self.auto_merge = False
         # The release window (ccd/release.py, set by the daemon): a live project's live deploys wait for it.
         self.releases = None
+        # CC-128: reads the auto-deploy switch (ccd/autodeploy.py Switch.read, set by the daemon). None = no policy,
+        # so no automatic record is ever written or honoured.
+        self.auto_authority = None
         # CC-116: what TaskStore.update settled after its COMMIT, as (ticket, changes, events), for the daemon to
         # announce (Daemon._announce empties it). Filled only after the commit: a rolled-back edit leaves nothing.
         self.settled = []
@@ -1452,7 +1455,13 @@ class Pipeline:
 
         def fn(tid, t, w, at):
             self._need(t, ("VERIFYING",), "verification")
-            work = {"verification": {"result": result, "evidence": evidence, "at": at, "by": actor},
+            ev = evidence
+            auto = (w.get("deploy") or {}).get("auto") or {}
+            if result == "pass" and auto.get("policy"):
+                # CC-128 c4: a verification of an automatic deploy record names the policy and the release it came from.
+                tag = f" [policy {auto['policy']}; release {str(auto.get('to') or '')[:12]}]"
+                ev = evidence[:2000 - len(tag)] + tag
+            work = {"verification": {"result": result, "evidence": ev, "at": at, "by": actor},
                     "roles": self._role(w, "verifier", model, session, at)}
             if result == "fail":
                 reason = f"verification failed: {evidence}"[:300]
@@ -1464,11 +1473,85 @@ class Pipeline:
             return status, work, [("pipeline.verified", "verification passed", {"verify": "pass"})] + events
         return self._tx(key, actor, fn)
 
+    def _auto_deploy_ok(self, w):
+        """CC-128: the deploy record in `w` is a policy pass and the policy is on, under the same enable, right now.
+        Only then does it stand in for Jay's deploy gate. Off (or off and on again) means the gate opens as usual."""
+        d = w.get("deploy") or {}
+        a = d.get("auto") or {}
+        if d.get("result") != "pass" or not a.get("policy") or self.auto_authority is None:
+            return False
+        try:
+            cur = self.auto_authority()
+        except Exception:  # noqa: BLE001 — an unreadable switch is off
+            return False
+        return bool(cur.get("on")) and cur.get("auditId") is not None and cur.get("auditId") == a.get("enableAuditId")
+
+    def auto_deployed(self, key, result, release, audit=None):
+        """CC-128: record one automatic deployed pass or fail for a ticket the release carried, as system:auto-deploy.
+        One transaction (F5): the switch is read, eligibility is rechecked, the ticket is written and the system
+        audit row (`audit(ticket, kind, text)`) is written, all under the same write lock. Never overwrites an existing
+        deploy result; a closed ticket keeps its status and gates; only commandcenter tickets whose merge commit is
+        in `release["shas"]` and only while the policy is on under `release["enableAuditId"]`."""
+        if result not in ("pass", "fail"):
+            raise TaskError(400, "result must be pass or fail")
+
+        def fn(tid, t, w, at):
+            if t["project"] != "commandcenter":
+                raise TaskError(409, f"{t['key']} is not a commandcenter ticket")
+            cur = self.auto_authority() if self.auto_authority is not None else {"on": False}
+            if not cur.get("on") or cur.get("auditId") != release.get("enableAuditId"):
+                raise TaskError(409, "auto-deploy is off, or was switched again since this release began")
+            sha = (w.get("merge") or {}).get("sha")
+            if not sha or sha not in release["shas"]:
+                raise TaskError(409, f"{t['key']} has no merge commit in this release")
+            d = w.get("deploy") or {}
+            if d.get("result"):
+                raise TaskError(409, f"{t['key']} already has a deploy result")
+            closed = t["status"] in CLOSED_STATUSES
+            if not closed and t["status"] != "VERIFYING":
+                raise TaskError(409, f"{t['key']} is {t['status']}, not VERIFYING or closed")
+            policy_id = release["policy"]
+            auto = {"policy": policy_id, "enableAuditId": release["enableAuditId"], "from": release["from"],
+                    "to": release["to"], "web": release["web"], "ci": release.get("ci"),
+                    "releasedAt": release.get("releasedAt"), "outsideWindow": bool(release.get("outsideWindow"))}
+            evidence = (f"automatic: policy {policy_id} (enabled by audit row {release['enableAuditId']}); release "
+                        f"{release['from'][:12]}..{release['to'][:12]}, web {release['web']}; the release check "
+                        f"{'passed' if result == 'pass' else 'failed'}"
+                        + (f"; CI run {release['ci']['run']} attempt {release['ci']['attempt']}" if release.get("ci") else "")
+                        + ("; released outside the weekly window" if release.get("outsideWindow") else ""))
+            d = dict(d, env="live", result=result, evidence=evidence, deployedAt=at, deployedBy="system:auto-deploy",
+                     auto=auto)
+            self.db.execute("INSERT INTO ticket_evidence(ticket_id, at, actor, stage, kind, ref, note) "
+                            "VALUES (?,?,?,?,?,?,?)",
+                            (tid, at, "system:auto-deploy", "VERIFY", "deploy", f"live deployment {result} (automatic)",
+                             evidence))
+            events = [("pipeline.auto_deployed", f"automatic live deployment {result} by policy {policy_id}",
+                       {"policy": policy_id, "result": result, "to": release["to"]})]
+            if audit is not None:
+                for kind, text, _data in events:
+                    audit(t, kind, text)
+            if closed:
+                return {}, {"deploy": d}, events
+            if result == "fail":
+                work = {"deploy": dict(d, approvedAt=None)}
+                reason = f"live deployment failed: {evidence}"[:300]
+                work.update(gate="failure", gate_reason=reason, blocked={"stage": "VERIFY", "reason": reason, "at": at})
+                return {"status": "BLOCKED"}, work, events + [("pipeline.blocked", reason, {"stage": "VERIFY"})]
+            work = {"deploy": d}
+            if (w["verification"] or {}).get("result") == "pass":
+                status, more, ev = self._after_verify(t, dict(w, deploy=d))
+                work.update(more)
+                return status, work, events + ev
+            return {}, work, events
+        return self._tx(key, "system:auto-deploy", fn)
+
     def _after_verify(self, t, w):
         pol = policy(t)
         f = self._flow(t["id"])
         risky = f["size"] in flow_mod.SIZES and flow_mod.effective_size(f["size"], pol) == "risky"
         for g, on in (("ui", pol["ui"]), ("deploy", pol["deploy"] or risky)):
+            if g == "deploy" and on and self._auto_deploy_ok(w):
+                continue    # CC-128: Jay's standing policy, on right now under the enable that recorded this pass
             if on and g not in w["confirmed"]:
                 return {}, {"gate": g, "gate_reason": "verified; owner check left"}, \
                     [("pipeline.gate_opened", f"{g} gate", {"gate": g})]

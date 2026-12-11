@@ -201,6 +201,11 @@ class DeveloperGate:
     def _key(self, sid):
         return hmac.new(str(self.secret).encode(), b"ccd-developer-session\0" + sid.encode(), "sha256").hexdigest()
 
+    def sign(self, message):
+        """CC-128: an HMAC of `message` under developer.token, hex. The auto-deploy enable row carries one, so a row
+        written without the secret (a plain INSERT into audit_events) is not believed. The secret is never returned."""
+        return hmac.new(str(self.secret).encode(), b"ccd-sign\0" + bytes(message), "sha256").hexdigest()
+
     def _file_check(self):
         """Ties the file to this developer.token without holding it: an HMAC of a fixed string."""
         return hmac.new(str(self.secret).encode(), b"ccd-developer-sessions-file", "sha256").hexdigest()
