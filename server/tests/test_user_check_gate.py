@@ -534,6 +534,25 @@ class ScopeEdits(Gate):
                     self.poll(k)                                    # and the poll does not bring it back
                     self.assertEqual(self.status(k), "IN_REVIEW")
 
+    def test_a_scope_edit_in_verifying_or_blocked_from_verify_drops_check_approval_and_ok(self):
+        """CC-104 plan 7: Jay's hand move to Verifying (or Blocked from it) with no recorded merge of the reviewed PR
+        must not shelter the old pass: a real scope edit there drops all three, and a way back needs a fresh check."""
+        for where in ("VERIFYING", "BLOCKED"):
+            with self.subTest(where):
+                k = self.ready()
+                self.hand(k, "VERIFYING")
+                if where == "BLOCKED":
+                    self.hand(k, "BLOCKED")
+                self.edit(k, requirements=["a new requirement"])
+                self.hand(k, "IN_REVIEW")
+                s = self.state(k)
+                self.assertIsNone(s["check"])
+                self.assertIsNone(s["verdict"])
+                self.assertFalse(self.merge_ok(k))
+                self.poll(k)
+                self.assertEqual(self.status(k), "IN_REVIEW")
+                self.assertEqual(self.stage(k), "userCheck")
+
     def test_an_unsized_ticket_that_gets_sized_drops_its_approval(self):
         k = self.ticket()
         self.pl.plan(k, {"summary": "x"}, "agent:planner")

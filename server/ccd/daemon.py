@@ -3997,7 +3997,10 @@ class Daemon(LeadChat, HqDaemon):
                     f = self.pipeline._flow(tid)
                     uc = f.get("userCheck") or {}
                     if uc:
-                        owed = flow_mod.user_check_owed(f, head=uc.get("head"))
+                        # CC-104: the label's UI requirement counts here too, so QC agrees with the guards.
+                        tickets = getattr(self.pipeline, "ts", None)
+                        owed = flow_mod.user_check_owed(f, head=uc.get("head"),
+                                                        ui=bool(tickets and pipeline_mod.policy(tickets.get(key)).get("ui")))
                         checks[key] = {"by": uc.get("by"), "head": uc.get("head"), "owed": owed}
             shots = {}
             for key, ref in db.execute(
