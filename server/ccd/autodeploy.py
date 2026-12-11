@@ -30,7 +30,8 @@ POLICY_ID = "commandcenter-auto-deploy-v1"
 METHOD = "SWITCH"                  # a method ccd's routes never use; the HMAC in the row is what makes it count
 SWITCH_PATH = "/api/release/projects/commandcenter/policy"
 PRESS_PATH = "/api/jay/go-live"    # Jay's audited Go Live press (daemon.act_go_live, via the generic audit row)
-SWITCH_RE = re.compile(r"auto-deploy (on|off) seq=([1-9][0-9]{0,8}) at=([0-9]{1,12}) sig=([0-9a-f]{64})")
+SWITCH_RE = re.compile(r"auto-deploy (on|off) seq=([1-9][0-9]{0,8}) at=([0-9]{1,12}) prev=([0-9a-f]{64}) sig=([0-9a-f]{64})")
+GENESIS = "0" * 64                 # the prev of a row that starts a record (the first ever, or Jay's re-sign after a rotation)
 SWITCH_ACTOR = "jay"
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 WEB_RE = re.compile(r"[A-Za-z0-9._-]{1,120}")
@@ -56,10 +57,10 @@ class Switch:
         self.audit, self.signer, self.profile_hash = audit, signer, profile_hash
 
     @staticmethod
-    def message(seq, on, actor, at):
-        # The signature covers every field the reader trusts (sequence, state, actor, time), not just seq and state:
-        # a row's meaning cannot be changed or an old "on" row re-stamped without the developer token (L2).
-        return f"auto-deploy|{seq}|{'on' if on else 'off'}|{actor}|{int(at)}"
+    def message(seq, on, actor, at, prev=GENESIS):
+        # The signature covers every field the reader trusts (sequence, state, actor, time) and the previous row's
+        # signature, so a row cannot be re-stamped, replayed, or kept after a row before it was removed (L2).
+        return f"auto-deploy|{seq}|{'on' if on else 'off'}|{actor}|{int(at)}|{prev}"
 
     def read(self, full=False):
         """{on, auditId, invalid}. `full` walks the whole audit chain (startup, GET, PUT) so an edit to a row that was
@@ -67,7 +68,7 @@ class Switch:
         def off(why):
             return {"on": False, "auditId": None, "invalid": why}
         try:
-            rows = self.audit.db.execute("SELECT id, actor, verified, status, summary FROM audit_events "
+            rows = self.audit.db.execute("SELECT id, actor, verified, status, summary, at FROM audit_events "
                                          "WHERE method=? ORDER BY id", (METHOD,)).fetchall()
             if not rows:
                 return {"on": False, "auditId": None, "invalid": None}
@@ -75,18 +76,28 @@ class Switch:
                 return off("ccd has no developer token to check the signature with")
             if not self.audit.verify(full=full)["ok"]:
                 return off("the audit chain is broken")
-            on, last_id = False, None
-            for n, (rid, actor, verified, status, summary) in enumerate(rows, 1):
+            # Jay's re-sign after a token rotation starts a new record (prev=GENESIS); older rows are history and read as
+            # off. A row that starts a record without Jay's signature is still the newest start, so it fails closed.
+            start = 0
+            for i, row in enumerate(rows):
+                m0 = SWITCH_RE.fullmatch(row[4] or "")
+                if m0 and m0.group(4) == GENESIS:
+                    start = i
+            on, last_id, prev = False, None, GENESIS
+            for n, (rid, actor, verified, status, summary, row_at) in enumerate(rows[start:], 1):
                 m = SWITCH_RE.fullmatch(summary or "")
                 if not m or actor != SWITCH_ACTOR or not verified or status != 200:
                     return off(f"audit row {rid} is not a switch row Jay made")
-                state, seq, at, sig = m.group(1) == "on", int(m.group(2)), int(m.group(3)), m.group(4)
-                if seq != n:
+                state, seq, at, row_prev, sig = m.group(1) == "on", int(m.group(2)), int(m.group(3)), m.group(4), m.group(5)
+                if seq != n or row_prev != prev:
                     return off(f"audit row {rid} is out of order")
-                if not hmac.compare_digest(sig, self.signer(self.message(seq, state, actor, at))):
+                # A copy of an old row (a record-starting one has a fixed prev) keeps its old time, so it cannot pass as new.
+                if abs(float(row_at) - at) > 5:
+                    return off(f"audit row {rid} was not written when it says")
+                if not hmac.compare_digest(sig, self.signer(self.message(seq, state, actor, at, row_prev))):
                     return off(f"audit row {rid} has a wrong signature")
-                on, last_id = state, rid
-            return {"on": on, "auditId": last_id if on else None, "invalid": None}
+                on, last_id, prev = state, rid, sig
+            return {"on": on, "auditId": last_id if on else None, "invalid": None, "seq": n, "sig": prev}
         except Exception:  # noqa: BLE001 — an unreadable record is off
             return off("the stored record could not be read")
 
@@ -99,16 +110,21 @@ class Switch:
         if cur["invalid"]:
             if not on:
                 return cur          # already off; there is nothing to write over a record Jay has not looked at
-            raise SwitchError(409, f"the stored record is not valid ({cur['invalid']}); "
-                                   "look at docs/runbooks/auto-deploy-policy.md before switching it on")
-        if cur["on"] == on:
+            # Jay's On over a record that is not valid (a rotated developer.token, a stray row) re-signs: a new row with
+            # prev=GENESIS starts a record and every older row reads as history. Only Developer Unlock reaches here.
+            if cur["invalid"] == "the audit chain is broken":
+                raise SwitchError(409, "the audit chain is broken; a new switch row cannot fix that. "
+                                       "Look at docs/runbooks/auto-deploy-policy.md")
+            seq, prev = 1, GENESIS
+        elif cur["on"] == on:
             return cur
-        seq = self.audit.db.execute("SELECT COUNT(*) FROM audit_events WHERE method=?", (METHOD,)).fetchone()[0] + 1
+        else:
+            seq, prev = (cur.get("seq") or 0) + 1, cur.get("sig") or GENESIS
         at = int(self.audit.clock())
-        sig = self.signer(self.message(seq, on, SWITCH_ACTOR, at))
+        sig = self.signer(self.message(seq, on, SWITCH_ACTOR, at, prev))
         try:
             self.audit.record(actor=SWITCH_ACTOR, verified=True, via="developer", method=METHOD, path=SWITCH_PATH, status=200,
-                              project=PROJECT, summary=f"auto-deploy {'on' if on else 'off'} seq={seq} at={at} sig={sig}",
+                              project=PROJECT, summary=f"auto-deploy {'on' if on else 'off'} seq={seq} at={at} prev={prev} sig={sig}",
                               profile_hash=self.profile_hash)
         except Exception:  # noqa: BLE001
             raise SwitchError(500, "the audit row could not be saved; the switch is unchanged")

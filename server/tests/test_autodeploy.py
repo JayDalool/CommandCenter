@@ -92,20 +92,72 @@ class SwitchTests(Base):
         self.assertEqual(e.exception.status, 500)
         self.assertFalse(sw.read()["on"])
 
-    def test_a_forged_row_with_a_wrong_or_missing_signature_reads_off(self):
+    def test_a_forged_row_with_a_wrong_signature_reads_off_until_jay_signs_again(self):
         self.audit.record(actor="jay", verified=True, via="developer", method="SWITCH", path=autodeploy.SWITCH_PATH,
-                          status=200, summary="auto-deploy on seq=1 at=10 sig=" + "0" * 64)
+                          status=200, summary="auto-deploy on seq=1 at=10 prev=" + "0" * 64 + " sig=" + "0" * 64)
         r = self.switch.read(full=True)
         self.assertFalse(r["on"])
         self.assertIn("wrong signature", r["invalid"])
-        with self.assertRaises(SwitchError) as e:
-            self.switch.turn(True)
-        self.assertEqual(e.exception.status, 409)
         self.assertFalse(self.switch.turn(False)["on"])                     # off over a bad record is a no-op
+        self.assertEqual(self.ts.db.execute("SELECT COUNT(*) FROM audit_events WHERE method='SWITCH'").fetchone()[0], 1)
+        # CC-128: Jay's On re-signs with the current developer.token; the forged row is history, never believed
+        now = self.switch.turn(True)
+        self.assertTrue(now["on"])
+        self.assertEqual(self.ts.db.execute("SELECT COUNT(*) FROM audit_events WHERE method='SWITCH'").fetchone()[0], 2)
+        self.assertTrue(self.switch.read(full=True)["on"])
+        self.assertFalse(self.switch.turn(False)["on"])
+        self.assertTrue(self.switch.turn(True)["on"])
+
+    def test_after_a_token_rotation_the_old_rows_read_off_and_jay_signs_again(self):
+        self.switch.turn(True)
+        self.assertTrue(self.switch.read(full=True)["on"])
+
+        def sign2(msg):
+            return hmac.new(b"rotated-secret", b"ccd-sign\0" + msg.encode(), hashlib.sha256).hexdigest()
+        rotated = Switch(self.audit, sign2)
+        r = rotated.read(full=True)
+        self.assertFalse(r["on"])
+        self.assertIn("wrong signature", r["invalid"])
+        self.assertTrue(rotated.turn(True)["on"])                            # a new row, signed with the new token
+        self.assertTrue(rotated.read(full=True)["on"])
+        self.assertFalse(self.switch.read(full=True)["on"])                  # the old token no longer reads it
+        self.assertFalse(rotated.turn(False)["on"])
+        self.assertTrue(rotated.turn(True)["on"])
+
+    def test_a_row_removed_from_the_middle_fails_closed(self):
+        # CC-128 review L2: each row signs the previous row's signature. Taking a row out (here with the audit
+        # triggers dropped and the audit chain re-made, the strongest same-user attempt) leaves a gap the switch sees.
+        self.switch.turn(True)
+        self.switch.turn(False)
+        self.switch.turn(True)
+        ids = [r[0] for r in self.ts.db.execute("SELECT id FROM audit_events WHERE method='SWITCH' ORDER BY id")]
+        for (name,) in self.ts.db.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='audit_events'").fetchall():
+            self.ts.db.execute(f"DROP TRIGGER {name}")
+        self.ts.db.execute("DELETE FROM audit_events WHERE id=?", (ids[1],))
+        # the audit chain would also notice; take it out of the picture so this proves the switch's own check
+        self.switch.audit = type("NoChain", (), {"db": self.ts.db, "clock": self.audit.clock,
+                                                 "verify": staticmethod(lambda full=False: {"ok": True}),
+                                                 "record": self.audit.record})()
+        r = self.switch.read(full=True)
+        self.assertFalse(r["on"])
+        self.assertIn("out of order", r["invalid"])
+
+    def test_deleting_the_newest_rows_is_not_detected_in_this_slice(self):
+        # Stated plainly in docs/SECURITY.md: a same-user process that removes the newest rows restores the earlier state.
+        self.switch.turn(True)
+        self.switch.turn(False)
+        newest = self.ts.db.execute("SELECT MAX(id) FROM audit_events WHERE method='SWITCH'").fetchone()[0]
+        for (name,) in self.ts.db.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='audit_events'").fetchall():
+            self.ts.db.execute(f"DROP TRIGGER {name}")
+        self.ts.db.execute("DELETE FROM audit_events WHERE id=?", (newest,))
+        self.switch.audit = type("NoChain", (), {"db": self.ts.db, "clock": self.audit.clock,
+                                                 "verify": staticmethod(lambda full=False: {"ok": True}),
+                                                 "record": self.audit.record})()
+        self.assertTrue(self.switch.read(full=True)["on"])
 
     def test_a_replayed_old_on_row_fails(self):
-        # L2: the signature covers seq, state, actor and time. An old "on" row copied to a later turn keeps its old
-        # time and seq, so no field can be changed without the signature failing.
+        # L2: the signature covers seq, state, actor, time and the previous row's signature, and the row must have
+        # been written when it says. A copy of an old "on" row keeps its old time, so it cannot pass as a new one.
         self.switch.turn(True)
         old = self.ts.db.execute("SELECT summary FROM audit_events WHERE method='SWITCH'").fetchone()[0]
         self.switch.turn(False)
@@ -119,22 +171,25 @@ class SwitchTests(Base):
                      status=200, summary=bad)
             r = Switch(a, sign).read(full=True)
             self.assertFalse(r["on"])
-        # the same old row replayed after an "off": the chain says off, the copy must not turn it back on
+        # the same old row replayed later, after an "off": the copy must not turn it back on
+        clock = Clock(10.0)
         ts = TaskStore(":memory:", PROJECTS)
-        a = audit_mod.Audit(ts.db, clock=self.clock)
+        a = audit_mod.Audit(ts.db, clock=clock)
         sw = Switch(a, sign)
         sw.turn(True)
+        clock.t = 100.0
         sw.turn(False)
+        clock.t = 500.0
         a.record(actor="jay", verified=True, via="developer", method="SWITCH", path=autodeploy.SWITCH_PATH,
                  status=200, summary=old)
         r = sw.read(full=True)
         self.assertFalse(r["on"])
-        self.assertIn("out of order", r["invalid"])
+        self.assertIn("not written when it says", r["invalid"])
 
     def test_a_row_by_someone_else_or_unverified_reads_off(self):
         seq_sig = sign(Switch.message(1, True, "agent:coordinator", 10))
         self.audit.record(actor="agent:coordinator", verified=True, via="token", method="SWITCH", path="/x", status=200,
-                          summary=f"auto-deploy on seq=1 at=10 sig={seq_sig}")
+                          summary=f"auto-deploy on seq=1 at=10 prev={'0' * 64} sig={seq_sig}")
         self.assertFalse(self.switch.read()["on"])
         self.assertIn("not a switch row Jay made", self.switch.read()["invalid"])
 
@@ -517,14 +572,14 @@ class Flow(Base):
 
     def test_an_invalid_switch_record_alerts_once_at_start_and_never_schedules_a_decision(self):
         self.audit.record(actor="jay", verified=True, via="developer", method="SWITCH", path="/x", status=200,
-                          summary="auto-deploy on seq=9 at=10 sig=" + "0" * 64)
+                          summary="auto-deploy on seq=9 at=10 prev=" + "0" * 64 + " sig=" + "0" * 64)
         self.start()
         self.assertEqual(len(self.chat.sent), 1)
         self.assertEqual(self.ad.prepare(), {"done": True})
 
-    def test_a_stray_switch_row_fails_closed_and_alerts_jay_and_even_off_cannot_clear_it(self):
-        # CC-128 review: a bad SWITCH row (or one left after a developer.token change) leaves the policy off with
-        # Jay told; nothing in the product rewrites it, so the runbook's recovery step is the only way back.
+    def test_a_stray_switch_row_fails_closed_and_alerts_jay_until_jay_signs_again(self):
+        # CC-128 review: a bad SWITCH row leaves the policy off with Jay told; only Jay's On (a new signed row that
+        # starts a record) brings it back, and the stray row is then history.
         self.audit.record(actor="jay", verified=True, via="developer", method="SWITCH", path="/x", status=200,
                           summary="not a switch row at all")
         r = self.start()
@@ -533,12 +588,11 @@ class Flow(Base):
         self.assertIn("not valid", self.notes())
         self.assertIn("docs/runbooks/auto-deploy-policy.md", self.notes())
         self.assertFalse(self.switch.read(full=True)["on"])
-        with self.assertRaises(SwitchError) as e:
-            self.switch.turn(True)
-        self.assertEqual(e.exception.status, 409)
-        self.assertFalse(self.switch.turn(False)["on"])
+        self.assertFalse(self.switch.turn(False)["on"])                     # off writes nothing over it
         self.assertEqual(self.ad.prepare(), {"done": True})
         self.assertEqual(set(self.deploys().values()), {None})
+        self.assertTrue(self.switch.turn(True)["on"])                        # Jay re-signs
+        self.assertTrue(self.switch.read(full=True)["on"])
 
     def test_switch_off_at_start_means_no_run_and_no_records(self):
         self.switch.turn(False)

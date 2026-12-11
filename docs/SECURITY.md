@@ -797,12 +797,17 @@ that user that is set on forging**):
 
 - **The switch (F2, F4).** Its authority is only the signed audit rows `method=SWITCH` (a method ccd's routes never use; the signature is what
   makes a row count), read back with the audit chain checked. Each row carries `sig` = HMAC under developer.token of its sequence number,
-  state, actor and time (`at=`), so an old row cannot be replayed or re-stamped, made by `DeveloperGate.sign` inside ccd (the token is never read, printed or returned by the code that
-  signs). The row is committed by `Audit.record` before the 200 is sent; if it cannot be written the answer is a 500 and
-  the state is unchanged. The generic audit row written after the response never counts. A row with a missing or wrong
-  signature, a wrong order, a broken chain (a previously valid row included) or no gate to check against reads as **off**
-  and alerts Jay once per start. An agent that can read developer.token can still sign a row: that is the residual
-  same-user risk. Off is also the default and the state after any doubt.
+  state, actor, time (`at=`) and the previous row's `sig` (`prev=`), made by `DeveloperGate.sign` inside ccd (the token is never read,
+  printed or returned by the code that signs). The row must also have been written when it says (its audit time matches `at=`), so a
+  copy of an old row does not count, and a row with a row removed before it does not count. The row is committed by `Audit.record`
+  before the 200 is sent; if it cannot be written the answer is a 500 and the state is unchanged. The generic audit row written
+  after the response never counts. A row with a missing or wrong signature, a wrong order, a gap, a broken audit chain (a
+  previously valid row included) or no gate to check against reads as **off** and alerts Jay once per start. Jay's On over such a
+  record writes a new row with `prev` of zeros that starts a record; older rows are then history. That needs Developer Unlock and the
+  current developer.token. **Not detected in this slice:** a process of the same user that deletes the *newest* switch rows (and, if
+  it also edits the audit chain, covers its tracks) restores the state before them; so does anything that can read developer.token,
+  which can sign a row. Both are the accepted same-user risk (Jay's Q3 A); the code proves only what is written above. Off is also the
+  default and the state after any doubt.
 - **Which release (F1, F3).** ccd records its running commit in its own `daemon.started` event and compares the verdict's
   `from` with the previous startup's commit. The verdict must be a complete JSON line appended to the release journal
   after ccd started (file identity and byte offset taken at start; truncation, replacement, a partial or foreign line,
