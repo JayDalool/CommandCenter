@@ -271,9 +271,14 @@ STEP="launch context"
 # anything else falls back to 10 (Codex review of c615b11, P2).
 LC_TIMEOUT="${LAUNCH_CONTEXT_TIMEOUT:-10}"
 case "$LC_TIMEOUT" in
-  ""|*[!0-9]*) LC_TIMEOUT=10 ;;
-  *) [ "$((10#$LC_TIMEOUT))" -ge 1 ] && [ "$((10#$LC_TIMEOUT))" -le 120 ] && LC_TIMEOUT=$((10#$LC_TIMEOUT)) || LC_TIMEOUT=10 ;;
+  *[!0-9]*) LC_TIMEOUT="" ;;
+  # Bound the normalized digits before numeric comparison. Bash can wrap a huge decimal into 1..120 (CC-128).
+  *) LC_TIMEOUT="${LC_TIMEOUT#"${LC_TIMEOUT%%[!0]*}"}" ;;
 esac
+if [ -z "$LC_TIMEOUT" ] || [ "${#LC_TIMEOUT}" -gt 3 ] || [ "$LC_TIMEOUT" -gt 120 ]; then
+  LC_TIMEOUT=10
+  echo "go-live: invalid LAUNCH_CONTEXT_TIMEOUT; using 10 seconds" >&2 || true
+fi
 timeout -k 2 "$LC_TIMEOUT" python3 -I "$REPO/server/ccd/launch_context.py" \
     --file "$DEPLOY_DIR/launch-context.json" --branch "$BRANCH" \
     --to "$(git rev-parse HEAD)" --from "$PREV_SHA" --web "$(basename "$NEW_LINK")" \

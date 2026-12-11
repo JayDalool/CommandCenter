@@ -573,12 +573,20 @@ sys.exit(int(os.environ.get("STUB_EXIT", "0")))
     def test_cc128_the_timeout_override_is_a_whole_number_from_1_to_120(self):
         text = SCRIPT.read_text()
         self.assertIn('LC_TIMEOUT="${LAUNCH_CONTEXT_TIMEOUT:-10}"', text)
-        for bad in ("0", "00", "-1", "1.5", "abc", "121", "1e3"):
-            out = subprocess.run(["bash", "-c", self.snippet(text), "x", bad], capture_output=True, text=True).stdout.strip()
-            self.assertEqual(out, "10", bad)
-        for good, want in (("1", "1"), ("30", "30"), ("120", "120"), ("010", "10"), ("", "10")):
-            out = subprocess.run(["bash", "-c", self.snippet(text), "x", good], capture_output=True, text=True).stdout.strip()
-            self.assertEqual(out, want, good)
+        invalid = ("0", "00", "-1", "1.5", "abc", "121", "1e3", "18446744073709551617",
+                   "18446744073709551736", "00000000000000000000000121", "1000")
+        for bad in invalid:
+            result = subprocess.run(["bash", "-c", self.snippet(text), "x", bad],
+                                    capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout.strip(), "10", bad)
+            self.assertIn("invalid LAUNCH_CONTEXT_TIMEOUT", result.stderr, bad)
+        valid = (("1", "1"), ("30", "30"), ("120", "120"), ("010", "10"), ("", "10"),
+                 ("0000000000000000000000120", "120"))
+        for good, want in valid:
+            result = subprocess.run(["bash", "-c", self.snippet(text), "x", good],
+                                    capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout.strip(), want, good)
+            self.assertEqual(result.stderr, "", good)
 
     @staticmethod
     def snippet(text):
