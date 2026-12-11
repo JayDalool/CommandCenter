@@ -3043,19 +3043,23 @@ class Daemon(LeadChat, HqDaemon):
         priorities = workmode_mod.PRIORITY_RANK
         labels = fields.get("labels")
         flags = fields.get("flags")
-        escalating = (
-            priorities.get(str(fields.get("priority")), 4) < priorities.get(ticket.get("priority"), 4)
-            or (fields.get("type") == "SECURITY" and ticket.get("type") != "SECURITY")
+        raises_priority = priorities.get(str(fields.get("priority")), 4) < priorities.get(ticket.get("priority"), 4)
+        adds_exemption = (
+            (fields.get("type") == "SECURITY" and ticket.get("type") != "SECURITY")
             or (isinstance(labels, list) and any(isinstance(label, str) and label in workmode_mod.EXEMPT_LABELS
                 and label not in (ticket.get("labels") or ()) for label in labels))
             or ("needs_jay" not in (ticket.get("flags") or ()) and
                 (fields.get("needs_jay") if "needs_jay" in fields else
                  isinstance(flags, dict) and flags.get("needs_jay")))
         )
-        if op == "create" or escalating:
+        # CC-086: intake requires an initial priority even for tickets already exempt from holds.
+        initial_intake = op == "intake" and ticket.get("priority") == "NO_PRIORITY"
+        if op == "create" or adds_exemption:
             allowed = False
-        elif workmode_mod.budget_exempt(ticket):
+        elif workmode_mod.budget_exempt(ticket) and (initial_intake or not raises_priority):
             allowed = True
+        elif raises_priority:
+            allowed = False
         elif level >= 95 and (starts_work or op in ("intake", "start")):
             allowed = False
         elif op in ("edit", "criteria") and not starts_work:

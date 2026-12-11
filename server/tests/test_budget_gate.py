@@ -32,7 +32,7 @@ class BudgetGate(ApiBase):
 
     def test_agent_create_and_escape_are_refused_before_writing(self):
         self.budget(40)
-        ticket, _ = self.tickets.create("samvision", "Existing")
+        ticket, _ = self.tickets.create("samvision", "Existing", priority="LOW")
         agent = dict(JSON, **{"x-ccd-actor": "agent:coordinator"})
         r = self.post("/api/tasks", {"project": "samvision", "title": "New", "type": "SECURITY"}, headers=agent)
         self.assertEqual(r.status_code, 409, r.text)
@@ -43,6 +43,20 @@ class BudgetGate(ApiBase):
             self.assertIn("Estimate", r.json()["error"])
         r = self.post("/api/tasks", {"project": "gyst", "title": "Other app"}, headers=agent)
         self.assertEqual(r.status_code, 201, r.text)
+
+    def test_intake_assigns_initial_priority_to_security_and_live_tickets_under_hold(self):
+        self.budget(40)
+        self.assertEqual(self.daemon.budget_level("samvision"), 80)
+        agent = dict(JSON, **{"x-ccd-actor": "agent:coordinator"})
+        for fields in ({"type": "SECURITY"}, {"labels": ["live"]}):
+            with self.subTest(fields=fields):
+                ticket, _ = self.tickets.create("samvision", "Incident", description="Investigate the issue", **fields)
+                self.assertEqual(ticket["priority"], "NO_PRIORITY")
+                response = self.post(f"/api/tasks/{ticket['key']}/work/intake",
+                                     {"size": "standard", "priority": "HIGH", "criteria": ["Verify the fix"]}, agent)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["status"], "RESEARCHING")
+                self.assertEqual(self.tickets.get(ticket["key"])["priority"], "HIGH")
 
     def test_stale_meter_and_release_are_line_specific(self):
         self.budget(85)
