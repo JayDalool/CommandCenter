@@ -35,7 +35,7 @@ import { canPickScreen, focusView, forgetPlaces, isPopView, listScreens, popOut,
 import { usePageNav } from "./route";
 import { Pill, cx, plural } from "./ui";
 import { ApiError } from "../../api/client";
-import type { DevDevice, NotifySettings, NotifyState, WorkModeProject, WorkModeState } from "../../api/types";
+import type { AutoDeployState, DevDevice, NotifySettings, NotifyState, WorkModeProject, WorkModeState } from "../../api/types";
 
 // ---------- building blocks ----------
 
@@ -517,6 +517,15 @@ function Connections() {
   </>;
 }
 
+/** CC-128: what the policy does, in Jay's words. It records results after a Go Live he pressed; it deploys nothing. */
+function autoDeployHint(project: string, a: AutoDeployState): string {
+  if (a.invalid) return `Off: the stored record is not valid (${a.invalid}). Nothing is recorded automatically until you look at it.`;
+  if (!a.available) return "Off: ccd has no developer token to sign with, so it cannot be switched on.";
+  return a.on
+    ? `On. After a Go Live you pressed, ccd records the release check's result on each ${project} ticket the release carried, and the verifier checks it. It deploys nothing and rolls nothing back. Other projects are unaffected.`
+    : `Off. After a Go Live, the lead records each ${project} ticket by hand. Turning it on records the release check's result for you; it deploys nothing.`;
+}
+
 /** Which projects are live, and the weekly window live projects release in (ccd's release store, GET and PUT
  *  /api/release). Changing either is Jay's and needs Developer Unlock; ccd checks both. Nothing here deploys anything.
  *  An older ccd has no such route, and this group is not shown. */
@@ -556,6 +565,10 @@ function ReleaseDay() {
       hint={projects[key].live ? "Changes wait for the weekly release." : "Changes can go out as soon as they are merged."}>
       <Seg label={`${name(key)} is`} value={projects[key].live ? "live" : "not"} options={[["not", "Not live"], ["live", "Live"]]} disabled={busy}
         onChange={(v) => { if ((v === "live") !== projects[key].live) void save(() => app.api.setLive(key, v === "live")); }} /></Row>)}
+    {projects.commandcenter?.autoDeploy && <Row label="Automatic deploy records" hint={autoDeployHint(name("commandcenter"), projects.commandcenter.autoDeploy)}>
+      <Seg label="Automatic deploy records" value={projects.commandcenter.autoDeploy.on ? "on" : "off"} options={[["off", "Off"], ["on", "On"]]}
+        disabled={busy || !projects.commandcenter.autoDeploy.available}
+        onChange={(v) => { if ((v === "on") !== projects.commandcenter.autoDeploy!.on) void save(() => app.api.setAutoDeploy("commandcenter", v === "on")); }} /></Row>}
     <Row label="Release day" hint={`${windowText(w)}.`}>
       <Seg label="Release weekday" value={String(w.weekday)} options={WEEKDAYS.map((d, i) => [String(i), d.slice(0, 3)] as [string, string])} disabled={busy}
         onChange={(v) => { if (+v !== w.weekday) void save(() => app.api.setReleaseWindow(+v, w.time)); }} /></Row>
