@@ -51,12 +51,10 @@ jobs:
       - run: npm ci
       - run: npx playwright install --with-deps --only-shell chromium
       - run: npm run build
-      - name: every route loads clean (list reporter)
+      - name: every route loads clean
         env:
           PLAYWRIGHT_HTML_OPEN: "never"
-          # Manual runs print the plain list; push and PR runs keep the reporters they had before CC-134.
-          REPORTER: ${{ github.event_name == 'workflow_dispatch' && 'list' || 'list,github,html' }}
-        run: npm run test:e2e -- --grep-invert @parity --reporter="$REPORTER"
+        run: npm run test:e2e -- --grep-invert @parity ${{ github.event_name == 'workflow_dispatch' && '--reporter=list' || '' }}
 
       - name: build the base branch
         if: github.event_name == 'pull_request'
