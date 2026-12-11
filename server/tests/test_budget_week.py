@@ -6,6 +6,7 @@ import os
 import shutil
 import sqlite3
 import tempfile
+import time
 import unittest
 from decimal import Decimal
 from unittest import mock
@@ -346,6 +347,36 @@ class WeekApi(ApiBase):
 
     # ---- the save ----
 
+    def test_releasing_a_line_keeps_alerts_on_its_base_cap(self):
+        self.daemon.budget_holds_on = True
+        self.assertEqual(self.save().status_code, 200)
+        use(self.tickets.db, time.time(), 50)
+        state = self.get("/api/usage").json()["budgetWeek"]
+        r = self.post("/api/budgets/release", {"scope": "app", "key": "samvision",
+                                              "week": state["weekKey"], "usd": 100}, self.dev())
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self.daemon.budget_level("samvision"), 0)
+        self.assertEqual(self.levels(self.tick(time.time())), [100])
+        self.assertIn("about $50.00 of $50.00", self.alerts()[-1]["text"])
+
+    def test_switch_off_keeps_alerts_at_the_same_threshold(self):
+        self.assertFalse(self.daemon.budget_holds_on)
+        self.assertEqual(self.save().status_code, 200)
+        use(self.tickets.db, time.time(), 100)
+        state = self.get("/api/usage").json()["budgetWeek"]
+        self.assertEqual(state["holds"], {"on": False})
+        self.assertTrue(all(line["holdLevel"] == 0 for line in state["lines"]))
+        posted = self.tick(time.time())
+        self.assertEqual(self.levels(posted, "cto"), [100])
+        self.assertEqual(self.levels(posted), [100])
+
+    def test_usage_note_describes_weekly_holds_only_when_enabled(self):
+        self.assertIn("Budgets are shown, not enforced.", self.get("/api/usage").json()["note"])
+        self.daemon.budget_holds_on = True
+        reply = self.get("/api/usage").json()
+        self.assertIn("Weekly budget holds are on.", reply["note"])
+        self.assertNotIn("Budgets are shown, not enforced.", reply["note"])
+
     def test_nothing_is_set_by_default(self):
         bw = self.get("/api/usage").json()["budgetWeek"]
         self.assertEqual((bw["enabled"], bw["lines"]), (False, []))
@@ -625,7 +656,8 @@ class WeekApi(ApiBase):
         bw = self.get("/api/usage").json()["budgetWeek"]
         for line in bw["lines"]:
             self.assertEqual(set(line) - {"scope", "key", "name", "share", "limitUsd", "limitTokens", "spentUsd", "spentTokens",
-                                           "pct", "level", "reached", "currency", "estimate", "weekKey"}, set())
+                                           "pct", "level", "reached", "currency", "estimate", "weekKey",
+                                   "holdLevel", "release"}, set())
 
     def test_a_new_app_has_no_share_until_jay_saves_again(self):
         self.save()

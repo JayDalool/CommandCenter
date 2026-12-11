@@ -8,6 +8,7 @@ import { useSelector } from "../lib/store";
 import { byProjectOrder, initials, pjVar, taskHref } from "../lib/control";
 import type { UiRun, UiTestsState } from "../api/types";
 import { Dialog } from "./Dialog";
+import { useOverBudgetConfirm } from "./OverBudgetConfirm";
 import { devOr, useDevActive } from "./DevMode";
 
 const when = (run: string) => { const [y, m, d, hm] = run.split("-"); return `${y}-${m}-${d} ${hm.slice(0, 2)}:${hm.slice(2)}`; };
@@ -27,6 +28,7 @@ export function UiTestsButton({ className = "btn" }: { className?: string }) {
 }
 
 export function UiTestsDialog({ onClose }: { onClose: () => void }) {
+  const budget = useOverBudgetConfirm();
   const dev = useDevActive();
   const taskProjects = useSelector(app.store, (d) => d.taskProjects);
   const [st, setSt] = useState<UiTestsState | null>(null);
@@ -40,7 +42,10 @@ export function UiTestsDialog({ onClose }: { onClose: () => void }) {
   const start = async (k: string) => {
     if (!devOr(() => void start(k))) return;
     setBusy(k);
-    try { const r = await app.api.uiTest(k); setSent((m) => ({ ...m, [k]: `${r.coordinator} is testing` })); }
+    try {
+      const r = await budget.run((confirmed) => confirmed ? app.api.uiTest(k, false, true) : app.api.uiTest(k));
+      if (r) setSent((m) => ({ ...m, [k]: `${r.coordinator} is testing` }));
+    }
     catch (e) { setSent((m) => ({ ...m, [k]: (e as Error).message })); }
     finally { setBusy(null); }
   };
@@ -50,7 +55,7 @@ export function UiTestsDialog({ onClose }: { onClose: () => void }) {
     return <UiReport project={report} name={name} run={st!.projects[report].latest!} onBack={() => { setReport(null); load(); }}
       onClose={onClose} onChanged={load} />;
   }
-  return <Dialog title="UI tests" onClose={onClose}>
+  return <><Dialog title="UI tests" onClose={onClose}>
     <p className="text2">On request only. Each project's Claude tests the UI it merged since its last run with Playwright, keeps the
       tests in the repo, and reports what it finds. <b>You decide every finding</b>: Fix it puts a task in the pipeline, Skip records it.
       Nothing is deployed.</p>
@@ -63,7 +68,10 @@ export function UiTestsDialog({ onClose }: { onClose: () => void }) {
             <span className="mono-xs muted">{d.paused ? `Paused — ${d.paused}` : sent[p.key]
               ?? (d.latest ? `Last run ${when(d.latest.run)}${d.latest.status === "working" ? " · still running" : ""} · ${counts(d.latest)}` : "No run yet")}</span></span>
           <span className="row" style={{ gap: 4 }}>
-            {d.latest && <button type="button" className="btn is-sm is-quiet" onClick={() => setReport(p.key)}>Report</button>}
+            {d.latest && <button type="button" className="btn is-sm is-quiet" onClick={() => {
+              budget.cancel();
+              setReport(p.key);
+            }}>Report</button>}
             <button type="button" className="btn is-sm" disabled={busy !== null || !!d.paused} onClick={() => void start(p.key)}>
               {busy === p.key ? "Sending…" : "Run UI tests"}</button>
           </span>
@@ -74,7 +82,7 @@ export function UiTestsDialog({ onClose }: { onClose: () => void }) {
       <button type="button" className="btn is-quiet" onClick={onClose}>Close</button>
       {!dev && <span className="mono-xs muted">Running and deciding need Developer Mode.</span>}
     </div>
-  </Dialog>;
+  </Dialog>{budget.dialog}</>;
 }
 
 function UiReport({ project, name, run, onBack, onClose, onChanged }: {

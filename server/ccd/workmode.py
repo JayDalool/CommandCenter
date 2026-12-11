@@ -97,14 +97,29 @@ def _free(r):
     return not (r.get("type") == "OWNER_ACTION" or "needs_legal" in flags)           # Jay's own to-do; a lawyer's question
 
 
-def movable(rows):
+HIGH_PRIORITY = ("URGENT", "HIGH")
+STARTED = ("IN_PROGRESS", "IN_REVIEW", "READY_TO_MERGE", "VERIFYING")
+EXEMPT_LABELS = frozenset({"live", "incident"})
+
+
+def budget_exempt(row):
+    return row.get("type") == "SECURITY" or bool(EXEMPT_LABELS.intersection(row.get("labels") or ()))
+
+
+def budget_movable(row, level):
+    return (not level or budget_exempt(row) or
+            (level < 100 and row.get("priority") in HIGH_PRIORITY and
+             (level < 95 or row.get("status") in STARTED)))
+
+
+def movable(rows, hold=0):
     """The tickets the lead can move without Jay, in the order to take them. `rows`: dicts with key, status, type,
     flags, number, stage, holder, waitingOn, stale, reworked (a build fixing review findings) (flow.view's
     fields plus the ticket's). Priority and due date are on the row for describe() but do not order it. There is no
     build-lane limit any more (Jay, 2026-11-26), so a ticket waiting to start a build is always listed."""
     out = []
     for r in rows:
-        if not _free(r) or r.get("status") == "BLOCKED":
+        if not budget_movable(r, hold) or not _free(r) or r.get("status") == "BLOCKED":
             continue                                    # a blocked ticket is triaged (triage()), not moved
         if r.get("waitingOn") == "jay" or r.get("stage") not in STAGE_ORDER:
             continue                                    # merge is Jay's; done has nothing left
@@ -117,8 +132,8 @@ def movable(rows):
     # New ideas wait in line: an intake row is named only when nothing already started can move (c17). It is never
     # cancelled or refused here; this only decides what the reminder names.
     if any(r["stage"] != "intake" for r in out):
-        out = [r for r in out if r["stage"] != "intake"]
-    return sorted(out, key=lambda r: (rank(r), r.get("number") or 0))
+        out = [r for r in out if r["stage"] != "intake" or (hold and budget_exempt(r))]
+    return sorted(out, key=lambda r: (not (hold and budget_exempt(r)), rank(r), r.get("number") or 0))
 
 
 def triage(rows):
