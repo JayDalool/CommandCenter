@@ -932,9 +932,9 @@ class Pipeline:
             return self._drop(tid, w, f, at, status, True,
                               f"scope changed ({', '.join(changed)}): {', '.join(gone)} dropped; a new user check "
                               f"and code review are needed", data)
-        # Only a hand move or a fresh user check drops it, never a poll or an agent's write: answer 291 says nothing
-        # is demoted at the upgrade. Until then the merge guards hold the row ("proof owed") and sync_pr does not
-        # promote it.
+        # Only a status move in this transaction or a fresh user check drops it; a write that does neither (an
+        # ordinary poll, an agent's handoff) leaves it: answer 291 says nothing is demoted at the upgrade. Until
+        # then the merge guards hold the row ("proof owed") and sync_pr does not promote it.
         if (status_moved or self._fresh_check) and status in ("IN_REVIEW", "READY_TO_MERGE") \
                 and self._approval_predates_scope(tid, w):
             return self._drop(tid, w, f, at, status, False,

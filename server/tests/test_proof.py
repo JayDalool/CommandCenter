@@ -908,6 +908,15 @@ class LegacyApproval(Base):
         self.passed(k)
         self.assertIsNone(self.verdict(k))
         self.assertFalse(any(g.startswith("merge") for g in self.pl.work(k)["confirmed"]))
+        self.assertEqual(self.status(k), "IN_REVIEW")
+
+    def test_a_poll_with_red_ci_neither_promotes_nor_drops_a_stale_approval(self):
+        k = self.stale_ready()
+        self.set_status_raw(k, "IN_REVIEW")
+        for _ in range(2):
+            self.pl.sync_pr(k, dict(self.pr(), ciGreen=False))
+        self.assertEqual(self.status(k), "IN_REVIEW")
+        self.assertEqual(self.verdict(k), "APPROVE")
 
     def test_a_poll_opens_no_merge_gate_on_a_stale_approval(self):
         k = self.stale_ready()
