@@ -796,8 +796,8 @@ user, so these are checks against mistakes, stale files, wrong branches and a ca
 that user that is set on forging**):
 
 - **The switch (F2, F4).** Its authority is only the signed audit rows `method=SWITCH` (a method ccd's routes never use; the signature is what
-  makes a row count), read back with the audit chain checked. Each row carries `sig` = HMAC under developer.token of its sequence number and
-  state, made by `DeveloperGate.sign` inside ccd (the token is never read, printed or returned by the code that
+  makes a row count), read back with the audit chain checked. Each row carries `sig` = HMAC under developer.token of its sequence number,
+  state, actor and time (`at=`), so an old row cannot be replayed or re-stamped, made by `DeveloperGate.sign` inside ccd (the token is never read, printed or returned by the code that
   signs). The row is committed by `Audit.record` before the 200 is sent; if it cannot be written the answer is a 500 and
   the state is unchanged. The generic audit row written after the response never counts. A row with a missing or wrong
   signature, a wrong order, a broken chain (a previously valid row included) or no gate to check against reads as **off**

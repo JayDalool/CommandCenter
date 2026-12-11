@@ -203,8 +203,12 @@ class DeveloperGate:
 
     def sign(self, message):
         """CC-128: an HMAC of `message` under developer.token, hex. The auto-deploy enable row carries one, so a row
-        written without the secret (a plain INSERT into audit_events) is not believed. The secret is never returned."""
-        return hmac.new(str(self.secret).encode(), b"ccd-sign\0" + bytes(message), "sha256").hexdigest()
+        written without the secret (a plain INSERT into audit_events) is not believed. The secret is never returned.
+        Only str: bytes(<int>) is that many zero bytes and bytes(<list>) is silently different input, so a caller
+        that passes the wrong type must fail loudly, not sign something it did not mean (CC-128 security review L1)."""
+        if not isinstance(message, str):
+            raise TypeError("DeveloperGate.sign takes a str message")
+        return hmac.new(str(self.secret).encode(), b"ccd-sign\0" + message.encode(), "sha256").hexdigest()
 
     def _file_check(self):
         """Ties the file to this developer.token without holding it: an HMAC of a fixed string."""

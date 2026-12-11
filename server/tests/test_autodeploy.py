@@ -9,6 +9,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from unittest import mock
 
 from ccd import audit as audit_mod
 from ccd import autodeploy, launch_context
@@ -25,7 +26,7 @@ PREV_AT, PRESS_AT, START_AT = 1000.0, 1500.0, 2000.0
 
 
 def sign(msg):
-    return hmac.new(b"fixture-secret", b"ccd-sign\0" + bytes(msg), hashlib.sha256).hexdigest()
+    return hmac.new(b"fixture-secret", b"ccd-sign\0" + msg.encode(), hashlib.sha256).hexdigest()
 
 
 class Clock:
@@ -47,8 +48,11 @@ class Base(unittest.TestCase):
         self.switch = Switch(self.audit, sign)
         self.pl.auto_authority = self.switch.read
 
-    def ticket(self, project="commandcenter", sha=None, status="VERIFYING"):
+    def ticket(self, project="commandcenter", sha=None, status="VERIFYING", size=None):
         t, _ = self.ts.create(project, "A change")
+        if size:
+            # CC-128 review: a "risky" test needs a ticket that is risky, or it only tests the small path.
+            self.ts.db.execute("INSERT INTO ticket_flow (ticket_id, size, updated_at) VALUES (?, ?, 1.0)", (t["id"], size))
         if sha:
             self.pl._tx(t["key"], "system:automation", lambda tid, tk, w, at: (
                 {"status": status}, {"merge": {"pr": "x#1", "sha": sha, "at": 1.0, "reviewed": True, "reviewedPr": "x#1"}}, []))
@@ -90,7 +94,7 @@ class SwitchTests(Base):
 
     def test_a_forged_row_with_a_wrong_or_missing_signature_reads_off(self):
         self.audit.record(actor="jay", verified=True, via="developer", method="SWITCH", path=autodeploy.SWITCH_PATH,
-                          status=200, summary="auto-deploy on seq=1 sig=" + "0" * 64)
+                          status=200, summary="auto-deploy on seq=1 at=10 sig=" + "0" * 64)
         r = self.switch.read(full=True)
         self.assertFalse(r["on"])
         self.assertIn("wrong signature", r["invalid"])
@@ -99,10 +103,38 @@ class SwitchTests(Base):
         self.assertEqual(e.exception.status, 409)
         self.assertFalse(self.switch.turn(False)["on"])                     # off over a bad record is a no-op
 
+    def test_a_replayed_old_on_row_fails(self):
+        # L2: the signature covers seq, state, actor and time. An old "on" row copied to a later turn keeps its old
+        # time and seq, so no field can be changed without the signature failing.
+        self.switch.turn(True)
+        old = self.ts.db.execute("SELECT summary FROM audit_events WHERE method='SWITCH'").fetchone()[0]
+        self.switch.turn(False)
+        self.switch.turn(True)
+        self.assertTrue(self.switch.read(full=True)["on"])
+        for bad in (old.replace("seq=1", "seq=4"), old.replace("at=10", "at=11")):
+            self.assertNotEqual(bad, old)
+            ts = TaskStore(":memory:", PROJECTS)
+            a = audit_mod.Audit(ts.db, clock=self.clock)
+            a.record(actor="jay", verified=True, via="developer", method="SWITCH", path=autodeploy.SWITCH_PATH,
+                     status=200, summary=bad)
+            r = Switch(a, sign).read(full=True)
+            self.assertFalse(r["on"])
+        # the same old row replayed after an "off": the chain says off, the copy must not turn it back on
+        ts = TaskStore(":memory:", PROJECTS)
+        a = audit_mod.Audit(ts.db, clock=self.clock)
+        sw = Switch(a, sign)
+        sw.turn(True)
+        sw.turn(False)
+        a.record(actor="jay", verified=True, via="developer", method="SWITCH", path=autodeploy.SWITCH_PATH,
+                 status=200, summary=old)
+        r = sw.read(full=True)
+        self.assertFalse(r["on"])
+        self.assertIn("out of order", r["invalid"])
+
     def test_a_row_by_someone_else_or_unverified_reads_off(self):
-        seq_sig = sign(Switch.message(1, True))
+        seq_sig = sign(Switch.message(1, True, "agent:coordinator", 10))
         self.audit.record(actor="agent:coordinator", verified=True, via="token", method="SWITCH", path="/x", status=200,
-                          summary=f"auto-deploy on seq=1 sig={seq_sig}")
+                          summary=f"auto-deploy on seq=1 at=10 sig={seq_sig}")
         self.assertFalse(self.switch.read()["on"])
         self.assertIn("not a switch row Jay made", self.switch.read()["invalid"])
 
@@ -147,7 +179,12 @@ class AutoDeployedTests(Base):
         self.assertIn(f"policy {autodeploy.POLICY_ID}; release {TO[:12]}", self.pl.work(k)["verification"]["evidence"])
 
     def test_no_per_ticket_approval_for_a_risky_ticket_while_the_policy_is_on_under_the_same_enable(self):
-        k = self.ticket(sha=TO)
+        k = self.ticket(sha=TO, size="risky")
+        self.assertEqual(self.pl._flow(self.ts.get(k)["id"])["size"], "risky")
+        # Without the policy a risky ticket stops at Jay's deploy gate.
+        k0 = self.ticket(sha="8" * 40, size="risky")
+        self.pl.verify(k0, "pass", "checked it", "agent:verifier")
+        self.assertEqual(self.pl.work(k0)["gate"], "deploy")
         self.pl.auto_deployed(k, "pass", self.release(self.on), audit=self.audit_fn())
         self.pl.verify(k, "pass", "checked it", "agent:verifier")
         self.assertNotEqual(self.pl.work(k)["gate"], "deploy")
@@ -462,10 +499,28 @@ class Flow(Base):
 
     def test_an_invalid_switch_record_alerts_once_at_start_and_never_schedules_a_decision(self):
         self.audit.record(actor="jay", verified=True, via="developer", method="SWITCH", path="/x", status=200,
-                          summary="auto-deploy on seq=9 sig=" + "0" * 64)
+                          summary="auto-deploy on seq=9 at=10 sig=" + "0" * 64)
         self.start()
         self.assertEqual(len(self.chat.sent), 1)
         self.assertEqual(self.ad.prepare(), {"done": True})
+
+    def test_a_stray_switch_row_fails_closed_and_alerts_jay_and_even_off_cannot_clear_it(self):
+        # CC-128 review: a bad SWITCH row (or one left after a developer.token change) leaves the policy off with
+        # Jay told; nothing in the product rewrites it, so the runbook's recovery step is the only way back.
+        self.audit.record(actor="jay", verified=True, via="developer", method="SWITCH", path="/x", status=200,
+                          summary="not a switch row at all")
+        r = self.start()
+        self.assertFalse(r["on"])
+        self.assertIsNotNone(r["invalid"])
+        self.assertIn("not valid", self.notes())
+        self.assertIn("docs/runbooks/auto-deploy-policy.md", self.notes())
+        self.assertFalse(self.switch.read(full=True)["on"])
+        with self.assertRaises(SwitchError) as e:
+            self.switch.turn(True)
+        self.assertEqual(e.exception.status, 409)
+        self.assertFalse(self.switch.turn(False)["on"])
+        self.assertEqual(self.ad.prepare(), {"done": True})
+        self.assertEqual(set(self.deploys().values()), {None})
 
     def test_switch_off_at_start_means_no_run_and_no_records(self):
         self.switch.turn(False)
@@ -514,6 +569,42 @@ class Flow(Base):
         self.decide()
         blob = json.dumps(self.pl.work(self.keys[0])["deploy"]) + self.notes()
         self.assertNotIn("SECRET-LOOKING-TEXT", blob)
+
+
+class GithubCiTests(unittest.TestCase):
+    """CC-128 review: autodeploy.github_ci is ccd's own read of the go-live CI gate; gh is replaced, never called."""
+
+    def runs(self, **kw):
+        r = {"id": 55, "head_sha": TO, "event": "push", "head_branch": "main", "status": "completed",
+             "conclusion": "success", "run_number": 3, "run_attempt": 2}
+        r.update(kw)
+        return [r]
+
+    def call(self, runs, jobs=None, raises=None):
+        from ccd import ci_gate
+        jobs = jobs if jobs is not None else [{"name": "backend", "status": "completed", "conclusion": "success"},
+                                              {"name": "web", "status": "completed", "conclusion": "success"}]
+
+        def gh_runs(slug, sha):
+            if raises:
+                raise raises
+            return runs
+        with mock.patch.object(ci_gate, "gh_runs", gh_runs), mock.patch.object(ci_gate, "gh_jobs", lambda *a: jobs):
+            return autodeploy.github_ci(TO)
+
+    def test_green_gives_the_run_and_attempt_the_record_carries(self):
+        ok, reason, run, attempt = self.call(self.runs())
+        self.assertEqual((ok, run, attempt), (True, 55, 2))
+        self.assertIn("green", reason)
+
+    def test_red_or_missing_ci_is_not_ok(self):
+        self.assertFalse(self.call(self.runs(conclusion="failure"))[0])
+        self.assertFalse(self.call([])[0])
+        self.assertFalse(self.call(self.runs(), jobs=[])[0])
+
+    def test_a_github_error_is_a_refusal_never_an_exception(self):
+        from ccd import ci_gate
+        self.assertEqual(self.call([], raises=ci_gate.GateError("gh is down")), (False, "gh is down", None, None))
 
 
 class LaunchContextTests(unittest.TestCase):

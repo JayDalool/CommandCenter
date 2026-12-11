@@ -30,7 +30,8 @@ POLICY_ID = "commandcenter-auto-deploy-v1"
 METHOD = "SWITCH"                  # a method ccd's routes never use; the HMAC in the row is what makes it count
 SWITCH_PATH = "/api/release/projects/commandcenter/policy"
 PRESS_PATH = "/api/jay/go-live"    # Jay's audited Go Live press (daemon.act_go_live, via the generic audit row)
-SWITCH_RE = re.compile(r"auto-deploy (on|off) seq=([1-9][0-9]{0,8}) sig=([0-9a-f]{64})")
+SWITCH_RE = re.compile(r"auto-deploy (on|off) seq=([1-9][0-9]{0,8}) at=([0-9]{1,12}) sig=([0-9a-f]{64})")
+SWITCH_ACTOR = "jay"
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 WEB_RE = re.compile(r"[A-Za-z0-9._-]{1,120}")
 MAX_RANGE = 5000
@@ -49,14 +50,16 @@ class SwitchError(Exception):
 
 
 class Switch:
-    """The on/off record. `signer(bytes) -> hex` is DeveloperGate.sign; None means ccd has no gate to check with."""
+    """The on/off record. `signer(str) -> hex` is DeveloperGate.sign; None means ccd has no gate to check with."""
 
     def __init__(self, audit, signer, profile_hash=None):
         self.audit, self.signer, self.profile_hash = audit, signer, profile_hash
 
     @staticmethod
-    def message(seq, on):
-        return f"auto-deploy|{seq}|{'on' if on else 'off'}".encode()
+    def message(seq, on, actor, at):
+        # The signature covers every field the reader trusts (sequence, state, actor, time), not just seq and state:
+        # a row's meaning cannot be changed or an old "on" row re-stamped without the developer token (L2).
+        return f"auto-deploy|{seq}|{'on' if on else 'off'}|{actor}|{int(at)}"
 
     def read(self, full=False):
         """{on, auditId, invalid}. `full` walks the whole audit chain (startup, GET, PUT) so an edit to a row that was
@@ -75,12 +78,12 @@ class Switch:
             on, last_id = False, None
             for n, (rid, actor, verified, status, summary) in enumerate(rows, 1):
                 m = SWITCH_RE.fullmatch(summary or "")
-                if not m or actor != "jay" or not verified or status != 200:
+                if not m or actor != SWITCH_ACTOR or not verified or status != 200:
                     return off(f"audit row {rid} is not a switch row Jay made")
-                state, seq, sig = m.group(1) == "on", int(m.group(2)), m.group(3)
+                state, seq, at, sig = m.group(1) == "on", int(m.group(2)), int(m.group(3)), m.group(4)
                 if seq != n:
                     return off(f"audit row {rid} is out of order")
-                if not hmac.compare_digest(sig, self.signer(self.message(seq, state))):
+                if not hmac.compare_digest(sig, self.signer(self.message(seq, state, actor, at))):
                     return off(f"audit row {rid} has a wrong signature")
                 on, last_id = state, rid
             return {"on": on, "auditId": last_id if on else None, "invalid": None}
@@ -101,10 +104,11 @@ class Switch:
         if cur["on"] == on:
             return cur
         seq = self.audit.db.execute("SELECT COUNT(*) FROM audit_events WHERE method=?", (METHOD,)).fetchone()[0] + 1
-        sig = self.signer(self.message(seq, on))
+        at = int(self.audit.clock())
+        sig = self.signer(self.message(seq, on, SWITCH_ACTOR, at))
         try:
-            self.audit.record(actor="jay", verified=True, via="developer", method=METHOD, path=SWITCH_PATH, status=200,
-                              project=PROJECT, summary=f"auto-deploy {'on' if on else 'off'} seq={seq} sig={sig}",
+            self.audit.record(actor=SWITCH_ACTOR, verified=True, via="developer", method=METHOD, path=SWITCH_PATH, status=200,
+                              project=PROJECT, summary=f"auto-deploy {'on' if on else 'off'} seq={seq} at={at} sig={sig}",
                               profile_hash=self.profile_hash)
         except Exception:  # noqa: BLE001
             raise SwitchError(500, "the audit row could not be saved; the switch is unchanged")

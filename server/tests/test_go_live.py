@@ -4,6 +4,7 @@ Every run is against a throw-away clone (CC_REPO), a temp HOME and CCD_DATA_DIR,
 systemctl, curl and go that leave a marker and fail. Only --dry-run and refusal paths are exercised, so no
 deploy step (pip, deploy-web.sh, ccd restart) ever runs.
 """
+import json
 import os
 import shutil
 import sys
@@ -501,6 +502,42 @@ sys.exit(int(os.environ.get("STUB_EXIT", "0")))
 
     def steps(self):
         return Path(str(self.stub_marker) + ".steps").read_text()
+
+    def ship_launch_context(self):
+        """The real launch_context.py, committed into the clone so go-live finds it where it does in production."""
+        src = Path(__file__).resolve().parent.parent / "ccd" / "launch_context.py"
+        (self.repo / "server" / "ccd" / "launch_context.py").write_text(src.read_text())
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "launch context")
+        git(self.repo, "push", "-q", "origin", "main")
+        git(self.other, "pull", "-q", "origin", "main")
+
+    def context_path(self):
+        return self.home / "command-center" / "deploys" / "commandcenter" / "launch-context.json"
+
+    def test_cc128_the_launch_context_names_the_branch_the_new_commit_the_old_one_and_the_web_release(self):
+        # CC-128: ccd's auto-deploy policy reads this file at startup; a wrong field only costs the automatic records,
+        # but a right one is what lets them happen, so go-live's arguments are pinned here.
+        self.ship_launch_context()
+        live = self.head()
+        self.release(live)          # the live web release is the commit that carries launch_context.py
+        new, r = self.go()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        ctx = json.loads(self.context_path().read_text())
+        self.assertEqual((ctx["v"], ctx["branch"], ctx["to"], ctx["from"]), (1, "main", new, live))
+        self.assertEqual(ctx["web"], f"20261101T000000Z-{new[:7]}")
+        self.assertEqual(self.context_path().stat().st_mode & 0o777, 0o600)
+
+    def test_cc128_a_launch_context_that_cannot_be_written_never_stops_the_release(self):
+        # The checkout carries no launch_context.py here: the release still goes, says so, and leaves no stale file.
+        stale = self.context_path()
+        stale.parent.mkdir(parents=True)
+        stale.write_text("{}")
+        new, r = self.go()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("the launch context was not written", r.stderr)
+        self.assertFalse(stale.exists())
+        self.assertEqual(self.head(), new)
 
     def test_c1_healthy_deploys_as_before_and_runs_the_check_once(self):
         live = self.head()
