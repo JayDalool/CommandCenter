@@ -910,13 +910,19 @@ class LegacyApproval(Base):
         self.assertFalse(any(g.startswith("merge") for g in self.pl.work(k)["confirmed"]))
         self.assertEqual(self.status(k), "IN_REVIEW")
 
-    def test_a_poll_with_red_ci_neither_promotes_nor_drops_a_stale_approval(self):
+    def test_a_red_ci_poll_demotes_a_ready_row_and_the_stale_approval_goes_with_it(self):
+        """The legacy demotion branch (checks not green) runs on a Ready to Merge row; its status move settles the
+        stale approval and merge OK, and the fresh pass is kept."""
         k = self.stale_ready()
-        self.set_status_raw(k, "IN_REVIEW")
-        for _ in range(2):
-            self.pl.sync_pr(k, dict(self.pr(), ciGreen=False))
+        self.pl.confirm(k, "merge", "jay")
+        self.assertTrue(any(g.startswith("merge:") for g in self.pl.work(k)["confirmed"]))
+        self.pl.sync_pr(k, dict(self.pr(), ciGreen=False))
         self.assertEqual(self.status(k), "IN_REVIEW")
-        self.assertEqual(self.verdict(k), "APPROVE")
+        self.assertIsNone(self.verdict(k))
+        self.assertFalse(any(g.startswith("merge") for g in self.pl.work(k)["confirmed"]))
+        self.assertTrue(any(e["kind"] == "pipeline.not_ready" for e in self.ts.get(k)["timeline"]))
+        self.assertEqual(self.pl.work(k)["userCheck"]["result"], "pass")
+        self.assertIsNone(self.pl._owed(self.ts._id_of(k), self.ts.get(k), head=HEAD))
 
     def test_a_poll_opens_no_merge_gate_on_a_stale_approval(self):
         k = self.stale_ready()
