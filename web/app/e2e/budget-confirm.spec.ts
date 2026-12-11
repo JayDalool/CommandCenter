@@ -1,5 +1,5 @@
 import raw from "../tests/fixture.json" with { type: "json" };
-import { test, expect, open } from "./fixture";
+import { test, expect, open, settle } from "./fixture";
 
 const SESSION = "e2e_dev_session_not_a_secret_0000000000000";
 const DEV_TOKEN = "e2e_developer_token_not_a_secret_000000000";
@@ -76,4 +76,51 @@ for (const width of [1280, 390]) {
       expect(nativeDialogs).toBe(0);
     });
   }
+}
+
+for (const width of [1280, 390]) {
+  test(`UI tests at ${width}px discards a pending budget confirmation when opening a report`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    const calls: unknown[] = [];
+    let returnHold = () => {};
+    const delayed = new Promise<void>((resolve) => { returnHold = resolve; });
+    await page.route("**/api/ui-tests", (route) => route.fulfill({ json: { projects: { samvision: {
+      paused: null, fixMode: "ask", runs: ["2026-12-10-1200"],
+      latest: { run: "2026-12-10-1200", status: "complete", report: "Previous UI test", summary: {}, findings: [] },
+    } } } }));
+    await page.route("**/api/developer/unlock", (route) =>
+      route.fulfill({ json: { ok: true, session: SESSION, expiresIn: 7200 } }));
+    await page.route("**/api/tasks/ui-test", async (route) => {
+      calls.push(route.request().postDataJSON());
+      await delayed;
+      await route.fulfill({ status: 409, json: { ok: false, needsApproval: true,
+        error: "Estimate: this press is over the weekly budget.", overBudget: [{ scope: "app", key: project, holdLevel: 80 }],
+      } });
+    });
+
+    await open(page, "dashboard");
+    await page.getByRole("button", { name: "UI tests", exact: true }).click();
+    const list = page.getByRole("dialog", { name: "UI tests", exact: true });
+    const run = list.getByRole("button", { name: "Run UI tests", exact: true });
+    const confirm = page.getByRole("dialog", { name: "Over the weekly budget, run anyway?", exact: true });
+    try {
+      await run.click();
+      const unlock = page.getByRole("dialog", { name: "Developer Unlock", exact: true });
+      await unlock.getByLabel("Developer token").fill(DEV_TOKEN);
+      await unlock.getByRole("button", { name: "Unlock and continue", exact: true }).click();
+      await expect.poll(() => calls).toEqual([{ project }]);
+      await list.getByRole("button", { name: "Report", exact: true }).click();
+      const report = page.getByRole("dialog", { name: /SamVision · UI tests/ });
+      await expect(report).toBeVisible();
+      returnHold();
+      await page.waitForLoadState("networkidle");
+      await report.getByRole("button", { name: "← All projects", exact: true }).click();
+      await settle(page);
+      await expect(confirm).toHaveCount(0, { timeout: 3000 });
+      await expect(run).toBeEnabled();
+      expect(calls).toEqual([{ project }]);
+    } finally {
+      returnHold();
+    }
+  });
 }

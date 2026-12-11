@@ -68,7 +68,10 @@ export function UiTestsDialog({ onClose }: { onClose: () => void }) {
             <span className="mono-xs muted">{d.paused ? `Paused — ${d.paused}` : sent[p.key]
               ?? (d.latest ? `Last run ${when(d.latest.run)}${d.latest.status === "working" ? " · still running" : ""} · ${counts(d.latest)}` : "No run yet")}</span></span>
           <span className="row" style={{ gap: 4 }}>
-            {d.latest && <button type="button" className="btn is-sm is-quiet" onClick={() => setReport(p.key)}>Report</button>}
+            {d.latest && <button type="button" className="btn is-sm is-quiet" onClick={() => {
+              budget.cancel();
+              setReport(p.key);
+            }}>Report</button>}
             <button type="button" className="btn is-sm" disabled={busy !== null || !!d.paused} onClick={() => void start(p.key)}>
               {busy === p.key ? "Sending…" : "Run UI tests"}</button>
           </span>
