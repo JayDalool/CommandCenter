@@ -1108,6 +1108,7 @@ class ControlRoomApi(PipelineApi):
         self.assertEqual(intake.status_code, 200, intake.text)
         self.tickets.create("samvision", "Concurrent task", number=57, status="IN_PROGRESS")
         self.tickets.create("samvision", "Unhealthy preview", number=58, status="VERIFYING")
+        self.tickets.create("samvision", "Slack-approved release", number=59, status="VERIFYING")
         self.enable_full_budget_hold()
         dev = dict(JSON, **self.dev())
         agent = dict(JSON, **{"x-ccd-actor": "agent:coordinator"})
@@ -1133,6 +1134,9 @@ class ControlRoomApi(PipelineApi):
         # An owner start lets the fixture reach the later stages without granting the agent a budget exception.
         response = self.step("start", start, "jay")
         self.assertEqual(response.status_code, 200, response.text)
+        check_steps((
+            ("link", {"pr": f"{registry.github_of('samvision')}#156"}, "agent:coordinator"),
+        ))
         self.at_head(head)
         self.poll()
         check_steps((
@@ -1147,7 +1151,8 @@ class ControlRoomApi(PipelineApi):
             self.assertEqual(response.json()["errors"], [])
         self.gh.data["samvision"]["prs"] = []
         self.gh.data["samvision"]["merged"] = [{"number": 156, "title": "SV-056: Feature", "url": "u",
-                                                "baseRefName": "main", "mergedAt": "2026-10-03T00:00:00Z",
+                                                "baseRefName": "main", "headRefOid": head,
+                                                "mergedAt": "2026-10-03T00:00:00Z",
                                                 "mergeCommit": {"oid": "f" * 40}}]
         self.poll()
         check_steps((
@@ -1169,8 +1174,17 @@ class ControlRoomApi(PipelineApi):
             ("reply", {"text": "The preview also supports CSV."}, "agent:coordinator"),
             ("evidence", {"kind": "test", "ref": "unit suite"}, "agent:implementer"),
             ("writer", {"owner": "codex"}, "agent:implementer"),
+            ("stale", {"reason": "The feature supersedes this task"}, "agent:coordinator"),
             ("block", {"reason": "Waiting for the output format"}, "agent:coordinator"),
         ), key="SV-057")
+        check_steps((
+            ("deploy-request", {"env": "live", "what": "Release", "verification": "Check health"}, "agent:coordinator"),
+        ), key="SV-059")
+        # Deploy-plan is only available after an approval from Slack, so seed that approval on a separate ticket.
+        self.client.portal.call(self.daemon.pipeline.confirm, "SV-059", "deploy", "jay", "slack")
+        check_steps((
+            ("deploy-plan", {"summary": "Restart the service and check health."}, "agent:coordinator"),
+        ), key="SV-059")
         with self.subTest(step="rollback"):
             # Rollback is a safety kind. ccd records the failed deployment and restored health as evidence.
             self.assertTrue(budgets.would_start({"kind": "rollback", "project": "samvision", "billable": True},
