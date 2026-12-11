@@ -1,9 +1,11 @@
 """CC-086 weekly budget holds, using synthetic usage and local fixtures."""
+import os
+import shutil
 import tempfile
 import time
 from unittest import mock
 
-from ccd import budgets, config, nightshift, security, workmode
+from ccd import budgets, chat as chat_mod, config, nightshift, security, workmode
 from ccd.daemon import ActionError
 
 from .test_api import ApiBase, JSON
@@ -176,6 +178,58 @@ class BudgetGate(ApiBase):
         with mock.patch.object(self.daemon, "budget_lines", side_effect=AssertionError("unexpected read")):
             self.daemon.task_work_op(ticket["key"], "finding", {"finding": {"summary": "Recorded"}}, "agent:reviewer")
             self.daemon.task_work_op(ticket["key"], "criteria", {"due": "2026-12-31"}, "agent:coordinator")
+
+    def test_merge_ready_and_go_live_reach_the_coordinator_at_100_percent(self):
+        # c4: these two presses never read the budget (no budget_press call), so a full week must not stop them.
+        self.budget(100)
+        self.assertEqual(self.daemon.budget_level("samvision"), 100)
+        dev = self.dev()
+        head = "a" * 40
+        key = self.tickets.create("samvision", "Existing")[0]["key"]
+        ready = [{"key": key, "pr": "o/r#1", "head": head, "title": "Feature", "gate": None}]
+        with mock.patch.object(self.daemon, "budget_lines", side_effect=AssertionError("press read the budget")), \
+                mock.patch.object(self.daemon, "merge_batch", return_value=(ready, [])), \
+                mock.patch.object(self.daemon, "_go_live_blocked", return_value=None), \
+                mock.patch.object(self.daemon, "go_live_review", return_value={"approves": [{"key": key}]}), \
+                mock.patch.object(self.daemon, "_broker"), \
+                mock.patch.object(self.daemon, "_to_coordinator", return_value="lead") as send:
+            r = self.post("/api/jay/merge", {"project": "samvision", "items": [{"key": key, "head": head}]}, dev)
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertNotIn("needsApproval", r.json())
+            self.assertEqual(send.await_args.args[:2], ("samvision", "merge"))
+            send.reset_mock()
+            r = self.post("/api/jay/go-live", {"project": "samvision", "keys": [key]}, dev)
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertNotIn("needsApproval", r.json())
+            self.assertEqual(send.await_args.args[:2], ("samvision", "go-live"))
+
+    def test_usage_note_follows_the_budget_switch(self):
+        self.assertIn("Weekly budget holds are on.", self.get("/api/usage").json()["note"])
+        self.assertNotIn("not enforced", self.get("/api/usage").json()["note"])
+        self.daemon.budget_holds_on = False
+        note = self.get("/api/usage").json()["note"]
+        self.assertIn("Budgets are shown, not enforced.", note)
+        self.assertNotIn("holds are on", note)
+
+    def test_budget_alert_keeps_the_base_cap_after_a_release(self):
+        base = tempfile.mkdtemp(prefix="bgate-")
+        self.addCleanup(shutil.rmtree, base)
+        self.daemon.chat = chat_mod.Chat(os.path.join(base, "chat.db"), os.path.join(base, "files"), 1 << 20)
+        self.addCleanup(self.daemon.chat.close)
+        self.budget(60)                                        # samvision's cap is 50.00 (50% of 100.00)
+        now = time.time()
+        self.daemon.meter_read_at = now - 30
+        state = self.daemon.budget_week_state(now)
+        self.daemon.budget_release({"scope": "app", "key": "samvision", "week": state["weekKey"], "usd": 100},
+                                   developer=True)
+        held = {line["key"]: line for line in self.daemon.budget_week_state(now)["lines"]}["samvision"]
+        self.assertEqual(held["holdLevel"], 0)                 # the release lowers the hold ...
+        posted = self.daemon.budget_tick(now)
+        app = [p for p in posted if p["conversation"] == "samvision"]
+        self.assertEqual([p["level"] for p in app], [100])     # ... but not the alert level
+        text = self.daemon.chat.history("samvision", limit=5)[-1]["text"]
+        self.assertIn("$60.00 of $50.00", text)
+        self.assertNotIn("$150.00", text)
 
     def test_confirmed_night_shift_starts_and_skips_reminders_until_the_hold_lifts(self):
         self.budget(40)
