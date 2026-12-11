@@ -45,18 +45,22 @@ class BudgetGate(ApiBase):
         self.assertEqual(r.status_code, 201, r.text)
 
     def test_intake_assigns_initial_priority_to_security_and_live_tickets_under_hold(self):
-        self.budget(40)
-        self.assertEqual(self.daemon.budget_level("samvision"), 80)
+        self.tickets.add_budget_change("jay", "hq", "settings", settings())
+        now = time.time()
         agent = dict(JSON, **{"x-ccd-actor": "agent:coordinator"})
-        for fields in ({"type": "SECURITY"}, {"labels": ["live"]}):
-            with self.subTest(fields=fields):
-                ticket, _ = self.tickets.create("samvision", "Incident", description="Investigate the issue", **fields)
-                self.assertEqual(ticket["priority"], "NO_PRIORITY")
-                response = self.post(f"/api/tasks/{ticket['key']}/work/intake",
-                                     {"size": "standard", "priority": "HIGH", "criteria": ["Verify the fix"]}, agent)
-                self.assertEqual(response.status_code, 200, response.text)
-                self.assertEqual(response.json()["status"], "RESEARCHING")
-                self.assertEqual(self.tickets.get(ticket["key"])["priority"], "HIGH")
+        # SamVision's $50 cap means the cumulative charges reach $40, $47.50, and $50.
+        for level, additional_spend in ((80, 40), (95, 7.5), (100, 2.5)):
+            use(self.tickets.db, now, additional_spend)
+            for fields in ({"type": "SECURITY"}, {"labels": ["live"]}):
+                with self.subTest(level=level, fields=fields):
+                    self.assertEqual(self.daemon.budget_level("samvision"), level)
+                    ticket, _ = self.tickets.create("samvision", "Incident", description="Investigate the issue", **fields)
+                    self.assertEqual(ticket["priority"], "NO_PRIORITY")
+                    response = self.post(f"/api/tasks/{ticket['key']}/work/intake",
+                                         {"size": "standard", "priority": "HIGH", "criteria": ["Verify the fix"]}, agent)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertEqual(response.json()["status"], "RESEARCHING")
+                    self.assertEqual(self.tickets.get(ticket["key"])["priority"], "HIGH")
 
     def test_stale_meter_and_release_are_line_specific(self):
         self.budget(85)
