@@ -891,6 +891,53 @@ class LegacyApproval(Base):
         self.assertIn("proof owed", msg)
 
 
+    def stale_ready(self):
+        """READY_TO_MERGE on a pass that counts (scoped, with proof) and an approval older than a real edit."""
+        k = self.approved_then({"requirements": 2})
+        self.assertEqual(self.status(k), "READY_TO_MERGE")
+        return k
+
+    def set_status_raw(self, k, status):
+        """The row as an older build left it, without the settle a hand move would run."""
+        self.pl.db.execute("UPDATE tickets SET status=? WHERE key=?", (status, k))
+        self.pl.db.commit()
+
+    def test_a_fresh_user_check_drops_the_stale_approval_and_merge_ok(self):
+        k = self.stale_ready()
+        self.set_status_raw(k, "IN_REVIEW")  # no hand move: the check itself is what settles it
+        self.passed(k)
+        self.assertIsNone(self.verdict(k))
+        self.assertFalse(any(g.startswith("merge") for g in self.pl.work(k)["confirmed"]))
+
+    def test_a_poll_opens_no_merge_gate_on_a_stale_approval(self):
+        k = self.stale_ready()
+        tid = self.ts._id_of(k)
+        self.pl.db.execute("UPDATE ticket_work SET gate=NULL, gate_reason=NULL WHERE ticket_id=?", (tid,))
+        self.pl.db.commit()
+        self.pl.sync_pr(k, self.pr())
+        self.assertIsNone(self.pl.work(k)["gate"])
+        self.assertEqual(self.status(k), "READY_TO_MERGE")
+
+    def test_a_poll_does_not_promote_an_in_review_row_on_a_stale_approval(self):
+        k = self.stale_ready()
+        self.set_status_raw(k, "IN_REVIEW")
+        for _ in range(2):
+            self.pl.sync_pr(k, self.pr())
+        self.assertEqual(self.status(k), "IN_REVIEW")
+        self.assertEqual(self.verdict(k), "APPROVE")        # held, not rewritten
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-2", pr=self.pr())
+        self.assertEqual(self.status(k), "READY_TO_MERGE")  # a fresh review lifts the hold
+
+    def test_a_hand_move_keeps_an_approval_whose_only_newer_event_is_no_scope_proof(self):
+        """The drop itself, so a bare criteria count (or a no-op list) that wrongly counted would show here."""
+        for label, data in (("count alone", {"criteria": 3}),
+                            ("empty id lists", {"criteria": 3, "added": [], "edited": [], "removed": []}),
+                            ("no-op changed", {"criteria": 3, "changed": []}), ("priority", {"priority": "P1"})):
+            with self.subTest(label):
+                k = self.approved_then(data)
+                self.ts.update(k, {"status": "IN_REVIEW"}, "jay")
+                self.assertEqual(self.verdict(k), "APPROVE")
+
     def test_a_pinned_merge_while_proof_is_owed_names_jay_and_leaves_the_row(self):
         k = self.approved()
         self.in_review(k)
