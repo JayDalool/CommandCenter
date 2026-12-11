@@ -124,3 +124,61 @@ for (const width of [1280, 390]) {
     }
   });
 }
+
+for (const width of [1280, 390]) {
+  for (const action of actions) {
+    test(`${action.path} at ${width}px restores focus while the approved retry is busy`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 });
+      let finishRetry = () => {};
+      const retryPending = new Promise<void>((resolve) => { finishRetry = resolve; });
+      const calls: unknown[] = [];
+      await page.route("**/api/ui-tests", (route) => route.fulfill({ json: {
+        projects: { samvision: { paused: null, fixMode: "ask", runs: [], latest: null } },
+      } }));
+      await page.route("**/api/developer/unlock", (route) =>
+        route.fulfill({ json: { ok: true, session: SESSION, expiresIn: 7200 } }));
+      await page.route(`**${action.path}`, async (route) => {
+        const body = route.request().postDataJSON();
+        calls.push(body);
+        if (body.overBudgetOk === true) {
+          await retryPending;
+          return route.fulfill({ json: { ok: true, coordinator: project, openTasks: 3 } });
+        }
+        return route.fulfill({ status: 409, json: { ok: false, needsApproval: true,
+          error: "Estimate: this press is over the weekly budget.", overBudget: [{ scope: "app", key: project, holdLevel: 80 }],
+        } });
+      });
+      await open(page, action.dialog ? "dashboard" : "tasks/SV-056");
+      await page.getByRole("button", { name: action.menu, exact: true }).click();
+      const press = action.dialog
+        ? page.getByRole("dialog", { name: action.dialog, exact: true }).locator(".tc-row", { hasText: "SamVision" })
+            .getByRole("button", { name: new RegExp(`^(${action.press}|Sending…)$`) })
+        : page.getByRole("button", { name: action.press, exact: true });
+      try {
+        await press.click();
+        if (action.dialog) {
+          const unlock = page.getByRole("dialog", { name: "Developer Unlock", exact: true });
+          await unlock.getByLabel("Developer token").fill(DEV_TOKEN);
+          await unlock.getByRole("button", { name: "Unlock and continue", exact: true }).click();
+        }
+        const confirm = page.getByRole("dialog", { name: "Over the weekly budget, run anyway?", exact: true });
+        await expect(confirm).toBeVisible();
+        await expect(press).toBeDisabled();
+        await confirm.getByRole("button", { name: "Run anyway", exact: true }).click();
+        await expect(confirm).toBeHidden();
+        await expect.poll(() => calls).toEqual([action.body, { ...action.body, overBudgetOk: true }]);
+        await expect(press).toBeDisabled();
+        await expect.poll(() => page.evaluate(() => {
+          const active = document.activeElement;
+          return !!active?.matches("button, a[href], input, select, textarea, h1, h2, h3") &&
+            !active.matches(":disabled, [aria-disabled='true']") && active.getClientRects().length > 0
+            && getComputedStyle(active).visibility === "visible";
+        }), { timeout: 3000 }).toBe(true);
+        finishRetry();
+        await expect(page.getByText(action.success, { exact: true })).toBeVisible();
+      } finally {
+        finishRetry();
+      }
+    });
+  }
+}

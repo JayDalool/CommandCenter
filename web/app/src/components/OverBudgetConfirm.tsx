@@ -18,8 +18,23 @@ export function useOverBudgetConfirm() {
     };
   }, []);
 
+  // The opener turns disabled while its request is busy, and a disabled button cannot take the focus
+  // the Dialog gives back on close, so focus fell to <body> (CC-086 design review). Once the dialog has
+  // unmounted, hand focus to the open parent dialog's Close button, or else the page heading.
+  const restoreFocus = () => {
+    const usable = (el: Element | null): el is HTMLElement => !!el && el !== document.body && el.matches(":not(:disabled)") &&
+      el.getClientRects().length > 0;
+    if (usable(document.activeElement)) return;
+    // The opener may itself be gone by now (a Developer Unlock dialog sat between), so look at what is open.
+    const close = Array.from(document.querySelectorAll<HTMLElement>("[role='dialog'] button[aria-label='Close']")).pop();
+    if (usable(close ?? null)) { close!.focus(); return; }
+    const heading = document.querySelector<HTMLElement>("h1");
+    if (heading) { heading.tabIndex = -1; heading.focus(); }
+  };
+
   const finish = (confirmed: boolean) => {
     const resolve = answer.current;
+    if (resolve) setTimeout(restoreFocus, 0);
     answer.current = null;
     setMessage(null);
     resolve?.(confirmed);
