@@ -608,6 +608,26 @@ class GithubCiTests(unittest.TestCase):
 
 
 class LaunchContextTests(unittest.TestCase):
+    def test_the_temp_file_is_exclusive_so_a_fifo_or_link_in_its_place_cannot_stall_or_redirect_the_write(self):
+        # Codex review P1: the old PID-derived name could be a FIFO (an open would block) or a symlink (followed).
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "launch-context.json")
+            ctx = launch_context.build("main", TO, FROM, WEB, now=1)
+            with mock.patch.object(launch_context.secrets, "token_hex", lambda n: "f" * 16):
+                tmp = f"{path}.{os.getpid()}.{'f' * 16}.tmp"
+                os.mkfifo(tmp)
+                with self.assertRaises(FileExistsError):
+                    launch_context.write(path, ctx)
+                os.unlink(tmp)
+                victim = os.path.join(d, "victim")
+                os.symlink(victim, tmp)
+                with self.assertRaises(FileExistsError):
+                    launch_context.write(path, ctx)
+                self.assertFalse(os.path.exists(victim))
+            launch_context.write(path, ctx)
+            self.assertEqual(launch_context.read(path), ctx)
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
     def test_written_atomically_read_back_and_refuses_bad_fields(self):
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "ctx.json")

@@ -539,6 +539,32 @@ sys.exit(int(os.environ.get("STUB_EXIT", "0")))
         self.assertFalse(stale.exists())
         self.assertEqual(self.head(), new)
 
+    def test_cc128_a_stalled_launch_context_writer_is_cut_off_and_the_release_still_restarts(self):
+        # Codex review P1: a writer that never returns must not hold the release before the restart.
+        (self.repo / "server" / "ccd" / "launch_context.py").write_text("import time\ntime.sleep(300)\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "stalling writer")
+        git(self.repo, "push", "-q", "origin", "main")
+        git(self.other, "pull", "-q", "origin", "main")
+        self.release(self.head())
+        new, r = self.go(LAUNCH_CONTEXT_TIMEOUT=1)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("the launch context was not written", r.stderr)
+        self.assertEqual(self.head(), new)
+        self.assertEqual(len(self.restarts()), 1)
+        self.assertIn("release check: healthy", r.stdout)
+
+    def test_cc128_a_failing_warning_with_stderr_closed_does_not_stop_the_release(self):
+        # Codex review P2: the fallback's own message is best effort; the ERR trap must not fire before the restart.
+        new = self.push_main("a new reviewed change")
+        env = {"PATH": f"{self.shims}:{os.environ['PATH']}", "HOME": str(self.home), "CCD_DATA_DIR": str(self.data),
+               "CC_REPO": str(self.repo), "CCD_LAUNCHER_DIR": str(self.tmp / "launcher"), **GIT_ENV, **self.extra_env}
+        r = subprocess.run(["bash", "-c", f'exec 2>&-; exec bash "{SCRIPT}"'], env=env, cwd=self.tmp,
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(self.head(), new)
+        self.assertEqual(len(self.restarts()), 1)
+
     def test_c1_healthy_deploys_as_before_and_runs_the_check_once(self):
         live = self.head()
         new, r = self.go()

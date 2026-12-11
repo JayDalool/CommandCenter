@@ -22,7 +22,7 @@ back: correct a wrong record by hand through the usual ticket steps (`deployed`,
 
 A note in Messages (the Command Center conversation) says why. Common reasons: the release was a branch release or
 had no launch context, no Go Live press was on record, ccd restarted during the 3-minute release check, main moved,
-CI was not green, or the first release after rollout (no previous start on record). Record each carried ticket by
+CI was not green, or the first release after rollout (no previous start on record), or go-live could not write its launch context (the writer is cut off after 10 s, `LAUNCH_CONTEXT_TIMEOUT`; the release still restarts and is checked, and go-live says so on stderr). Record each carried ticket by
 hand with `deployed`, as before.
 
 ## Rotate the developer token (the switch goes off)

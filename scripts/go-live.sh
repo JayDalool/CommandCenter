@@ -264,9 +264,14 @@ STEP="launch context"
 # CC-128: tell ccd which release this restart is, for every branch (a branch release replaces a main one, so an old main
 # context never outlives it). ccd's auto-deploy policy reads it once at startup and also needs Jay's audited Go Live
 # press; a missing context only means no automatic records, so a failure here never stops the release.
-python3 -I "$REPO/server/ccd/launch_context.py" --file "$DEPLOY_DIR/launch-context.json" --branch "$BRANCH" \
+# The helper is bounded on its own (LAUNCH_CONTEXT_TIMEOUT, default 10 s): a writer that stalls takes the same path as
+# a missing helper, so the restart and the release check still run (Codex review P1). The warning is best effort too:
+# with stderr closed an unguarded echo would fire the ERR trap before the restart (P2).
+timeout -k 2 "${LAUNCH_CONTEXT_TIMEOUT:-10}" python3 -I "$REPO/server/ccd/launch_context.py" \
+    --file "$DEPLOY_DIR/launch-context.json" --branch "$BRANCH" \
     --to "$(git rev-parse HEAD)" --from "$PREV_SHA" --web "$(basename "$NEW_LINK")" \
-  || { rm -f "$DEPLOY_DIR/launch-context.json" 2>/dev/null || true; echo "go-live: the launch context was not written; no automatic deploy records for this release" >&2; }
+  || { rm -f "$DEPLOY_DIR/launch-context.json" 2>/dev/null || true
+       echo "go-live: the launch context was not written; no automatic deploy records for this release" >&2 || true; }
 
 STEP="restart ccd"
 echo "== restart ccd"

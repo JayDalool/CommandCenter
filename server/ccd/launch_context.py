@@ -14,6 +14,8 @@ import argparse
 import json
 import os
 import re
+import secrets
+import stat
 import sys
 import time
 
@@ -38,10 +40,14 @@ def build(branch, to, from_, web, now=None):
 
 def write(path, ctx):
     """Atomic: a reader sees the old file or the whole new one, never half."""
-    tmp = f"{path}.{os.getpid()}.tmp"
+    # A PID-derived name could already exist as a FIFO or a link, and a plain open would block on it or follow it
+    # (CC-128 Codex review P1). A random name, created exclusively and never followed, can only be a new regular file.
+    tmp = f"{path}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("launch context temp file is not a regular file")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(json.dumps(ctx, separators=(",", ":")))
         os.replace(tmp, path)
