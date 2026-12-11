@@ -409,7 +409,13 @@ class TicketSizeAndUserCheck(unittest.TestCase):
         why = f"the user check has not passed at the reviewed head {HEAD[:7]}"
         for uc in (None, {"result": "fail", "head": HEAD}, {"result": "pass", "head": "cd" * 20}, {"result": "pass"}):
             self.assertIn(why, mp.ticket_reasons(t, work(userCheck=uc)), uc)
-        self.assertNotIn(why, mp.ticket_reasons(t, work(userCheck={"result": "pass", "head": HEAD})))
+        # CC-104: a pass counts only with its proof (the two views for a ui ticket); one recorded before proof
+        # existed is held, so auto-merge does not take a ticket Merge ready would refuse.
+        proof = [{"ref": "d.png", "kind": "screenshot", "view": "desktop", "bytes": 9, "sha256": "a" * 64},
+                 {"ref": "p.png", "kind": "screenshot", "view": "phone", "bytes": 9, "sha256": "b" * 64}]
+        self.assertNotIn(why, mp.ticket_reasons(t, work(userCheck={"result": "pass", "head": HEAD, "proof": proof})))
+        self.assertIn(why, mp.ticket_reasons(t, work(userCheck={"result": "pass", "head": HEAD})))
+        self.assertIn(why, mp.ticket_reasons(t, work(userCheck={"result": "pass", "head": HEAD, "proof": proof[:1]})))
         self.assertIn(why, mp.ticket_reasons(ticket(), work(size="standard")))
         self.assertEqual(mp.ticket_reasons(ticket(), work()), [])        # small, not UI: no user-check stage
 
@@ -419,7 +425,10 @@ class TicketSizeAndUserCheck(unittest.TestCase):
         t = ticket(labels=["ui"])
         why = f"the user check has not passed at the reviewed head {HEAD[:7]}"
         crit = [{"id": "c1", "text": "works", "state": "pass", "head": HEAD}]
-        scoped = {"result": "pass", "head": HEAD, "scope": flow.scope_digest({"criteria": crit, "requirements": []})}
+        proof = [{"ref": "d.png", "kind": "screenshot", "view": "desktop", "bytes": 9, "sha256": "a" * 64},
+                 {"ref": "p.png", "kind": "screenshot", "view": "phone", "bytes": 9, "sha256": "b" * 64}]
+        scoped = {"result": "pass", "head": HEAD, "scope": flow.scope_digest({"criteria": crit, "requirements": []}),
+                  "proof": proof, "observations": {"c1": "clicked through it and saw it work"}}
         self.assertNotIn(why, mp.ticket_reasons(t, work(userCheck=scoped, criteria=crit, requirements=[])))
         self.assertIn(why, mp.ticket_reasons(t, work(userCheck=scoped, criteria=crit, requirements=["new"])))
         self.assertIn(why, mp.ticket_reasons(t, work(userCheck=scoped, criteria=[dict(crit[0], text="edited")],

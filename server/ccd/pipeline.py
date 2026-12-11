@@ -27,6 +27,7 @@ import time
 import unicodedata
 import zoneinfo
 
+from . import evidence as evidence_mod
 from . import flow as flow_mod
 from . import github
 from . import registry
@@ -946,7 +947,8 @@ class Pipeline:
     def _owed(self, tid, t, head=None, pin=None):
         """user_check_owed for this ticket on its own route, or None."""
         f = self._flow(tid)
-        return flow_mod.user_check_owed(f, flow_mod.route(f["size"], policy(t)), head=head, pin=pin)
+        pol = policy(t)
+        return flow_mod.user_check_owed(f, flow_mod.route(f["size"], pol), head=head, pin=pin, ui=bool(pol.get("ui")))
 
     OWED_WAY = {
         "READY_TO_MERGE": "the lead runs rework and a new commit is checked and reviewed again, or Jay moves it to "
@@ -958,6 +960,10 @@ class Pipeline:
         ticket (CC-116 condition 2: no dead ends). A ticket with no criteria cannot pass at all: the lead replans."""
         f = self._flow(tid)
         out = flow_mod.OWED.get(code, "the user check does not count")
+        if code in ("proof", "observations"):
+            # CC-104 c8: a pass recorded before proof existed is kept as history but cannot satisfy the new rule.
+            out += (" (proof owed: the user reviewer runs a fresh user check with --proof files and an observation "
+                    "per criterion once the ticket is in In Review)")
         if not f["criteria"]:
             return f"{out}, and {t['key']} has no acceptance criteria to pass: the lead replans it (pipeline_cli replan) and adds one"
         if t["status"] == "READY_TO_MERGE":
@@ -1178,14 +1184,15 @@ class Pipeline:
             if verdict == "APPROVE":
                 f = self._flow(tid)
                 rt = flow_mod.route(f["size"], policy(t))
-                code = flow_mod.user_check_owed(f, rt, head=head)
+                ui = bool(policy(t).get("ui"))
+                code = flow_mod.user_check_owed(f, rt, head=head, ui=ui)
                 if code in ("none", "head"):
                     raise TaskError(409, f"{t['key']} has not passed its user check at {head[:7]}; "
                                          f"the code review approves after it")
                 if code:       # CC-116: the criteria, requirements or size changed (or not all marked) since it
                     raise TaskError(409, f"{t['key']}'s user check no longer counts: {flow_mod.OWED[code]}; "
                                          f"the code review approves after a new one")
-                if pin and flow_mod.user_check_owed(f, rt, head=head, pin=pin):
+                if pin and flow_mod.user_check_owed(f, rt, head=head, pin=pin, ui=ui):
                     raise TaskError(409, f"the user check of {t['key']} was not on {pin}; it is checked again there")
             roles = self._role(w, "reviewer", model, session, at)
             for f in rows:
@@ -1428,13 +1435,19 @@ class Pipeline:
             rv = w["review"]
             # CC-071: a PR first seen already merged while the ticket is still IN_PROGRESS must never advance it,
             # but the lead still gets the unreviewed-merge note.
-            if t["status"] == "IN_PROGRESS" or rv["verdict"] != "APPROVE" or str(rv.get("pr") or "").lower() != pin.lower() or rv["head"] != head:
+            # CC-104: a merge that happened while the ticket's user check was still owed (a pass with no proof, a
+            # scope edit) was not covered by a check that counts, so only Jay or the lead moves it, as for any
+            # unapproved merge. The row is left exactly as it is.
+            owed = self._owed(tid, t, head=head) if t["status"] != "IN_PROGRESS" else None
+            if t["status"] == "IN_PROGRESS" or rv["verdict"] != "APPROVE" or str(rv.get("pr") or "").lower() != pin.lower() or rv["head"] != head or owed:
                 if any(json.loads(r[0] or "{}").get("pr") == pin for r in self.db.execute(
                         "SELECT data FROM ticket_events WHERE ticket_id=? AND kind='pipeline.unreviewed_merge'", (tid,))):
                     return {}, {}, []
+                why = (f"while its user check was owed ({flow_mod.OWED.get(owed, owed)})" if owed
+                       else "without an approval of that PR at that head")
                 return {}, {}, [("pipeline.unreviewed_merge",
-                                 f"{pin} merged at {head[:7]} without an approval of that PR at that head; "
-                                 f"the lead moves {t['key']} by hand", {"pr": pin, "head": head})]
+                                 f"{pin} merged at {head[:7]} {why}; the lead moves {t['key']} by hand",
+                                 {"pr": pin, "head": head})]
             # CC-075: this merge was approved at this head, so it becomes the anchor (a later reviewed fix replaces an older one).
             work = {"merge": {"pr": pin, "sha": sha, "at": at, "reviewed": True,
                               "reviewedPr": pin}}
@@ -2366,34 +2379,63 @@ class Pipeline:
 
     @staticmethod
     def _marks(raw):
-        """{criterion id: "pass" | "fail"} from a dict, a list of {id, state} or a list of "ID=state"."""
+        """({criterion id: "pass" | "fail"}, {criterion id: what the reviewer did and saw}) from a dict, a list of
+        {id, state, seen} or a list of "ID=state[:what you did and saw]". The observation is the reviewer's own
+        sentence (CC-104 c3): it is stored apart from proof and is never proof."""
         if raw is None:
-            return {}
+            return {}, {}
         if isinstance(raw, dict):
-            items = list(raw.items())
+            items = [(k, v, None) for k, v in raw.items()]
         elif isinstance(raw, list):
             items = []
             for m in raw:
                 if isinstance(m, str) and "=" in m:
-                    items.append(tuple(m.split("=", 1)))
+                    cid, _, rest = m.partition("=")
+                    state, _, seen = rest.partition(":")
+                    items.append((cid, state.strip(), seen))
                 elif isinstance(m, dict):
-                    items.append((m.get("id"), m.get("state")))
+                    items.append((m.get("id"), m.get("state"), m.get("seen")))
                 else:
                     raise TaskError(400, "mark a criterion as ID=pass or ID=fail")
         else:
             raise TaskError(400, "criteria marks are {id: pass|fail}")
-        out = {}
-        for cid, state in items:
+        out, seen_by = {}, {}
+        for cid, state, seen in items:
+            if isinstance(state, str) and ":" in state and seen is None:
+                state, _, seen = state.partition(":")
             if not isinstance(cid, str) or not CRITERION_ID_RE.match(cid.strip()) or state not in ("pass", "fail"):
                 raise TaskError(400, "mark a criterion as ID=pass or ID=fail (ids look like c1)")
             if cid.strip() in out:     # CC-116: today the last one wins, so ["c1=fail", "c1=pass"] was a pass
                 raise TaskError(400, f"criterion {cid.strip()} is marked twice in one call")
             out[cid.strip()] = state
-        return out
+            if seen is not None and str(seen).strip():
+                text = " ".join(str(seen).split())
+                if len(text) > 500:
+                    raise TaskError(400, f"the observation for {cid.strip()} is longer than 500 characters")
+                seen_by[cid.strip()] = text
+        return out, seen_by
 
-    def user_check(self, key, result, head, actor, note, marks=None, pr=None, open_prs=(), model=None, session=None):
+    SEEN_MIN = 15          # long enough to say what was done and what happened, e.g. "Clicked Export; 3 rows"
+    evidence_root = None   # config evidence_root, set by the daemon; tests point it at a temp folder
+
+    def _proof_reuse(self, tid, head, items):
+        """Under the transaction: a proof file's bytes (sha256) were never another ticket's proof, and a same-ticket
+        reuse at an earlier head is marked sameAs (a screenshot of an unchanged screen, reviewed again)."""
+        for i in items:
+            rows = self.db.execute("SELECT ticket_id, ref FROM ticket_evidence WHERE kind IN ('file','screenshot') "
+                                   "AND note LIKE ?", (f"user check proof%sha256 {i['sha256']};%",)).fetchall()
+            if any(r[0] != tid for r in rows):
+                raise TaskError(409, f"proof {i['ref']} is another ticket's proof file (same bytes); each ticket's "
+                                     f"proof is made for its own change")
+            earlier = [r[1].split("/", 1)[0] for r in rows if not r[1].startswith(head + "/")]
+            if earlier:
+                i["sameAs"] = earlier[-1]
+
+    def user_check(self, key, result, head, actor, note, marks=None, pr=None, open_prs=(), model=None, session=None,
+                   proof=None):
         """The user reviewer tries the change on the PR's current head against the acceptance criteria. pass needs
-        every criterion passed on that head; fail sends it back to build (a rework)."""
+        every criterion passed on that head, one distinct observation per criterion, and proof files ccd opens itself
+        (CC-104); fail sends it back to build (a rework) and spends the only round."""
         if actor not in USER_REVIEWERS:
             raise TaskError(403, "a user check is the user reviewer's (--role user-reviewer or design-reviewer)")
         if result not in ("pass", "fail"):
@@ -2406,9 +2448,22 @@ class Pipeline:
         if not session:
             raise TaskError(400, "say which session ran the user check (--session)")
         _meta(session, "session")
-        marks = self._marks(marks)
+        marks, seen_by = self._marks(marks)
+        refs = evidence_mod.parse(proof) if result == "pass" else []
         prs = [{"ref": str(p.get("ref")), "head": str(p.get("head") or "")} for p in open_prs or ()
                if isinstance(p, dict) and p.get("ref")]
+        # CC-104: the files are opened BEFORE the transaction (a slow disk must not hold the write lock) and every
+        # condition they were read under is rechecked inside it. A refusal here is held until the cheaper checks in
+        # fn have spoken, so their messages and order stay as they were.
+        items, pre_err, pre_scope = None, None, None
+        if result == "pass":
+            try:
+                tid0 = self.ts._id_of(key)
+                t0 = self.ts.get(key)
+                pre_scope = flow_mod.scope_digest(self._flow(tid0))
+                items = evidence_mod.open_proofs(self.evidence_root, t0["project"], t0["key"], head, refs)
+            except TaskError as e:
+                pre_err = e
 
         def fn(tid, t, w, at):
             self._need(t, ("IN_REVIEW",), "a user check")
@@ -2418,7 +2473,8 @@ class Pipeline:
             if "userCheck" not in flow_mod.route(f["size"], policy(t)):
                 raise TaskError(409, f"{t['key']}'s route has no user check")
             if not pr or not pr.get("head"):
-                raise TaskError(409, f"{t['key']} has no open PR ccd can see; one PR per user check")
+                raise TaskError(409, f"{t['key']} has no open PR ccd can see; one PR per user check (if its PR is "
+                                     f"closed or gone, the lead runs rework)")
             if pr["head"] != head:
                 raise TaskError(409, f"{head[:7]} is not the PR's current head ({pr['head'][:7]})")
             impl = (w["roles"].get("implementer") or {})
@@ -2433,6 +2489,7 @@ class Pipeline:
             for c in crit:
                 if c["id"] in marks:
                     c.update(state=marks[c["id"]], by=actor, at=at, head=head)
+            ui = False
             if result == "pass":
                 # CC-116: a pass marks every criterion in THIS call; marks stored by an earlier call or an earlier
                 # pass never count (an old pass with no marks, or after a requirements edit, was accepted).
@@ -2443,10 +2500,51 @@ class Pipeline:
                 if left:
                     raise TaskError(409, f"pass needs every criterion marked pass in this call at {head[:7]}: "
                                          f"{', '.join(left[:10])} not yet")
+                # CC-104 c3: one observation per criterion, each long enough to say something and no two the same.
+                # A refusal writes nothing and spends no round.
+                short = [c["id"] for c in crit if len(seen_by.get(c["id"], "")) < self.SEEN_MIN]
+                if short:
+                    raise TaskError(409, f"pass needs what you did and saw for each criterion "
+                                         f"(ID=pass:what you did and saw, at least {self.SEEN_MIN} characters): "
+                                         f"{', '.join(short[:10])} has none")
+                norm = [flow_mod.norm_seen(seen_by[c["id"]]) for c in crit]
+                if len(set(norm)) != len(norm):
+                    raise TaskError(409, "two criteria have the same observation; say what you did and saw for "
+                                         "each one")
+                # CC-104 c7: whether this is UI work comes from the label or flag, the design reviewer, or the PR's
+                # files at THIS head (any rename or copy counts). Metadata that is missing, cut short or for another
+                # head never lowers the requirement: the pass waits for a poll that has it.
+                pol = policy(t)
+                by_label = bool(pol.get("ui")) or actor == "agent:design-reviewer"
+                changed = flow_mod.ui_change(pr, head)
+                if not by_label and changed is None:
+                    raise TaskError(409, f"ccd has not read a complete list of {t['key']}'s changed files at "
+                                         f"{head[:7]}; wait for the next GitHub poll (or put the ui label on it) and "
+                                         f"run the check again")
+                ui = by_label or changed is True
+                if pre_err is not None:
+                    raise pre_err
+                if flow_mod.scope_digest(f) != pre_scope:
+                    raise TaskError(409, f"{t['key']}'s criteria or requirements changed while ccd read the proof; "
+                                         f"run the check again")
+                evidence_mod.require_views(items, ui, t["project"])
+                self._proof_reuse(tid, head, items)
             check = {"result": result, "head": head, "pr": pr.get("ref"), "by": actor, "session": session, "at": at,
                      "note": note}
             if result == "pass":
                 check["scope"] = flow_mod.scope_digest({"criteria": crit, "requirements": f["requirements"]})
+                check["ui"] = ui
+                check["proof"] = items
+                check["observations"] = {c["id"]: seen_by[c["id"]] for c in crit}
+                for i in items:
+                    dims = f"; {i['width']}x{i['height']}" if "width" in i else ""
+                    self.db.execute("INSERT INTO ticket_evidence(ticket_id, at, actor, stage, kind, ref, note) "
+                                    "VALUES (?,?,?,?,?,?,?)",
+                                    (tid, at, actor, stage_of(t["status"]), i["kind"], f"{head}/{i['ref']}",
+                                     f"user check proof at {head[:7]}{' (' + i['view'] + ')' if i['view'] else ''}; "
+                                     f"sha256 {i['sha256']}; {i['bytes']} bytes{dims}"))
+            elif seen_by:
+                check["observations"] = seen_by
             seat = "design-reviewer" if actor == "agent:design-reviewer" else "user-reviewer"
             work = {"roles": self._role(w, seat, model, session, at)}
             if result == "pass":
