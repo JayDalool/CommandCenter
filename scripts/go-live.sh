@@ -267,7 +267,14 @@ STEP="launch context"
 # The helper is bounded on its own (LAUNCH_CONTEXT_TIMEOUT, default 10 s): a writer that stalls takes the same path as
 # a missing helper, so the restart and the release check still run (Codex review P1). The warning is best effort too:
 # with stderr closed an unguarded echo would fire the ERR trap before the restart (P2).
-timeout -k 2 "${LAUNCH_CONTEXT_TIMEOUT:-10}" python3 -I "$REPO/server/ccd/launch_context.py" \
+# GNU timeout treats 0 as "no limit", so the override must be a plain positive whole number of seconds (at most 120);
+# anything else falls back to 10 (Codex review of c615b11, P2).
+LC_TIMEOUT="${LAUNCH_CONTEXT_TIMEOUT:-10}"
+case "$LC_TIMEOUT" in
+  ""|*[!0-9]*) LC_TIMEOUT=10 ;;
+  *) [ "$((10#$LC_TIMEOUT))" -ge 1 ] && [ "$((10#$LC_TIMEOUT))" -le 120 ] && LC_TIMEOUT=$((10#$LC_TIMEOUT)) || LC_TIMEOUT=10 ;;
+esac
+timeout -k 2 "$LC_TIMEOUT" python3 -I "$REPO/server/ccd/launch_context.py" \
     --file "$DEPLOY_DIR/launch-context.json" --branch "$BRANCH" \
     --to "$(git rev-parse HEAD)" --from "$PREV_SHA" --web "$(basename "$NEW_LINK")" \
   || { rm -f "$DEPLOY_DIR/launch-context.json" 2>/dev/null || true

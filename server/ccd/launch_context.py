@@ -62,7 +62,12 @@ def write(path, ctx):
 def read(path):
     """The context, or None for anything missing, oversized, not JSON, of another version or with a bad field."""
     try:
-        with open(path, "rb") as f:
+        # A FIFO or link left at this path must read as "no context", not block ccd's startup (Codex review of c615b11,
+        # P1): open without following or waiting, and only read what is a regular file.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return None
             raw = f.read(MAX_BYTES + 1)
         if len(raw) > MAX_BYTES:
             return None

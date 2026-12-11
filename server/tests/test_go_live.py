@@ -554,6 +554,38 @@ sys.exit(int(os.environ.get("STUB_EXIT", "0")))
         self.assertEqual(len(self.restarts()), 1)
         self.assertIn("release check: healthy", r.stdout)
 
+    def test_cc128_a_zero_or_odd_timeout_override_still_bounds_the_writer(self):
+        # Codex review of c615b11, P2: GNU timeout treats 0 as "no limit". Anything but 1..120 falls back to 10 s.
+        import time
+        (self.repo / "server" / "ccd" / "launch_context.py").write_text("import time\ntime.sleep(300)\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "stalling writer")
+        git(self.repo, "push", "-q", "origin", "main")
+        git(self.other, "pull", "-q", "origin", "main")
+        self.release(self.head())
+        t0 = time.monotonic()
+        new, r = self.go(LAUNCH_CONTEXT_TIMEOUT=0)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertLess(time.monotonic() - t0, 45)
+        self.assertIn("the launch context was not written", r.stderr)
+        self.assertEqual(len(self.restarts()), 1)
+
+    def test_cc128_the_timeout_override_is_a_whole_number_from_1_to_120(self):
+        text = SCRIPT.read_text()
+        self.assertIn('LC_TIMEOUT="${LAUNCH_CONTEXT_TIMEOUT:-10}"', text)
+        for bad in ("0", "00", "-1", "1.5", "abc", "121", "1e3"):
+            out = subprocess.run(["bash", "-c", self.snippet(text), "x", bad], capture_output=True, text=True).stdout.strip()
+            self.assertEqual(out, "10", bad)
+        for good, want in (("1", "1"), ("30", "30"), ("120", "120"), ("010", "10"), ("", "10")):
+            out = subprocess.run(["bash", "-c", self.snippet(text), "x", good], capture_output=True, text=True).stdout.strip()
+            self.assertEqual(out, want, good)
+
+    @staticmethod
+    def snippet(text):
+        a = text.index('LC_TIMEOUT="${LAUNCH_CONTEXT_TIMEOUT:-10}"')
+        b = text.index('timeout -k 2 "$LC_TIMEOUT"')
+        return 'LAUNCH_CONTEXT_TIMEOUT="$1"\n' + text[a:b] + '\necho "$LC_TIMEOUT"'
+
     def test_cc128_a_failing_warning_with_stderr_closed_does_not_stop_the_release(self):
         # Codex review P2: the fallback's own message is best effort; the ERR trap must not fire before the restart.
         new = self.push_main("a new reviewed change")

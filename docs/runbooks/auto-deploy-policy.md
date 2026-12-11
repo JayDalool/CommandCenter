@@ -26,6 +26,12 @@ had no launch context, no Go Live press was on record, ccd restarted during the 
 CI was not green, or the first release after rollout (no previous start on record), or go-live could not write its launch context (the writer is cut off after 10 s, `LAUNCH_CONTEXT_TIMEOUT`; the release still restarts and is checked, and go-live says so on stderr). Record each carried ticket by
 hand with `deployed`, as before.
 
+## After an upgrade that changes the row format
+
+Rows written before the `prev=` link existed do not match the current format, so after such an upgrade the switch reads
+**off** and ccd posts the "stored switch record is not valid" note at start. Jay presses **On** (Developer Unlock) once; that
+writes a new, linked row and nothing is deleted. Until then record each carried ticket by hand with `deployed`.
+
 ## Rotate the developer token (the switch goes off)
 
 Every switch row is signed with `developer.token` (`~/.config/command-center/developer.token`, 0600). Changing the

@@ -155,6 +155,39 @@ class SwitchTests(Base):
                                                  "record": self.audit.record})()
         self.assertTrue(self.switch.read(full=True)["on"])
 
+    def test_a_copy_of_jays_last_on_row_inserted_after_an_off_reads_off_without_the_token(self):
+        # CTO delta on c615b11: a same-user process inserts copies of Jay's rows through ccd's own Audit.record, so the
+        # audit chain is fine and (the test clock never moves) so is the time. Only the number and the link give it away.
+        for state in (True, False, True, False):
+            self.switch.turn(state)
+        originals = [r[0] for r in self.ts.db.execute("SELECT summary FROM audit_events WHERE method='SWITCH' ORDER BY id")]
+        self.assertFalse(self.switch.read(full=True)["on"])
+
+        def insert(summary):
+            self.audit.record(actor="jay", verified=True, via="developer", method="SWITCH",
+                              path=autodeploy.SWITCH_PATH, status=200, summary=summary)
+        # one copy of the last On row, after the Off
+        insert(originals[2])
+        r = self.switch.read(full=True)
+        self.assertFalse(r["on"])
+        self.assertIn("out of order", r["invalid"])
+        # the whole record replayed in order, ending on an On: each copy has a new audit id, so the link in the next
+        # copy does not match and the last one cannot read On
+        for text in originals[:3]:
+            insert(text)
+        r = self.switch.read(full=True)
+        self.assertFalse(r["on"])
+        self.assertIn("out of order", r["invalid"])
+
+    def test_rows_from_before_prev_existed_read_off_until_jay_presses_on(self):
+        old = f"auto-deploy on seq=1 at=10 sig={sign('x')}"
+        self.audit.record(actor="jay", verified=True, via="developer", method="SWITCH", path=autodeploy.SWITCH_PATH,
+                          status=200, summary=old)
+        r = self.switch.read(full=True)
+        self.assertFalse(r["on"])
+        self.assertIsNotNone(r["invalid"])
+        self.assertTrue(self.switch.turn(True)["on"])
+
     def test_a_replayed_old_on_row_fails(self):
         # L2: the signature covers seq, state, actor, time and the previous row's signature, and the row must have
         # been written when it says. A copy of an old "on" row keeps its old time, so it cannot pass as a new one.
@@ -184,7 +217,7 @@ class SwitchTests(Base):
                  status=200, summary=old)
         r = sw.read(full=True)
         self.assertFalse(r["on"])
-        self.assertIn("not written when it says", r["invalid"])
+        self.assertIn("out of order", r["invalid"])
 
     def test_a_row_by_someone_else_or_unverified_reads_off(self):
         seq_sig = sign(Switch.message(1, True, "agent:coordinator", 10))
@@ -415,6 +448,13 @@ class Flow(Base):
         self.ad.done = False
         self.start()
         self.context_file()
+        self.append(self.line())
+        self.assertEqual(self.ad.prepare(), {"done": True})
+        self.assertIn("no matching launch context", self.notes())
+
+    def test_a_fifo_at_the_context_path_does_not_stall_startup(self):
+        os.mkfifo(self.context)
+        self.start()                                            # would hang forever on a blocking open
         self.append(self.line())
         self.assertEqual(self.ad.prepare(), {"done": True})
         self.assertIn("no matching launch context", self.notes())
@@ -680,6 +720,19 @@ class GithubCiTests(unittest.TestCase):
 
 
 class LaunchContextTests(unittest.TestCase):
+    def test_a_fifo_or_link_at_the_context_path_reads_as_no_context_and_never_blocks_startup(self):
+        # Codex review of c615b11, P1: the startup snapshot must not wait on a FIFO left at the context path.
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "launch-context.json")
+            os.mkfifo(path)
+            self.assertIsNone(launch_context.read(path))
+            os.unlink(path)
+            real = os.path.join(d, "real.json")
+            launch_context.write(real, launch_context.build("main", TO, FROM, WEB, now=1))
+            os.symlink(real, path)
+            self.assertIsNone(launch_context.read(path))
+            self.assertIsNotNone(launch_context.read(real))
+
     def test_the_temp_file_is_exclusive_so_a_fifo_or_link_in_its_place_cannot_stall_or_redirect_the_write(self):
         # Codex review P1: the old PID-derived name could be a FIFO (an open would block) or a symlink (followed).
         with tempfile.TemporaryDirectory() as d:
