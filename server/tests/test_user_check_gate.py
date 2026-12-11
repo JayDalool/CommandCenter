@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 from ccd import flow, pipeline, registry, security
-from tests.helpers import pr as gh_pr, wait_sync
+from tests.helpers import make_proof, pr as gh_pr, seen_marks, wait_sync
 from tests.test_api import AUTH, JSON, ApiBase
 from tests.test_flow import HEAD, HEAD2, Base
 
@@ -26,8 +26,17 @@ def fdoc(uc, crit=None, reqs=()):
     return {"userCheck": uc, "criteria": fcrit() if crit is None else crit, "requirements": list(reqs)}
 
 
+PROOF = [{"ref": "out.txt", "kind": "file", "view": None, "bytes": 24, "sha256": "a" * 64}]
+UI_PROOF = [{"ref": "d.png", "kind": "screenshot", "view": "desktop", "bytes": 90, "sha256": "b" * 64, "width": 1280,
+             "height": 4},
+            {"ref": "p.png", "kind": "screenshot", "view": "phone", "bytes": 80, "sha256": "c" * 64, "width": 375,
+             "height": 4}]
+
+
 def good_check(f, head=HEAD, pr="o/r#1"):
-    return {"result": "pass", "head": head, "pr": pr, "scope": flow.scope_digest(f)}
+    """A pass as CC-104 writes it: scope, one distinct observation per criterion, and stored proof."""
+    return {"result": "pass", "head": head, "pr": pr, "scope": flow.scope_digest(f), "proof": PROOF, "ui": False,
+            "observations": {c["id"]: f"saw {c['id']} work" for c in f["criteria"]}}
 
 
 class Owed(unittest.TestCase):
@@ -50,8 +59,20 @@ class Owed(unittest.TestCase):
             ("scoped pass, a criterion open", fdoc(good, fcrit()[:1] + fcrit(state="open")[1:]), {}, "criteria"),
             ("scoped pass, marked at another head", fdoc(good, fcrit(HEAD2)), {}, "criteria"),
             ("good", fdoc(good), {"head": HEAD, "pin": "O/R#1"}, None),
-            ("a pass written before CC-116 has no key and counts, even with a changed list",
-             fdoc({"result": "pass", "head": HEAD, "pr": "o/r#1"}, fcrit()[:1], ["new"]), {"head": HEAD}, None),
+            ("a pass written before CC-116 keeps its scope compatibility, but has no proof (CC-104 c8)",
+             fdoc({"result": "pass", "head": HEAD, "pr": "o/r#1"}, fcrit()[:1], ["new"]), {"head": HEAD}, "proof"),
+            ("scoped pass, no proof", fdoc(dict(good, proof=None)), {}, "proof"),
+            ("scoped pass, empty proof", fdoc(dict(good, proof=[])), {}, "proof"),
+            ("proof item without a hash", fdoc(dict(good, proof=[{"ref": "x", "bytes": 3, "view": None}])), {}, "proof"),
+            ("the same bytes twice", fdoc(dict(good, proof=PROOF + PROOF)), {}, "proof"),
+            ("a UI pass with one view", fdoc(dict(good, ui=True, proof=UI_PROOF[:1])), {}, "proof"),
+            ("a UI pass with both views", fdoc(dict(good, ui=True, proof=UI_PROOF)), {}, None),
+            ("a label now asks for views the pass lacks", fdoc(good), {"ui": True}, "proof"),
+            ("no observations", fdoc({k: v for k, v in good.items() if k != "observations"}), {}, "observations"),
+            ("one criterion without an observation",
+             fdoc(dict(good, observations={"c1": "saw c1 work"})), {}, "observations"),
+            ("two criteria with one sentence (case and punctuation folded)",
+             fdoc(dict(good, observations={"c1": "Saw it work!", "c2": "saw  it work"})), {}, "observations"),
         ):
             with self.subTest(label):
                 f = dict(f)
@@ -513,6 +534,25 @@ class ScopeEdits(Gate):
                     self.poll(k)                                    # and the poll does not bring it back
                     self.assertEqual(self.status(k), "IN_REVIEW")
 
+    def test_a_scope_edit_in_verifying_or_blocked_from_verify_drops_check_approval_and_ok(self):
+        """CC-104 plan 7: Jay's hand move to Verifying (or Blocked from it) with no recorded merge of the reviewed PR
+        must not shelter the old pass: a real scope edit there drops all three, and a way back needs a fresh check."""
+        for where in ("VERIFYING", "BLOCKED"):
+            with self.subTest(where):
+                k = self.ready()
+                self.hand(k, "VERIFYING")
+                if where == "BLOCKED":
+                    self.hand(k, "BLOCKED")
+                self.edit(k, requirements=["a new requirement"])
+                self.hand(k, "IN_REVIEW")
+                s = self.state(k)
+                self.assertIsNone(s["check"])
+                self.assertIsNone(s["verdict"])
+                self.assertFalse(self.merge_ok(k))
+                self.poll(k)
+                self.assertEqual(self.status(k), "IN_REVIEW")
+                self.assertEqual(self.stage(k), "userCheck")
+
     def test_an_unsized_ticket_that_gets_sized_drops_its_approval(self):
         k = self.ticket()
         self.pl.plan(k, {"summary": "x"}, "agent:planner")
@@ -887,8 +927,10 @@ class HttpGate(ApiBase):
         self.poll()
         self.assertEqual(self.tickets.get(k)["status"], "IN_REVIEW")
         if check:
+            proof = make_proof(self.daemon.pipeline.evidence_root, "samvision", k, head, ui=label == "ui", seed=no)
             r = self.step("user-check", {"result": "pass", "head": head, "note": "tried it", "session": "ur-1",
-                                         "criteria": {"c1": "pass", "c2": "pass"}}, "agent:user-reviewer", key=k)
+                                         "criteria": seen_marks(["c1", "c2"], k), "proof": proof},
+                          "agent:user-reviewer", key=k)
             self.assertEqual(r.status_code, 200, r.text)
         r = self.step("review", {"verdict": "APPROVE", "head": head, "session": f"review-{k}"}, "agent:reviewer", key=k)
         self.assertEqual(r.json()["status"], "READY_TO_MERGE", r.text)
@@ -946,6 +988,41 @@ class HttpGate(ApiBase):
         self.assertEqual(moves, ["READY_TO_MERGE", "IN_REVIEW"], seen)
         self.assertEqual(self.daemon.pipeline.settled, [])
 
+    def test_cc104_a_refused_proof_over_http_writes_nothing_and_spends_no_round(self):
+        """CC-104 c1/c3/c7 through the route: the files are opened by ccd, a bad submission is a 409 with nothing
+        stored, and the pass that follows uses the head's own files."""
+        t, _ = self.tickets.create("samvision", "feature", number=58, status="INBOX", description="Comps are empty")
+        k, head = t["key"], "58" * 20
+        self.assertEqual(self.step("intake", {"size": "small", "criteria": ["It works", "It is tidy"],
+                                              "priority": "MEDIUM"}, key=k).status_code, 200)
+        self.tickets.update(k, {"labels": ["ui"]}, "jay")
+        self.assertEqual(self.step("start", {"branch": f"{k}-feature", "worktree": f"/srv/w/{k}"}, key=k).status_code, 200)
+        self.gh.data["samvision"]["prs"] = [dict(gh_pr(58, f"{k}: feature"), headRefName=f"{k}-feature", headRefOid=head)]
+        self.poll()
+        body = {"result": "pass", "head": head, "note": "tried it", "session": "ur-1",
+                "criteria": seen_marks(["c1", "c2"], k)}
+        before = self.work(k)
+        for proof, why in (([], "needs proof files"), ([{"view": None, "ref": "nope.txt"}], "no evidence folder"),
+                           (["https://example.test/a.png"], "link")):
+            r = self.step("user-check", dict(body, proof=proof), "agent:user-reviewer", key=k)
+            self.assertIn(r.status_code, (400, 409), r.text)
+            self.assertIn(why, r.json()["error"])
+        pipeline = self.daemon.pipeline
+        one = make_proof(pipeline.evidence_root, "samvision", k, head, ui=False, seed=58)      # ui label: one view short
+        r = self.step("user-check", dict(body, proof=one), "agent:user-reviewer", key=k)
+        self.assertEqual(r.status_code, 409, r.text)
+        self.assertIn("desktop", r.json()["error"])
+        after = self.work(k)
+        for field in ("userCheck", "criteria", "flow"):
+            self.assertEqual(after[field], before[field], field)
+        self.assertEqual(after["flow"]["rounds"], before["flow"]["rounds"])
+        both = make_proof(pipeline.evidence_root, "samvision", k, head, ui=True, seed=59)
+        r = self.step("user-check", dict(body, proof=both), "agent:user-reviewer", key=k)
+        self.assertEqual(r.status_code, 200, r.text)
+        uc = self.work(k)["userCheck"]
+        self.assertEqual(sorted(i["view"] for i in uc["proof"]), ["desktop", "phone"])
+        self.assertEqual(sorted(uc["observations"]), ["c1", "c2"])
+
     def test_the_merge_text_follows_the_route_and_the_legacy_rule_the_code_applies(self):
         """CC-116 round 2: the coordinator instruction said every ticket needs a passed check with every criterion
         marked, but the code lets a route without a user check through and counts a pass stored before marks existed.
@@ -953,14 +1030,21 @@ class HttpGate(ApiBase):
         a, ha = self.lane(56, 56)                                  # small: no user check on its route, none done
         b, hb = self.lane(57, 57, label="ui", check=True)          # ui: the check is on its route
         tid = self.daemon.pipeline.ts._id_of(b)
-        self.daemon.pipeline._flow_set(tid, 1.0, user_check={"result": "pass", "head": hb, "pr": None})  # legacy
         ready, skipped = self.daemon.merge_batch("samvision")
         self.assertEqual(([r["key"] for r in ready], skipped), ([a, b], []))
+        # CC-104 c8: the same ticket with a pass recorded before proof existed is held, with proof owed and the way out.
+        kept = self.daemon.pipeline._flow(tid)["userCheck"]
+        self.daemon.pipeline._flow_set(tid, 1.0, user_check={"result": "pass", "head": hb, "pr": None})  # legacy
+        ready, skipped = self.daemon.merge_batch("samvision")
+        self.assertEqual([r["key"] for r in ready], [a])
+        self.assertEqual([s["key"] for s in skipped], [b])
+        self.assertIn("proof owed", skipped[0]["reason"])
+        self.daemon.pipeline._flow_set(tid, 1.0, user_check=kept)
         r = self.client.post("/api/jay/merge", content=json.dumps(
             {"project": "samvision", "items": [{"key": a, "head": ha}, {"key": b, "head": hb}]}), headers=self.dev())
         self.assertEqual(r.status_code, 200, r.text)
         text = [p for m, p in self.fake.calls if m == "agent.prompt"][-1]["text"]
-        for phrase in ("flow.route", "no userCheck stage needs none", "recorded before", "counts at that head",
+        for phrase in ("flow.route", "no userCheck stage needs none", "recorded before proof", "proof owed",
                        # strict for a route that has the check, and the owed-again triggers stay:
                        "exactly the approved head", "every criterion marked pass", "label that puts a user check",
                        "stays valid", "absent scope key", "drops the approval", "Never rebase"):

@@ -182,8 +182,9 @@ MERGE_TEMPLATE = (
     "Jay approved exactly these PRs at exactly these heads. For each one, in order:\n"
     "1. Check: the ticket is still Ready to Merge (python -m ccd.pipeline_cli work <KEY>) and still eligible to "
     "merge, which its user check decides by its current route (flow.route in that output): a route with no userCheck stage needs none; on a "
-    "route that has it, the check passed at exactly the approved head with every criterion marked pass, except "
-    "that a pass recorded before criteria were marked with it counts at that head as it always did. A label that "
+    "route that has it, the check passed at exactly the approved head with every criterion marked pass, one "
+    "observation each and proof files ccd opened (CC-104); a pass recorded before proof existed has none and does "
+    "not count: it is held with proof owed, so skip it and say so. A label that "
     "puts a user check on its route (e.g. ui) makes the existing pass subject to that route's check, and a pass "
     "still eligible under the current rule stays valid (a pass from before scoping is told apart by its absent "
     "scope key); a real edit of criteria, requirements or stored size drops the approval and Jay's merge OK, and "
@@ -344,6 +345,9 @@ class Daemon(LeadChat, HqDaemon):
         self.releases = release_mod.Release(cfg.get("release_path") or STATE_DIR / "release.json")
         if self.pipeline is not None:
             self.pipeline.releases = self.releases
+            # CC-104: user-check proof files live here, one folder per project, ticket and PR head (ccd/evidence.py).
+            # None (no config) means a user check cannot pass: nothing is read from an unprepared root.
+            self.pipeline.evidence_root = cfg.get("evidence_root") or None
         # Work mode: per project, Jay's switch for reminding an idle lead of tickets it can move (ccd/workmode.py).
         self.work = workmode_mod.WorkMode(cfg.get("work_mode_path") or STATE_DIR / "work-mode.json")
         # Auto-merge (CC-025): the config switch is read once, here. `gh_cli(args) -> (code, stdout, stderr)` is the
@@ -1790,8 +1794,13 @@ class Daemon(LeadChat, HqDaemon):
     @staticmethod
     def _pr_of(ref, pr):
         ci = model.ci_mark(pr.get("statusCheckRollup"))
-        return {"ref": ref, "head": pr.get("headRefOid") or "", "ciGreen": ci in ("✓", "–"),
-                "ciNone": ci == "–", "draft": bool(pr.get("isDraft"))}
+        out = {"ref": ref, "head": pr.get("headRefOid") or "", "ciGreen": ci in ("✓", "–"),
+               "ciNone": ci == "–", "draft": bool(pr.get("isDraft"))}
+        # CC-104 c7: the changed files read in the same poll node as the head, so they belong to that head; a poll
+        # without them (or cut short) gives no list and the user check cannot assume a lower proof requirement.
+        if isinstance(pr.get("files"), list):
+            out.update(files=pr["files"], filesComplete=pr.get("filesComplete") is True)
+        return out
 
     def _open_prs(self, ticket):
         return self._ticket_prs(ticket)
@@ -1883,7 +1892,8 @@ class Daemon(LeadChat, HqDaemon):
             if len(self._open_prs(t)) > 1:
                 raise ActionError(409, f"{t['key']} has several open PRs linked; one PR per user check")
             r = self._wrap(pl.user_check, key, body.get("result"), body.get("head"), actor, body.get("note"),
-                           body.get("criteria"), pr=self._pr_state(t), open_prs=self._open_prs(t), **meta)
+                           body.get("criteria"), pr=self._pr_state(t), open_prs=self._open_prs(t),
+                           proof=body.get("proof"), **meta)
         elif op == "close":
             r = self._wrap(pl.close, key, body.get("note"), actor)
         elif op == "deploy-plan":
@@ -4126,7 +4136,10 @@ class Daemon(LeadChat, HqDaemon):
                     f = self.pipeline._flow(tid)
                     uc = f.get("userCheck") or {}
                     if uc:
-                        owed = flow_mod.user_check_owed(f, head=uc.get("head"))
+                        # CC-104: the label's UI requirement counts here too, so QC agrees with the guards.
+                        tickets = getattr(self.pipeline, "ts", None)
+                        owed = flow_mod.user_check_owed(f, head=uc.get("head"),
+                                                        ui=bool(tickets and pipeline_mod.policy(tickets.get(key)).get("ui")))
                         checks[key] = {"by": uc.get("by"), "head": uc.get("head"), "owed": owed}
             shots = {}
             for key, ref in db.execute(
@@ -4311,13 +4324,17 @@ class Daemon(LeadChat, HqDaemon):
         """Why a Ready to Merge ticket's user check does not count, with the way out, or None (CC-116: the one rule,
         flow.user_check_owed, behind merge_batch, act_merge and Slack's merge)."""
         f = {"userCheck": w.get("userCheck"), "criteria": w.get("criteria"), "requirements": w.get("requirements")}
-        code = flow_mod.user_check_owed(f, tuple(w["flow"]["route"]), head=w["review"].get("head"))
+        code = flow_mod.user_check_owed(f, tuple(w["flow"]["route"]), head=w["review"].get("head"),
+                                        ui=bool(pipeline_mod.policy(t).get("ui")))
         if not code:
             return None
         way = ("the lead has no criteria to pass: it replans the ticket (pipeline_cli replan) and adds one"
                if not w.get("criteria") else
                "the lead runs rework and a new commit is checked again, or Jay moves it to In Review in HQ, or drops "
                "the label that put a user check on its route")
+        if code in ("proof", "observations"):
+            # CC-104 c8: proof owed. The row stays where it is, with its history; the way back is the one above.
+            way = "proof owed: " + way
         return f"{flow_mod.OWED[code]}; {way}"
 
     def merge_batch(self, project, keys=None):
