@@ -2,6 +2,7 @@
 check, the closing note, WIP limits, children before parents, stale tickets, and the flow / handoffs read shapes."""
 import datetime
 import json
+import tempfile
 import unittest
 from unittest import mock
 from zoneinfo import ZoneInfo
@@ -9,6 +10,7 @@ from zoneinfo import ZoneInfo
 from ccd import flow, pipeline, pipeline_cli, tasks
 from ccd.pipeline import Pipeline
 from ccd.tasks import TaskError, TaskStore
+from tests.helpers import make_proof, seen_marks
 
 PROJECTS = [{"key": "samvision", "name": "SamVision", "prefix": "SV"}, {"key": "gyst", "name": "GYST", "prefix": "GYST"}]
 PLAN = {"summary": "Show the valuation comparison", "approach": "new view", "reproduced": "yes",
@@ -22,6 +24,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.ts = TaskStore(":memory:", PROJECTS)
         self.pl = Pipeline(self.ts)
+        self.pl.evidence_root = tempfile.mkdtemp(prefix="ev-")      # CC-104: a private root, synthetic files only
 
     def ticket(self, project="samvision", description="Comps table is empty for sold homes", **fields):
         return self.ts.create(project, "Valuation comparison", description=description, **fields)[0]["key"]
@@ -32,7 +35,9 @@ class Base(unittest.TestCase):
         return k
 
     def pr(self, head=HEAD):
-        return {"ref": "JayDalool/SamVisionAI#1", "head": head, "ciGreen": True, "draft": False}
+        # CC-104 c7: the changed files at this head (a test file: no UI work), as the poll reads them.
+        return {"ref": "JayDalool/SamVisionAI#1", "head": head, "ciGreen": True, "draft": False,
+                "files": [{"path": "server/tests/test_x.py", "changeType": "MODIFIED"}], "filesComplete": True}
 
     def planned(self, size="standard", **fields):
         k = self.sized(size, **fields)
@@ -50,10 +55,20 @@ class Base(unittest.TestCase):
         self.pl.start(k, f"{k}-valuation", WT + k, "agent:coordinator")
         self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="PR #1 is open")
 
-    def passed(self, k, head=HEAD):
-        ids = [c["id"] for c in self.pl.work(k)["criteria"]]
-        return self.pl.user_check(k, "pass", head, "agent:user-reviewer", "tried both", {i: "pass" for i in ids},
-                                  pr=self.pr(head), session="ur-1")
+    seed = 0
+
+    def proof(self, k, head=HEAD, ui=False):
+        Base.seed += 1      # each call makes bytes no other proof has had (the same bytes are another ticket's)
+        return make_proof(self.pl.evidence_root, self.ts.get(k)["project"], k, head, ui=ui, seed=Base.seed)
+
+    def marks(self, k, tag=""):
+        return seen_marks([c["id"] for c in self.pl.work(k)["criteria"]], tag)
+
+    def passed(self, k, head=HEAD, ui=None):
+        if ui is None:      # a label or flag that puts UI work on the route asks for the two views
+            ui = bool(pipeline.policy(self.ts.get(k)).get("ui"))
+        return self.pl.user_check(k, "pass", head, "agent:user-reviewer", "tried both", self.marks(k),
+                                  pr=self.pr(head), session="ur-1", proof=self.proof(k, head, ui))
 
     def status(self, k):
         return self.ts.get(k)["status"]
@@ -787,7 +802,7 @@ class ReviewedMerge(Base):
     B = "JayDalool/SamVisionAI#2"
 
     def pr_b(self, head=HEAD2):
-        return {"ref": self.B, "head": head, "ciGreen": True, "draft": False}
+        return dict(self.pr(head), ref=self.B)
 
     def refused_by_guard(self, fn, *a, **kw):
         msg = self.refused(409, fn, *a, **kw)
@@ -910,9 +925,8 @@ class ReviewedMerge(Base):
         self.assertEqual(t["status"], "BLOCKED")
         self.pl.rework(k, "fix the 500", "agent:coordinator")
         self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="fix PR open")
-        ids = [c["id"] for c in self.pl.work(k)["criteria"]]
-        self.pl.user_check(k, "pass", HEAD2, "agent:user-reviewer", "tried both", {i: "pass" for i in ids},
-                           pr=self.pr_b(), session="ur-2")
+        self.pl.user_check(k, "pass", HEAD2, "agent:user-reviewer", "tried both", self.marks(k),
+                           pr=self.pr_b(), session="ur-2", proof=self.proof(k, HEAD2))
         self.pl.review(k, "APPROVE", HEAD2, "agent:reviewer", session="cr-3", pr=self.pr_b())
         self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="fix PR merged")
         self.pl.merged(k, self.B, "d" * 40)
@@ -950,9 +964,8 @@ class ReviewedMerge(Base):
         with mock.patch.object(self.pl, "_pin_of", return_value=self.B), \
                 mock.patch.object(self.pl, "pins", return_value={self.B.lower(): k}):
             self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="fix PR open")
-            ids = [c["id"] for c in self.pl.work(k)["criteria"]]
-            self.pl.user_check(k, "pass", HEAD2, "agent:user-reviewer", "tried both", {i: "pass" for i in ids},
-                               pr=self.pr_b(), session="ur-2")
+            self.pl.user_check(k, "pass", HEAD2, "agent:user-reviewer", "tried both", self.marks(k),
+                               pr=self.pr_b(), session="ur-2", proof=self.proof(k, HEAD2))
             self.pl.review(k, "APPROVE", HEAD2, "agent:reviewer", session="cr-3", pr=self.pr_b())
             self.pl.pin_merged(k, self.B, HEAD2, "d" * 40)
         self.assertEqual(self.merge_row(k)["reviewedPr"], self.B)

@@ -24,6 +24,7 @@ technical review, no user check. Sizing it (intake, or the `criteria` op) puts i
 """
 import hashlib
 import json
+import re
 import time
 
 STAGES = ("intake", "investigate", "techReview", "build", "userCheck", "codeReview", "merge", "release", "done")
@@ -101,18 +102,89 @@ OWED = {
     "pin": "the user check was not on the pinned PR",
     "scope": "the criteria, requirements or size changed after the user check",
     "criteria": "the user check did not mark every criterion",
+    # CC-104: a check counts only with proof files ccd opened and an observation per criterion, kept apart.
+    "proof": "the user check has no proof files ccd opened at the reviewed head",
+    "observations": "the user check has no distinct observation for every criterion",
 }
 
+# CC-104 c7: what makes a change something a person sees. Tests are not UI; any rename or copy is (a moved file can
+# hide a UI change from a path check, review 2). Unknown metadata never lowers the requirement.
+UI_PATHS = re.compile(r"(^|/)(web|static|public|templates|frontend|ui)/|\.(tsx|jsx|ts|js|mjs|cjs|css|scss|sass|less|"
+                      r"html?|svg|vue|svelte)$", re.IGNORECASE)
+TEST_PATHS = re.compile(r"^(tests?/.*|.*/tests?/.*|.*/e2e/.*|.*\.(test|spec)\.[jt]sx?|.*_test\.(py|go)|test_[^/]*\.py"
+                        r"|.*/test_[^/]*\.py)$")
 
-def user_check_owed(f, rt=None, head=None, pin=None):
+
+def norm_seen(text):
+    """An observation with case, spacing and punctuation folded, so two criteria cannot share one sentence."""
+    return re.sub(r"[\W_]+", " ", str(text or "").casefold()).strip()
+
+
+def ui_change(pr, head):
+    """True when the PR's files at `head` show UI work, False when they show none, None when ccd cannot tell (no list,
+    the list is for another head, or it is cut short): then no lower proof requirement may be assumed."""
+    pr = pr or {}
+    files = pr.get("files")
+    if pr.get("head") != head or not isinstance(files, list) or not files or pr.get("filesComplete") is not True:
+        return None
+    for x in files:
+        path, change = (x.get("path"), x.get("changeType")) if isinstance(x, dict) else (x, None)
+        if not isinstance(path, str):
+            return None
+        if change in ("RENAMED", "COPIED"):
+            return True
+        if UI_PATHS.search(path) and not TEST_PATHS.match(path):
+            return True
+    return False
+
+
+def _proof_owed(uc, ui):
+    """True when the stored pass lacks proof of the shape ccd's reader produces. Only the stored record is read; the
+    files are not reopened for eligibility (CC-104). `ui` is the requirement now (labels may have changed since the
+    pass); the pass's own `ui` says what it was given for."""
+    p = uc.get("proof")
+    if not isinstance(p, list) or not p or len(p) > 10:
+        return True
+    for i in p:
+        if not (isinstance(i, dict) and isinstance(i.get("ref"), str) and isinstance(i.get("bytes"), int)
+                and i["bytes"] > 0 and isinstance(i.get("sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", i["sha256"])
+                and i.get("view") in (None, "desktop", "phone")):
+            return True
+    if len({i["sha256"] for i in p}) != len(p):
+        return True
+    if ui or uc.get("ui"):
+        views = {i["view"]: i for i in p if i.get("view")}
+        if set(views) != {"desktop", "phone"}:
+            return True
+    return False
+
+
+def _observations_owed(uc, crit):
+    obs = uc.get("observations")
+    if not isinstance(obs, dict):
+        return True
+    seen = []
+    for c in crit:
+        n = norm_seen(obs.get(c.get("id")))
+        if not n or n in seen:
+            return True
+        seen.append(n)
+    return False
+
+
+def user_check_owed(f, rt=None, head=None, pin=None, ui=None):
     """CC-116: the one place that says whether a ticket's user check counts. None = it counts (or, when `rt` is
     given, the route has no user check); else the code of the first reason it does not, in this order: none (no
     pass), head (`head` given and not the checked one; an empty head never matches), pin (`pin` given and the check
     was on another PR), scope (the criteria/requirements digest stored with the pass differs), criteria (a scoped
     pass whose criteria are not all passed at its head, or there are none).
 
-    A pass stored before CC-116 has no `scope` key and counts as it always did (answer 291 on CC-104: nothing is
-    rewritten or demoted at the upgrade). A `scope` key that is present but not the current digest never counts,
+    CC-104 adds two codes after those, for every pass: proof (no stored proof files of the shape ccd's reader writes,
+    or a UI requirement without a desktop and a phone view) and observations (a scoped pass without a distinct
+    observation per criterion). `ui` is the requirement now, from the caller's ticket; the pass carries the one it
+    was given. A pass stored before CC-116 has no `scope` key and keeps its scope compatibility (answer 291: nothing
+    is rewritten or demoted at the upgrade), but it has no proof either, so it is held here until a fresh check
+    with proof; its record is untouched. A `scope` key that is present but not the current digest never counts,
     whatever it holds (null, a number)."""
     if rt is not None and "userCheck" not in rt:
         return None
@@ -130,6 +202,10 @@ def user_check_owed(f, rt=None, head=None, pin=None):
         if not crit or any(not isinstance(c, dict) or c.get("state") != "pass" or c.get("head") != uc.get("head")
                            for c in crit):
             return "criteria"
+    if _proof_owed(uc, ui):
+        return "proof"
+    if "scope" in uc and _observations_owed(uc, (f or {}).get("criteria") or []):
+        return "observations"
     return None
 
 
