@@ -576,6 +576,34 @@ class PipelineApi(Automation):
         self.assertEqual(self.client.put("/api/release/projects/samvision", content=body,
                                          headers=dict(h, **{"x-ccd-actor": "agent:coordinator"})).status_code, 403)
 
+    def test_auto_deploy_switch_is_jays_commandcenter_only_and_committed_before_the_200(self):
+        """CC-128 (c1, F2, F4): off by default; Jay with Developer Unlock; its own signed audit row exists when the
+        200 arrives; another project is refused; a body with anything else is refused."""
+        url = "/api/release/projects/commandcenter/policy"
+        self.assertNotIn("autoDeploy", self.get("/api/release").json()["projects"]["samvision"])
+        self.assertEqual(self.get("/api/release").json()["projects"]["commandcenter"]["autoDeploy"],
+                         {"on": False, "auditId": None, "invalid": None, "available": True})
+        on = json.dumps({"on": True})
+        self.assertEqual(self.client.put(url, content=on, headers=JSON).status_code, 403)          # no Developer Unlock
+        dev = self.client.post("/api/developer/unlock", content=json.dumps({"token": self.DEV}), headers=JSON).json()
+        h = dict(JSON, **{"x-ccd-developer": dev["session"]})
+        self.assertEqual(self.client.put(url, content=on, headers=dict(h, **{"x-ccd-actor": "agent:coordinator"})).status_code, 403)
+        self.assertEqual(self.client.put("/api/release/projects/samvision/policy", content=on, headers=h).status_code, 409)
+        self.assertEqual(self.client.put("/api/release/projects/nope/policy", content=on, headers=h).status_code, 404)
+        for bad in ({"on": "yes"}, {"on": True, "x": 1}, {}):
+            self.assertEqual(self.client.put(url, content=json.dumps(bad), headers=h).status_code, 400)
+        rows = lambda: self.daemon.tasks.db.execute("SELECT summary FROM audit_events WHERE method='SWITCH'").fetchall()  # noqa: E731
+        self.assertEqual(rows(), [])                                    # every refusal above wrote nothing
+        r = self.client.put(url, content=on, headers=h)
+        self.assertEqual(r.status_code, 200, r.text)
+        auto = r.json()["projects"]["commandcenter"]["autoDeploy"]
+        self.assertTrue(auto["on"])
+        self.assertEqual(len(rows()), 1)                                # committed with the 200, not after it
+        self.assertEqual(self.client.put(url, content=on, headers=h).status_code, 200)
+        self.assertEqual(len(rows()), 1)                                # a repeat writes nothing
+        off = self.client.put(url, content=json.dumps({"on": False}), headers=h)
+        self.assertFalse(off.json()["projects"]["commandcenter"]["autoDeploy"]["on"])
+
     def test_the_delivery_flow_over_http_and_the_flow_view(self):
         """Intake, technical review, user check, code review, merge, verify, the closing note; /api/flow shows it."""
         self.tickets.create("samvision", "feature", number=56, status="INBOX", description="Comps miss sold homes")

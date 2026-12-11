@@ -1,0 +1,541 @@
+"""CC-128: Jay's standing auto-deploy policy (ccd/autodeploy.py, Pipeline.auto_deployed, launch_context.py).
+
+Fake clocks, git, journal, context and GitHub throughout: no real repository, token, network or release data.
+Fixture tokens only (the signer is an HMAC under a made-up secret)."""
+import hashlib
+import hmac
+import json
+import os
+import sqlite3
+import tempfile
+import unittest
+
+from ccd import audit as audit_mod
+from ccd import autodeploy, launch_context
+from ccd.autodeploy import AutoDeploy, Switch, SwitchError
+from ccd.pipeline import Pipeline
+from ccd.store import Store
+from ccd.tasks import TaskError, TaskStore
+
+PROJECTS = [{"key": "gyst", "name": "GYST", "prefix": "GYST"}, {"key": "commandcenter", "name": "Command Center", "prefix": "CC"}]
+TO, FROM = "b" * 40, "a" * 40
+SHAS = ["b" * 40, "c" * 40, "d" * 40]
+WEB = "20261210-bbbbbbbbbbbb"
+PREV_AT, PRESS_AT, START_AT = 1000.0, 1500.0, 2000.0
+
+
+def sign(msg):
+    return hmac.new(b"fixture-secret", b"ccd-sign\0" + bytes(msg), hashlib.sha256).hexdigest()
+
+
+class Clock:
+    def __init__(self, t=0.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.clock = Clock(10.0)
+        self.ts = TaskStore(":memory:", PROJECTS)
+        self.audit = audit_mod.Audit(self.ts.db, clock=self.clock)
+        self.pl = Pipeline(self.ts)
+        self.switch = Switch(self.audit, sign)
+        self.pl.auto_authority = self.switch.read
+
+    def ticket(self, project="commandcenter", sha=None, status="VERIFYING"):
+        t, _ = self.ts.create(project, "A change")
+        if sha:
+            self.pl._tx(t["key"], "system:automation", lambda tid, tk, w, at: (
+                {"status": status}, {"merge": {"pr": "x#1", "sha": sha, "at": 1.0, "reviewed": True, "reviewedPr": "x#1"}}, []))
+        return t["key"]
+
+
+class SwitchTests(Base):
+    def test_default_is_off_with_no_record(self):
+        self.assertEqual(self.switch.read(full=True), {"on": False, "auditId": None, "invalid": None})
+
+    def test_on_off_on_writes_signed_rows_and_a_repeat_writes_nothing(self):
+        a = self.switch.turn(True)
+        self.assertTrue(a["on"])
+        self.assertIsNotNone(a["auditId"])
+        self.assertEqual(self.switch.turn(True)["auditId"], a["auditId"])
+        self.assertFalse(self.switch.turn(False)["on"])
+        b = self.switch.turn(True)
+        self.assertNotEqual(b["auditId"], a["auditId"])                      # a new enable, not the old one
+        self.assertEqual(self.ts.db.execute("SELECT COUNT(*) FROM audit_events WHERE method='SWITCH'").fetchone()[0], 3)
+
+    def test_no_signer_cannot_turn_on_and_reads_off(self):
+        self.switch.turn(True)
+        blind = Switch(self.audit, None)
+        self.assertFalse(blind.read()["on"])
+        self.assertIsNotNone(blind.read()["invalid"])
+        with self.assertRaises(SwitchError) as e:
+            blind.turn(True)
+        self.assertEqual(e.exception.status, 503)
+
+    def test_an_audit_failure_leaves_it_off_and_says_500(self):
+        class Boom(audit_mod.Audit):
+            def record(self, **kw):
+                raise sqlite3.OperationalError("disk full")
+        sw = Switch(Boom(self.ts.db), sign)
+        with self.assertRaises(SwitchError) as e:
+            sw.turn(True)
+        self.assertEqual(e.exception.status, 500)
+        self.assertFalse(sw.read()["on"])
+
+    def test_a_forged_row_with_a_wrong_or_missing_signature_reads_off(self):
+        self.audit.record(actor="jay", verified=True, via="developer", method="SWITCH", path=autodeploy.SWITCH_PATH,
+                          status=200, summary="auto-deploy on seq=1 sig=" + "0" * 64)
+        r = self.switch.read(full=True)
+        self.assertFalse(r["on"])
+        self.assertIn("wrong signature", r["invalid"])
+        with self.assertRaises(SwitchError) as e:
+            self.switch.turn(True)
+        self.assertEqual(e.exception.status, 409)
+        self.assertFalse(self.switch.turn(False)["on"])                     # off over a bad record is a no-op
+
+    def test_a_row_by_someone_else_or_unverified_reads_off(self):
+        seq_sig = sign(Switch.message(1, True))
+        self.audit.record(actor="agent:coordinator", verified=True, via="token", method="SWITCH", path="/x", status=200,
+                          summary=f"auto-deploy on seq=1 sig={seq_sig}")
+        self.assertFalse(self.switch.read()["on"])
+        self.assertIn("not a switch row Jay made", self.switch.read()["invalid"])
+
+    def test_a_broken_chain_including_a_row_that_was_valid_reads_off(self):
+        self.switch.turn(True)
+        self.assertTrue(self.switch.read(full=True)["on"])
+        self.ts.db.execute("DROP TRIGGER IF EXISTS audit_events_no_update")
+        for (name,) in self.ts.db.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='audit_events'").fetchall():
+            self.ts.db.execute(f"DROP TRIGGER {name}")
+        self.ts.db.execute("UPDATE audit_events SET path='/edited' WHERE method='SWITCH'")
+        r = self.switch.read(full=True)
+        self.assertFalse(r["on"])
+        self.assertIn("chain", r["invalid"])
+
+
+class AutoDeployedTests(Base):
+    def release(self, enable, shas=(TO,)):
+        return {"policy": autodeploy.POLICY_ID, "enableAuditId": enable, "from": FROM, "to": TO, "web": WEB,
+                "shas": set(shas), "ci": {"run": 77, "attempt": 2}, "releasedAt": 5, "outsideWindow": False}
+
+    def audit_fn(self):
+        return lambda t, kind, text: self.audit.record(actor=autodeploy.ACTOR, verified=True, via="system", method="EVENT",
+                                                       path=kind, status=0, project=t["project"], ref=t["key"], summary=text)
+
+    def setUp(self):
+        super().setUp()
+        self.on = self.switch.turn(True)["auditId"]
+
+    def test_records_pass_names_policy_release_and_enable_row_and_writes_the_system_audit_row(self):
+        k = self.ticket(sha=TO)
+        t, _, events = self.pl.auto_deployed(k, "pass", self.release(self.on), audit=self.audit_fn())
+        d = self.pl.work(k)["deploy"]
+        self.assertEqual((d["result"], d["deployedBy"], d["auto"]["policy"], d["auto"]["enableAuditId"]),
+                         ("pass", "system:auto-deploy", autodeploy.POLICY_ID, self.on))
+        self.assertEqual((d["auto"]["from"], d["auto"]["to"], d["auto"]["web"], d["auto"]["ci"]), (FROM, TO, WEB, {"run": 77, "attempt": 2}))
+        self.assertEqual(self.ts.db.execute("SELECT COUNT(*) FROM audit_events WHERE actor=? AND ref=?", (autodeploy.ACTOR, k)).fetchone()[0], 1)
+
+    def test_the_verifier_then_closes_a_small_ticket_and_the_verification_carries_policy_and_release(self):
+        k = self.ticket(sha=TO)
+        self.pl.auto_deployed(k, "pass", self.release(self.on), audit=self.audit_fn())
+        self.pl.verify(k, "pass", "checked it", "agent:verifier")
+        self.assertIn(f"policy {autodeploy.POLICY_ID}; release {TO[:12]}", self.pl.work(k)["verification"]["evidence"])
+
+    def test_no_per_ticket_approval_for_a_risky_ticket_while_the_policy_is_on_under_the_same_enable(self):
+        k = self.ticket(sha=TO)
+        self.pl.auto_deployed(k, "pass", self.release(self.on), audit=self.audit_fn())
+        self.pl.verify(k, "pass", "checked it", "agent:verifier")
+        self.assertNotEqual(self.pl.work(k)["gate"], "deploy")
+        # off, then on again: the old record no longer stands in for Jay's gate
+        self.switch.turn(False)
+        self.assertFalse(self.pl._auto_deploy_ok(self.pl.work(k)))
+        self.switch.turn(True)
+        self.assertFalse(self.pl._auto_deploy_ok(self.pl.work(k)))
+
+    def test_fail_blocks_an_open_ticket_and_never_passes(self):
+        k = self.ticket(sha=TO)
+        t, _, _ = self.pl.auto_deployed(k, "fail", self.release(self.on), audit=self.audit_fn())
+        self.assertEqual(t["status"], "BLOCKED")
+        self.assertEqual(self.pl.work(k)["deploy"]["result"], "fail")
+
+    def test_closed_ticket_keeps_its_status_and_gates_but_gets_the_record(self):
+        k = self.ticket(sha=TO)
+        self.ts.update(k, {"status": "DONE"}, "system:automation")
+        before = self.pl.work(k)
+        t, _, _ = self.pl.auto_deployed(k, "fail", self.release(self.on), audit=self.audit_fn())
+        self.assertEqual(t["status"], "DONE")
+        self.assertEqual((self.pl.work(k)["gate"], self.pl.work(k)["blocked"]), (before["gate"], before["blocked"]))
+        self.assertEqual(self.pl.work(k)["deploy"]["result"], "fail")
+
+    def test_refuses_gyst_out_of_range_no_sha_existing_result_and_replay(self):
+        g = self.ticket("gyst", sha=TO)
+        out = self.ticket(sha="e" * 40)
+        none = self.ticket()
+        for k in (g, out, none):
+            with self.assertRaises(TaskError) as e:
+                self.pl.auto_deployed(k, "pass", self.release(self.on), audit=self.audit_fn())
+            self.assertEqual(e.exception.status, 409)
+        k = self.ticket(sha=TO)
+        self.pl.auto_deployed(k, "pass", self.release(self.on), audit=self.audit_fn())
+        with self.assertRaises(TaskError):
+            self.pl.auto_deployed(k, "fail", self.release(self.on), audit=self.audit_fn())    # never overwritten
+        self.assertEqual(self.pl.work(k)["deploy"]["result"], "pass")
+        n = self.ts.db.execute("SELECT COUNT(*) FROM ticket_evidence WHERE kind='deploy'").fetchone()[0]
+        with self.assertRaises(TaskError):
+            self.pl.auto_deployed(k, "pass", self.release(self.on), audit=self.audit_fn())    # replay is a no-op
+        self.assertEqual(self.ts.db.execute("SELECT COUNT(*) FROM ticket_evidence WHERE kind='deploy'").fetchone()[0], n)
+
+    def test_off_or_a_new_enable_refuses_every_later_write(self):
+        k1, k2 = self.ticket(sha=TO), self.ticket(sha=TO)
+        self.pl.auto_deployed(k1, "pass", self.release(self.on), audit=self.audit_fn())
+        self.switch.turn(False)
+        with self.assertRaises(TaskError):
+            self.pl.auto_deployed(k2, "pass", self.release(self.on), audit=self.audit_fn())
+        self.switch.turn(True)                                              # on again: never backfills the old enable
+        with self.assertRaises(TaskError):
+            self.pl.auto_deployed(k2, "pass", self.release(self.on), audit=self.audit_fn())
+        self.assertIsNone(self.pl.work(k2)["deploy"])
+
+    def test_a_system_audit_row_that_cannot_be_written_rolls_the_ticket_back(self):
+        k = self.ticket(sha=TO)
+
+        def boom(t, kind, text):
+            raise sqlite3.OperationalError("disk full")
+        with self.assertRaises(sqlite3.OperationalError):
+            self.pl.auto_deployed(k, "pass", self.release(self.on), audit=boom)
+        self.assertIsNone(self.pl.work(k)["deploy"])
+        self.assertEqual(self.ts.db.execute("SELECT COUNT(*) FROM ticket_evidence WHERE kind='deploy'").fetchone()[0], 0)
+
+    def test_without_an_authority_nothing_is_written_or_honoured(self):
+        k = self.ticket(sha=TO)
+        self.pl.auto_authority = None
+        with self.assertRaises(TaskError):
+            self.pl.auto_deployed(k, "pass", self.release(self.on), audit=self.audit_fn())
+
+
+class FakeChat:
+    def __init__(self):
+        self.sent = []
+
+    def add(self, conv, side, author, text, **kw):
+        self.sent.append((conv, text))
+        return {"id": len(self.sent)}
+
+
+class Flow(Base):
+    """AutoDeploy end to end with fake git, journal, launch context, live link and CI."""
+
+    def setUp(self):
+        super().setUp()
+        d = self.tmp.name
+        self.journal, self.context = os.path.join(d, "releases.jsonl"), os.path.join(d, "launch-context.json")
+        self.web_dir = os.path.join(d, "web")
+        os.makedirs(os.path.join(self.web_dir, WEB))
+        self.link = os.path.join(self.web_dir, "current")
+        os.symlink(WEB, self.link)
+        self.store = Store(os.path.join(d, "ccd.db"))
+        self.chat, self.events = FakeChat(), []
+        self.origin, self.range, self.ancestor = TO, list(SHAS), True
+        self.ci_result = (True, "green", 55, 1)
+        self.mono_t = 0.0
+        self.results = []
+        self.clock.t = PRESS_AT
+        self.audit.record(actor="jay", verified=True, via="developer", method="POST", path=autodeploy.PRESS_PATH,
+                          status=200, project="commandcenter")
+        self.clock.t = START_AT
+        self.on_id = self.switch.turn(True)["auditId"]
+        self.ad = AutoDeploy(switch=self.switch, store=self.store, pipeline=self.pl, audit=self.audit, chat=self.chat,
+                             releases=None, event=lambda k, t, s: self.events.append((k, s)),
+                             on_result=lambda t, c, e: self.results.append(t["key"]), git=self.git,
+                             journal_path=self.journal, context_path=self.context, web_link=self.link,
+                             ci=lambda sha: self.ci_result, clock=self.clock, mono=lambda: self.mono_t)
+        self.keys = [self.ticket(sha=s) for s in SHAS[:2]] + [self.ticket(sha="9" * 40)]
+
+    def git(self, args):
+        if args[0] == "merge-base":
+            if not self.ancestor:
+                raise RuntimeError("no")
+            return ""
+        if args[0] == "rev-list":
+            return "\n".join(self.range)
+        return self.origin
+
+    def line(self, result="healthy", to=TO, from_=FROM, web=WEB, extra=""):
+        return json.dumps({"at": "2026-12-10T12:00:00Z", "from": from_, "to": to, "web": web, "result": result}) + "\n" + extra
+
+    def append(self, text):
+        with open(self.journal, "ab") as f:
+            f.write(text.encode())
+
+    def context_file(self, branch="main", **kw):
+        ctx = launch_context.build(branch, kw.get("to", TO), kw.get("from_", FROM), kw.get("web", WEB), now=START_AT - 5)
+        launch_context.write(self.context, ctx)
+
+    def start(self, journal_before=None, prev=(FROM, PREV_AT)):
+        if journal_before is not None:
+            self.append(journal_before)
+        return self.ad.begin(TO, prev, START_AT)
+
+    def decide(self):
+        self.mono_t = 10_000.0
+        p = self.ad.prepare()
+        if p.get("done"):
+            return p
+        return self.ad.write_records(p, self.ad.check_external(p))
+
+    def deploys(self):
+        return {k: (self.pl.work(k)["deploy"] or {}).get("result") for k in self.keys}
+
+    def notes(self):
+        return " | ".join(t for _c, t in self.chat.sent)
+
+    # -- the happy path and who is eligible
+    def test_a_healthy_main_release_records_pass_on_exactly_the_carried_commandcenter_tickets(self):
+        self.context_file()
+        self.start()
+        self.append(self.line())
+        r = self.decide()
+        self.assertEqual(r["recorded"], self.keys[:2])
+        self.assertEqual(self.deploys(), {self.keys[0]: "pass", self.keys[1]: "pass", self.keys[2]: None})
+        self.assertEqual(self.results, self.keys[:2])
+        self.assertEqual(len(self.chat.sent), 1)                           # one release-scoped note
+        self.assertEqual(self.store.get(autodeploy.RUN_KEY)[0]["state"], "finished")
+        n = self.ts.db.execute("SELECT COUNT(*) FROM ticket_evidence WHERE kind='deploy'").fetchone()[0]
+        self.assertEqual(self.ad.prepare(), {"done": True})                # replay is a no-op
+        self.assertEqual(self.ts.db.execute("SELECT COUNT(*) FROM ticket_evidence WHERE kind='deploy'").fetchone()[0], n)
+
+    def test_a_written_failure_records_fail_and_alerts_even_when_main_moved(self):
+        self.context_file()
+        self.start()
+        self.append(self.line("failed"))
+        self.origin = "f" * 40
+        self.decide()
+        self.assertEqual(set(self.deploys().values()) - {None}, {"fail"})
+        self.assertIn("Main moved", self.notes())
+
+    def test_healthy_then_failed_is_fail_never_pass(self):
+        self.context_file()
+        self.start()
+        self.append(self.line() + self.line("failed"))
+        self.decide()
+        self.assertEqual(set(self.deploys().values()) - {None}, {"fail"})
+
+    # -- what never records
+    def assertNothing(self, why=None):
+        self.assertEqual(set(self.deploys().values()), {None})
+        self.assertTrue(self.chat.sent)
+        if why:
+            self.assertIn(why, self.notes())
+
+    def test_two_healthy_lines_conflicting_identities_and_invalid_input_never_pass(self):
+        for text, why in ((self.line() + self.line(), "not one clean healthy line"),
+                          (self.line() + self.line(to="c" * 40), "more than one release"),
+                          (self.line() + "{not json\n", "not one clean healthy line")):
+            self.setUp()
+            self.context_file()
+            self.start()
+            self.append(text)
+            self.decide()
+            self.assertNothing(why)
+
+    def test_a_partial_line_no_line_and_a_line_from_before_startup_give_no_pass(self):
+        for before, after, why in ((None, self.line()[:-1], "no release check verdict"), (None, "", "no release check verdict"),
+                                   (self.line(), "", "no release check verdict")):
+            self.setUp()
+            self.context_file()
+            self.start(journal_before=before)
+            self.append(after)
+            self.decide()
+            self.assertNothing(why)
+
+    def test_a_truncated_or_replaced_journal_gives_no_pass(self):
+        self.context_file()
+        self.start(journal_before=self.line())
+        with open(self.journal, "wb") as f:
+            f.write(b"")
+        self.decide()
+        self.assertNothing("replaced or truncated")
+        self.setUp()
+        self.context_file()
+        self.start(journal_before=self.line())
+        os.replace(self.journal, self.journal + ".1")
+        self.append(self.line() * 2)
+        self.decide()
+        self.assertNothing("replaced or truncated")
+
+    def test_branch_release_legacy_and_missing_context_and_stale_context_are_ineligible(self):
+        for make, why in ((lambda: self.context_file("feature/x"), "no matching launch context"),
+                          (lambda: None, "no matching launch context"),
+                          (lambda: self.context_file(to="c" * 40), "no matching launch context")):
+            self.setUp()
+            make()
+            self.start()
+            self.append(self.line())
+            self.decide()
+            self.assertNothing(why)
+
+    def test_a_branch_ref_at_mains_sha_with_a_branch_context_is_still_ineligible(self):
+        self.context_file("feature/x")                                       # same `to` as main: only the context differs
+        self.start()
+        self.append(self.line())
+        self.decide()
+        self.assertNothing("no matching launch context")
+
+    def test_no_audited_go_live_press_no_previous_start_or_a_press_before_the_previous_start(self):
+        self.context_file()
+        self.start(prev=(FROM, PRESS_AT + 1))                                # the press is older than the previous start
+        self.append(self.line())
+        self.decide()
+        self.assertNothing("press is not on record")
+        self.setUp()
+        self.context_file()
+        self.start(prev=(None, None))                                        # first start after rollout: stays manual
+        self.append(self.line())
+        self.decide()
+        self.assertNothing()
+
+    def test_wrong_from_wrong_running_commit_bad_web_bad_range_and_bad_ancestry_record_nothing(self):
+        cases = [(lambda: self.append(self.line(from_="c" * 40)), None),
+                 (lambda: self.append(self.line(to="c" * 40)), None),
+                 (lambda: self.append(self.line(web="other-web")), None),
+                 (lambda: (setattr(self, "range", []), self.append(self.line())), None),
+                 (lambda: (setattr(self, "ancestor", False), self.append(self.line())), None)]
+        for do, _ in cases:
+            self.setUp()
+            self.context_file()
+            self.start()
+            do()
+            self.decide()
+            self.assertNothing()
+
+    def test_a_pass_needs_main_at_the_release_and_green_ci_on_it(self):
+        self.context_file()
+        self.start()
+        self.append(self.line())
+        self.origin = "f" * 40
+        self.decide()
+        self.assertNothing("main moved")
+        self.setUp()
+        self.context_file()
+        self.start()
+        self.append(self.line())
+        self.ci_result = (False, "red", 55, 1)
+        self.decide()
+        self.assertNothing("CI is not a green")
+
+    def test_ci_ids_are_recorded_on_a_pass(self):
+        self.context_file()
+        self.start()
+        self.append(self.line())
+        self.decide()
+        self.assertEqual(self.pl.work(self.keys[0])["deploy"]["auto"]["ci"], {"run": 55, "attempt": 1})
+
+    # -- the switch during the wait
+    def test_off_during_the_wait_records_nothing_and_on_again_does_not_backfill(self):
+        self.context_file()
+        self.start()
+        self.append(self.line())
+        self.switch.turn(False)
+        self.switch.turn(True)
+        self.decide()
+        self.assertEqual(set(self.deploys().values()), {None})
+
+    def test_off_between_two_tickets_of_one_release_stops_the_second(self):
+        self.context_file()
+        self.start()
+        self.append(self.line())
+        real = self.pl.auto_deployed
+
+        def one_then_off(*a, **kw):
+            out = real(*a, **kw)
+            self.switch.turn(False)
+            return out
+        self.pl.auto_deployed = one_then_off
+        self.decide()
+        self.assertEqual(list(self.deploys().values()), ["pass", None, None])
+        self.assertIn("switched off part-way", self.notes())
+
+    def test_an_invalid_switch_record_alerts_once_at_start_and_never_schedules_a_decision(self):
+        self.audit.record(actor="jay", verified=True, via="developer", method="SWITCH", path="/x", status=200,
+                          summary="auto-deploy on seq=9 sig=" + "0" * 64)
+        self.start()
+        self.assertEqual(len(self.chat.sent), 1)
+        self.assertEqual(self.ad.prepare(), {"done": True})
+
+    def test_switch_off_at_start_means_no_run_and_no_records(self):
+        self.switch.turn(False)
+        self.context_file()
+        self.start()
+        self.append(self.line())
+        self.assertEqual(self.ad.prepare(), {"done": True})
+        self.assertIsNone(self.store.get(autodeploy.RUN_KEY)[0])
+
+    # -- F1: crash and restart alert
+    def test_a_restart_that_finds_a_waiting_or_recording_run_alerts_and_never_replays_it(self):
+        for state in ("waiting", "recording"):
+            self.setUp()
+            self.store.put(autodeploy.RUN_KEY, {"state": state, "commit": "e" * 40})
+            self.context_file()
+            self.start()
+            self.assertIn("ccd restarted while its step", self.notes())
+            self.assertIn(("e" * 12), self.notes())
+            self.append(self.line())                                          # the new process decides its own release only
+            self.decide()
+            self.assertEqual(self.store.get(autodeploy.RUN_KEY)[0]["state"], "finished")
+
+    def test_a_crash_mid_recording_leaves_a_recording_run_that_the_next_start_alerts_about(self):
+        self.context_file()
+        self.start()
+        self.append(self.line())
+
+        def crash(*a, **kw):
+            raise KeyboardInterrupt
+        self.pl.auto_deployed = crash
+        with self.assertRaises(KeyboardInterrupt):
+            self.decide()
+        self.assertEqual(self.store.get(autodeploy.RUN_KEY)[0]["state"], "recording")
+        # a fresh process reads the same store
+        ad2 = AutoDeploy(switch=self.switch, store=self.store, pipeline=self.pl, audit=self.audit, chat=self.chat,
+                         releases=None, event=lambda *a: None, on_result=lambda *a: None, git=self.git,
+                         journal_path=self.journal, context_path=self.context, web_link=self.link)
+        ad2.begin("e" * 40, (TO, START_AT), START_AT + 500)
+        self.assertIn("was recording", self.notes())
+
+    def test_records_hold_only_keys_ids_and_names_no_journal_text(self):
+        self.context_file()
+        self.start()
+        self.append(json.dumps({"at": "2026-12-10T12:00:00Z", "from": FROM, "to": TO, "web": WEB, "result": "healthy",
+                                "reason": "SECRET-LOOKING-TEXT", "check": "x"}) + "\n")
+        self.decide()
+        blob = json.dumps(self.pl.work(self.keys[0])["deploy"]) + self.notes()
+        self.assertNotIn("SECRET-LOOKING-TEXT", blob)
+
+
+class LaunchContextTests(unittest.TestCase):
+    def test_written_atomically_read_back_and_refuses_bad_fields(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "ctx.json")
+            self.assertEqual(launch_context.main(["--file", p, "--branch", "main", "--to", TO, "--from", FROM, "--web", WEB]), 0)
+            self.assertEqual(launch_context.read(p)["branch"], "main")
+            self.assertEqual(oct(os.stat(p).st_mode & 0o777), "0o600")
+            self.assertEqual(launch_context.main(["--file", p, "--branch", "main", "--to", "nope", "--web", WEB]), 1)
+            self.assertEqual(launch_context.read(p)["to"], TO)             # the refusal wrote nothing
+            self.assertEqual(launch_context.main(["--file", p, "--branch", "main", "--to", TO, "--from", "", "--web", "a b"]), 1)
+
+    def test_a_missing_oversized_or_foreign_file_reads_as_none(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "ctx.json")
+            self.assertIsNone(launch_context.read(p))
+            for text in ("x" * 5000, "{}", '{"v":2}', "[1]"):
+                with open(p, "w") as f:
+                    f.write(text)
+                self.assertIsNone(launch_context.read(p))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -66,7 +66,7 @@ ALLOWED = {
     # CC-109: resolve the current lead in ccd so a stale Task Room cannot address a reused pane.
     ("POST", "/api/task-room/ask"),
     ("POST", "/api/coordinators/adopt"),
-    ("GET", "/api/tasks/{key}/work"), ("POST", "/api/tasks/{key}/work/{op}"), ("GET", "/api/flow"), ("GET", "/api/release"), ("PUT", "/api/release/window"), ("PUT", "/api/release/projects/{project}"), ("GET", "/api/work-mode"), ("PUT", "/api/work-mode/projects/{project}"),
+    ("GET", "/api/tasks/{key}/work"), ("POST", "/api/tasks/{key}/work/{op}"), ("GET", "/api/flow"), ("GET", "/api/release"), ("PUT", "/api/release/window"), ("PUT", "/api/release/projects/{project}"), ("PUT", "/api/release/projects/{project}/policy"), ("GET", "/api/work-mode"), ("PUT", "/api/work-mode/projects/{project}"),
     # CC-064 (a): Jay with Developer Unlock saves the weekly budget and the per-app shares; nothing is held
     ("POST", "/api/budgets/week"),
     # Control room: Jay answers Claude's questions (resumes the same task session); the readable record
