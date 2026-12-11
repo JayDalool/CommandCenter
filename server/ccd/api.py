@@ -91,6 +91,7 @@
                                      0=Sunday..6, hour 0..23, tz}}: the weekly estimated-dollar budget (US dollars, cents) and
                                      each app's share (every app, summing to 100). Appends a budget_changes row. Holds nothing.
                                      GET /api/usage then carries `budgetWeek`.
+    POST  /api/budgets/shares       CTO only. {shares, jayMessageId}: bounded share changes on Jay's proven instruction.
     PUT   /api/work-mode/projects/{project}  Jay AND Developer Unlock. {on: true|false}: ccd reminds the project's
                                      idle lead of tickets it can move without Jay (ccd/workmode.py)
     POST  /api/tasks/check           Jay AND Developer Unlock. the task check: a fixed message asks the project's
@@ -649,6 +650,9 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
         dev = gate is not None and gate.check(request.headers.get(DEV_HEADER) or "")
         return daemon.budget_settings_set(body, request.state.actor, developer=dev)
 
+    async def budget_shares(request, body):
+        return daemon.budget_shares_set(body, request.state.actor)
+
     async def work_mode_state(request, _):
         return daemon.work_state()
 
@@ -1187,7 +1191,10 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
                                    request.state.actor)
 
     async def chat_send(request, body):
-        return await daemon.chat_send(request.path_params["conv"], body, request.state.actor)
+        conv, actor = request.path_params["conv"], request.state.actor
+        dev = (conv == "cto" and actor == "jay" and gate is not None
+               and gate.check(request.headers.get(DEV_HEADER) or ""))
+        return await daemon.chat_send(conv, body, actor, developer=dev)
 
     async def chat_seen(request, body):
         return daemon.chat_seen(request.path_params["conv"], body, request.state.actor)
@@ -1693,6 +1700,7 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
         Route("/api/work-mode", guarded(work_mode_state), methods=["GET"]),
         Route("/api/work-mode/projects/{project}", guarded(work_mode_set), methods=["PUT"]),
         Route("/api/budgets/week", guarded(budget_settings), methods=["POST"]),
+        Route("/api/budgets/shares", guarded(budget_shares), methods=["POST"]),
         Route("/api/tasks/{key}/work/{op}", guarded(task_work_op), methods=["POST"]),
         Route("/api/tasks/{key}/answers", guarded(task_answers), methods=["POST"]),
         Route("/api/tasks/{key}/record", guarded(task_record), methods=["GET"]),

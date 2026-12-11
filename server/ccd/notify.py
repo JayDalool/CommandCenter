@@ -1290,7 +1290,7 @@ class Notifier:
         if kind == "chat.reply":
             await self.relay_reply(ev)
             return
-        if kind == "budget.alert":
+        if kind in ("budget.alert", "budget.shares"):
             await self.relay_budget_alert(ev)
             return
         if kind == "alert.raised" and ev.get("source") == "alerts" and not ev.get("project"):
@@ -1574,7 +1574,9 @@ class Notifier:
         item = self.threads.get(f"{cid}:{thread}") if thread else None
         if item is None and thread:
             item = self._ticket_item(cid, thread)
-        result = await self.handle_reply(cid, item, text)
+        # CC-087: proof is for Jay's normal top-level words, not quoted/forwarded messages or ticket relays.
+        verified = not thread and not ev.get("message_snapshots")
+        result = await self.handle_reply(cid, item, text, slack_verified=verified)
         self.d._event("notify", "notify.slack_reply", f"Slack reply: {result['did']}",
                       project=result.get("project"), ref=(item or {}).get("ref"),
                       data={"kind": result["did"], "count": len(text)})
@@ -1598,8 +1600,8 @@ class Notifier:
             return False
         return True
 
-    async def handle_reply(self, cid, item, text):
-        r = await self._handle_reply(cid, item, text)
+    async def handle_reply(self, cid, item, text, *, slack_verified=False):
+        r = await self._handle_reply(cid, item, text, slack_verified=slack_verified)
         if str(r.get("did") or "").startswith("lead_") and (looks_like_pick(text) or named_answers(text)):
             open_ = self.open_by_id()
             if open_:
@@ -1610,7 +1612,7 @@ class Notifier:
                                                        "*questions* to see the open ones.")
         return r
 
-    async def _handle_reply(self, cid, item, text):
+    async def _handle_reply(self, cid, item, text, *, slack_verified=False):
         if not text:
             return {"did": "empty"}
         if item and item.get("type") == "test":
@@ -1691,7 +1693,7 @@ class Notifier:
                 if r:
                     return r
         if to:
-            return await self.to_lead(to, text, None)
+            return await self.to_lead(to, text, None, slack_verified=slack_verified)
         return {"did": "ignored"}
 
     def _route(self, cid):
@@ -2062,14 +2064,15 @@ class Notifier:
                 + ("" if (r or {}).get("delivered", True) else " The task session was not running to hear it: open "
                    "CommandCenter to start it.")}
 
-    async def to_lead(self, conversation, text, ref):
+    async def to_lead(self, conversation, text, ref, *, slack_verified=False):
         deliver = getattr(self.d, "deliver_to_lead", None)
         who = "the CTO" if conversation == "cto" else f"the {self.name(conversation)} lead"
         if deliver is None:
             return {"did": "lead_unavailable", "project": conversation,
                     "say": "Messages to leads arrive with the chat update. Open CommandCenter for now."}
         try:
-            r = await deliver(conversation, text, via="slack", ref=ref, author="jay")
+            r = await deliver(conversation, text, via="slack", ref=ref, author="jay",
+                              slack_verified=slack_verified)
         except Exception as e:  # noqa: BLE001
             return {"did": "lead_failed", "project": conversation,
                     "say": f"Could not pass that on: {esc(error_line(e))}"}
