@@ -54,7 +54,9 @@ jobs:
       - name: every route loads clean (list reporter)
         env:
           PLAYWRIGHT_HTML_OPEN: "never"
-        run: npm run test:e2e -- --grep-invert @parity --reporter=list
+          # Manual runs print the plain list; push and PR runs keep the reporters they had before CC-134.
+          REPORTER: ${{ github.event_name == 'workflow_dispatch' && 'list' || 'list,github,html' }}
+        run: npm run test:e2e -- --grep-invert @parity --reporter="$REPORTER"
 
       - name: build the base branch
         if: github.event_name == 'pull_request'
