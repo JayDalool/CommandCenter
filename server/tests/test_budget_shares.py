@@ -93,6 +93,22 @@ class BudgetSharesApi(ApiBase):
             self.tickets.add_budget_change("agent:cto", "cto", "settings", row["body"], jay_message_id=mid)
         self.assertEqual(self.count(), 2)
 
+    def test_c1_unlocked_hq_reply_can_authorize_a_cto_share_change(self):
+        self.save()
+        parent = self.message("Which budget shares should change?", headers=self.CTO)
+        reply = self.client.post("/api/chat/cto/messages", json={"text": self.ASK, "replyTo": parent},
+                                 headers=self.unlocked())
+        self.assertEqual(reply.status_code, 200, reply.text)
+        message = reply.json()["message"]
+        mid = message["id"]
+        self.assertEqual(message["replyTo"], parent)
+        self.assertEqual(self.daemon.chat.proof(mid), "developer")
+
+        change = self.shares(mid)
+        self.assertEqual(change.status_code, 200, change.text)
+        row = self.tickets.latest_budget_change()
+        self.assertEqual((row["via"], row["jayMessageId"]), ("cto", mid))
+
     def test_c2_refuses_missing_unproven_or_agent_messages_with_a_reason(self):
         self.save()
         missing = self.shares(None)

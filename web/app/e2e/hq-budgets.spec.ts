@@ -45,9 +45,7 @@ for (const [name, width, height] of [["desktop", 1440, 900], ["phone", 390, 844]
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), name).toBe(true);
     expect(await problems(page, watch)).toEqual([]);
   });
-}
 
-for (const [width, height] of [[1280, 800], [375, 812]] as const) {
   test(`CC-087 c3: Recent changes shows the CTO share change and its cited message at ${width} px`, async ({ page, watch }) => {
     await page.setViewportSize({ width, height });
     await page.route("**/api/usage*", (route) => route.fulfill({ json: { available: false, budgetWeek: BUDGET_WEEK } }));

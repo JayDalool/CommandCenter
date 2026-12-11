@@ -607,9 +607,10 @@ Jay talks to the CTO and each project lead in HQ's Messages (docs/API.md, Messag
   is the durable record of who set the budget. `X-CCD-Actor` is self-asserted until Phase 2, like every Jay-only route; the
   Developer Unlock secret is the real gate.
 - **CTO share changes (CC-087).** Only `agent:cto` can submit `POST /api/budgets/shares`. A cited message
-  must be Jay's own top-level CTO instruction, proven when it was stored by Developer Unlock or by the Slack
-  member and team checks. Token-only messages, relays and mismatched proof/transport are refused. The text must
-  name shares and every affected app. The message must be unused, at most 24 hours old and newer than the last
+  must be Jay's own unrelayed instruction in the CTO conversation. In HQ, both standalone messages and replies
+  qualify when sent with Developer Unlock. In Slack, only top-level messages verified by the member and team
+  checks qualify. Token-only messages, relays and mismatched proof/transport are refused. The text must name
+  shares and every affected app. The message must be unused, at most 24 hours old and newer than the last
   settings save. The transaction consumes it once, moves at most 25 points with no zero transition, and keeps
   amount, token limit and reset unchanged. Budgets keeps the durable change with its message ID. The note and
   Slack event carry only that ID and the app/percent changes. A failed notification does not undo the recorded change.
