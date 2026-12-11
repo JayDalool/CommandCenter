@@ -107,6 +107,7 @@ rounds.
 | Blast radius and required tests | tech-reviewer |
 | Screenshots: before (investigator), after (user-reviewer) | `pipeline_cli evidence` |
 | Criteria results | user-reviewer only |
+| User-check proof files (opened by ccd, per head) and one observation per criterion, kept apart (CC-104) | user-reviewer, `pipeline_cli user-check --proof` |
 | Closing note | lead |
 | History: who had it, when, what they handed over | ccd, from the event trail |
 

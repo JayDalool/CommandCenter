@@ -2,6 +2,7 @@
 
 Steps only Jay can do. Newest first. Delete a line when it's done.
 
+- [ ] CC-104 · Before deploy: update jay-dev reviewer seats to use --proof · https://github.com/JayDalool/CommandCenter/blob/main/docs/flow/seats/user-reviewer.md
 - [ ] CC-128 · Switch on Automatic deploy records in HQ Settings, when ready · docs/runbooks/auto-deploy-policy.md
 - [ ] CC-122 · Check /#/qc on phone and desktop after deploy f3b0d4e · https://github.com/JayDalool/CommandCenter/pull/183
 - [ ] CC-114 · Live Slack checks c1, c4, c6 after deploy f3b0d4e · https://github.com/JayDalool/CommandCenter/blob/main/docs/runbooks/slack-and-ntfy.md

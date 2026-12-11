@@ -15,8 +15,8 @@ import sys
 
 import uvicorn
 
-from . import (__version__, attachments, chat, config, files, gitops, hq, nightshift, notify, pty, records, search,
-               security, uitests)
+from . import (__version__, attachments, chat, config, evidence, files, gitops, hq, nightshift, notify, pty, records,
+               search, security, uitests)
 from .api import create_app
 from .daemon import Daemon
 from .herdr import Herdr
@@ -80,6 +80,8 @@ def build(cfg=None):
     store = Store(config.STATE_DIR / "ccd.db")
     config.DATA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     tasks = TaskStore(config.DATA_DIR / "tasks.db", config.task_projects(cfg))
+    if cfg.get("evidence_root"):
+        evidence.prepare_root(cfg["evidence_root"])    # CC-104: private proof root, made here and nowhere else
     daemon = Daemon(cfg, store, Herdr(config.HERDR_SOCKET), tasks=tasks)
     token = security.load_or_create_token(config.TOKEN_PATH)
     # Workspace: registered roots only; attachments outside every repository;

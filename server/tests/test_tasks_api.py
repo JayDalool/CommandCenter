@@ -5,7 +5,7 @@ import tempfile
 
 from ccd import notify, registry
 
-from .helpers import wait_sync, pr
+from .helpers import make_proof, seen_marks, wait_sync, pr
 from .test_api import AUTH, HOST, JSON, PORT, TOKEN, ApiBase
 
 
@@ -625,8 +625,10 @@ class PipelineApi(Automation):
         self.assertEqual(self.status(), "IN_REVIEW")
         r = self.step("review", {"verdict": "APPROVE", "head": head, "session": "cr-1"}, "agent:reviewer")
         self.assertEqual(r.status_code, 409, r.text)                               # the user check comes first
+        # CC-104: a pass carries one observation per criterion and a synthetic proof file ccd opens itself.
+        proof = make_proof(self.daemon.pipeline.evidence_root, "samvision", self.key, head)
         r = self.step("user-check", {"result": "pass", "head": head, "note": "tried it", "session": "ur-1",
-                                     "criteria": ["c1=pass"]}, "agent:user-reviewer")
+                                     "criteria": seen_marks(["c1"]), "proof": proof}, "agent:user-reviewer")
         self.assertEqual(r.json()["flow"]["stage"], "codeReview", r.text)
         flow = self.get("/api/flow").json()["projects"]
         sv = next(p for p in flow if p["key"] == "samvision")
@@ -1212,8 +1214,11 @@ class PinnedPr(Automation):
         return self.get(f"/api/tasks/{key or self.key}/work").json()
 
     def user_pass(self, head, key=None):
+        """A pass as CC-104 wants it: one observation per criterion and a synthetic proof file ccd opens itself."""
+        t = self.daemon.pipeline.ts.get(key or self.key)
+        proof = make_proof(self.daemon.pipeline.evidence_root, t["project"], t["key"], head)
         return self.step("user-check", {"result": "pass", "head": head, "note": "tried it", "session": "ur-1",
-                                        "criteria": ["c1=pass"]}, "agent:user-reviewer", key)
+                                        "criteria": seen_marks(["c1"]), "proof": proof}, "agent:user-reviewer", key)
 
     def approve(self, head, key=None):
         return self.step("review", {"verdict": "APPROVE", "head": head, "session": "cr-1"}, "agent:reviewer", key)

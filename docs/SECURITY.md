@@ -774,6 +774,29 @@ What it does **not** hold, said plainly:
   write a stored pass without a `scope` key straight into tasks.db, and it counts as a pass written before CC-116. The
   API never writes one without it.
 
+## User-check proof files (CC-104)
+
+A user check passes only with proof files ccd opened itself, tied to the reviewed head, and an observation per criterion
+kept apart from them. The reader (`ccd/evidence.py`) works under a private evidence root (`evidence_root`, default
+`<data dir>/evidence`, mode 0700, ccd's own user), which only ccd's real startup and the isolated dev startup create;
+the CLI copies a reviewer's files in but never creates it. Per file: descriptor-relative, no-follow traversal, regular,
+own-uid, single-link, at most 10 files, 8 MB each and 40 MB together, stat compared before and after the read, bytes
+hashed as read, JPEG, blank and unsupported data refused. PNGs are checked for framing, CRCs, dimensions (1280 or 375
+CSS pixels at device scale 1 to 3), at most 4096 chunks and a capped inflation (64 MiB a file, 128 MiB a check); only one
+file's bytes are in memory at a time. The files are opened before the database transaction; stage, PR, full head, scope
+and cross-ticket reuse are rechecked inside it. Eligibility afterwards reads the stored record only.
+
+What it does **not** give, said plainly:
+
+- **Authorship.** Every seat runs as the same operating-system user. The proof is bytes ccd read and bound to a head,
+  not who wrote them and not a guarantee that a screenshot tells the truth.
+- **SamVision's own merge gate** does not consult ccd. A different ticket with no user check for the same PR remains
+  CC-112's scope.
+- **Privacy.** Proof is private to ccd's user and holds made-up data only (SamVision: text views, never an image or a
+  property record). Jay removes a ticket's proof folder after the ticket is Done; ccd never deletes it.
+- **Upgrade.** Passes recorded before CC-104 have no proof and are held at the guards ("proof owed"); nothing is
+  demoted or rewritten at the upgrade and no poll moves a row (answer 291).
+
 ## Auto-deploy policy (CC-128, Jay's Dec 6 and Dec 7 decisions; off by default)
 
 What it is: one standing, revocable switch, **CommandCenter only**, that only Jay can set (Developer Unlock). With it on,
