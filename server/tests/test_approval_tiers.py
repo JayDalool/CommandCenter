@@ -358,6 +358,32 @@ class LastPartSymlink(Base):
             with mock.patch.object(pipeline.subprocess, "run", mock.Mock(side_effect=[first])):
                 self.assertIsNone(REAL_NOT_PLAIN("gyst", ["docs/a.md"]))
 
+    def test_the_check_reads_a_real_repo_and_refuses_without_origin_head(self):
+        """CC-082 CI: the mocked tests above never ran git. A real repo with origin/HEAD says which entries are
+        symlinks; the same repo without origin/HEAD must be refused (None), never read as all plain."""
+        import subprocess
+        def git(cwd, *args):
+            subprocess.run(["git", "-C", cwd, *args], check=True, capture_output=True,
+                           env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                                "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"})
+        with tempfile.TemporaryDirectory() as root:
+            git(root, "init", "-q", "-b", "main")
+            os.makedirs(os.path.join(root, "docs"))
+            with open(os.path.join(root, "docs", "plain.md"), "w") as f:
+                f.write("x\n")
+            with open(os.path.join(root, "AGENTS.md"), "w") as f:
+                f.write("rules\n")
+            os.symlink("../AGENTS.md", os.path.join(root, "docs", "link.md"))
+            git(root, "add", "-A")
+            git(root, "commit", "-q", "-m", "init")
+            git(root, "update-ref", "refs/remotes/origin/main", "HEAD")
+            git(root, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+            entries = ["docs/plain.md", "docs/link.md", "docs/new.md"]
+            with mock.patch.dict(registry.PROJECTS, {"realrepo": {"root": root}}):
+                self.assertEqual(REAL_NOT_PLAIN("realrepo", entries), {"docs/link.md"})
+                git(root, "symbolic-ref", "-d", "refs/remotes/origin/HEAD")
+                self.assertIsNone(REAL_NOT_PLAIN("realrepo", entries))
+
     def test_a_symlinked_file_or_an_unreadable_tree_refuses_tier_one_on_the_route(self):
         for project in ("commandcenter", "gyst"):
             folder = "docs"
