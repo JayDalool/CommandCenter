@@ -237,7 +237,9 @@ class InTheDaemon(unittest.IsolatedAsyncioTestCase):
         self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="open")
         self.ts.link(k, "github", "pr", ref, None, "x", "system:automation")
         d._pipeline_result(*pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="r",
-                                      pr={"ref": ref, "head": HEAD, "ciGreen": True, "ciNone": True, "draft": False}))
+                                      pr={"ref": ref, "head": HEAD, "ciGreen": True, "ciNone": True, "draft": False,
+                                         # CC-112: a small ticket skips the user check only on a complete docs list
+                                         "files": [{"path": "docs/a.md", "changeType": "MODIFIED"}], "filesComplete": True}))
         if not (d.gh.get(project) or {}).get("data"):
             d.gh[project] = {"data": {"prs": []}, "asOf": 1, "error": None}
         d.gh[project]["data"]["prs"].append(
