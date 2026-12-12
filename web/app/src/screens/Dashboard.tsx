@@ -23,6 +23,7 @@ import { NightShiftButton, TaskCheckButton } from "../components/TaskCheck";
 import { NightLine, useNightShift } from "../components/NightShift";
 import { MergeButton } from "../components/Merge";
 import { UiTestsButton } from "../components/UiTests";
+import { NavButton } from "../components/NavDrawer";
 import type { NightShiftState } from "../api/types";
 
 /** Events worth a manager's eye: work moving, PRs, CI, deployments, questions. Not agent chatter. */
@@ -143,6 +144,7 @@ export function Dashboard() {
   const now = new Date();
   return <div className="dash">
     <header className="dash-top">
+      <NavButton />
       <span className="dash-sun" aria-hidden>{now.getHours() >= 7 && now.getHours() < 19 ? "☀" : "☾"}</span>
       <div className="dash-hello"><h2>{greeting(now)}, J</h2>
         <span className="muted">{now.toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric", year: "numeric" })}
