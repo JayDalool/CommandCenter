@@ -62,7 +62,7 @@ The lead sets the size at intake. The technical reviewer may raise it. Only Jay 
 
 | Size | For | Route |
 |---|---|---|
-| small | wording, a setting, a one-file fix with a test, or a bundle of small related items (see the bundle rule below) | Intake, Build, Code review, Merge, Release, Done. User check too when the ticket is a UI ticket (`ui` label, needs-ui-review flag or DESIGN type) |
+| small | wording, a setting, a one-file fix with a test, or a bundle of small related items (see the bundle rule below) | Intake, Build, Code review, Merge, Release, Done. User check too when the ticket is a UI ticket (`ui` label, needs-ui-review flag or DESIGN type) or when its PR's files at the exact head are anything but docs and tests (CC-112) |
 | standard | a feature or a bug across several files | all nine |
 | risky | security, sign-in, money, data migration, licensed or personal data, a redesign clients notice | all nine, plus Jay approves the plan after Technical review and approves the release |
 
@@ -198,3 +198,14 @@ First record yourself in your seat: `python -m ccd.pipeline_cli role KEY --role 
 --session <your session>`. All commands run from `server/` on jay-server. Every write is
 recorded as `agent:<role>`. A refused step prints one line saying why and exits 1: read it and do what it says,
 never retry the same command unchanged.
+
+## Small tickets and the user check by files (CC-112)
+
+A `docs`, `tests` or `chore` label never exempts a PR. A small ticket skips the user check only when ccd has read the
+PR's complete changed-file list at the head being decided and every file is a document (`*.md`, `*.rst`, or a non-UI
+file under `docs/`) or a test. Anything else owes the check: app code, styles, assets, server or CLI code (a server
+change can alter what a person sees; the lead may size the ticket down, never relabel it), a rename or copy (the old
+path is not known), a list that is missing, cut short (over 100 files) or read for another head. A new head is read
+again at the next poll and drops the old check and approval. An unread list is not an exemption: the ticket shows
+`flow.userCheckWhy` and the next poll retries; the lead waits for it, or puts the `ui` label on the ticket to start the
+check now. ccd stores the read in `ticket_flow.rounds.surface` (no schema change).

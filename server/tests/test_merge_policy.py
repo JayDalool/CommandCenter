@@ -40,8 +40,10 @@ def view(files=None, **over):
 
 
 def ticket(**over):
+    # CC-112: a small ticket is exempt from the user check only through ccd's stored read of its PR's changed files
+    # (pipeline._surface_store); this one read a complete docs-and-tests list at HEAD.
     t = {"key": "CC-040", "project": "commandcenter", "status": "READY_TO_MERGE", "type": "MAINTENANCE", "flags": [],
-         "labels": []}
+         "labels": [], "userSurface": {"head": HEAD, "ref": REF, "owed": False, "why": "every changed file is a doc or a test"}}
     t.update(over)
     return t
 
@@ -396,6 +398,14 @@ class TicketSizeAndUserCheck(unittest.TestCase):
             self.assertIn(why, d.reasons, size)
         self.assertTrue(decide(w=work(size="small")).ok)
         self.assertFalse(decide(w={k: v for k, v in work().items() if k != "size"}).ok)
+
+    def test_cc112_a_small_ticket_without_a_complete_docs_and_tests_read_at_the_head_holds(self):
+        owed = {"head": HEAD, "ref": REF, "owed": True, "why": "web/app/src/App.tsx is not a doc or a test"}
+        # (A read for another head is refused where the head is known: review, readiness and the user check.)
+        for surface in (owed, None, {"owed": False}):
+            d = decide(t=ticket(userSurface=surface))
+            self.assertFalse(d.ok, surface)
+            self.assertTrue(any("user check" in r for r in d.reasons), (surface, d.reasons))
 
     def test_a_small_ui_ticket_holds(self):
         d = decide(t=ticket(labels=["ui"]))

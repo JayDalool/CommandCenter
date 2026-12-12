@@ -18,7 +18,8 @@ a ticket live in pipeline.py, as before; there is no second status set.
 Routes by size. A ticket nobody has sized yet ("Not sized") keeps the steps it had before the flow existed: no
 technical review, no user check. Sizing it (intake, or the `criteria` op) puts it on its route.
 
-    small     intake > build > codeReview > merge > release > done      (+ userCheck when policy().ui)
+    small     intake > build > codeReview > merge > release > done      (+ userCheck when policy().ui, or when the
+                                                                         PR's changed files are not all docs or tests, CC-112)
     standard  all nine
     risky     all nine; Jay approves the plan after techReview and approves the release
 """
@@ -70,15 +71,65 @@ def shown_size(size, pol):
     return size if size in SIZES else None
 
 
-def route(size, pol):
-    """The stages this ticket goes through, in order. `size` is the stored size (None = not sized)."""
+def route(size, pol, head=None):
+    """The stages this ticket goes through, in order. `size` is the stored size (None = not sized). `head` is the PR
+    head the caller is deciding for (approval, readiness, merge); a surface read at another head never exempts it."""
     if size not in SIZES:       # not sized: today's steps (a risky-by-policy ticket still has its plan gate)
         return LEGACY_ROUTE
     eff = effective_size(size, pol)
     if eff == "small":
-        out = ["intake", "build"] + (["userCheck"] if pol.get("ui") else []) + ["codeReview", "merge", "release", "done"]
+        check = bool(pol.get("ui")) or surface_owed(pol.get("surface"), head)
+        out = ["intake", "build"] + (["userCheck"] if check else []) + ["codeReview", "merge", "release", "done"]
         return tuple(out)
     return STAGES
+
+
+# CC-112: a label (docs, tests, chore) says nothing about what a PR changes, so a small ticket is exempt from the user
+# check only when ccd has read the PR's complete changed-file list at the head being decided and every file is a doc
+# or a test. A missing, partial or older-head list, a rename or copy (the old path is unknown) and every other file
+# owe the check. Cheaper to over-ask a person than to merge an unseen change to the app.
+DOC_FILES = re.compile(r"\.(md|rst)$", re.IGNORECASE)
+DOC_DIRS = re.compile(r"^docs?/", re.IGNORECASE)
+
+
+def surface_read(pr):
+    """What ccd read of one PR's changed files, to store with the ticket: {head, ref, owed, why}. `owed` is False only
+    for a complete list of docs and tests at that head."""
+    pr = pr or {}
+    head, files = pr.get("head"), pr.get("files")
+    rec = {"head": head, "ref": pr.get("ref"), "owed": True}
+    if not head:
+        return None
+    if not isinstance(files, list) or not files or pr.get("filesComplete") is not True:
+        rec["why"] = "ccd has not read a complete list of the PR's changed files at this head"
+        rec["unread"] = True
+        return rec
+    for x in files:
+        path, change = (x.get("path"), x.get("changeType")) if isinstance(x, dict) else (x, None)
+        if not isinstance(path, str) or not path:
+            rec["why"] = "a changed file has no readable path"
+            return rec
+        if change in ("RENAMED", "COPIED"):
+            rec["why"] = f"{path} was renamed or copied and its old path is unknown"
+            return rec
+        if TEST_PATHS.match(path):
+            continue
+        # A script or page under docs/ can still be shown to a person, so only prose files and non-UI files count.
+        if DOC_FILES.search(path) or (DOC_DIRS.match(path) and not UI_PATHS.search(path)):
+            continue
+        rec["why"] = f"{path} is not a doc or a test"
+        return rec
+    rec["owed"] = False
+    rec["why"] = "every changed file is a doc or a test"
+    return rec
+
+
+def surface_owed(surface, head=None):
+    """True when the stored surface read does not exempt the PR at `head`. No record, a malformed one, an `owed` that
+    is not exactly False, or a read for another head all owe the check."""
+    if not isinstance(surface, dict) or surface.get("owed") is not False or not surface.get("head"):
+        return True
+    return head is not None and surface.get("head") != head
 
 
 def scope_parts(f):
@@ -394,7 +445,7 @@ def view(t, w, f, events, pol, open_children=0, now=None):
     """The `flow` object of GET /api/tasks/{key}/work, and the `handoffs` list."""
     now = _now() if now is None else now
     f = f or {}
-    rt = route(f.get("size"), pol)
+    rt = route(f.get("size"), pol, head=(w.get("review") or {}).get("head"))
     hs, entered, left = handoffs(events, rt, t.get("createdAt"))
     cur = current(t, w, f, rt)
     since = entered.get(cur) if cur else None
@@ -452,6 +503,9 @@ def view(t, w, f, events, pol, open_children=0, now=None):
     out = {"size": shown_size(f.get("size"), pol), "stage": cur, "stages": stages, "holder": hold, "next": nxt,
            "waitingOn": waiting, "rounds": rounds, "idleSince": idle, "stale": stale,
            "route": list(rt), "openChildren": open_children}
+    sf = pol.get("surface")
+    if isinstance(sf, dict) and sf.get("why") and "userCheck" in rt and not pol.get("ui"):
+        out["userCheckWhy"] = str(sf["why"])[:200]      # CC-112: why a small ticket owes a check (or says nothing)
     return out, [{k: h[k] for k in ("at", "stage", "kind", "from", "to", "by", "note")} for h in hs]
 
 

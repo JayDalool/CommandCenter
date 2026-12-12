@@ -98,8 +98,9 @@ class Intake(Base):
         self.assertEqual([c["id"] for c in w["criteria"]], ["c1", "c2"])
         self.assertEqual({c["state"] for c in w["criteria"]}, {"open"})
         st = {x["stage"]: x["state"] for x in w["flow"]["stages"]}
+        # CC-112: until ccd has read the PR's files and found only docs and tests, a small ticket owes the check.
         self.assertEqual((st["investigate"], st["techReview"], st["userCheck"], st["intake"]),
-                         ("skipped", "skipped", "skipped", "done"))
+                         ("skipped", "skipped", "todo", "done"))
         # small starts with no plan at all
         self.assertEqual(self.pl.start(s, f"{s}-x", WT + s, "agent:coordinator")[0]["status"], "IN_PROGRESS")
         k = self.sized("standard")
@@ -1371,3 +1372,103 @@ class BaseChangedAlert(Base):
         self.pl.base_changed(k, self.B, "feature/x", "main", "before_merge")
         self.assertEqual(self.pl.merged_pr(k), None, "an alert records no merge")
         self.assertTrue(self.pl.approved_at_head(k, HEAD, self.B), "the approval itself is unchanged")
+
+
+class SurfaceRoute(Base):
+    """CC-112: a small ticket owes a user check by the files of its PR at the exact head; a docs, tests or chore label
+    never exempts it, and a file list ccd could not read never exempts it either."""
+    APP = [{"path": "web/app/src/App.tsx", "changeType": "MODIFIED"}]
+    DOCS = [{"path": "docs/API.md", "changeType": "MODIFIED"}, {"path": "server/tests/test_x.py", "changeType": "ADDED"}]
+
+    def prf(self, files, head=HEAD, complete=True):
+        return {"ref": "JayDalool/SamVisionAI#1", "head": head, "ciGreen": True, "draft": False, "files": files,
+                "filesComplete": complete}
+
+    def small_in_review(self, **fields):
+        k = self.sized("small", **fields)
+        self.in_review(k)
+        return k
+
+    def approve(self, k, pr, head=HEAD):
+        return self.pl.review(k, "APPROVE", head, "agent:reviewer", session="cr-1", pr=pr)
+
+    def route(self, k):
+        return self.pl.work(k)["flow"]["route"]
+
+    def test_app_files_owe_a_check_whatever_the_label(self):
+        for labels in (["docs"], ["tests"], ["chore"], []):
+            with self.subTest(labels=labels):
+                k = self.small_in_review(labels=labels)
+                self.pl.sync_pr(k, self.prf(self.APP))
+                self.assertIn("userCheck", self.route(k))
+                self.assertIn("has not passed its user check", self.refused(409, self.approve, k, self.prf(self.APP)))
+
+    def test_a_mixed_pr_a_renamed_ui_file_and_a_deleted_ui_asset_owe_a_check(self):
+        for files in (self.DOCS + self.APP,
+                      [{"path": "docs/moved.md", "changeType": "RENAMED"}],
+                      [{"path": "web/app/public/logo.svg", "changeType": "DELETED"}],
+                      [{"path": "server/ccd/daemon.py", "changeType": "MODIFIED"}]):
+            with self.subTest(files=files):
+                k = self.small_in_review(labels=["docs"])
+                self.refused(409, self.approve, k, self.prf(files))
+                self.assertIn("userCheck", self.route(k))
+
+    def test_a_complete_docs_and_tests_pr_follows_the_small_route(self):
+        k = self.small_in_review()
+        t, _, _ = self.approve(k, self.prf(self.DOCS))
+        self.assertEqual(t["status"], "READY_TO_MERGE")
+        self.assertNotIn("userCheck", self.route(k))
+
+    def test_an_explicit_ui_flag_still_owes_the_check_on_a_docs_only_pr(self):
+        k = self.small_in_review(labels=["ui"])
+        self.refused(409, self.approve, k, self.prf(self.DOCS))
+
+    def test_a_missing_or_partial_list_never_exempts(self):
+        for pr in (self.prf(self.DOCS, complete=False), self.prf([]), {k: v for k, v in self.prf(self.DOCS).items()
+                                                                       if k not in ("files", "filesComplete")}):
+            with self.subTest(pr=pr):
+                k = self.small_in_review()
+                self.refused(409, self.approve, k, pr)
+                self.pl.sync_pr(k, pr)      # a refused review writes nothing; the poll stores the read and its reason
+                self.assertIn("userCheck", self.route(k))
+                self.assertIn("complete list", self.pl.work(k)["flow"]["userCheckWhy"])
+
+    def test_a_later_poll_without_files_keeps_the_read_of_the_same_head(self):
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.DOCS))
+        self.pl.sync_pr(k, self.prf(self.DOCS, complete=False))
+        self.assertNotIn("userCheck", self.route(k))
+
+    def test_a_new_head_that_adds_app_files_reroutes_and_drops_the_approval(self):
+        k = self.small_in_review()
+        self.approve(k, self.prf(self.DOCS))
+        self.assertEqual(self.status(k), "READY_TO_MERGE")
+        self.pl.sync_pr(k, self.prf(self.APP, head=HEAD2))
+        w = self.pl.work(k)
+        self.assertEqual((self.status(k), w["review"]["verdict"]), ("IN_REVIEW", None))
+        self.assertIn("userCheck", w["flow"]["route"])
+        self.assertEqual(w["flow"]["stage"], "userCheck")
+
+    def test_a_stale_response_for_the_old_head_does_not_exempt_the_new_one(self):
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.DOCS))
+        self.pl.sync_pr(k, self.prf(self.APP, head=HEAD2))
+        # the review of HEAD2 names the old docs-only read of HEAD: the route is decided for HEAD2
+        self.refused(409, self.approve, k, self.prf(self.APP, head=HEAD2), HEAD2)
+
+    def test_the_user_reviewer_records_the_check_and_then_the_review_approves(self):
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.APP))
+        self.assertEqual(self.pl.work(k)["flow"]["stage"], "userCheck")
+        self.pl.user_check(k, "pass", HEAD, "agent:user-reviewer", "tried it", self.marks(k), pr=self.prf(self.APP),
+                           session="ur-1", proof=self.proof(k, HEAD, True))
+        t, _, _ = self.approve(k, self.prf(self.APP))
+        self.assertEqual(t["status"], "READY_TO_MERGE")
+
+    def test_a_ready_ticket_whose_head_owes_a_check_is_held_by_the_merge_rule(self):
+        k = self.small_in_review()
+        self.approve(k, self.prf(self.DOCS))
+        # the same head read again as app code (a corrected list): the ticket now owes, and the guards say so
+        tid = self.ts._id_of(k)
+        self.pl._flow_set(tid, 1.0, rounds={"surface": flow.surface_read(self.prf(self.APP))})
+        self.assertEqual(self.pl._owed(tid, self.ts.get(k), head=HEAD), "none")

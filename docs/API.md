@@ -352,7 +352,7 @@ Seats are pipeline roles: lead = `coordinator`, investigator = `planner`, techRe
 verifier = `verifier`. An agent takes a seat with `role KEY --role <role> --session <id>`; it holds the ticket from then
 until the ticket leaves the stage.
 
-Routes: `small` = intake, build, (userCheck when `policy.ui`), codeReview, merge, release, done; `standard` = all
+Routes: `small` = intake, build, (userCheck when `policy.ui`, or when the PR's changed files at the exact head are not all docs or tests, CC-112: `flow.userCheckWhy` says why; `policy.surface` is ccd's stored read of those files; no label exempts a PR), codeReview, merge, release, done; `standard` = all
 nine; `risky` = all nine, Jay approves the plan after the technical review (the plan gate) and the release (the deploy
 gate). A ticket whose labels/flags/type open the plan gate (`PLAN_GATE_LABELS`, needs:jay, SECURITY, LEGAL) is risky
 whatever was typed. **A ticket nobody has sized** (`size: null`, "Not sized") keeps the steps it had before the flow:
