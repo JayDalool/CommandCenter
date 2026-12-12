@@ -2,6 +2,8 @@
 Tier 2 opens only Jay's plan gate; no tier ever lowers a size, closes a gate or removes a review stage; every other
 project behaves as before."""
 import json
+import os
+import tempfile
 import unittest
 from unittest import mock
 
@@ -9,6 +11,7 @@ from ccd import flow, pipeline, pipeline_cli, registry
 from ccd.pipeline import Pipeline, tier1_refusal_paths
 from ccd.tasks import TaskError, TaskStore
 
+from .helpers import make_proof
 from .test_flow import PLAN, WT
 
 PROJECTS = [{"key": "samvision", "name": "SamVision", "prefix": "SV"}, {"key": "gyst", "name": "GYST", "prefix": "GYST"},
@@ -35,6 +38,10 @@ class Base(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.ts = TaskStore(":memory:", PROJECTS)
         self.pl = Pipeline(self.ts)
+        # CC-104 c1: a user-check pass opens real proof files from the evidence folder, so the route needs one.
+        tmp = tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"))
+        self.addCleanup(tmp.cleanup)
+        self.pl.evidence_root = tmp.name
 
     def planned(self, project="commandcenter", affected=None, size="standard", **fields):
         k = self.ts.create(project, "Tier test", description="A change to look at", **fields)[0]["key"]
@@ -380,7 +387,9 @@ class NothingElseMoves(Base):
     def run_route(self, k, project, tier, reason, jay_plan_gate=False):
         """Review, build, user check, code review, merge and verify one ticket; the gates opened along the way."""
         head = "abcdef1234567890abcdef1234567890abcdef12"
-        pr = {"ref": "JayDalool/gyst-lifeops#1", "head": head, "ciGreen": True, "draft": False}
+        pr = {"ref": "JayDalool/gyst-lifeops#1", "head": head, "ciGreen": True, "draft": False,
+              "files": ["server/ccd/example.py"], "filesComplete": True}
+        proof = make_proof(self.pl.evidence_root, project, k, head)
         self.review(k, tier, reason)
         tid = self.ts._id_of(k)
         if jay_plan_gate:
@@ -390,8 +399,8 @@ class NothingElseMoves(Base):
         self.pl.start(k, f"{k}-x", WT + k, "agent:coordinator")
         self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="PR #1 is open")
         ids = [c["id"] for c in self.pl.work(k)["criteria"]]
-        self.pl.user_check(k, "pass", head, "agent:user-reviewer", "tried", {i: "pass" for i in ids}, pr=pr,
-                           session="ur-1")
+        self.pl.user_check(k, "pass", head, "agent:user-reviewer", "tried", {i: f"pass:I opened the page for {i} and saw the ticket move to Done." for i in ids}, pr=pr,
+                           session="ur-1", proof=proof)
         self.pl.review(k, "APPROVE", head, "agent:reviewer", session="cr-1", pr=pr)
         w = self.pl.work(k)
         self.assertEqual((w["gate"], w["policy"]["merge"]), ("merge", registry.pipeline_of(project)["merge"]))
