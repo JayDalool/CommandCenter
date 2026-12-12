@@ -995,7 +995,7 @@ class HttpGet(ApiBase):
         self.assertEqual((a["mode"], a["stopped"], sorted(a["projects"])), ("off", None, ["commandcenter", "gyst"]))
         cc = a["projects"]["commandcenter"]
         self.assertEqual(cc["wouldRelease"]["blockers"], ["no manifest emailed"])
-        self.assertEqual(set(cc), {"wouldRelease", "held"})
+        self.assertEqual(set(cc), {"wouldRelease", "held", "unreadable"})
         self.assertIsNone(a["projects"]["gyst"]["wouldRelease"])
 
 
