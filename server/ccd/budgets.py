@@ -191,7 +191,25 @@ def _spent(db, start, end, project=None):
     return usd + fallback, int(tokens or 0)
 
 
-def week_report(db, now, settings, apps, meter_at=None, names=None):
+def clean_release(body):
+    if not isinstance(body, dict):
+        raise BudgetError("body must be an object")
+    scope, key, week = (body.get(k) for k in ("scope", "key", "week"))
+    if not ((scope == "account" and key == "*") or (scope == "app" and isinstance(key, str) and key != "*")):
+        raise BudgetError("choose an account or app budget line")
+    usd = _money(body.get("usd"), "usd")
+    tokens = body.get("tokens")
+    if tokens is not None and (type(tokens) is not int or not 0 < tokens <= WEEK_TOKENS_MAX):
+        raise BudgetError("tokens must be a positive whole number, or empty")
+    return {"scope": scope, "key": key, "week": week, "usd": str(usd), "tokens": tokens}
+
+
+def hold_level(reached):
+    # CC-086: weekly alerts start at 50%, but agent holds begin at 80%.
+    return reached if reached >= 80 else 0
+
+
+def week_report(db, now, settings, apps, meter_at=None, names=None, releases=None):
     """The weekly lines: the account (everything measured) against weekUsd, and each app against its share of it.
     `settings` is a stored settings body (clean_settings) or None, which gives no lines at all: no budget unless Jay
     sets one. Each line carries its alert level (0, 50, 80, 95, 100) and `stale` when the meter has not read the logs
@@ -222,6 +240,18 @@ def week_report(db, now, settings, apps, meter_at=None, names=None):
             "spentTokens": tokens, "pct": None if pct is None else float(pct.quantize(Decimal("0.1"), ROUND_FLOOR)),
             "level": 0 if stale else level_of(pct), "reached": level_of(pct), "currency": "USD", "estimate": True,
             "weekKey": out["weekKey"]})
+        if releases is not None:
+            release = releases.get((scope, key))
+            reached = level_of(pct)
+            if release:
+                effective = []
+                if usd_cap > 0:
+                    effective.append(spent * 100 / (usd_cap + Decimal(release["usd"])))
+                if tok_cap:
+                    effective.append(Decimal(tokens) * 100 / (tok_cap + (release["tokens"] or 0)))
+                reached = level_of(max(effective, default=None))
+            # CC-086: use measured spend even when the meter is stale; alert levels use the base caps.
+            out["lines"][-1].update(holdLevel=hold_level(reached), release=release)
     return out
 
 

@@ -14,6 +14,7 @@ from ccd import chat_cli
 from ccd import leadchat
 
 from .test_api import ApiBase, JSON, AUTH
+from .test_budget_week import settings, use
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 40
 PDF = b"%PDF-1.7\n" + b"x" * 40
@@ -315,10 +316,15 @@ class ChatApi(ApiBase):
         self.assertEqual(self.post("/api/chat/cto/start", {}, headers=dict(JSON, **{"x-ccd-actor": "agent:x"}))
                          .status_code, 403)
         self.daemon.cfg["budgets"] = {"company": {"monthly_usd": 0}}
+        self.assertEqual(self.daemon.chat_budget_check("cto"), [])
+        self.daemon.budget_holds_on = True
+        self.tickets.add_budget_change("jay", "hq", "settings", settings())
+        use(self.tickets.db, time.time(), 85)
         r = self.post("/api/chat/cto/start", {})
         self.assertEqual(r.status_code, 409)
         self.assertTrue(r.json()["needsApproval"])
-        self.assertEqual(r.json()["overBudget"][0]["scope"], "company")
+        self.assertEqual([(line["scope"], line["period"]) for line in r.json()["overBudget"]],
+                         [("account", "week")])
         self.assertEqual(self.started, [])                                            # nothing ran
         self.fake.tails["wL:p1"] = EMPTY_PROMPT
         r = self.post("/api/chat/cto/start", {"overBudgetOk": True})
@@ -327,11 +333,22 @@ class ChatApi(ApiBase):
         self.assertEqual(self.started[0], ["workspace", "create", "--cwd", os.path.realpath(self.cto_root),
                                            "--label", "lead cto", "--no-focus"])
         self.assertEqual(self.started[1][:6], ["agent", "start", "cto", "--kind", "claude", "--pane"])
-        self.assertIn("chat.over_budget_start", [e["kind"] for e in self.store.since(0)])
+        self.assertIn("budget.over_budget_press", [e["kind"] for e in self.store.since(0)])
         self.assertEqual(r.json()["delivery"], "nudged")
         r = self.post("/api/chat/cto/start", {})                                     # running now: no second one
         self.assertFalse(r.json()["started"])
         self.assertEqual(len(self.started), 2)
+
+    def test_switch_off_starts_a_stopped_lead_with_weekly_and_legacy_holds(self):
+        self.assertFalse(self.daemon.budget_holds_on)
+        self.daemon.cfg["chat_start_leads"] = True
+        self.daemon.cfg["budgets"] = {"company": {"monthly_usd": 0}}
+        self.tickets.add_budget_change("jay", "hq", "settings", settings())
+        use(self.tickets.db, time.time(), 100)
+        r = self.post("/api/chat/cto/start", {})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["started"])
+        self.assertNotIn("needsApproval", r.json())
 
     def test_a_paused_project_or_a_lead_waiting_for_adoption_is_never_started(self):
         self.daemon.cfg["chat_start_leads"] = True
