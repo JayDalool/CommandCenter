@@ -769,6 +769,21 @@ class BareApprovals(ReplyBase):
         self.assertEqual(self.n.lead_pending, {"commandcenter": 0, "slack:CCC": 0})
         self.assertEqual(self.reply("approve", channel="CCC")["did"], "bare_approval_choice")
 
+    def test_a_pending_acknowledgement_in_a_threaded_reply_blocks_a_bare_approval(self):
+        # The lead's answer can go into Jay's own thread (origin found) instead of the channel: same gap, same guard.
+        self.clock_at(at(12))
+        self.send(self.plan())
+        self.lead_row()
+        self.n.threads["msg:1"] = {"channel": "CCC", "ts": "42.0"}
+        self.d.chat.get.side_effect = {2: {"id": 2, "conversation": "commandcenter", "replyTo": 1,
+                                           "author": "agent:lead-commandcenter", "text": "new decision"}}.get
+        self.clock_at(at(12) + 10)
+        result = self.relay_during(self.approve_now)
+        self.assertEqual(result["did"], "bare_approval_choice")
+        self.assertEqual(self.d.confirmed, [])
+        self.assertEqual(self.n.lead_posts["slack:CCC"], at(12) + 10)
+        self.assertEqual(self.reply("approve", channel="CCC")["did"], "bare_approval_choice")
+
     def test_a_lost_acknowledgement_and_a_restart_still_block_it(self):
         self.clock_at(at(12))
         self.send(self.plan())
