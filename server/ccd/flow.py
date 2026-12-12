@@ -114,8 +114,9 @@ def surface_read(pr):
             return rec
         if TEST_PATHS.match(path):
             continue
-        # A script or page under docs/ can still be shown to a person, so only prose files and non-UI files count.
-        if DOC_FILES.search(path) or (DOC_DIRS.match(path) and not UI_PATHS.search(path)):
+        # A file under web/, public/ or static/ is served to people even when it is prose (a .md there is content, not a
+        # doc), and a script or page under docs/ can be shown too: only non-UI prose or docs/ files count.
+        if (DOC_FILES.search(path) or DOC_DIRS.match(path)) and not UI_PATHS.search(path):
             continue
         rec["why"] = f"{path} is not a doc or a test"
         return rec
@@ -445,7 +446,9 @@ def view(t, w, f, events, pol, open_children=0, now=None):
     """The `flow` object of GET /api/tasks/{key}/work, and the `handoffs` list."""
     now = _now() if now is None else now
     f = f or {}
-    rt = route(f.get("size"), pol, head=(w.get("review") or {}).get("head"))
+    # CC-112: the route for the head of the stored file read, as list_marks shows it, so the stage shown here is the one
+    # user_check accepts after a new head was polled (a review head from an older commit must not decide it).
+    rt = route(f.get("size"), pol)
     hs, entered, left = handoffs(events, rt, t.get("createdAt"))
     cur = current(t, w, f, rt)
     since = entered.get(cur) if cur else None

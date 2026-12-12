@@ -998,7 +998,17 @@ class Pipeline:
     OWED_WAY = {
         "READY_TO_MERGE": "the lead runs rework and a new commit is checked and reviewed again, or Jay moves it to "
                           "In Review in HQ for a user check, or drops the label that put a user check on its route",
+        # CC-112: a ticket that owes the check because of its PR's files has no label to drop; dropping one would do
+        # nothing. Its ways out are a user check, or a new commit whose files are only docs and tests.
+        "FILES": "the lead runs rework and a new commit is checked and reviewed again (a commit of only docs and tests "
+                 "needs no check), or Jay moves it to In Review in HQ for a user check",
     }
+
+    @classmethod
+    def way_out(cls, pol):
+        """The way out of a user check that does not count, for a Ready to Merge ticket: the label step only when a
+        label (or flag, or DESIGN type) is what put the check on its route."""
+        return cls.OWED_WAY["READY_TO_MERGE" if (pol or {}).get("ui") else "FILES"]
 
     def owed_text(self, tid, t, code):
         """One sentence for a refusal because the user check does not count, naming the way out for a Ready to Merge
@@ -1012,7 +1022,7 @@ class Pipeline:
         if not f["criteria"]:
             return f"{out}, and {t['key']} has no acceptance criteria to pass: the lead replans it (pipeline_cli replan) and adds one"
         if t["status"] == "READY_TO_MERGE":
-            return f"{out}; the way out: {self.OWED_WAY['READY_TO_MERGE']}"
+            return f"{out}; the way out: {self.way_out(self._pol(t, f))}"
         return out
 
     @staticmethod

@@ -271,6 +271,18 @@ class Skips(Base):
         self.assertIn("ui label", w["gateReason"])
         self.assertIn("pipeline.auto_merge_held", self.kinds(k))
 
+    async def test_cc112_app_files_read_while_gh_view_runs_hold_the_merge(self):
+        # The ticket was approved on a docs-only read; a poll then reads app code at the same head. The late guard
+        # sees the route owe a user check and ccd merges nothing.
+        k = self.ready()
+        pl = self.daemon.pipeline
+        app = {"files": [{"path": "web/app/src/App.tsx", "changeType": "MODIFIED"}], "filesComplete": True}
+        self.gh.on_view = lambda: pl.sync_pr(k, dict(app, ref=REF, head=HEAD, ciGreen=True, draft=False))
+        await self.daemon._auto_merge()
+        self.assertEqual(self.gh.of("merge"), [])
+        self.assertIn("pipeline.auto_merge_held", self.kinds(k))
+        self.assertIn("user check", pl.work(k)["gateReason"])
+
     async def test_a_needs_jay_flag_set_while_gh_view_runs_holds_the_merge(self):
         k = self.ready()
         self.gh.on_view = lambda: self.tickets.update(k, {"needs_jay": True}, "jay")

@@ -1472,3 +1472,54 @@ class SurfaceRoute(Base):
         tid = self.ts._id_of(k)
         self.pl._flow_set(tid, 1.0, rounds={"surface": flow.surface_read(self.prf(self.APP))})
         self.assertEqual(self.pl._owed(tid, self.ts.get(k), head=HEAD), "none")
+
+    def test_the_shown_route_agrees_with_what_the_user_check_accepts_after_changes_are_requested(self):
+        # Review finding 1: view() used the old review head, so a new docs-only head still showed a user check that
+        # user_check then refused.
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.APP))
+        self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", session="cr-1", pr=self.prf(self.APP))
+        self.pl.sync_pr(k, self.prf(self.DOCS, head=HEAD2))
+        w = self.pl.work(k)
+        self.assertEqual(w["review"]["head"], HEAD)
+        self.assertNotIn("userCheck", w["flow"]["route"])
+        self.assertNotEqual(w["flow"]["stage"], "userCheck")
+        self.assertIn("route has no user check", self.refused(
+            409, self.pl.user_check, k, "pass", HEAD2, "agent:user-reviewer", "tried it", self.marks(k),
+            pr=self.prf(self.DOCS, head=HEAD2), session="ur-1", proof=self.proof(k, HEAD2)))
+        t, _, _ = self.approve(k, self.prf(self.DOCS, head=HEAD2), HEAD2)
+        self.assertEqual(t["status"], "READY_TO_MERGE")
+
+    def test_prose_served_to_people_is_not_a_doc(self):
+        for path in ("web/app/public/guide.md", "web/README.md", "static/help.rst", "web/app/src/notes.md",
+                     "docs/web/page.html", "docs/app.js"):
+            rec = flow.surface_read(self.prf([{"path": path, "changeType": "MODIFIED"}]))
+            self.assertTrue(rec["owed"], path)
+        for path in ("docs/API.md", "README.md", "server/ccd/notes.md", "docs/adr/0001-x.md"):
+            self.assertFalse(flow.surface_read(self.prf([{"path": path, "changeType": "MODIFIED"}]))["owed"], path)
+
+    def test_the_merge_gate_confirm_refuses_a_ready_ticket_whose_files_owe_a_check(self):
+        k = self.small_in_review()
+        self.approve(k, self.prf(self.DOCS))
+        self.assertEqual((self.status(k), self.pl.work(k)["gate"]), ("READY_TO_MERGE", "merge"))
+        self.pl.sync_pr(k, self.prf(self.APP))              # the same head read again as app code
+        msg = self.refused(409, self.pl.confirm, k, "merge", "jay")
+        self.assertIn("cannot be approved for merge", msg)
+        self.assertIn("a user check", msg)
+        self.assertNotIn("label", msg, "a files-owed ticket has no label to drop")
+        self.assertNotIn(f"merge:{HEAD}", self.pl.work(k)["confirmed"])
+
+    def test_a_label_owed_ticket_still_names_the_label_way_out(self):
+        k = self.small_in_review(labels=["ui"])
+        self.assertIn("drops the label", pipeline.Pipeline.way_out(pipeline.policy(self.ts.get(k))))
+
+    def test_a_recorded_merge_is_not_reopened_by_a_later_read_of_its_head(self):
+        k = self.small_in_review()
+        t, _, _ = self.approve(k, self.prf(self.DOCS))
+        ref = self.prf(self.DOCS)["ref"]
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="PR #1 merged")
+        self.pl.merged(k, ref, "f" * 40)
+        self.assertEqual((self.status(k), self.pl.merged_pr(k)), ("VERIFYING", ref))
+        self.pl.sync_pr(k, self.prf(self.APP))
+        w = self.pl.work(k)
+        self.assertEqual((self.status(k), self.pl.merged_pr(k), w["review"]["verdict"]), ("VERIFYING", ref, "APPROVE"))

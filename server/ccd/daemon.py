@@ -4189,10 +4189,13 @@ class Daemon(LeadChat, HqDaemon):
                                         ui=bool(pipeline_mod.policy(t).get("ui")))
         if not code:
             return None
-        way = ("the lead has no criteria to pass: it replans the ticket (pipeline_cli replan) and adds one"
-               if not w.get("criteria") else
-               "the lead runs rework and a new commit is checked again, or Jay moves it to In Review in HQ, or drops "
-               "the label that put a user check on its route")
+        if not w.get("criteria"):
+            way = "the lead has no criteria to pass: it replans the ticket (pipeline_cli replan) and adds one"
+        else:
+            way = ("the lead runs rework and a new commit is checked again, or Jay moves it to In Review in HQ, or drops "
+                   "the label that put a user check on its route") if pipeline_mod.policy(t).get("ui") else \
+                  ("the lead runs rework and a new commit is checked again (a commit of only docs and tests needs no "
+                   "check), or Jay moves it to In Review in HQ for a user check")    # CC-112: no label to drop
         if code in ("proof", "observations"):
             # CC-104 c8: proof owed. The row stays where it is, with its history; the way back is the one above.
             way = "proof owed: " + way
