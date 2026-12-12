@@ -12,6 +12,7 @@ import { Budgets } from "./Budgets";
 import { Revenue } from "./NotConnected";
 import { Messages } from "./Messages";
 import { Settings } from "./Settings";
+import { Qc } from "./Qc";
 
 export type HqPage = () => React.JSX.Element;
 
@@ -28,6 +29,7 @@ export function hqPageFor(r: Pick<Route, "screen" | "id" | "params">): HqPage | 
     case "tasks": return r.params.has("view") || r.params.has("status") ? null : Engineering;
     case "approvals": return Approvals;
     case "budgets": return Budgets;
+    case "qc": return Qc;
     case "messages": return Messages;
     case "revenue": return Revenue;
     case "settings": return Settings;

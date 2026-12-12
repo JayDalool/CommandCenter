@@ -2,11 +2,12 @@
 
     python -m ccd.pipeline_cli work     SV-056
     python -m ccd.pipeline_cli plan     SV-056 --role planner  --plan-file plan.json
+    python -m ccd.pipeline_cli link     SV-087 --pr JayDalool/SamVisionAI#249     (lead: pin the ticket to its one PR)
     python -m ccd.pipeline_cli start    SV-056 --role coordinator --branch SV-056-x --worktree /srv/…/SV-056
     python -m ccd.pipeline_cli review   SV-056 --role reviewer --session <fresh reviewer session> --verdict APPROVE --head <sha> [--findings-file f.json]
     python -m ccd.pipeline_cli verify   SV-056 --role verifier --result pass --evidence "…"
-    python -m ccd.pipeline_cli handoff  SV-056 --role coordinator --done … --next … [--decisions …] [--blockers …]
-    python -m ccd.pipeline_cli block    SV-056 --role coordinator --reason "…" [--what … --why … --action … --impact … --technical …]
+    python -m ccd.pipeline_cli handoff  SV-056 --role coordinator --done … --next … [--next-owner SEAT] [--decisions …] [--blockers …]
+    python -m ccd.pipeline_cli block    SV-056 --role coordinator --reason "…" [--what … --why … --action … --next-owner SEAT --impact … --technical …]
     python -m ccd.pipeline_cli role     SV-056 --role implementer --model sonnet --session sv-056
     python -m ccd.pipeline_cli finding  SV-056 --role reviewer --scope out --category perf --summary "…"
     python -m ccd.pipeline_cli ask      SV-056 --role coordinator --question "Same layout on mobile?" --question "…"
@@ -33,8 +34,21 @@ The delivery flow (docs/flow/FLOW.md). Each line runs as the seat named in brack
     python -m ccd.pipeline_cli plan-review SV-056 APPROVE|SEND_BACK --session <fresh> --note "…" [--blast "…" …] \
                                            [--test "…"] [--size risky]                                       [tech-reviewer]
     python -m ccd.pipeline_cli user-check  SV-056 pass|fail --head <sha> --session <fresh> --note "…" \
-                                           --criterion c1=pass [--criterion c2=fail …]                        [user-reviewer]
+                                           --criterion "c1=pass:what you did and saw" [--criterion c2=fail …] \
+                                           --proof desktop=a-1280.png --proof phone=a-375.png [--proof out.txt]
+                                                                                                                [user-reviewer]
     python -m ccd.pipeline_cli close       SV-056 --note "what was done, what to know next time"             [lead]
+
+`--proof PATH` (user-check pass, CC-104) copies your file into ccd's private evidence folder for this ticket and the
+full --head, then names it to ccd, which opens it itself; a link or a name alone is not proof. UI work needs
+`desktop=PATH` (1280 wide PNG) and `phone=PATH` (375 wide PNG); SamVision's two views are text files you write, first
+line the full head, made-up data or counts only. Each criterion you pass needs its own `ID=pass:what you did and saw`.
+This command never creates the evidence folder; ccd does at startup.
+
+`link` (CC-071) is the lead's, or Jay's: it pins the ticket to exactly one PR (owner/repo#N), the only PR that can move,
+review or merge it. Use it when the PR's branch does not lead with the ticket key (SamVision's SV-118-*) or lives in
+another repository on the project's list (Command Center: JayDalool/jay-dev). There is no unpin. `start` with a branch
+that is not KEY-<slug> needs the pin. The actor is self-asserted.
 
 `criteria` replaces the whole list: repeat every criterion you keep (as its text; an unchanged text keeps its state).
 Intake needs a priority (URGENT, HIGH, MEDIUM or LOW) unless the ticket already has one; without --due the ticket is
@@ -67,7 +81,8 @@ from . import config
 ROLES = ("coordinator", "planner", "implementer", "reviewer", "verifier", "tech-reviewer", "user-reviewer",
          "design-reviewer")
 # The flow's steps run as their seat when no --role is given.
-DEFAULT_ROLE = {"intake": "coordinator", "criteria": "coordinator", "close": "coordinator",
+OWNERS = ("lead", "investigator", "tech-reviewer", "developer", "user-reviewer", "code-reviewer", "verifier", "jay")
+DEFAULT_ROLE = {"link": "coordinator", "intake": "coordinator", "criteria": "coordinator", "close": "coordinator",
                 "plan-review": "tech-reviewer", "user-check": "user-reviewer"}
 
 
@@ -112,6 +127,39 @@ def _json_file(path):
         return json.load(f)
 
 
+def _evidence_root():
+    try:
+        return config.load().get("evidence_root") or str(config.DATA_DIR / "evidence")
+    except Exception:  # noqa: BLE001 - a broken config must not stop a reviewer naming its own files
+        return str(config.DATA_DIR / "evidence")
+
+
+def _proofs(p, a):
+    """CC-104: copy each --proof file into ccd's evidence folder for this ticket and head, and return the plain names
+    to send ([{view, ref}]). The folder is ccd's; this never creates it. Only names go over the wire: ccd opens and
+    validates the bytes itself."""
+    from . import evidence, registry
+    prefix = a.key.partition("-")[0]
+    found = registry.resolve_prefix(prefix)
+    if not found:
+        p.error(f"--proof: {a.key} has no registered project")
+    if not a.head or not evidence.SHA_RE.match(a.head):
+        p.error("--proof needs the full 40-character --head")
+    if len(a.proof) > evidence.MAX_FILES:
+        p.error(f"--proof: at most {evidence.MAX_FILES} files")
+    out = []
+    for raw in a.proof:
+        view, sep, path = raw.partition("=")
+        if not sep or view not in evidence.VIEWS:
+            view, path = None, raw
+        try:
+            name = evidence.copy_in(_evidence_root(), found[1], a.key.upper(), a.head, view, path)
+        except ValueError as e:
+            p.error(f"--proof: {e}")
+        out.append({"view": view, "ref": name})
+    return out
+
+
 def _questions(p, a):
     """--question …, or ONE --question with its --option list and an optional --recommend N --why …"""
     qs = a.question or []
@@ -134,7 +182,7 @@ def build(argv):
     p.add_argument("op", choices=("work", "plan", "start", "review", "verify", "handoff", "block", "role", "finding",
                                   "ask", "replan", "rework", "evidence", "writer", "deploy-request", "deployed", "stale",
                                   "tasks", "add", "intake", "criteria", "plan-review", "user-check", "close",
-                                  "deploy-plan", "reply"))
+                                  "deploy-plan", "reply", "link"))
     p.add_argument("key")
     p.add_argument("decision", nargs="?", help="plan-review: APPROVE or SEND_BACK; user-check: pass or fail")
     p.add_argument("--role", choices=ROLES)
@@ -142,6 +190,7 @@ def build(argv):
     p.add_argument("--session")
     p.add_argument("--plan-file")
     p.add_argument("--branch")
+    p.add_argument("--pr", help="link: the ticket's PR as owner/repo#N")
     p.add_argument("--worktree")
     p.add_argument("--verdict", choices=("APPROVE", "REQUEST_CHANGES", "SEND_BACK"))
     p.add_argument("--head")
@@ -159,6 +208,8 @@ def build(argv):
     p.add_argument("--note")
     p.add_argument("--stage")
     p.add_argument("--owner", choices=("claude", "codex", "jay", "none"))
+    p.add_argument("--next-owner", choices=OWNERS,
+                   help="block/handoff: the seat that takes the next step (a blocked ticket needs this and its next step)")
     p.add_argument("--checkpoint-file")
     p.add_argument("--env", choices=("live", "preview", "dev"))
     p.add_argument("--what")
@@ -173,7 +224,10 @@ def build(argv):
     p.add_argument("--priority", choices=("URGENT", "HIGH", "MEDIUM", "LOW"), type=str.upper,
                    help="intake (required unless the ticket has one) and criteria")
     p.add_argument("--due", help="intake and criteria: YYYY-MM-DD (intake without it: 2/5/10 days by size)")
-    p.add_argument("--criterion", action="append", help="intake/criteria: a criterion's text; user-check: ID=pass|fail")
+    p.add_argument("--criterion", action="append",
+                   help="intake/criteria: a criterion's text; user-check: ID=pass|fail[:what you did and saw]")
+    p.add_argument("--proof", action="append",
+                   help="user-check pass: a file showing the running change, [desktop=|phone=]PATH (repeatable)")
     p.add_argument("--requirement", action="append")
     p.add_argument("--parent")
     p.add_argument("--blast", action="append")
@@ -190,12 +244,15 @@ def build(argv):
     body = {
         "plan": lambda: {"plan": _json_file(a.plan_file) if a.plan_file else None, **meta},
         "start": lambda: {"branch": a.branch, "worktree": a.worktree, **meta},
+        "link": lambda: {"pr": a.pr},
         "review": lambda: {"verdict": a.verdict, "head": a.head,
                            "findings": _json_file(a.findings_file) if a.findings_file else [], **meta},
         "verify": lambda: {"result": a.result, "evidence": a.evidence, **meta},
-        "handoff": lambda: {k: getattr(a, k) for k in ("done", "decisions", "next", "blockers") if getattr(a, k)},
+        "handoff": lambda: {**{k: getattr(a, k) for k in ("done", "decisions", "next", "blockers") if getattr(a, k)},
+                            **({"owner": a.next_owner} if a.next_owner else {})},
         "block": lambda: {"reason": a.reason, **{k: getattr(a, k) for k in ("what", "why", "action", "impact", "technical")
-                                                   if getattr(a, k)}},
+                                                   if getattr(a, k)},
+                          **({"owner": a.next_owner} if a.next_owner else {})},
         "role": lambda: {"role": a.role, **meta},
         "finding": lambda: {"finding": {"scope": a.scope, "category": a.category, "summary": a.summary},
                             "source": a.source},
@@ -220,7 +277,8 @@ def build(argv):
                                 "blast": "; ".join(a.blast) if a.blast else None,
                                 "tests": a.test or [], **({"size": a.size} if a.size else {}), **meta},
         "user-check": lambda: {"result": a.decision or a.result, "head": a.head, "note": a.note,
-                               "criteria": a.criterion or [], **meta},
+                               "criteria": a.criterion or [], **meta,
+                               **({"proof": _proofs(p, a)} if a.proof else {})},
         "close": lambda: {"note": a.note},
     }
     if a.op == "work":
@@ -251,7 +309,8 @@ def main(argv=None):
             return 0
         for t in sorted(out.get("tickets") or [], key=lambda t: t.get("number") or 0):
             if t.get("status") not in ("DONE", "DENIED", "CANCELLED"):
-                print(f"{t['key']}\t{t['status']}\t{t['title']}")
+                # CC-076: a blocked ticket with no next step and owner is marked in every project, work mode or not.
+                print(f"{t['key']}\t{t['status']}\t{t['title']}" + ("\tTRIAGE TODAY" if t.get("needsTriage") else ""))
         return 0
     print(json.dumps(out, indent=2))
     return 0

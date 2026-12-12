@@ -46,7 +46,7 @@ sys.path[:0] = [str(ROOT / "server")]
 
 import uvicorn  # noqa: E402
 
-from ccd import attachments, chat, config, files, gitops, pty, registry, search, security  # noqa: E402
+from ccd import attachments, chat, config, evidence, files, gitops, pty, registry, search, security  # noqa: E402
 from ccd.api import create_app  # noqa: E402
 from ccd.daemon import Daemon, host_snapshot  # noqa: E402
 from ccd.herdr import Herdr  # noqa: E402
@@ -193,7 +193,7 @@ def seed_control_room(ts):
 
 def _seed_control_room(ts):
     from ccd.pipeline import Pipeline
-    pl = Pipeline(ts, max_lanes=9)
+    pl = Pipeline(ts)
     head = "5" * 40
 
     def mk(project, number, title, description="", **f):
@@ -213,7 +213,8 @@ def _seed_control_room(ts):
     pl.plan(k, {"summary": "Carousel for comp photos"}, "agent:planner", model="opus")
     pl.start(k, f"{k}-carousel", f"/srv/server/worktrees/samvisionai/{k}", "agent:coordinator", model="sonnet")
     ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="PR #118 is open")
-    pl.review(k, "REQUEST_CHANGES", head, "agent:reviewer", findings=[{"summary": "Swipe does not work on iOS Safari"}], model="opus")
+    pl.review(k, "REQUEST_CHANGES", head, "agent:reviewer", findings=[{"summary": "Swipe does not work on iOS Safari"}], model="opus",
+              session="review-0")   # CC-072: every review names a reviewer session; distinct from the later review-1
     pl.rework(k, "swipe on iOS Safari", "agent:coordinator")
     ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="PR #118 updated")
     k = mk("samvision", 79, "Mortgage calculator rounding", type="BUG")
@@ -272,6 +273,8 @@ async def main(reseed):
     store = Store(config.STATE_DIR / "ccd.db")
     tasks = TaskStore(config.DATA_DIR / "tasks.db", config.task_projects(cfg))
     seed(tasks)
+    # CC-104: the dev ccd's proof root sits under its own isolated data dir (CCD_DATA_DIR), never the real one.
+    evidence.prepare_root(cfg["evidence_root"])
     daemon = Daemon(cfg, store, Herdr(fake.path), github_fn=github, host_fn=host_snapshot, git_fn=git,
                     oom_fn=lambda: 0, tasks=tasks)
     token = security.load_or_create_token(config.TOKEN_PATH)

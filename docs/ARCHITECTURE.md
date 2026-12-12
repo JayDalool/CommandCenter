@@ -66,6 +66,32 @@ pane. If herdr or claude moves, that line moves with it.
 | git / host | last value kept, error in `sources` |
 | ccd itself | clients reconnect with `?since=`; agents unaffected; legacy board builds locally |
 
+## Time and time zones
+
+ccd stores and sends epoch seconds. Local time appears in three kinds of place (every call is in `server/ccd`;
+`grep -rn "localtime\|fromtimestamp\|ZoneInfo\|astimezone" server/ccd --include=*.py` finds them all, subfolders included):
+
+- **Host-local, through the C library** (`America/Winnipeg` on jay-server via `/etc/localtime`): the night-shift
+  morning cutoff (`nightshift.cutoff_after`, line 92), the "brief written today" check (`model.py:336`), task-record
+  stamps (`records._ts`, line 29), `chat_cli._when` (line 116) and the GitHub "as of" stamp (`daemon.py:897`).
+- **Named zone through `zoneinfo`, which does schedule things**: release windows, default Wednesday 22:00
+  (`release.py:18,33,45,159`); ticket due dates, end of day 23:59 (`pipeline.py:65,88,94`); work-mode day and overdue
+  (`workmode.py:40,69,100`); notify quiet hours, daily jobs and the Jay-facing time stamp `notify.local_time` (`%a %Y-%m-%d %H:%M %Z`), zone
+  from settings (`notify.py:207-228`); `notify.py:183` only validates that a configured `timezone` names a real zone.
+  Release windows in `policy/` (`Thu 01:00 America/Winnipeg`) are the older labels; the live window is `release.py`.
+- **UTC by design**: budgets and metering (`budgets.py:43`, `meter.py:299`) and the readiness report's ISO stamps
+  (`validation/readiness.py:46`).
+
+The browser UI pins `America/Winnipeg` for release windows, due dates and the work-mode hint
+(`web/app/src/hq/release.tsx`, `pages/Engineering.tsx`, `pages/Settings.tsx`); other screens use the viewer's zone.
+
+Manitoba keeps UTC-05 all year from 2026-11-01 (IANA tzdata 2026e). Every host-local path needs tzdata 2026e or
+later and ccd started after that install. The zoneinfo paths read the system tz files (or a pip `tzdata`), so they
+need the same. `server/tests/test_timezone_manitoba.py` pins absolute UTC instants for both kinds and fails with a
+"predates 2026e" message on stale data; it runs on hosted CI (`ubuntu-24.04`), so a stale runner image turns a PR
+red. `scripts/check-tz.sh` prints the tzdata version for the C library, Python and Node and changes nothing.
+Audit and re-check: `docs/MANITOBA-TIMEZONE-AUDIT-2026.md`.
+
 
 ## P4B: the browser UI
 
@@ -126,6 +152,7 @@ lives: its display name, its ticket prefix, and any prefix it has retired.
 | MyFamilyExpenses | `MFE` | MFE-008 | – |
 | Command Center | `CC` | CC-012 | – |
 | GYST / LifeOps | `GYST` | GYST-021 | – |
+| Zaylo Labs Website | `ZL` | ZL-001 | – |
 
 Everything reads it from there — `tasks.py` allocates keys, `config.py` fills
 the board's project list, `model.py` strips and extracts IDs from PR and issue
@@ -157,7 +184,7 @@ Issues/Projects. See [ADR 0001](adr/0001-ticket-system-source-of-truth.md).
 
 | table | holds |
 |---|---|
-| `task_projects` | project key → ticket prefix (SV, GZ, GYST, MFE, CC) and a forward-only counter |
+| `task_projects` | project key → ticket prefix (SV, GZ, GYST, MFE, CC, ZL) and a forward-only counter |
 | `task_project_aliases` | prefixes a project has retired (GauzeMate's GM). Resolved forever, never minted again |
 | `tickets` | key, title, description, status, priority, type, assignee (`jay` / `role:X` / `agent:name`), agent pane/session, parent, branch, timestamps, four needs flags, archived, reserved `cycle_id` |
 | `ticket_labels`, `ticket_relations` | labels; `blocks` / `related` / `duplicates` edges (`blocked_by` is the inverse view) |
@@ -383,7 +410,7 @@ Only facts decide a tick: report status, the coordinator's herdr status, ticket 
 (`Daemon._activity`) and the clock. With herdr down only "complete" and the cutoff can act. `pipeline.Pipeline.held`
 (Jay-first rule) follows direct `blocks` relations only.
 
-scripts/go-live.sh deploys origin/main only (CC-030); another branch needs `--branch <name> --i-know`, and `--dry-run` prints the target without changing anything.
+scripts/go-live.sh deploys origin/main only (CC-030); another branch needs `--branch <name> --i-know`, and `--dry-run` prints the target without changing anything. CC-129: before any change, the gate `server/ccd/ci_gate.py` refuses unless main's CI is a green backend+web pair on the exact sha being deployed; `--i-know` does not skip it, and the switch fast-forwards to the checked sha only.
 ### Auto-merge of reviewed low-risk PRs (CC-025, ADR 0007)
 
 ```text
@@ -425,8 +452,8 @@ Activity / Logs and Ctrl+K.
 
 Layout is per browser (every window of it); the work is not: rooms and panes are views of named ccd PTY
 sessions and herdr panes, so moving a room between windows, popping out a pane or closing a window never
-starts or stops a process. Concurrency limits are unchanged: 4 visible rooms per window is not 4 heavy
-implementation lanes (`pipeline.MAX_LANES` still bounds IN_PROGRESS work).
+starts or stops a process. 4 visible rooms per window is not 4 heavy implementation lanes; since 2026-11-26 there
+is no limit on IN_PROGRESS work per project (Jay: every task can run at once).
 
 
 ## v2 Phase 1: Project Operating Profiles (policy/)

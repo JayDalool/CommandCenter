@@ -22,7 +22,9 @@ technical review, no user check. Sizing it (intake, or the `criteria` op) puts i
     standard  all nine
     risky     all nine; Jay approves the plan after techReview and approves the release
 """
+import hashlib
 import json
+import re
 import time
 
 STAGES = ("intake", "investigate", "techReview", "build", "userCheck", "codeReview", "merge", "release", "done")
@@ -41,7 +43,6 @@ REVIEW_STAGES = ("techReview", "userCheck", "codeReview")
 WORK_STAGES = ("investigate", "techReview", "build", "userCheck", "codeReview")     # stages 2-6: these go stale
 STALE_AFTER = 48 * 3600
 UNSEATED_AFTER = 4 * 3600         # finishing first: a review nobody has taken for this long holds new work
-MAX_INVESTIGATE = 2
 MAX_CRITERIA = 20
 MAX_REQUIREMENTS = 20
 STALE_KIND = "pipeline.flow_stale"
@@ -80,9 +81,132 @@ def route(size, pol):
     return STAGES
 
 
-def user_check_passed(f):
-    uc = (f or {}).get("userCheck") or {}
-    return uc.get("result") == "pass"
+def scope_parts(f):
+    """(criteria digest, requirements digest) of what a user check looked at. Ids and texts only, sorted: marks,
+    order and who edited them are not scope, so a mark or a reorder never costs a ticket its check (CC-116)."""
+    f = f or {}
+    crit = sorted([str(c.get("id")), str(c.get("text"))] for c in (f.get("criteria") or []) if isinstance(c, dict))
+    reqs = sorted(str(r) for r in (f.get("requirements") or []))
+    h = lambda v: hashlib.sha256(json.dumps(v, ensure_ascii=True).encode()).hexdigest()  # noqa: E731
+    return h(crit), h(reqs)
+
+
+def scope_digest(f):
+    return hashlib.sha256("".join(scope_parts(f)).encode()).hexdigest()
+
+
+# One sentence per refusal code of user_check_owed, for the 409s and the merge reasons.
+OWED = {
+    "none": "the user check has not passed",
+    "head": "the user check was for another commit",
+    "pin": "the user check was not on the pinned PR",
+    "scope": "the criteria, requirements or size changed after the user check",
+    "criteria": "the user check did not mark every criterion",
+    # CC-104: a check counts only with proof files ccd opened and an observation per criterion, kept apart.
+    "proof": "the user check has no proof files ccd opened at the reviewed head",
+    "observations": "the user check has no distinct observation for every criterion",
+}
+
+# CC-104 c7: what makes a change something a person sees. Tests are not UI; any rename or copy is (a moved file can
+# hide a UI change from a path check, review 2). Unknown metadata never lowers the requirement.
+UI_PATHS = re.compile(r"(^|/)(web|static|public|templates|frontend|ui)/|\.(tsx|jsx|ts|js|mjs|cjs|css|scss|sass|less|"
+                      r"html?|svg|vue|svelte)$", re.IGNORECASE)
+TEST_PATHS = re.compile(r"^(tests?/.*|.*/tests?/.*|.*/e2e/.*|.*\.(test|spec)\.[jt]sx?|.*_test\.(py|go)|test_[^/]*\.py"
+                        r"|.*/test_[^/]*\.py)$")
+
+
+def norm_seen(text):
+    """An observation with case, spacing and punctuation folded, so two criteria cannot share one sentence."""
+    return re.sub(r"[\W_]+", " ", str(text or "").casefold()).strip()
+
+
+def ui_change(pr, head):
+    """True when the PR's files at `head` show UI work, False when they show none, None when ccd cannot tell (no list,
+    the list is for another head, or it is cut short): then no lower proof requirement may be assumed."""
+    pr = pr or {}
+    files = pr.get("files")
+    if pr.get("head") != head or not isinstance(files, list) or not files or pr.get("filesComplete") is not True:
+        return None
+    for x in files:
+        path, change = (x.get("path"), x.get("changeType")) if isinstance(x, dict) else (x, None)
+        if not isinstance(path, str):
+            return None
+        if change in ("RENAMED", "COPIED"):
+            return True
+        if UI_PATHS.search(path) and not TEST_PATHS.match(path):
+            return True
+    return False
+
+
+def _proof_owed(uc, ui):
+    """True when the stored pass lacks proof of the shape ccd's reader produces. Only the stored record is read; the
+    files are not reopened for eligibility (CC-104). `ui` is the requirement now (labels may have changed since the
+    pass); the pass's own `ui` says what it was given for."""
+    p = uc.get("proof")
+    if not isinstance(p, list) or not p or len(p) > 10:
+        return True
+    for i in p:
+        if not (isinstance(i, dict) and isinstance(i.get("ref"), str) and isinstance(i.get("bytes"), int)
+                and i["bytes"] > 0 and isinstance(i.get("sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", i["sha256"])
+                and i.get("view") in (None, "desktop", "phone")):
+            return True
+    if len({i["sha256"] for i in p}) != len(p):
+        return True
+    if ui or uc.get("ui"):
+        views = {i["view"]: i for i in p if i.get("view")}
+        if set(views) != {"desktop", "phone"}:
+            return True
+    return False
+
+
+def _observations_owed(uc, crit):
+    obs = uc.get("observations")
+    if not isinstance(obs, dict):
+        return True
+    seen = []
+    for c in crit:
+        n = norm_seen(obs.get(c.get("id")))
+        if not n or n in seen:
+            return True
+        seen.append(n)
+    return False
+
+
+def user_check_owed(f, rt=None, head=None, pin=None, ui=None):
+    """CC-116: the one place that says whether a ticket's user check counts. None = it counts (or, when `rt` is
+    given, the route has no user check); else the code of the first reason it does not, in this order: none (no
+    pass), head (`head` given and not the checked one; an empty head never matches), pin (`pin` given and the check
+    was on another PR), scope (the criteria/requirements digest stored with the pass differs), criteria (a scoped
+    pass whose criteria are not all passed at its head, or there are none).
+
+    CC-104 adds two codes after those, for every pass: proof (no stored proof files of the shape ccd's reader writes,
+    or a UI requirement without a desktop and a phone view) and observations (a scoped pass without a distinct
+    observation per criterion). `ui` is the requirement now, from the caller's ticket; the pass carries the one it
+    was given. A pass stored before CC-116 has no `scope` key and keeps its scope compatibility (answer 291: nothing
+    is rewritten or demoted at the upgrade), but it has no proof either, so it is held here until a fresh check
+    with proof; its record is untouched. A `scope` key that is present but not the current digest never counts,
+    whatever it holds (null, a number)."""
+    if rt is not None and "userCheck" not in rt:
+        return None
+    uc = (f or {}).get("userCheck")
+    if not isinstance(uc, dict) or uc.get("result") != "pass":
+        return "none"
+    if head is not None and uc.get("head") != head:
+        return "head"
+    if pin and str(uc.get("pr") or "").lower() != str(pin).lower():
+        return "pin"
+    if "scope" in uc:
+        if uc["scope"] != scope_digest(f):
+            return "scope"
+        crit = (f or {}).get("criteria") or []
+        if not crit or any(not isinstance(c, dict) or c.get("state") != "pass" or c.get("head") != uc.get("head")
+                           for c in crit):
+            return "criteria"
+    if _proof_owed(uc, ui):
+        return "proof"
+    if "scope" in uc and _observations_owed(uc, (f or {}).get("criteria") or []):
+        return "observations"
+    return None
 
 
 def current(t, w, f, rt):
@@ -106,7 +230,7 @@ def current(t, w, f, rt):
     if st in ("READY_TO_IMPLEMENT", "IN_PROGRESS"):
         return "build"
     if st == "IN_REVIEW":
-        return "userCheck" if "userCheck" in rt and not user_check_passed(f) else "codeReview"
+        return "userCheck" if user_check_owed(f, rt) else "codeReview"
     return {"READY_TO_MERGE": "merge", "VERIFYING": "release", "DONE": "done"}.get(st)
 
 
@@ -126,7 +250,7 @@ NOTES = {
     "changes": "Code review asked for changes", "ready": "Code review approved; ready to merge",
     "not_ready": "Back to code review", "merged": "Merged", "done": "Closed", "blocked": "Blocked",
     "resumed": "Jay cleared the blocker", "rework": "Back to build", "replan": "Back to investigation",
-    "moved": "Moved by hand",
+    "moved": "Moved by hand", "scope_changed": "Scope changed: checked and reviewed again",
 }
 
 
@@ -136,7 +260,20 @@ def handoffs(events, rt, created_at=None):
     last entered it ({stage: at}) and who/when last moved it on ({stage: (by, at)})."""
     out, entered, left = [], {"intake": created_at}, {}
     cur = "intake"
-    pipeline_at = {e[0] for e in events if str(e[2]).startswith("pipeline.")}
+    def _data(raw):
+        try:
+            d = json.loads(raw or "{}") if isinstance(raw, str) else (raw or {})
+        except ValueError:
+            return {}
+        return d if isinstance(d, dict) else {}
+
+    # CC-116: a "spent approval" drop (pipeline.not_ready, spent) shares its moment with the hand move that caused it.
+    # It must not hide that move (the one row Jay's drag deserves), and the status row the settle itself wrote
+    # (system:automation, same moment, same target) is not a second move.
+    spent = [(e[0], _data(e[6])) for e in events if e[2] == "pipeline.not_ready" and _data(e[6]).get("spent")]
+    spent_to = {(at, d.get("to")) for at, d in spent}
+    pipeline_at = {e[0] for e in events if str(e[2]).startswith("pipeline.")
+                   and not (e[2] == "pipeline.not_ready" and _data(e[6]).get("spent"))}
 
     def seat(stage):
         return SEAT_OF.get(stage) if stage else None
@@ -198,6 +335,12 @@ def handoffs(events, rt, created_at=None):
                         "to": "developer", "by": actor, "note": NOTES["changes"]})
         elif kind == "pipeline.ready_to_merge":
             add(at, "advanced", "merge", actor, "ready")
+        elif kind == "pipeline.not_ready" and d.get("spent"):
+            continue
+        elif kind == "pipeline.not_ready" and d.get("scope"):
+            if d.get("from") in ("IN_REVIEW", "READY_TO_MERGE"):
+                add(at, "sentBack", "userCheck" if "userCheck" in rt and d.get("userCheck") else "codeReview", actor,
+                    "scope_changed")
         elif kind in ("pipeline.review_stale", "pipeline.not_ready"):
             add(at, "sentBack", "userCheck" if "userCheck" in rt and d.get("userCheck") else "codeReview", actor,
                 "not_ready")
@@ -211,7 +354,8 @@ def handoffs(events, rt, created_at=None):
             add(at, "sentBack", "build", actor, "rework")
         elif kind == "pipeline.replan":
             add(at, "sentBack", "investigate", actor, "replan")
-        elif field == "status" and kind == "status" and at not in pipeline_at:
+        elif field == "status" and kind == "status" and at not in pipeline_at \
+                and not (actor == "system:automation" and (at, to) in spent_to):
             # A move nobody recorded as a pipeline step: the GitHub poll (a PR opened, merged) or Jay by hand.
             if frm == "IN_PROGRESS" and to == "IN_REVIEW":
                 add(at, "advanced", "userCheck" if "userCheck" in rt else "codeReview", actor, "to_review")

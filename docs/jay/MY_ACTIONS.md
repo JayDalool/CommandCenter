@@ -2,6 +2,22 @@
 
 Steps only Jay can do. Newest first. Delete a line when it's done.
 
+- [ ] CC-104 · Before deploy: update jay-dev reviewer seats to use --proof · https://github.com/JayDalool/CommandCenter/blob/main/docs/flow/seats/user-reviewer.md
+- [ ] CC-122 · Check /#/qc on phone and desktop after deploy f3b0d4e · https://github.com/JayDalool/CommandCenter/pull/183
+- [ ] CC-114 · Live Slack checks c1, c4, c6 after deploy f3b0d4e · https://github.com/JayDalool/CommandCenter/blob/main/docs/runbooks/slack-and-ntfy.md
+- [ ] CC-105 · 1/7 Before deploy: check checkout .git/config; no zaylolabs config entry · docs/runbooks/zaylolabs-onboarding.md
+- [ ] CC-105 · 2/7 Say whether a push to main deploys the website · docs/runbooks/zaylolabs-onboarding.md
+- [ ] CC-105 · 3/7 After deploy: check the checkout, add config entry, restart · docs/runbooks/zaylolabs-onboarding.md
+- [ ] CC-105 · 4/7 Choose the website's Project Lead, or none for now · docs/runbooks/zaylolabs-onboarding.md
+- [ ] CC-105 · 5/7 Create the Slack channel and map it in config · docs/runbooks/zaylolabs-onboarding.md
+- [ ] CC-105 · 6/7 Decide the health check; capabilities stay false until rehearsed · docs/runbooks/zaylolabs-onboarding.md
+- [ ] CC-105 · 7/7 Merge the unpause PR after steps 1 to 6 · docs/runbooks/zaylolabs-onboarding.md
+- [ ] CC-089 · Install CTO deny rules in /home/jay/cto · docs/runbooks/cto-deny-rules.md
+- [ ] CC-063 · After the next Go Live, read the release check line in the pane · README.md#go-live-main
+- [ ] CC-096 · Install weekly build-cache prune cron line after Jay's yes · docs/runbooks/build-cache-prune.md
+- [ ] CC-078 · Create mail.env (0600) for release email · docs/runbooks/slack-and-ntfy.md
+- [ ] CC-054 · Check PC clock and browser read Winnipeg -05 · docs/MANITOBA-TIMEZONE-AUDIT-2026.md
+- [ ] CC-054 · Upgrade host Node to 22.23.5; run scripts/check-tz.sh · docs/MANITOBA-TIMEZONE-AUDIT-2026.md
 - [ ] CC-030 · Run scripts/go-live.sh --dry-run; check sha and log · scripts/go-live.sh
 - [ ] CC-025 · Auto-merge: auto_merge true in ~/command-center/board/config.json, restart ccd, watch one docs PR · docs/adr/0007-auto-merge-policy.md
 - [ ] CC-023 · Install launcher 0.5.0; new gate shows a tray notice · http://127.0.0.1:7777/#/settings?tab=desktop
