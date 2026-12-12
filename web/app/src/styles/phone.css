@@ -1,0 +1,49 @@
+/* CC-135: Classic on a phone. Imported last in main.tsx so it beats control.css:35 (.rail { display: flex }), which
+   loads after app.css and kept app.css's phone "rail hidden" rule from ever applying. Every rule that changes the
+   page sits inside the media query AND under :root:not([data-ui="hq"]), so desktop and the HQ preview (which shows
+   the same Classic screens in its own frame) are untouched. */
+
+/* Base: the drawer pieces do not exist above the phone breakpoint, or under HQ. */
+.nav-btn, .nav-veil { display: none; }
+
+@media (max-width: 760px) {
+  :root:not([data-ui="hq"]) .shell { height: 100dvh; } /* iOS Safari's 100vh runs under its toolbar */
+  :root:not([data-ui="hq"]) .nav-btn { display: inline-flex; flex: none; min-width: 44px; height: 44px; justify-content: center; }
+  :root:not([data-ui="hq"]) .rail { display: none; }
+  :root:not([data-ui="hq"]) .shell.is-nav-open .rail { display: flex; position: fixed; z-index: 40; top: 0; bottom: 0; left: 0;
+    width: min(280px, 85vw); overflow-y: auto; box-shadow: 0 0 0 1px var(--line); }
+  :root:not([data-ui="hq"]) .shell.is-nav-open .nav-veil { display: block; position: fixed; inset: 0; z-index: 39;
+    background: color-mix(in srgb, var(--bg) 60%, transparent); }
+  :root:not([data-ui="hq"]) .rail .nav-close { margin-inline-start: auto; min-width: 44px; min-height: 44px; }
+  /* A saved collapsed rail must not shrink the drawer to icons. */
+  :root:not([data-ui="hq"]) .shell.is-rail-mini .rail .brand-name,
+  :root:not([data-ui="hq"]) .shell.is-rail-mini .nav a > span { display: revert; }
+  :root:not([data-ui="hq"]) .shell.is-rail-mini .nav a { grid-template-columns: 18px 1fr auto; justify-items: stretch; padding: 0 10px; }
+  :root:not([data-ui="hq"]) .shell.is-rail-mini .brand { justify-content: flex-start; padding: 0 16px; }
+  :root:not([data-ui="hq"]) .rail-toggle { display: none; }
+  :root:not([data-ui="hq"]) .nav a { height: 44px; }
+
+  /* Top bar: keep the title and Developer Mode; drop the keyboard chips. */
+  :root:not([data-ui="hq"]) .top { gap: 8px; }
+  :root:not([data-ui="hq"]) .top-right { gap: 6px; }
+  :root:not([data-ui="hq"]) .top-right .kbd { display: none; }
+
+  /* Dashboard header wraps instead of running 892px wide. */
+  :root:not([data-ui="hq"]) .dash { min-width: 0; }
+  :root:not([data-ui="hq"]) .dash-top { flex-wrap: wrap; gap: 8px 10px; }
+  :root:not([data-ui="hq"]) .dash-top .sl-fill { flex-basis: 100%; height: 0; }
+
+  /* Ticket page. */
+  :root:not([data-ui="hq"]) .tasks { min-width: 0; }
+  :root:not([data-ui="hq"]) .tasks-keys { display: none; }
+  :root:not([data-ui="hq"]) .tasks:has(.tasks-body.has-detail) > .tasks-bar,
+  :root:not([data-ui="hq"]) .tasks:has(.tasks-body.has-detail) > .filters { display: none; }
+  /* An inline span ignores overflow:hidden, so a long plan summary ran 615px wide. */
+  :root:not([data-ui="hq"]) .detail-row dd > .trunc { display: block; }
+  /* Wrapped, not ellipsised: the trailing "proposed" label sits inside this span and was clipped away. */
+  :root:not([data-ui="hq"]) .detail-row dd > .trunc { white-space: normal; overflow-wrap: anywhere; }
+
+  /* Needs You: show each item in full. */
+  :root:not([data-ui="hq"]) .ny-text { flex: 1 1 100%; white-space: normal; overflow: visible; text-overflow: clip;
+    overflow-wrap: anywhere; }
+}

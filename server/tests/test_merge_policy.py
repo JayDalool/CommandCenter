@@ -124,7 +124,7 @@ class Paths(unittest.TestCase):
             self.assertTrue(fr("commandcenter", [f(path)]), repr(path))
 
     def test_a_project_without_an_allowlist_never_qualifies(self):
-        for project in ("samvision", "gauzemate", "mfe", "gyst", "nope"):
+        for project in ("samvision", "gauzemate", "mfe", "gyst", "zaylolabs", "nope"):
             self.assertEqual(fr(project, [f("docs/API.md")]), [f"{project} has no auto-merge allowlist"])
         d = mp.classify("gyst", ticket(project="gyst"), work(), view(), REF, [REF])
         self.assertFalse(d.ok)
@@ -409,9 +409,33 @@ class TicketSizeAndUserCheck(unittest.TestCase):
         why = f"the user check has not passed at the reviewed head {HEAD[:7]}"
         for uc in (None, {"result": "fail", "head": HEAD}, {"result": "pass", "head": "cd" * 20}, {"result": "pass"}):
             self.assertIn(why, mp.ticket_reasons(t, work(userCheck=uc)), uc)
-        self.assertNotIn(why, mp.ticket_reasons(t, work(userCheck={"result": "pass", "head": HEAD})))
+        # CC-104: a pass counts only with its proof (the two views for a ui ticket); one recorded before proof
+        # existed is held, so auto-merge does not take a ticket Merge ready would refuse.
+        proof = [{"ref": "d.png", "kind": "screenshot", "view": "desktop", "bytes": 9, "sha256": "a" * 64},
+                 {"ref": "p.png", "kind": "screenshot", "view": "phone", "bytes": 9, "sha256": "b" * 64}]
+        self.assertNotIn(why, mp.ticket_reasons(t, work(userCheck={"result": "pass", "head": HEAD, "proof": proof})))
+        self.assertIn(why, mp.ticket_reasons(t, work(userCheck={"result": "pass", "head": HEAD})))
+        self.assertIn(why, mp.ticket_reasons(t, work(userCheck={"result": "pass", "head": HEAD, "proof": proof[:1]})))
         self.assertIn(why, mp.ticket_reasons(ticket(), work(size="standard")))
         self.assertEqual(mp.ticket_reasons(ticket(), work()), [])        # small, not UI: no user-check stage
+
+    def test_a_scoped_pass_counts_only_for_the_scope_it_was_given_for(self):
+        # CC-116: the same rule as the gate (flow.user_check_owed), so the daemon's late guard sees a scope edit.
+        from ccd import flow
+        t = ticket(labels=["ui"])
+        why = f"the user check has not passed at the reviewed head {HEAD[:7]}"
+        crit = [{"id": "c1", "text": "works", "state": "pass", "head": HEAD}]
+        proof = [{"ref": "d.png", "kind": "screenshot", "view": "desktop", "bytes": 9, "sha256": "a" * 64},
+                 {"ref": "p.png", "kind": "screenshot", "view": "phone", "bytes": 9, "sha256": "b" * 64}]
+        scoped = {"result": "pass", "head": HEAD, "scope": flow.scope_digest({"criteria": crit, "requirements": []}),
+                  "proof": proof, "observations": {"c1": "clicked through it and saw it work"}}
+        self.assertNotIn(why, mp.ticket_reasons(t, work(userCheck=scoped, criteria=crit, requirements=[])))
+        self.assertIn(why, mp.ticket_reasons(t, work(userCheck=scoped, criteria=crit, requirements=["new"])))
+        self.assertIn(why, mp.ticket_reasons(t, work(userCheck=scoped, criteria=[dict(crit[0], text="edited")],
+                                                     requirements=[])))
+        self.assertIn(why, mp.ticket_reasons(t, work(userCheck=scoped)))             # no criteria: never counts
+        self.assertIn(why, mp.ticket_reasons(t, work(userCheck=dict(scoped, scope=None), criteria=crit,
+                                                     requirements=[])))
 
     def test_the_reviewed_head_must_still_be_the_prs(self):
         d = decide(pr=view(headRefOid="cd" * 20))

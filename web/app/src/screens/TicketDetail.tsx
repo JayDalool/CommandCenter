@@ -10,6 +10,7 @@ import { PRIORITIES, ROLES, FLAGS } from "../api/types";
 import { ALL_STATUSES, STATUS_META, PRIORITY_META, FLAG_LABEL, assigneeLabel } from "../tickets/model";
 import { StateText, Assignee, Project, Ci, DetailRow, EmptyState, Ago, AgentState, Kbd, Command } from "../components/ui";
 import { AttachmentsPanel } from "../components/Attachments";
+import { useOverBudgetConfirm } from "../components/OverBudgetConfirm";
 import { DevTrail } from "../components/DevTrail";
 import { NewTicket } from "../components/NewTicket";
 import { stamp } from "../lib/time";
@@ -18,6 +19,7 @@ import { WorkPanel } from "../tickets/WorkPanel";
 import { GateCard } from "../tickets/GateCard";
 import { QuestionsForm } from "../tickets/Questions";
 import { useWork } from "../tickets/useWork";
+import { ScopeEditor } from "../tickets/ScopeEditor";
 import { taskHref } from "../lib/control";
 
 /** The decision this ticket waits on and Claude's open questions — the same cards as the Workspace. */
@@ -44,9 +46,10 @@ export function TicketDetailPane({ ticketKey, onClose, onOpenRoom }: { ticketKey
     app.loadTicket(ticketKey).catch((e) => setErr((e as Error).message));
   }, [ticketKey]);
   useEffect(() => {
+    // CC-100: Esc with the criteria editor open belongs to the editor, not the pane.
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement).tagName;
-      if (e.key === "Escape" && !["INPUT", "TEXTAREA", "SELECT"].includes(tag) && !document.querySelector("[role=dialog]")) onClose();
+      if (e.key === "Escape" && !["INPUT", "TEXTAREA", "SELECT"].includes(tag) && !document.querySelector("[role=dialog]") && !document.querySelector("[data-scope-editing]")) onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -146,6 +149,7 @@ function Detail({ t, onClose, onOpenRoom }: { t: TicketDetail; onClose: () => vo
 
       <Decisions ticketKey={t.key} />
       <WorkPanel t={t} />
+      <ScopeEditor key={t.key} t={t} />
 
       <section aria-label="Development">
         <div className="td-sec-title">Development</div>
@@ -257,6 +261,22 @@ function Dispatch({ t, coordinatorStatus, name }: { t: TicketDetail; coordinator
   const [verb, setVerb] = useState<(typeof DISPATCH_VERBS)[number]>("plan");
   const [confirm, setConfirm] = useState(false);
   const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const budget = useOverBudgetConfirm();
+  const send = async () => {
+    setBusy(true);
+    try {
+      const result = await budget.run((confirmed) => app.api.dispatch(t.project, t.key, verb, note, confirmed));
+      if (!result) return;
+      app.toast(`${verb} ${t.key} → ${name}`, "ok");
+    } catch (e) {
+      app.toast((e as Error).message, "bad");
+    } finally {
+      setBusy(false);
+    }
+    setConfirm(false);
+    void app.refreshTicket(t.key);
+  };
   const idle = ["idle", "done"].includes(coordinatorStatus);
   return <div style={{ display: "grid", gap: 6, marginTop: 8 }}>
     <div className="rel"><span className="caps muted">Dispatch</span><span className="mono">{name}</span><AgentState status={coordinatorStatus} /><span /></div>
@@ -268,12 +288,11 @@ function Dispatch({ t, coordinatorStatus, name }: { t: TicketDetail; coordinator
     </div> : <div className="panel" style={{ padding: 10, display: "grid", gap: 6 }}>
       <div>Send <b>{verb} {t.key}</b> to <span className="mono">{name}</span>. The message says it does not authorize merge, deploy, production, --apply, secrets or rule changes.</div>
       <input className="input" value={note} onChange={(e) => setNote(e.target.value)} maxLength={500} placeholder="Optional one-line note" aria-label="Dispatch note" />
-      <div className="row"><button type="button" className="btn is-primary is-sm" onClick={async () => {
-        await app.action(() => app.api.dispatch(t.project, t.key, verb, note), `${verb} ${t.key} → ${name}`);
-        setConfirm(false); void app.refreshTicket(t.key);
-      }}>Send</button><button type="button" className="btn is-sm" onClick={() => setConfirm(false)}>Cancel</button></div>
+      <div className="row"><button type="button" className="btn is-primary is-sm" disabled={busy} onClick={() => void send()}>Send</button>
+        <button type="button" className="btn is-sm" disabled={busy} onClick={() => setConfirm(false)}>Cancel</button></div>
     </div>}
     <Command cmd={`curl -s -H "X-CCD-Token: $(cat ~/.config/command-center/ccd.token)" -H "Host: 127.0.0.1:7777" http://127.0.0.1:7777/api/tasks/${t.key}/context`} />
+    {budget.dialog}
   </div>;
 }
 

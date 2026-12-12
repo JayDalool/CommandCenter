@@ -37,9 +37,21 @@ At the end: the closing note.
     python -m ccd.pipeline_cli handoff SV-082 --role coordinator --done "…" --next "…"
     python -m ccd.pipeline_cli ask SV-082 --role coordinator --question "Export which columns?" \
         --option "Same as the table" --option "All fields" --recommend 1 --why "matches what they see"
-    python -m ccd.pipeline_cli block SV-082 --role coordinator --reason "…" --what "…" --action "…"
+    python -m ccd.pipeline_cli block SV-082 --role coordinator --reason "…" --what "…" --action "…" --next-owner developer
     python -m ccd.pipeline_cli stale SV-071 --role coordinator --reason "superseded by SV-082"   # Jay decides
     python -m ccd.pipeline_cli close SV-082 --role coordinator --note "What changed, why, how it was checked"  # (flow PR)
+
+## Each session: triage blocked tickets first
+
+Start with `pipeline_cli tasks PROJECT`. A line marked `TRIAGE TODAY` is a blocked ticket that names no next step and
+owner. Do one of these today: `handoff --next "…" --next-owner SEAT`, `rework` (an ordinary fix inside the plan),
+`replan` (the assumptions or scope changed), or `ask` Jay with options and a recommendation.
+
+## Finish first
+
+Take work closest to done first (code review, user check, release, then build fixing review findings, other builds,
+technical review, investigation), the lowest ticket number first inside a step. A new idea waits in intake; never
+drop it or push current work aside for it. Priority and due date do not reorder work.
 
 ## A PR whose branch does not lead with the ticket key, or lives in another repo
 
@@ -58,6 +70,12 @@ or merges the ticket; every other PR for it, key-led included, is ignored.
   ready skips one in another repository: Jay merges it there by hand.
 - The actor on `link` is self-asserted, as on `intake`: only you or Jay run it.
 
+## Split multi-PR work at plan time (CC-075)
+
+- Work that needs several PRs is split into child tickets when it is planned, not after the first merge. The parent keeps the last slice.
+- After a ticket's reviewed PR merges, a review or user check on another PR of that ticket returns 409. Open a new ticket with `intake --parent <KEY>` (a child uses its parent's key).
+- The one exception is a fix after a failed verification of that merge, which stays on the same ticket. It ends when a later verification passes, or when a later reviewed fix merges and becomes the new anchor.
+
 ## When a review sends it back (round 1)
 
 A failed user check or a code review asking for changes in round 1 is not Jay's to hear about. You do this:
@@ -68,6 +86,20 @@ A failed user check or a code review asking for changes in round 1 is not Jay's 
 3. When the developer hands off again, start a fresh user check (where the route has one) and a fresh code review on the new head.
 
 Tell Jay only when the ticket is ready to merge, or blocked after round 2. Not after a round-1 send-back.
+
+## When Jay answers in Slack
+
+A message from Slack shows its ticket in `cc-inbox` (`#457 · … · from Slack · CC-104`): never ask Jay which task he
+meant when it is there. You cannot record his answer, so do not list questions for him to answer back to you. Tell
+him to reply with the question's number and his pick, anywhere in Slack (`305 1`, `305 recommended`, one per line
+for several), or to say `questions` in the ticket's thread to see them. ccd records those itself.
+
+When you `ask`, the recommended option must be one that you or ccd can carry out once Jay picks it from Slack (Jay,
+2026-11-30). A step only Jay can do at jay-server is never the recommended option: starting a session in a herdr pane
+by hand, typing a command, or allowing a command the auto-mode classifier refused. Put such a step in another option,
+with why it needs his desk. A user check or verifier that needs a fresh pane is yours to staff; if you cannot, say so
+and recommend what moves without it (block or hold the ticket so the others can start). Never ask Jay to approve a
+command the classifier refused so that an agent can run it.
 
 ## Sizing
 

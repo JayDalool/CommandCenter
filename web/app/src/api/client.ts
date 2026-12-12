@@ -1,9 +1,9 @@
-import type { ReleaseState, WorkModeState } from "./types";
+import type { QcState, ReleaseState, WorkModeState } from "./types";
 import { getToken } from "./auth";
 import { askReenter, devExpired, devSession } from "./developer";
 import type { AnswersResult, CoordinatorState, GoLiveResult, MergeReady, MergeResult, NightShiftState, UiTestsState, TaskCheckResult, TaskRecord, TicketWork,
   Attachment, DevCommits, PtySession, ScmDiff, ScmStatus, SearchResult, FileList, FileRead, LauncherInfo, SaveResult, UploadResult, WorkspaceProject,
-  Development, ImportPreview, State, Tail, TaskList, Ticket, TicketDetail, CcdEvent, PolicyState, AutonomyState, LedgerState, InboxState, WorkersState, WorkerNode, AuditState, ActorsState, ActorToken, UsageState, BudgetsState, NotifyState, NotifySettings,
+  Development, ImportPreview, State, Tail, TaskList, Ticket, TicketDetail, CcdEvent, PolicyState, AutonomyState, LedgerState, InboxState, WorkersState, WorkerNode, AuditState, ActorsState, ActorToken, UsageState, BudgetsState, BudgetWeek, BudgetWeekSave, NotifyState, NotifySettings,
   ChatOverview, ChatMessage, ChatLead, ChatSendResult, ChatStartResult, ChatFile,
   Briefing, MilestoneResult, MilestoneState, MilestoneTrack, MilestonesView, ProjectLogo, DevDevice } from "./types";
 
@@ -83,8 +83,10 @@ export class Api {
   focusTab(tabId: string) { return this.req<{ ok: true }>("POST", "/api/action/focus", { tabId }); }
   answer(agentId: string, text: string) { return this.req<{ ok: true }>("POST", "/api/action/answer", { agentId, text }); }
   ack(alertId: string) { return this.req<{ ok: true }>("POST", "/api/action/ack", { alertId }); }
-  dispatch(project: string, taskId: string, verb: string, note = "") {
-    return this.req<{ ok: true; coordinator: string }>("POST", "/api/action/dispatch", { project, taskId, verb, note });
+  dispatch(project: string, taskId: string, verb: string, note = "", overBudgetOk = false) {
+    return this.req<{ ok: true; coordinator: string }>("POST", "/api/action/dispatch", {
+      project, taskId, verb, note, ...(overBudgetOk ? { overBudgetOk: true } : {}),
+    });
   }
 
   development(project?: string) {
@@ -105,12 +107,16 @@ export class Api {
     return this.req<TicketWork>("POST", `/api/tasks/${encodeURIComponent(key)}/work/${encodeURIComponent(op)}`, body);
   }
   /** The task check (Developer Unlock): the project's idle coordinator Claude proposes stale tasks and adds missing ones. */
-  taskCheck(project: string, copy = false) {
-    return this.req<TaskCheckResult>("POST", "/api/tasks/check", copy ? { project, copy: true } : { project });
+  taskCheck(project: string, copy = false, overBudgetOk = false) {
+    return this.req<TaskCheckResult>("POST", "/api/tasks/check", {
+      project, ...(copy ? { copy: true } : overBudgetOk ? { overBudgetOk: true } : {}),
+    });
   }
   /** Night shift (Developer Unlock): the project's idle coordinator works its open tasks until morning; never deploys. */
-  nightShift(project: string, copy = false) {
-    return this.req<TaskCheckResult>("POST", "/api/tasks/night-shift", copy ? { project, copy: true } : { project });
+  nightShift(project: string, copy = false, overBudgetOk = false) {
+    return this.req<TaskCheckResult>("POST", "/api/tasks/night-shift", {
+      project, ...(copy ? { copy: true } : overBudgetOk ? { overBudgetOk: true } : {}),
+    });
   }
   /** Every project's night shift: running?, coordinator, the newest morning report. */
   nightShiftState() {
@@ -121,12 +127,22 @@ export class Api {
     return this.req<{ ok: boolean; told: boolean }>("POST", "/api/night-shift/end", { project });
   }
   /** A UI test run, when Jay asks (Developer Unlock): the coordinator tests the UI merged since its last run. */
-  uiTest(project: string, copy = false) {
-    return this.req<TaskCheckResult>("POST", "/api/tasks/ui-test", copy ? { project, copy: true } : { project });
+  uiTest(project: string, copy = false, overBudgetOk = false) {
+    return this.req<TaskCheckResult>("POST", "/api/tasks/ui-test", {
+      project, ...(copy ? { copy: true } : overBudgetOk ? { overBudgetOk: true } : {}),
+    });
   }
   /** Every project's latest UI test run and Jay's decisions. */
   uiTests() {
     return this.req<UiTestsState>("GET", "/api/ui-tests");
+  }
+  /** HQ QC cards (CC-122): what shipped to live, newest release first, with Jay's latest pass or fail. */
+  qcCards() {
+    return this.req<QcState>("GET", "/api/qc/cards");
+  }
+  /** Jay's pass or fail on one QC card (Developer Unlock). A fail (with a note) goes to the project's lead once. */
+  qcDecide(key: string, result: "pass" | "fail", note: string) {
+    return this.req<{ ok: boolean; key: string; result: string; lead?: string; sent?: boolean }>("POST", "/api/qc/decide", { key, result, note });
   }
   /** Project Operating Profiles and Jay's decisions (policy/): read-only. */
   profiles() {
@@ -156,6 +172,8 @@ export class Api {
   setNotify(patch: Partial<NotifySettings>) { return this.req<NotifyState>("PUT", "/api/notify", patch); }
   /** One test DM and one test push. slack and ntfy are this test's own results (false for a channel that is off). */
   notifyTest() { return this.req<{ ok: true; slack: boolean; ntfy: boolean; mail?: boolean; status: NotifyState["status"] }>("POST", "/api/notify/test", {}); }
+  /** Jay with Developer Unlock: save the weekly estimated-dollar budget and each app's share. Answers the budgetWeek body. */
+  saveBudgetWeek(body: BudgetWeekSave) { return this.req<BudgetWeek>("POST", "/api/budgets/week", body); }
   /** Shadow budgets (D-033). Read-only; 404 while the onboarding groundwork is off. */
   budgets() {
     return this.req<BudgetsState>("GET", "/api/onboarding/budgets");
@@ -284,6 +302,7 @@ export class Api {
 
   // ---------- Claude input (Developer Mode) and terminals ----------
   prompt(agentId: string, text: string) { return this.req<{ ok: true }>("POST", "/api/action/prompt", { agentId, text }); }
+  askTaskRoom(project: string, ticket: string) { return this.req<{ ok: true }>("POST", "/api/task-room/ask", { project, ticket }); }
   key(agentId: string, key: "esc" | "enter") { return this.req<{ ok: true }>("POST", "/api/action/key", { agentId, key }); }
   ptyList() { return this.req<{ sessions: PtySession[]; enabled: boolean }>("GET", "/api/pty"); }
   adoptCoordinator(project: string, sessionId: string) {

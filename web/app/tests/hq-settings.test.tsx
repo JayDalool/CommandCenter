@@ -273,7 +273,7 @@ describe("HQ Settings", () => {
     const on = { ...NOTIFY, settings: { ...NOTIFY.settings, slack: true, ntfy: true } };
     vi.spyOn(app.api, "notify").mockResolvedValue(on);
     vi.spyOn(app.api, "notifyTest")
-      .mockResolvedValueOnce({ ok: true, slack: false, ntfy: true, status: { ...on.status, lastError: "not_in_channel" } })
+      .mockResolvedValueOnce({ ok: true, slack: false, ntfy: true, status: { ...on.status, lastError: "slack socket: InvalidStatus 403" } })
       .mockResolvedValueOnce({ ok: true, slack: true, ntfy: false, status: { ...on.status, lastError: "ntfy: HTTP 429" } })
       // An error left over from before the test (ccd clears it when a test starts; this pins that the page ignores one
       // anyway when both channels worked).
@@ -282,7 +282,7 @@ describe("HQ Settings", () => {
     const send = within(page).getByRole("button", { name: "Send a test" });
     const said = () => within(page).getByRole("status");
     await act(async () => { fireEvent.click(send); });
-    expect(said()).toHaveTextContent("Slack message failed. Phone push sent. Error: not_in_channel");
+    expect(said()).toHaveTextContent("Slack message failed. Phone push sent. Error: slack socket: InvalidStatus 403");
     await act(async () => { fireEvent.click(send); });
     expect(said()).toHaveTextContent("Slack message sent. Phone push failed. Error: ntfy: HTTP 429");
     await act(async () => { fireEvent.click(send); });

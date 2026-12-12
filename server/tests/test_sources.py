@@ -38,7 +38,8 @@ class Reshape(unittest.TestCase):
 
     def test_merged_nodes_carry_the_head_that_merged_and_the_query_asks_for_it(self):
         # CC-071: a pinned ticket moves on a merge only at the head its review approved.
-        self.assertIn("nodes { number title url mergedAt headRefOid mergeCommit { oid } }", sources.GITHUB_QUERY)
+        self.assertIn("nodes { number title url mergedAt baseRefName headRefName headRefOid mergeCommit { oid } }",
+                      sources.GITHUB_QUERY)  # CC-076 adds the base and head branch names
         g = copy.deepcopy(GRAPHQL)
         g["data"]["repository"]["merged"]["nodes"][0]["headRefOid"] = "a" * 40
         self.assertEqual(sources.reshape(g)["merged"][0]["headRefOid"], "a" * 40)

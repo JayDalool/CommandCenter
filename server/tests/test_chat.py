@@ -14,6 +14,7 @@ from ccd import chat_cli
 from ccd import leadchat
 
 from .test_api import ApiBase, JSON, AUTH
+from .test_budget_week import settings, use
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 40
 PDF = b"%PDF-1.7\n" + b"x" * 40
@@ -39,6 +40,20 @@ class Store(unittest.TestCase):
 
     def up(self, data, name, side="jay", conv="samvision"):
         return asyncio.run(self.chat.upload(conv, side, "jay" if side == "jay" else "agent:lead", name, _chunks(data)))
+
+    def test_last_at_finds_only_the_lead_side_row_of_that_author_and_ref(self):
+        """CC-085: the weekly quiet list is its own stamp, so a lookalike must never count."""
+        self.assertIsNone(self.chat.last_at("quiet-list", "ccd"))
+        self.chat.add("cto", "lead", "agent:cto", "x", via="cli", ref="quiet-list")        # another author
+        self.chat.add("cto", "lead", "ccd", "x", via="cli", ref="other")                   # another ref
+        self.chat.add("cto", "jay", "ccd", "x", via="cli", ref="quiet-list")               # another side
+        self.chat.add("cto", "lead", "ccd", "x", via="cli")                                # no ref
+        self.assertIsNone(self.chat.last_at("quiet-list", "ccd"))
+        self.now[0] = 2000.0
+        self.chat.add("cto", "lead", "ccd", "list", via="cli", ref="quiet-list")
+        self.now[0] = 3000.0
+        self.chat.add("cto", "lead", "agent:cto", "later", via="cli", ref="quiet-list")
+        self.assertEqual(self.chat.last_at("quiet-list", "ccd"), 2000.0)
 
     def test_files_are_private_and_typed_from_their_bytes(self):
         self.assertEqual(os.stat(os.path.join(self.base, "chat.db")).st_mode & 0o777, 0o600)
@@ -195,6 +210,15 @@ class ChatApi(ApiBase):
         return self.client.post(f"/api/chat/files?conversation={conv}&name={name}", content=data,
                                 headers=dict(headers, **{"content-type": "application/octet-stream"}))
 
+    def test_a_forged_post_never_becomes_the_quiet_lists_stamp(self):
+        """CC-085: author and ref come from ccd's own call, never from a request body or a header."""
+        ccd = dict(JSON, **{"x-ccd-actor": "ccd"})
+        self.assertEqual(self.send("cto", "x", headers=ccd, author="ccd", ref="quiet-list").status_code, 400)
+        r = self.send("cto", "x", headers=dict(JSON, **{"x-ccd-actor": "agent:cto"}), author="ccd", ref="quiet-list")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["message"]["author"], "agent:cto")
+        self.assertIsNone(self.daemon.chat.last_at("quiet-list", "ccd"))
+
     def test_conversations_are_the_cto_and_each_project(self):
         body = self.get("/api/chat").json()
         ids = [c["id"] for c in body["conversations"]]
@@ -292,10 +316,15 @@ class ChatApi(ApiBase):
         self.assertEqual(self.post("/api/chat/cto/start", {}, headers=dict(JSON, **{"x-ccd-actor": "agent:x"}))
                          .status_code, 403)
         self.daemon.cfg["budgets"] = {"company": {"monthly_usd": 0}}
+        self.assertEqual(self.daemon.chat_budget_check("cto"), [])
+        self.daemon.budget_holds_on = True
+        self.tickets.add_budget_change("jay", "hq", "settings", settings())
+        use(self.tickets.db, time.time(), 85)
         r = self.post("/api/chat/cto/start", {})
         self.assertEqual(r.status_code, 409)
         self.assertTrue(r.json()["needsApproval"])
-        self.assertEqual(r.json()["overBudget"][0]["scope"], "company")
+        self.assertEqual([(line["scope"], line["period"]) for line in r.json()["overBudget"]],
+                         [("account", "week")])
         self.assertEqual(self.started, [])                                            # nothing ran
         self.fake.tails["wL:p1"] = EMPTY_PROMPT
         r = self.post("/api/chat/cto/start", {"overBudgetOk": True})
@@ -304,11 +333,22 @@ class ChatApi(ApiBase):
         self.assertEqual(self.started[0], ["workspace", "create", "--cwd", os.path.realpath(self.cto_root),
                                            "--label", "lead cto", "--no-focus"])
         self.assertEqual(self.started[1][:6], ["agent", "start", "cto", "--kind", "claude", "--pane"])
-        self.assertIn("chat.over_budget_start", [e["kind"] for e in self.store.since(0)])
+        self.assertIn("budget.over_budget_press", [e["kind"] for e in self.store.since(0)])
         self.assertEqual(r.json()["delivery"], "nudged")
         r = self.post("/api/chat/cto/start", {})                                     # running now: no second one
         self.assertFalse(r.json()["started"])
         self.assertEqual(len(self.started), 2)
+
+    def test_switch_off_starts_a_stopped_lead_with_weekly_and_legacy_holds(self):
+        self.assertFalse(self.daemon.budget_holds_on)
+        self.daemon.cfg["chat_start_leads"] = True
+        self.daemon.cfg["budgets"] = {"company": {"monthly_usd": 0}}
+        self.tickets.add_budget_change("jay", "hq", "settings", settings())
+        use(self.tickets.db, time.time(), 100)
+        r = self.post("/api/chat/cto/start", {})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["started"])
+        self.assertNotIn("needsApproval", r.json())
 
     def test_a_paused_project_or_a_lead_waiting_for_adoption_is_never_started(self):
         self.daemon.cfg["chat_start_leads"] = True
@@ -392,6 +432,17 @@ class Cli(unittest.TestCase):
         with open(saved, "rb") as fh:
             self.assertEqual(fh.read(), PNG)
         shutil.rmtree(base)
+
+    def test_inbox_text_shows_the_ticket_a_slack_message_came_from(self):
+        # Slack, 2026-11-30: the lead found CC-104 only in --json and asked Jay which task he meant.
+        msgs = [{"id": 8, "at": 0, "via": "slack", "ref": "CC-104", "text": "Answer: recommended", "files": []},
+                {"id": 9, "at": 0, "via": "slack", "ref": None, "text": "hello", "files": []}]
+        out = io.StringIO()
+        with mock.patch.object(chat_cli, "call", return_value=(0, {"messages": msgs, "recent": []})):
+            self.assertEqual(chat_cli.inbox("commandcenter", out=out), 0)
+        lines = out.getvalue().splitlines()
+        self.assertTrue(any(line.startswith("#8 · ") and line.endswith(" · from Slack · CC-104") for line in lines))
+        self.assertTrue(any(line.startswith("#9 · ") and line.endswith(" · from Slack") for line in lines))
 
 
 if __name__ == "__main__":

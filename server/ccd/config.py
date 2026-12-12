@@ -64,6 +64,7 @@ DEFAULTS = {
     # ccd may merge low-risk reviewed PRs itself (CC-025). Off until Jay sets it true; read at start.
     # A project must also say pipeline merge "low-risk" in ccd/registry.py.
     "auto_merge": False,
+    "budget_holds": False,
     # Onboarding groundwork (ccd/onboarding.py; D-024 proposed): agent registration records, drafts, validation,
     # read-only APIs and the shadow budget report. Off until Jay sets it true; read at start. Records only: it grants
     # nothing, issues no credential and starts no agent.
@@ -87,6 +88,9 @@ DEFAULTS = {
     "chat_start_leads": False,
     "chat_cto_root": "",
     "chat_cto_model": "opus",
+    # CC-104: user-check proof (ccd/evidence.py): <evidence_root>/<project>/<KEY>/<PR head>/<file>. Private (0700),
+    # prepared by ccd's startup only. Operational screenshots and output, never secrets or real customer data.
+    "evidence_root": str(DATA_DIR / "evidence"),
 }
 
 # The only project fields that may leave the server.
