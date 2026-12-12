@@ -21,4 +21,11 @@ file resumes it.
 - `release.dry_run` entries on tickets' timelines.
 - `GET /api/release`, field `autoRelease`.
 
+## An unreadable ledger
+
+If the saved ledger of a project cannot be read (not JSON, wrong shape, or a non-finite number inside), the project reads
+as held with `unreadable: true` and ccd stops recording for it: nothing is written over the bad value until a
+readable state replaces it. This slice has no clear; fixing the value by hand is the only way out. No screen shows
+this yet; the screen is not built, so check `GET /api/release` for `unreadable`.
+
 `server/ccd/autorelease.py` holds the full rule for when a window is or is not recorded.
