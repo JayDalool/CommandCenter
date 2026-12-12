@@ -6,6 +6,7 @@ import asyncio
 import datetime
 import http.client
 import json
+import math
 import os
 import smtplib
 import socket
@@ -531,6 +532,46 @@ class Hold(Base):
         self.assertIsNotNone(self.ar.public(["commandcenter"])["projects"]["commandcenter"]["held"])
         self.assertFalse(hasattr(autorelease, "clear_hold"))
         self.assertFalse(hasattr(autorelease, "main"))
+
+    def test_a_non_finite_or_overflowing_log_time_is_unreadable_never_saved(self):
+        for bad in ("1e999", "-1e999", "NaN", "Infinity", "1e300", "-5"):
+            with self.subTest(bad):
+                self.setUp()
+                self.ready()
+                self.log_line("commandcenter", "releases.jsonl", '{"at": %s, "result": "failed"}' % bad)
+                good, last_bad = autorelease.release_log("commandcenter", self.deploys)
+                self.assertEqual(good, autorelease._when({"at": "2026-11-01T00:00:00Z"}))   # only ready()'s own line
+                self.assertTrue(math.isfinite(last_bad))       # undated failure: fails closed at now
+                self.tick(DUE + 60)
+                self.assertTrue(self.led()["hold"])
+                json.dumps(self.led()["hold"], allow_nan=False)
+                json.dumps(self.ar.public(["commandcenter"]), allow_nan=False)
+
+    def test_an_overflowing_healthy_time_is_no_proof_of_health(self):
+        self.log_line("commandcenter", "releases.jsonl", '{"at": 1e999, "result": "healthy"}')
+        self.log_line("commandcenter", "releases.jsonl", '{"at": 1e300, "result": "healthy"}')
+        self.log_line("commandcenter", "releases.jsonl", {"at": "2026-11-11T00:00:00Z", "result": "failed"})
+        good, bad = autorelease.release_log("commandcenter", self.deploys)
+        self.assertIsNone(good)
+        self.assertIsNotNone(bad)
+
+    def test_a_non_finite_ticket_deploy_time_is_ignored_by_the_hold(self):
+        self.ready()
+        key = self.ticket()
+        self.set_deploy(key, result="fail", deployedAt=float("inf"))
+        self.tick(DUE + 60)
+        self.assertFalse((self.led() or {}).get("hold"))
+
+    def test_the_release_response_stays_serializable_after_off_whatever_is_stored(self):
+        for hold in ({"since": float("inf"), "at": float("nan")}, {"since": 1e300, "at": "x"}, "junk"):
+            with self.subTest(hold):
+                self.setUp()
+                self.store.db.execute("INSERT OR REPLACE INTO kv(key, value, at) VALUES (?,?,0)",
+                                      ("auto_release:commandcenter", json.dumps({"rows": [], "hold": hold})))
+                for mode in (self.MODE, "off"):
+                    out = self.make(mode).public(["commandcenter"])
+                    json.dumps(out, allow_nan=False)
+                    self.assertIsNotNone(out["projects"]["commandcenter"]["held"])   # still held; bad times are None
 
     def test_an_absent_or_unreadable_release_log(self):
         self.assertEqual(autorelease.release_log("commandcenter", self.deploys), (None, None))

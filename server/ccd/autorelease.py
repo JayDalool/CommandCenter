@@ -137,11 +137,27 @@ def _tail_rows(path):
     return out
 
 
+TIME_MAX = 253402300799.0      # 9999-12-31T23:59:59Z: the latest time datetime and strptime can hold
+
+
+def _time(x):
+    """x as unix seconds, or None. json.loads turns 1e999 into infinity and NaN into nan, and a huge finite number
+    would outrank every real time: all of them are unreadable, never a time (CC-081 review: 1e999 in the log was saved
+    in the hold and broke GET /api/release)."""
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+        return None
+    try:
+        x = float(x)
+    except OverflowError:       # an int too big for a float
+        return None
+    return x if 0 <= x <= TIME_MAX else None
+
+
 def _when(row):
     """A row's time as unix seconds: a number, or CC-063's "YYYY-MM-DDTHH:MM:SSZ"; None when it has neither."""
     at = row.get("at")
     if isinstance(at, (int, float)) and not isinstance(at, bool):
-        return float(at)
+        return _time(at)
     try:
         return float(calendar.timegm(time.strptime(str(at), "%Y-%m-%dT%H:%M:%SZ")))
     except ValueError:
@@ -317,7 +333,11 @@ class AutoRelease:
     def ledger(self, project, db=None):
         led = self._kv(db or self.store.db, f"auto_release:{project}")
         led = led if isinstance(led, dict) else {}
-        return {"rows": list(led.get("rows") or []), "hold": led.get("hold")}
+        hold = led.get("hold")
+        if hold:        # a stored hold stays a hold, but only finite times leave here (json.dumps would emit Infinity)
+            hold = hold if isinstance(hold, dict) else {}
+            hold = {"since": _time(hold.get("since")), "at": _time(hold.get("at"))}
+        return {"rows": list(led.get("rows") or []), "hold": hold or None}
 
     def _save(self, db, project, led, window=None):
         """True when written. The stop file is checked once the write lock is held, immediately before the write, and
@@ -370,8 +390,9 @@ class AutoRelease:
         changes nothing. No clear in this slice: Jay's clear is slice 3 (Codex finding 1)."""
         if led["hold"]:
             return
-        last_good = max([t for t in (good, facts["lastPass"]) if t is not None], default=None)
-        last_bad = max([t for t in (bad, facts["lastFail"]) if t is not None], default=None)
+        # facts come from ticket_work JSON, which can hold the same non-finite numbers as the log
+        last_good = max([t for t in map(_time, (good, facts["lastPass"])) if t is not None], default=None)
+        last_bad = max([t for t in map(_time, (bad, facts["lastFail"])) if t is not None], default=None)
         if last_bad is None or (last_good is not None and last_good >= last_bad) or not self.on():
             return
         led["hold"] = {"since": last_bad, "at": now}
