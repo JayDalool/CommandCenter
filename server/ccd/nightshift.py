@@ -93,12 +93,12 @@ def prompt_typed(text):
     if at is None:
         return None
     typed = (PROMPT_RE.match(lines[at]).group(1) or "").strip()
-    for ln in lines[at + 1:]:
-        rest = ln.strip().strip("│┃").strip()
-        if not rest:
-            continue
-        return typed if all(c in BOX_CHARS for c in rest) else None
-    return typed
+    if not typed:
+        # CC-113: a bare ">" is empty only when input_is_empty says so (nothing but a border above and below);
+        # a pasted ">" inside a draft must never read as an empty box a session could be cleared over.
+        return "" if input_is_empty(text) is True else None
+    below = next((ln for ln in lines[at + 1:] if ln.strip().strip("│┃").strip()), "")
+    return typed if not below or BOTTOM_BORDER_RE.fullmatch(below) else None
 
 
 def cutoff_after(started, hhmm=CUTOFF_DEFAULT):
