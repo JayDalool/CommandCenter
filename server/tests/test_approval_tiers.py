@@ -25,7 +25,7 @@ RAILS = ["server/ccd/autonomy.py", "server/ccd/broker.py", "server/ccd/security.
 
 # The folders the fake checkout has at origin's default branch; ccd reads them with git, which a test must not.
 KNOWN = {"server/ccd", "server/ccd/skills", "server/ccd/validation", "web/app/src", "web/app/tests", "web/app/e2e",
-         "scripts", "launcher", "server/tests", "docs", "docs/flow", "docs/agents", "docs/adr", "docs/runbooks", "web/app/src/a", "docs-x", "tests2",
+         "scripts", "launcher", "server/tests", "docs", "docs/flow", "docs/agents", "docs/adr", "docs/runbooks", "docs/decisions", "docs/audit/vnext", "web/app/src/a", "docs-x", "tests2",
          "policy", "internal", "internal/handlers", "internal/xp", "internal/clock", "internal/tzdb", "internal/db",
          "internal/authlimit", "cmd/passwordhash", "scripts/ops", "web/static/js", "web/static/css", "web/src",
          "db/migrate", "alembic", "db/migrations", "internal/models", "internal/auth", "internal/crypto"}
@@ -396,6 +396,41 @@ class InstructionFileRoute(Base):
     def test_profile_and_registry_tier_rules_agree(self):
         for project in self.FOLDER:
             self.assertEqual(profiles.drift(project, profiles.load().profiles[project]["profile"]), [], project)
+
+
+class RuleFilesUnderDocsRoute(Base):
+    """Jay's "082 docs yes" (2026-12-12): the rule and authority files under docs/ need his plan approval even though
+    docs/ is a Tier 1 folder. Each file is refused Tier 1 (409) and routed to Jay's plan gate at Tier 2."""
+    FILES = {"commandcenter": ("docs/adr/0010-recovery-delegation.md", "docs/decisions/D-058.md"),
+             "gyst": ("docs/RULES.md", "docs/adr/0003-recovery-delegation.md",
+                      "docs/audit/vnext/09_SECURITY_FOUNDATION.md", "docs/audit/vnext/17A_GALAXY_PRESERVATION.md")}
+    ORDINARY = {"commandcenter": "docs/adr/0011-other.md", "gyst": "docs/adr/0004-other.md"}
+
+    def test_each_file_is_refused_tier_one_with_a_409(self):
+        for project, files in self.FILES.items():
+            for f in files:
+                with self.subTest(project=project, file=f):
+                    k = self.planned(project, ["docs/x.md", f])
+                    self.assertIn("Tier 2", self.refused(409, self.review, k, 1, "just a doc fix"))
+                    self.assertEqual((self.status(k), self.pl.work(k)["planReview"]), ("RESEARCHING", None))
+
+    def test_each_file_at_tier_two_opens_jays_plan_gate(self):
+        for project, files in self.FILES.items():
+            for f in files:
+                with self.subTest(project=project, file=f):
+                    k = self.planned(project, [f])
+                    self.review(k, 2, "a rule or authority file")
+                    w = self.pl.work(k)
+                    self.assertEqual((self.status(k), w["gate"], w["flow"]["waitingOn"]), ("RESEARCHING", "plan", "jay"))
+                    self.pl.confirm(k, "plan", "jay")
+                    self.assertEqual(self.status(k), "READY_TO_IMPLEMENT")
+
+    def test_a_neighbouring_doc_still_takes_tier_one(self):
+        for project, f in self.ORDINARY.items():
+            with self.subTest(project=project):
+                k = self.planned(project, [f])
+                self.review(k, 1, "a doc fix")
+                self.assertEqual((self.status(k), self.pl.work(k)["gate"]), ("READY_TO_IMPLEMENT", None))
 
 
 class OtherProjectsAreUntouched(Base):

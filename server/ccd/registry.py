@@ -78,7 +78,9 @@ PROJECTS = {
                           # The D-007 rails, then agent permissions, CI and the agent instruction files (Jay, q218).
                           "server/ccd/autonomy.py", "server/ccd/broker.py", "server/ccd/security.py",
                           "server/ccd/profiles.py", "server/ccd/merge_policy.py", "policy/**", ".claude/**",
-                          ".github/**", "AGENTS.md", "CLAUDE.md")}},
+                          ".github/**", "AGENTS.md", "CLAUDE.md",
+                          # Jay, 2026-12-12 "082 docs yes": the recovery ADR and decision are rules, not docs.
+                          "docs/adr/0010-recovery-delegation.md", "docs/decisions/D-058.md")}},
     "gyst":          {"name": "GYST / LifeOps",   "prefix": "GYST", "legacy": (),
                       "root": "/srv/server/repos/gyst-lifeops",     "github": "JayDalool/gyst-lifeops",
                       "pipeline": {"merge": "owner", "plan_tiers": True, "tier1_exts": TIER1_EXTS,
@@ -86,7 +88,10 @@ PROJECTS = {
                           "tier2_paths": (
                           # Migrations, agent permissions and the D-005 data, auth and crypto paths (Jay, q218).
                           "**/migrations/**", ".claude/**", "**/models/**", "**/schema*", "**/auth/**",
-                          "**/crypto/**")}},   # Jay accepts every GYST merge (2026-10-09)
+                          "**/crypto/**",
+                          # Jay, 2026-12-12 "082 docs yes": rule and authority files under docs/ stay Jay's to approve.
+                          "docs/RULES.md", "docs/adr/0003-recovery-delegation.md",
+                          "docs/audit/vnext/09_SECURITY_FOUNDATION.md", "docs/audit/vnext/17A_GALAXY_PRESERVATION.md")}},   # Jay accepts every GYST merge (2026-10-09)
     "zaylolabs":     {"name": "Zaylo Labs Website", "prefix": "ZL", "legacy": (),
                       "root": "/srv/server/repos/Zaylolabs-Web",    "github": "JayDalool/Zaylolabs-Web",
                       "pipeline": {"merge": "owner"},
