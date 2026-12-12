@@ -344,20 +344,33 @@ class AutoRelease:
             return default
 
     def ledger(self, project, db=None):
-        """The saved ledger with every value checked on the way out: rows must be objects with a phase (a decision
-        also a readable window), a hold keeps holding but carries only readable times. Nothing here raises, so
-        GET /api/release always answers (CC-081 review)."""
-        led = self._kv(db or self.store.db, f"auto_release:{project}")
-        led = led if isinstance(led, dict) else {}
+        """The saved ledger with every value checked on the way out, and never raising (GET /api/release always
+        answers). A ledger that cannot be read (not JSON, not an object, rows or hold of the wrong shape) is not
+        "nothing held": it reads as held with unknown times and `unreadable` True, so a healthy log line cannot
+        replace a hold that was saved (CC-081 review). A decision row needs a readable window to count."""
+        row = (db or self.store.db).execute("SELECT value FROM kv WHERE key=?", (f"auto_release:{project}",)).fetchone()
+        bad = False
+        try:
+            led = json.loads(row[0]) if row else {}
+        except (ValueError, TypeError):
+            led, bad = {}, True
+        if not isinstance(led, dict):
+            led, bad = {}, True
         rows = led.get("rows")
+        if rows is None:
+            rows = []
+        elif not isinstance(rows, list):
+            rows, bad = [], True
         rows = [r for r in rows if isinstance(r, dict) and isinstance(r.get("phase"), str)
-                and (r["phase"] != "decision" or read_time(r.get("window"), now=float("inf")) is not None)] \
-            if isinstance(rows, list) else []
+                and (r["phase"] != "decision" or read_time(r.get("window"), now=float("inf")) is not None)]
         hold = led.get("hold")
-        if hold:
-            hold = hold if isinstance(hold, dict) else {}
+        if hold is not None:        # any saved hold stays a hold, carrying only readable times
+            if not isinstance(hold, dict):
+                hold, bad = {}, True
             hold = {"since": read_time(hold.get("since")), "at": read_time(hold.get("at"))}
-        return {"rows": rows, "hold": hold or None}
+        if bad and hold is None:
+            hold = {"since": None, "at": None}
+        return {"rows": rows, "hold": hold, "unreadable": bad}
 
     def _save(self, db, project, led, window=None):
         """True when written. The stop file is checked once the write lock is held, immediately before the write, and
@@ -382,7 +395,7 @@ class AutoRelease:
                     return False
             db.execute("INSERT INTO kv(key, value, at) VALUES (?,?,?) "
                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, at=excluded.at",
-                       (f"auto_release:{project}", json.dumps(led), time.time()))
+                       (f"auto_release:{project}", json.dumps({"rows": led["rows"], "hold": led["hold"]}), time.time()))
             if not self.on():
                 db.execute("ROLLBACK")
                 return False
@@ -396,6 +409,8 @@ class AutoRelease:
 
     def _project(self, kv, tdb, p, now):
         led = self.ledger(p, kv)
+        if led["unreadable"]:
+            return          # never write over a ledger that cannot be read: it stays held and unreadable
         facts = self.pipeline.release_facts(p, [], now, db=tdb)
         good, bad = release_log(p, self.deploys_dir)
         # A refused save (the stop file appeared) ends the project's tick: nothing downstream may act on a row that
@@ -493,12 +508,14 @@ class AutoRelease:
             try:
                 led = self.ledger(p)
                 dec = next((r for r in led["rows"] if r["phase"] == "decision"), None)
-                out["projects"][p] = {
-                    "wouldRelease": {k: dec.get(k) for k in ("window", "at", "eligible", "blockers", "items")}
-                    if dec else None,
-                    "held": led["hold"]}
+                body = {"wouldRelease": {k: dec.get(k) for k in ("window", "at", "eligible", "blockers", "items")}
+                        if dec and not led["unreadable"] else None,
+                        "held": led["hold"], "unreadable": led["unreadable"]}
+                json.dumps(body, allow_nan=False)   # a NaN in a stored row falls to the except, not to a 500
+                out["projects"][p] = body
             except Exception as e:  # noqa: BLE001 — a bad saved value must not 500 the whole release page
                 log.warning(json.dumps({"msg": "auto-release ledger unreadable", "project": p,
                                         "error": type(e).__name__}))
-                out["projects"][p] = {"wouldRelease": None, "held": None, "unreadable": True}
+                # "can't confirm", never "nothing held": held with unknown times, unreadable True
+                out["projects"][p] = {"wouldRelease": None, "held": {"since": None, "at": None}, "unreadable": True}
         return out

@@ -627,6 +627,39 @@ class Hold(Base):
                 json.dumps(self.ar.public(["commandcenter"]), allow_nan=False)
                 self.tick(DUE + 60)         # and the worker does not raise
 
+    def test_an_unreadable_ledger_keeps_the_hold_and_says_unreadable(self):
+        """CC-081 review: bad saved JSON read as 'nothing held', so a healthy log line after a failure showed no hold."""
+        for raw in ("not json", "[1]", '{"rows": 5}', '{"rows": [], "hold": 7}', '{"hold": false}'):
+            with self.subTest(raw):
+                self.setUp()
+                self.ready()
+                self.log_line("commandcenter", "releases.jsonl", {"at": "2026-11-11T00:00:00Z", "result": "failed"})
+                self.healthy(when="2026-11-12T00:00:00Z")
+                self.store.db.execute("INSERT OR REPLACE INTO kv(key, value, at) VALUES (?,?,0)",
+                                      ("auto_release:commandcenter", raw))
+                self.tick(DUE + 60)
+                out = self.ar.public(["commandcenter"])["projects"]["commandcenter"]
+                self.assertIsNotNone(out["held"])
+                self.assertTrue(out["unreadable"])
+                self.assertIsNone(out["wouldRelease"])
+                self.assertEqual(self.store.db.execute("SELECT value FROM kv WHERE key=?",
+                                                       ("auto_release:commandcenter",)).fetchone()[0], raw)  # not overwritten
+
+    def test_a_readable_ledger_says_not_unreadable(self):
+        self.ready()
+        self.tick(DUE + 60)
+        self.assertIs(self.ar.public(["commandcenter"])["projects"]["commandcenter"]["unreadable"], False)
+
+    def test_a_nan_inside_a_stored_row_answers_unreadable_not_a_500(self):
+        raw = ('{"rows": [{"phase": "decision", "window": %s, "at": NaN, "eligible": true, "blockers": [], '
+               '"items": [{"x": Infinity}]}], "hold": null}' % W)
+        self.store.db.execute("INSERT OR REPLACE INTO kv(key, value, at) VALUES (?,?,0)",
+                              ("auto_release:commandcenter", raw))
+        out = self.ar.public(["commandcenter"])
+        json.dumps(out, allow_nan=False)
+        self.assertTrue(out["projects"]["commandcenter"]["unreadable"])
+        self.assertIsNotNone(out["projects"]["commandcenter"]["held"])
+
     def test_an_absent_or_unreadable_release_log(self):
         self.assertEqual(autorelease.release_log("commandcenter", self.deploys), (None, None))
         self.log_line("commandcenter", "releases.jsonl", "not json")
