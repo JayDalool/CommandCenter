@@ -68,6 +68,7 @@ DEFAULTS = {
     # string "dry_run" records what a release window would ship; "on" and anything else read as off. It deploys,
     # restarts, approves and rolls back nothing, whatever the value. Off until Jay sets it.
     "auto_release": "off",
+    "budget_holds": False,
     # Onboarding groundwork (ccd/onboarding.py; D-024 proposed): agent registration records, drafts, validation,
     # read-only APIs and the shadow budget report. Off until Jay sets it true; read at start. Records only: it grants
     # nothing, issues no credential and starts no agent.
