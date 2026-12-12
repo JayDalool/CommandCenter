@@ -5,6 +5,7 @@ import datetime
 import json
 import os
 import tempfile
+import threading
 import unittest
 from unittest import mock
 import urllib.parse
@@ -709,6 +710,107 @@ class BareApprovals(ReplyBase):
         self.assertIn("commandcenter", self.n.lead_posts)
         self.assertEqual(self.reply("approve", channel="CCC")["did"], "bare_approval_choice")
         self.assertEqual(self.d.confirmed, [])
+
+    # CC-083 review (d9da4db): a lead relay waits for Slack's acknowledgement while Jay can already see the post.
+    def lead_row(self, author="agent:lead-commandcenter"):
+        self.d.chat = mock.Mock()
+        self.d.chat.get.side_effect = {2: {"id": 2, "conversation": "commandcenter", "author": author,
+                                           "text": "new decision"}}.get
+        self.d.chat.last_lead_at.return_value = None
+
+    def clock_at(self, value):
+        self.now = value
+        self.n.clock = lambda: self.now
+
+    def relay_during(self, then, lose=False):
+        """Run one lead relay, pause it after Slack has the post but before it is acknowledged, run `then()` there."""
+        gate, seen = threading.Event(), threading.Event()
+        real = self.slack.post
+
+        def post(*a, **k):
+            r = real(*a, **k)
+            if seen.is_set():
+                return r   # only the lead's post waits; ccd's own answers go straight through
+            seen.set()
+            gate.wait(5)
+            if lose:
+                raise notify.SlackError("timeout")
+            return r
+
+        self.slack.post = post
+
+        async def go():
+            task = asyncio.create_task(self.n.on_event({"source": "chat", "kind": "chat.reply",
+                                                        "data": {"messageId": 2}}))
+            while not seen.is_set():
+                await asyncio.sleep(0.01)
+            out = await then()
+            gate.set()
+            await task
+            return out
+
+        try:
+            return run(go())
+        finally:
+            self.slack.post = real
+
+    def approve_now(self):
+        return self.n.on_slack({"event": {"type": "message", "user": JAY, "text": "approve", "channel": "CCC",
+                                          "ts": "99.7"}})
+
+    def test_a_pending_acknowledgement_blocks_a_bare_approval(self):
+        self.clock_at(at(12))
+        self.send(self.plan())
+        self.lead_row()
+        self.clock_at(at(12) + 10)
+        result = self.relay_during(self.approve_now)
+        self.assertEqual(result["did"], "bare_approval_choice")
+        self.assertEqual(self.d.confirmed, [])
+        self.assertEqual(self.n.lead_pending, {"commandcenter": 0, "slack:CCC": 0})
+        self.assertEqual(self.reply("approve", channel="CCC")["did"], "bare_approval_choice")
+
+    def test_a_lost_acknowledgement_and_a_restart_still_block_it(self):
+        self.clock_at(at(12))
+        self.send(self.plan())
+        self.lead_row()
+        self.clock_at(at(12) + 10)
+        self.relay_during(self.approve_now, lose=True)
+        self.assertEqual(self.reply("approve", channel="CCC")["did"], "bare_approval_choice")
+        # Stopped mid-relay: the persisted marker alone is enough to refuse after the restart.
+        self.n.store.put("notify:lead_pending", ["commandcenter"])
+        self.n.store.put("notify:lead_posts", {})
+        self.clock_at(at(12) + 20)
+        again = notify.Notifier(self.d, {"notify": {"slack": {"jay_member_id": JAY}}}, slack=self.slack,
+                                clock=lambda: at(12) + 20, env_path=os.path.join(tempfile.mkdtemp(), "none.env"))
+        self.assertEqual(again.lead_posts["commandcenter"], at(12) + 20)
+        self.assertEqual(again.store.get("notify:lead_pending", [])[0], [])
+        again.slack = lambda: self.slack
+        result = run(again.on_slack({"event": {"type": "message", "user": JAY, "text": "approve", "channel": "CCC",
+                                               "ts": "99.8"}}))
+        self.assertEqual(result["did"], "bare_approval_choice")
+        self.assertEqual(self.d.confirmed, [])
+
+    def test_a_fresh_decision_after_the_lead_message_is_approved(self):
+        self.clock_at(at(12))
+        self.send(self.plan())
+        self.lead_row()
+        self.clock_at(at(12) + 10)
+        self.relay_during(self.approve_now, lose=True)
+        self.clock_at(at(12) + 20)
+        self.d.needs_list = []
+        self.send(self.plan("CC-85"))
+        self.assertEqual(self.reply("approve", channel="CCC")["did"], "approved_plan")
+        self.assertEqual(self.d.confirmed, [("CC-85", "plan")])
+
+    def test_ccd_replies_never_block_a_bare_approval(self):
+        self.clock_at(at(12))
+        self.send(self.plan())
+        self.lead_row(author="ccd")
+        self.clock_at(at(12) + 10)
+        result = self.relay_during(self.approve_now)
+        self.assertEqual(result["did"], "approved_plan")
+        self.assertEqual(self.n.lead_pending, {})
+        self.assertEqual(self.d.confirmed, [("CC-83", "plan")])
 
     def test_no_plan_hash_or_shipping_or_client_gate_can_be_approved(self):
         self.n.update_settings({"replyScope": "all"})

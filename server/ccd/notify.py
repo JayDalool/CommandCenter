@@ -919,6 +919,15 @@ class Notifier:
         self.seen = set(seen) if seen is not None else None   # None until the first tick sets a baseline
         self.held = list(self.store.get("notify:held", [])[0] or [])
         self.lead_posts = dict(self.store.get("notify:lead_posts", {})[0] or {})
+        # CC-083: a lead relay marked in flight when ccd stopped may have reached Slack without its acknowledgement, so
+        # a restart treats it as delivered now: bare approvals older than this moment are refused.
+        self.lead_pending = {}         # key -> relays in flight (in memory); the persisted list survives a restart
+        left = self.store.get("notify:lead_pending", [])[0] or []
+        if left:
+            for key in left:
+                self.lead_posts[key] = max(self.lead_posts.get(key, 0), self.clock())
+            self.store.put("notify:lead_posts", self.lead_posts)
+            self.store.put("notify:lead_pending", [])
         self.threads = dict(self.store.get("notify:threads", {})[0] or {})
         self.tickets = dict(self.store.get("notify:tickets", {})[0] or {})    # ticket key -> its thread in Slack
         self.daily = dict(self.store.get("notify:daily", {})[0] or {})
@@ -1992,12 +2001,25 @@ class Notifier:
         except (TypeError, ValueError):
             return 0
 
+    def _lead_pending(self, conversation, project, channel, via):
+        """CC-083: a lead's message is on its way to Slack and not yet acknowledged, so Jay may already see it while
+        ccd cannot yet date it. A bare approval then cannot tell which decision he meant."""
+        keys = [conversation, f"slack:{channel}"]
+        if via == "messages" and conversation == "cto":
+            keys.append(project)
+        return any(self.lead_pending.get(k) for k in keys)
+
+    def _pending_save(self):
+        self.store.put("notify:lead_pending", sorted(k for k, v in self.lead_pending.items() if v))
+
     def _shown_for_bare(self, need, conversation, at, via, channel):
         project, key, gate = need["project"], need["ref"], need["gate"]
         if (self.client(project) or gate in SHIP_GATES or not self.allows(gate, project)
                 or (gate in PLAN_GATES and project in NO_PLAN_REPLY)):
             return None
         chat = getattr(self.d, "chat", None)
+        if self._lead_pending(conversation, project, channel, via):
+            return None
         last_lead = max((chat.last_lead_at(conversation) if chat is not None else None) or 0,
                         self.lead_posts.get(conversation, 0), self.lead_posts.get(f"slack:{channel}", 0))
         if via == "messages" and conversation == "cto":
@@ -2250,18 +2272,41 @@ class Notifier:
             if files:
                 body = f"{body}\n{self.file_list(files, conv)}" if body else self.file_list(files, conv)
         as_ = (who, CTO_ICON if conv == "cto" else LEAD_ICON)
-        if origin:
-            cid, thread = origin["channel"], origin["ts"]
-            posted = await self._reply(cid, thread, body, as_)
-        else:
+        where = None
+        if not origin:
             where = self.conf["cto_channel"] if conv == "cto" else self.conf["channels"][conv] \
                 if self.conf["channels"].get(conv) and not self.client(conv) else "dm"
-            thread = posted = await self.post(where, body, who=as_)
-            cid = (await (self.dm_id() if where == "dm" else self.channel_id(where))) if posted else None
-        if posted and not from_ccd:
-            # A delayed relay can reach Jay after a decision DM even if the original row predates it.
-            self.lead_posts[conv] = self.lead_posts[f"slack:{cid}"] = self.clock()
-            self.store.put("notify:lead_posts", self.lead_posts)
+        keys = []
+        if not from_ccd:
+            # Block bare approvals before the post leaves: the socket loop can read a decision while this relay waits
+            # for Slack's acknowledgement. A lost acknowledgement (post returns None, ccd stops, or the task is
+            # cancelled) leaves the cutoff stamped, never the gap.
+            channel = origin["channel"] if origin else None
+            if channel is None:
+                try:
+                    channel = await (self.dm_id() if where == "dm" else self.channel_id(where))
+                except SlackError:
+                    channel = None   # the post below fails the same way and is treated as uncertain
+            keys = [conv] + ([f"slack:{channel}"] if channel else [])
+            for k in keys:
+                self.lead_pending[k] = self.lead_pending.get(k, 0) + 1
+            self._pending_save()
+        posted = None
+        try:
+            if origin:
+                cid, thread = origin["channel"], origin["ts"]
+                posted = await self._reply(cid, thread, body, as_)
+            else:
+                thread = posted = await self.post(where, body, who=as_)
+                cid = (await (self.dm_id() if where == "dm" else self.channel_id(where))) if posted else None
+        finally:
+            if keys:
+                # Stamped whether or not Slack answered: an unknown outcome refuses bare approvals older than now.
+                for k in keys:
+                    self.lead_posts[k] = self.clock()
+                    self.lead_pending[k] -= 1
+                self.store.put("notify:lead_posts", self.lead_posts)
+                self._pending_save()
         if upload and posted:
             await self.upload_files(cid, thread, files, conv)
 
