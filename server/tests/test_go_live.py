@@ -14,6 +14,24 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "go-live.sh"
 
+
+class RehearsalRunbookTest(unittest.TestCase):
+    def test_step_four_only_initializes_a_new_rehearsal_database(self):
+        runbook = SCRIPT.parents[1] / "docs" / "runbooks" / "go-live-rehearsal.md"
+        step = runbook.read_text(encoding="utf-8").split("\n4. ", 1)[1].split("\n5. ", 1)[0]
+        self.assertIn("Never copy the live `tasks.db`", step)
+        # CC-133: pin the commands so the rehearsal cannot silently regain a live DB input.
+        self.assertEqual(step.count("```bash"), 1)
+        commands = step.split("```bash", 1)[1].split("```", 1)[0]
+        self.assertEqual([line.strip() for line in commands.strip().splitlines()], [
+            "rehearsal_root='/var/tmp/<name>'",
+            'export HOME="$rehearsal_root/home" CCD_DATA_DIR="$rehearsal_root/data"',
+            'mkdir -m 700 -- "$HOME" "$CCD_DATA_DIR" &&',
+            '(umask 077; python3 -I -c \'import sqlite3, sys; sqlite3.connect(sys.argv[1]).execute("VACUUM")\' '
+            '"$CCD_DATA_DIR/tasks.db")',
+        ])
+
+
 GIT_ENV = {
     "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",

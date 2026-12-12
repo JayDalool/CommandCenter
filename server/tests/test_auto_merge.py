@@ -60,8 +60,16 @@ def checked(pl, key, head=HEAD):
     from ccd import flow
     tid = pl.ts._id_of(key)
     crit = [{"id": "c1", "text": "it works", "state": "pass", "by": "agent:user-reviewer", "at": 1.0, "head": head}]
+    # CC-104: and the proof and observation a pass now carries (a stored record is all eligibility reads); a ui
+    # label asks for the desktop and phone views.
+    from ccd import pipeline as pipeline_mod
+    ui = bool(pipeline_mod.policy(pl.ts.get(key)).get("ui"))
+    proof = ([{"ref": "d.png", "kind": "screenshot", "view": "desktop", "bytes": 90, "sha256": "e" * 64},
+              {"ref": "p.png", "kind": "screenshot", "view": "phone", "bytes": 80, "sha256": "f" * 64}] if ui else
+             [{"ref": "out.txt", "kind": "file", "view": None, "bytes": 24, "sha256": "d" * 64}])
     pl._flow_set(tid, time.time(), criteria=crit, user_check={
-        "result": "pass", "head": head, "pr": None, "scope": flow.scope_digest({"criteria": crit, "requirements": []})})
+        "result": "pass", "head": head, "pr": None, "scope": flow.scope_digest({"criteria": crit, "requirements": []}),
+        "ui": ui, "observations": {"c1": "clicked through it and saw it work"}, "proof": proof})
 
 
 class Base(unittest.IsolatedAsyncioTestCase):

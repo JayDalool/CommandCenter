@@ -46,7 +46,7 @@ sys.path[:0] = [str(ROOT / "server")]
 
 import uvicorn  # noqa: E402
 
-from ccd import attachments, chat, config, files, gitops, pty, registry, search, security  # noqa: E402
+from ccd import attachments, chat, config, evidence, files, gitops, pty, registry, search, security  # noqa: E402
 from ccd.api import create_app  # noqa: E402
 from ccd.daemon import Daemon, host_snapshot  # noqa: E402
 from ccd.herdr import Herdr  # noqa: E402
@@ -273,6 +273,8 @@ async def main(reseed):
     store = Store(config.STATE_DIR / "ccd.db")
     tasks = TaskStore(config.DATA_DIR / "tasks.db", config.task_projects(cfg))
     seed(tasks)
+    # CC-104: the dev ccd's proof root sits under its own isolated data dir (CCD_DATA_DIR), never the real one.
+    evidence.prepare_root(cfg["evidence_root"])
     daemon = Daemon(cfg, store, Herdr(fake.path), github_fn=github, host_fn=host_snapshot, git_fn=git,
                     oom_fn=lambda: 0, tasks=tasks)
     token = security.load_or_create_token(config.TOKEN_PATH)

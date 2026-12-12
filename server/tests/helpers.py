@@ -2,8 +2,10 @@
 import asyncio
 import copy
 import os
+import struct
 import tempfile
 import time
+import zlib
 
 PROJECTS = [
     {"key": "samvision", "name": "SamVision", "repo": "JayDalool/SamVisionAI", "path": "/srv/server/apps/samvisionai",
@@ -31,7 +33,8 @@ def cfg(**over):
         p.update(session=p["key"], ui_tests="docs/jay/UI_TESTS.md", actions="docs/jay/MY_ACTIONS.md",
                  links=[], commands=[])
     c.update(reconcile_seconds=0.4, github_seconds=3600, host_seconds=3600, git_seconds=3600,
-             plans_dir=tempfile.mkdtemp(prefix="plans-"), worktree_cleanup=False)
+             plans_dir=tempfile.mkdtemp(prefix="plans-"), worktree_cleanup=False,
+             evidence_root=tempfile.mkdtemp(prefix="evidence-"))     # CC-104: never the real data dir
     c.update(over)
     return c
 
@@ -39,7 +42,8 @@ def cfg(**over):
 def pr(number, title="a pr", ci="SUCCESS", review=None):
     return {"number": number, "title": title, "url": f"https://x/{number}", "isDraft": False, "reviewDecision": review,
             "headRefName": f"b{number}", "headRefOid": f"{number:07d}abc", "updatedAt": "2026-10-02T00:00:00Z",
-            "labels": [], "statusCheckRollup": [{"state": ci}] if ci else []}
+            "labels": [], "statusCheckRollup": [{"state": ci}] if ci else [],
+            "files": [{"path": "server/tests/test_x.py", "changeType": "MODIFIED"}], "filesComplete": True}
 
 
 class FakeGitHub:
@@ -88,3 +92,49 @@ def wait_sync(cond, timeout=5.0, what="condition"):
 
 def new_db():
     return os.path.join(tempfile.mkdtemp(prefix="ccd-db-"), "ccd.db")
+
+
+# ---------- CC-104: synthetic user-check proof ----------
+
+def png_bytes(width, height=4, seed=0, color=2, depth=8):
+    """A valid synthetic PNG (made-up grey bars, no real screen). `seed` makes two files differ."""
+    chunk = lambda t, b: struct.pack(">I", len(b)) + t + b + struct.pack(">I", zlib.crc32(t + b) & 0xFFFFFFFF)  # noqa: E731
+    samples = {0: 1, 2: 3, 4: 2, 6: 4}[color]
+    row = b"\x00" + bytes((x + seed) % 251 for x in range(width * samples * depth // 8))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, depth, color, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(row * height)) + chunk(b"IEND", b""))
+
+
+def put_proof(root, project, key, head, name, data):
+    """Write one proof file the way ccd's reader wants it: private folders, a 0600 file, one link."""
+    d = os.path.join(root, project, key, head)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    for part in (os.path.join(root, project), os.path.join(root, project, key), d):
+        os.chmod(part, 0o700)
+    path = os.path.join(d, name)
+    with open(path, "wb") as f:
+        f.write(data)
+    os.chmod(path, 0o600)
+    return path
+
+
+def make_proof(root, project, key, head, ui=False, seed=0):
+    """The `proof` list a reviewer would send: a desktop and a phone view for UI work (text views for SamVision), else
+    one text output file. Every call with a different `seed` makes different bytes."""
+    tag = f"{key}-{head[:7]}-{seed}"
+    if ui and project == "samvision":
+        for view in ("desktop", "phone"):
+            put_proof(root, project, key, head, f"{view}-{seed}.txt",
+                      f"{head}\n{view} view: 3 rows, 2 filters, made-up data {tag}\n".encode())
+        return [{"view": "desktop", "ref": f"desktop-{seed}.txt"}, {"view": "phone", "ref": f"phone-{seed}.txt"}]
+    if ui:
+        put_proof(root, project, key, head, f"desktop-{seed}.png", png_bytes(1280, seed=seed + 1))
+        put_proof(root, project, key, head, f"phone-{seed}.png", png_bytes(375, seed=seed + 2))
+        return [{"view": "desktop", "ref": f"desktop-{seed}.png"}, {"view": "phone", "ref": f"phone-{seed}.png"}]
+    put_proof(root, project, key, head, f"out-{seed}.txt", f"output {tag}: 3 rows exported\n".encode())
+    return [{"view": None, "ref": f"out-{seed}.txt"}]
+
+
+def seen_marks(ids, tag=""):
+    """["c1=pass:...", ...] with a distinct observation per criterion."""
+    return [f"{i}=pass:clicked through {i} and saw it work {tag}" for i in ids]
