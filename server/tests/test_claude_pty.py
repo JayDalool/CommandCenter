@@ -193,20 +193,31 @@ class ClaudeWriterSlot(ClaudeAttachPty):
             m = self.manager()
             m.claude_grace = 0.5
             s, _ = await m.open("claude:SV")
-            c, _ = m.attach(s)
-            await self.read_until(c, b"ATTACHED")
-            m.detach(s, c)
-            await asyncio.sleep(0.2)
-            c2, _ = m.attach(s)              # came back within the grace: same attach
-            m.detach(s, c2)
-            await asyncio.sleep(1.5)          # nobody watching past the grace: released
-            self.assertNotIn("claude:SV", m.sessions)
-            self.assertIsNone(self.coordinator.poll())
-            # repo shells are not released early
-            r, _ = await m.open("repo:SV")
-            rc, _ = m.attach(r)
-            m.detach(r, rc)
-            await asyncio.sleep(1.0)
-            self.assertIn("repo:SV", m.sessions)
-            await m.close_all()
+            try:
+                c, _ = m.attach(s)
+                self.assertIn(b"ATTACHED", await self.read_until(c, b"ATTACHED"))
+                m.detach(s, c)
+                await asyncio.sleep(0.2)
+                self.assertIs(m.sessions.get("claude:SV"), s)
+                c2, _ = m.attach(s)              # came back within the grace: same attach
+                m.detach(s, c2)
+                # CC-131: the grace timer schedules close, which still has to reap the child.
+                deadline = time.monotonic() + 5
+                while "claude:SV" in m.sessions and time.monotonic() < deadline:
+                    await asyncio.sleep(0.05)
+                self.assertNotIn("claude:SV", m.sessions,
+                                 f"closing={s.closing!r}, clients={len(s.clients)}")
+                self.assertIsNone(self.coordinator.poll())
+                # repo shells are not released early
+                r, _ = await m.open("repo:SV")
+                rc, _ = m.attach(r)
+                m.detach(r, rc)
+                await asyncio.sleep(1.0)
+                self.assertIn("repo:SV", m.sessions)
+            finally:
+                # close_all returns early for a close already in progress (CC-131).
+                await m.close_all()
+                deadline = time.monotonic() + 5
+                while s.closing and not s.ended and time.monotonic() < deadline:
+                    await asyncio.sleep(0.05)
         asyncio.run(run())
