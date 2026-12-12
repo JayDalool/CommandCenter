@@ -783,9 +783,10 @@ What it does **not** hold, said plainly:
 ### Bare approvals (CC-083)
 
 A top-level Slack approval uses the existing Slack member and team checks for Jay. A Messages approval uses
-the existing Developer Unlock session and a Jay-side message. ccd records that proof at send time. Only one
-eligible open gate whose decision DM predates the approval can close. Any newer lead message in the conversation
-forces the decision list. A plan approval is tied to the digest of the shown plan. Merge, deploy, client projects,
+the existing Developer Unlock session and a Jay-side message. ccd records that proof at send time. A bare approval
+closes a decision only when it is the one open decision of any kind in scope (gates, open questions, deploy plans)
+and it was shown. Anything newer or pending by anyone other than ccd (a lead, CTO or agent post), a kind ccd does
+not know, or a read that fails forces the decision list. `approve KEY` names its decision. A plan approval is tied to the digest of the shown plan. Merge, deploy, client projects,
 and SamVision or MFE plans are excluded from bare approvals. SamVision and MFE plan approvals use CommandCenter.
 
 Developer Unlock and these databases share the daemon's Unix-user trust boundary. A process running as Jay can
