@@ -184,7 +184,8 @@ class AutoDeploy:
 
     # ---- notices ----
     def _notice(self, text, severity="warn"):
-        """One Messages note in the project's conversation (Jay and the lead read it) and one event. Keys, commit ids,
+        """One Messages note in the project's lead conversation (Jay and the lead read it; the verifier is not
+        messaged) and one event. Keys, commit ids,
         web names and CI numbers only: no journal text, no reason from a file (F5 of the plan)."""
         try:
             self.event("auto_deploy.notice", text[:300], severity)

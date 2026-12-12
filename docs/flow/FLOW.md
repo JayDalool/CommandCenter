@@ -174,7 +174,7 @@ live today.
 **Auto-deploy policy (CC-128, CommandCenter only, off until Jay turns it on in HQ).** It does not deploy: it changes who
 writes the record. After a Go Live Jay pressed and `scripts/go-live.sh` ran, ccd records `deployed` pass (release check
 healthy) or fail on each CommandCenter ticket that release carried, as `system:auto-deploy`, naming the policy and the
-release. No per-ticket approval is asked. The lead and the verifier get one note per release; the verifier then verifies
+release. No per-ticket approval is asked. The lead gets one Messages note per release (the verifier is not messaged); the verifier then verifies
 as usual, and the verification evidence carries the policy and release. If ccd could not prove the release (no launch
 context, a branch release, a restart in the check window, main moved on a pass, CI not green) it records nothing and
 alerts Jay: record each ticket by hand with `deployed`. Other projects, GYST included, are unchanged. Details and limits:
