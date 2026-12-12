@@ -616,6 +616,14 @@ class Hold(Base):
                     out = self.make(mode).public(["commandcenter"])
                     json.dumps(out, allow_nan=False)
                     self.assertTrue(out["projects"]["commandcenter"]["held"])
+                # inside a stored row's at / items: cleaned out, the page answers, held says unreadable
+                self.store.db.execute("INSERT OR REPLACE INTO kv(key, value, at) VALUES (?,?,0)",
+                                      ("auto_release:commandcenter", '{"rows": [{"phase": "decision", "window": %s, '
+                                       '"at": %s, "items": [{"x": %s}]}], "hold": null}' % (W, bad, bad)))
+                body = self.ar.public(["commandcenter"])["projects"]["commandcenter"]
+                json.dumps(body, allow_nan=False)
+                if "NaN" in bad or "Infinity" in bad or "1e999" in bad:
+                    self.assertEqual(body["held"]["reason"], "unreadable")     # cleaned, and says so
 
     def test_a_bad_saved_ledger_never_breaks_the_page(self):
         for raw in ("not json", "[1]", '{"rows": 5, "hold": 7}', '{"rows": [1, null, {"x": 1}, {"phase": 3}]}',
@@ -639,7 +647,7 @@ class Hold(Base):
                                       ("auto_release:commandcenter", raw))
                 self.tick(DUE + 60)
                 out = self.ar.public(["commandcenter"])["projects"]["commandcenter"]
-                self.assertIsNotNone(out["held"])
+                self.assertEqual((out["held"]["unreadable"], out["held"]["reason"]), (True, "unreadable"))
                 self.assertTrue(out["unreadable"])
                 self.assertIsNone(out["wouldRelease"])
                 self.assertEqual(self.store.db.execute("SELECT value FROM kv WHERE key=?",
@@ -658,7 +666,8 @@ class Hold(Base):
         out = self.ar.public(["commandcenter"])
         json.dumps(out, allow_nan=False)
         self.assertTrue(out["projects"]["commandcenter"]["unreadable"])
-        self.assertIsNotNone(out["projects"]["commandcenter"]["held"])
+        self.assertEqual(out["projects"]["commandcenter"]["held"]["reason"], "unreadable")
+        self.assertIsNone(out["projects"]["commandcenter"]["wouldRelease"])
 
     def test_an_absent_or_unreadable_release_log(self):
         self.assertEqual(autorelease.release_log("commandcenter", self.deploys), (None, None))

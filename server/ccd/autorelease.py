@@ -343,6 +343,20 @@ class AutoRelease:
         except (ValueError, TypeError):     # a saved value that is not JSON reads as absent, never raises
             return default
 
+    @staticmethod
+    def _clean(v):
+        """(v with every non-finite number replaced by None, whether any was). The whole stored structure, at any
+        depth, so a NaN or infinity in a row's at, items or blockers cannot reach the JSON encoder (CC-081 review)."""
+        if isinstance(v, float):
+            return (v, False) if math.isfinite(v) else (None, True)
+        if isinstance(v, dict):
+            pairs = {k: AutoRelease._clean(x) for k, x in v.items()}
+            return {k: a for k, (a, _) in pairs.items()}, any(c for _, c in pairs.values())
+        if isinstance(v, list):
+            items = [AutoRelease._clean(x) for x in v]
+            return [a for a, _ in items], any(c for _, c in items)
+        return v, False
+
     def ledger(self, project, db=None):
         """The saved ledger with every value checked on the way out, and never raising (GET /api/release always
         answers). A ledger that cannot be read (not JSON, not an object, rows or hold of the wrong shape) is not
@@ -363,13 +377,15 @@ class AutoRelease:
             rows, bad = [], True
         rows = [r for r in rows if isinstance(r, dict) and isinstance(r.get("phase"), str)
                 and (r["phase"] != "decision" or read_time(r.get("window"), now=float("inf")) is not None)]
+        rows, cleaned = self._clean(rows)
+        bad = bad or cleaned
         hold = led.get("hold")
         if hold is not None:        # any saved hold stays a hold, carrying only readable times
             if not isinstance(hold, dict):
                 hold, bad = {}, True
             hold = {"since": read_time(hold.get("since")), "at": read_time(hold.get("at"))}
-        if bad and hold is None:
-            hold = {"since": None, "at": None}
+        if bad:     # held, and says why: an object, never null with a flag on the side
+            hold = {**(hold or {"since": None, "at": None}), "unreadable": True, "reason": "unreadable"}
         return {"rows": rows, "hold": hold, "unreadable": bad}
 
     def _save(self, db, project, led, window=None):
@@ -517,5 +533,6 @@ class AutoRelease:
                 log.warning(json.dumps({"msg": "auto-release ledger unreadable", "project": p,
                                         "error": type(e).__name__}))
                 # "can't confirm", never "nothing held": held with unknown times, unreadable True
-                out["projects"][p] = {"wouldRelease": None, "held": {"since": None, "at": None}, "unreadable": True}
+                out["projects"][p] = {"wouldRelease": None, "unreadable": True,
+                                      "held": {"since": None, "at": None, "unreadable": True, "reason": "unreadable"}}
         return out
