@@ -1134,7 +1134,7 @@ class HttpGate(ApiBase):
         ready, skipped = self.daemon.merge_batch("samvision")
         self.assertEqual(([r["key"] for r in ready], [s["key"] for s in skipped]), ([], [a]))
         reason = skipped[0]["reason"]
-        self.assertIn("a commit of only docs and tests needs no check", reason)
+        self.assertIn("a PR whose files are only docs and tests needs no check", reason)
         self.assertNotIn("label", reason)
 
     def test_a_scope_edit_during_the_send_is_an_error_for_gate_and_gateless_tickets_alike(self):

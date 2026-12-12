@@ -202,8 +202,8 @@ never retry the same command unchanged.
 ## Small tickets and the user check by files (CC-112)
 
 A `docs`, `tests` or `chore` label never exempts a PR. A small ticket skips the user check only when ccd has read the
-PR's complete changed-file list at the head being decided and every file is a document (`*.md`, `*.rst`, or a non-UI
-file under `docs/`) or a test. Anything else owes the check: app code, styles, assets, server or CLI code (a server
+PR's complete changed-file list at the head being decided and every file is a document (`*.md`, `*.rst`, or a file under `docs/`, none of them under
+`web/`, `public/`, `static/`, `templates/`, `frontend/` or `ui/`, which are served to people) or a test. Anything else owes the check: app code, styles, assets, server or CLI code (a server
 change can alter what a person sees; the lead may size the ticket down, never relabel it), a rename or copy (the old
 path is not known), a list that is missing, cut short (over 100 files) or read for another head. A new head is read
 again at the next poll and drops the old check and approval. An unread list is not an exemption: the ticket shows
