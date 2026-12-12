@@ -249,7 +249,7 @@ browser does not copy `sessionStorage` into it.
   above.
 - **The terminal and file writes keep short limits.** A remembered session older than 8 hours since the token was
   last typed can still approve and answer, but the live terminal (`WS /api/pty/*`), typing a free-text prompt into a Claude pane
-  (`/api/action/prompt`, which can make that agent run anything) and every file write
+  (`/api/action/prompt`, which can make that agent run anything; `/api/task-room/ask`, which asks the project lead to start a task session) and every file write
   (`/api/files/save|upload|mkdir|rename|duplicate|remove`, `/api/scm/*`) refuse it: 403 `{reenter: true}`, and an
   open terminal closes with code 4412. Typing the token again (`POST /api/developer/unlock` with the same
   `X-CCD-Developer`) re-proves that session in place for another 8 hours. The page sends `reprove: true` for this, so a session locked
@@ -284,7 +284,7 @@ A page cannot mint a code: minting needs both tokens, which only a process runni
 address with a fresh code, which only Command Center's own origin can read.
 
 **What reaches a Claude pane.** Typing into Claude stays a Developer action:
-`POST /api/action/prompt` (DEVELOPER), the terminals (DEVELOPER), and Jay's
+`POST /api/action/prompt` (DEVELOPER), `POST /api/task-room/ask` (DEVELOPER; it asks the project lead to start a task session and never names a pane), the terminals (DEVELOPER), and Jay's
 answers to Claude's questions — `POST /api/tasks/{key}/answers` needs `jay`
 **and** Developer Unlock, and only ever goes to the ticket's EXISTING task
 session (named after the key, e.g. `sv-071`, via herdr `agent.prompt` on an
@@ -774,7 +774,6 @@ What it does **not** hold, said plainly:
   write a stored pass without a `scope` key straight into tasks.db, and it counts as a pass written before CC-116. The
   API never writes one without it.
 
-
 ### Backlog requests from Messages (CC-093)
 
 A GYST or Command Center lead can file a backlog ticket from a same-project message attributed to Jay and received via
@@ -786,3 +785,26 @@ Filing requires a current agent token for the asserted lead scoped to that proje
 For direct Messages sends, ccd marks provenance only while Jay has a valid Developer Unlock session. Generated
 relays and older or unverified rows cannot be used as request sources. Filing a request does not approve
 implementation or any ticket gate.
+
+## User-check proof files (CC-104)
+
+A user check passes only with proof files ccd opened itself, tied to the reviewed head, and an observation per criterion
+kept apart from them. The reader (`ccd/evidence.py`) works under a private evidence root (`evidence_root`, default
+`<data dir>/evidence`, mode 0700, ccd's own user), which only ccd's real startup and the isolated dev startup create;
+the CLI copies a reviewer's files in but never creates it. Per file: descriptor-relative, no-follow traversal, regular,
+own-uid, single-link, at most 10 files, 8 MB each and 40 MB together, stat compared before and after the read, bytes
+hashed as read, JPEG, blank and unsupported data refused. PNGs are checked for framing, CRCs, dimensions (1280 or 375
+CSS pixels at device scale 1 to 3), at most 4096 chunks and a capped inflation (64 MiB a file, 128 MiB a check); only one
+file's bytes are in memory at a time. The files are opened before the database transaction; stage, PR, full head, scope
+and cross-ticket reuse are rechecked inside it. Eligibility afterwards reads the stored record only.
+
+What it does **not** give, said plainly:
+
+- **Authorship.** Every seat runs as the same operating-system user. The proof is bytes ccd read and bound to a head,
+  not who wrote them and not a guarantee that a screenshot tells the truth.
+- **SamVision's own merge gate** does not consult ccd. A different ticket with no user check for the same PR remains
+  CC-112's scope.
+- **Privacy.** Proof is private to ccd's user and holds made-up data only (SamVision: text views, never an image or a
+  property record). Jay removes a ticket's proof folder after the ticket is Done; ccd never deletes it.
+- **Upgrade.** Passes recorded before CC-104 have no proof and are held at the guards ("proof owed"); nothing is
+  demoted or rewritten at the upgrade and no poll moves a row (answer 291).

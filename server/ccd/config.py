@@ -87,6 +87,9 @@ DEFAULTS = {
     "chat_start_leads": False,
     "chat_cto_root": "",
     "chat_cto_model": "opus",
+    # CC-104: user-check proof (ccd/evidence.py): <evidence_root>/<project>/<KEY>/<PR head>/<file>. Private (0700),
+    # prepared by ccd's startup only. Operational screenshots and output, never secrets or real customer data.
+    "evidence_root": str(DATA_DIR / "evidence"),
 }
 
 # The only project fields that may leave the server.

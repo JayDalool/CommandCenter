@@ -57,6 +57,7 @@ query($owner: String!, $name: String!, $ref: String!) {
         number title url isDraft reviewDecision mergeable baseRefName headRefName headRefOid updatedAt
         labels(first: 20) { nodes { name } }
         commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+        files(first: 100) { totalCount nodes { path changeType } }
       }
     }
     merged: pullRequests(states: MERGED, first: 30, orderBy: {field: UPDATED_AT, direction: DESC}) {
@@ -74,6 +75,17 @@ query($owner: String!, $name: String!, $ref: String!) {
 
 def _labels_of(node):
     return [{"name": l["name"]} for l in ((node.get("labels") or {}).get("nodes") or []) if l]
+
+
+def _files_of(node):
+    """The PR's changed files from the same query as its head, so they belong to that head (CC-104 c7: the user
+    check's proof requirement reads them). Absent when GitHub did not send them; filesComplete is False past 100."""
+    f = node.get("files")
+    if not isinstance(f, dict):
+        return {}
+    files = [{"path": x["path"], "changeType": str(x.get("changeType") or "")} for x in f.get("nodes") or []
+             if isinstance(x, dict) and isinstance(x.get("path"), str)]
+    return {"files": files, "filesComplete": f.get("totalCount") == len(files)}
 
 
 def _rollup_list(state):
@@ -114,7 +126,7 @@ def reshape(data):
                     "reviewDecision": n.get("reviewDecision"), "mergeable": n.get("mergeable"),
                     "headRefName": n["headRefName"], "baseRefName": n.get("baseRefName"),
                     "headRefOid": n["headRefOid"], "updatedAt": n["updatedAt"], "labels": _labels_of(n),
-                    "statusCheckRollup": _rollup_list(state)})
+                    "statusCheckRollup": _rollup_list(state), **_files_of(n)})
     return {
         "issues": issues,
         "prs": prs,

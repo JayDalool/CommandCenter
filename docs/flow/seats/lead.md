@@ -70,6 +70,12 @@ or merges the ticket; every other PR for it, key-led included, is ignored.
   ready skips one in another repository: Jay merges it there by hand.
 - The actor on `link` is self-asserted, as on `intake`: only you or Jay run it.
 
+## Split multi-PR work at plan time (CC-075)
+
+- Work that needs several PRs is split into child tickets when it is planned, not after the first merge. The parent keeps the last slice.
+- After a ticket's reviewed PR merges, a review or user check on another PR of that ticket returns 409. Open a new ticket with `intake --parent <KEY>` (a child uses its parent's key).
+- The one exception is a fix after a failed verification of that merge, which stays on the same ticket. It ends when a later verification passes, or when a later reviewed fix merges and becomes the new anchor.
+
 ## When a review sends it back (round 1)
 
 A failed user check or a code review asking for changes in round 1 is not Jay's to hear about. You do this:

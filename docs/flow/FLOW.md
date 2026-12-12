@@ -107,6 +107,7 @@ rounds.
 | Blast radius and required tests | tech-reviewer |
 | Screenshots: before (investigator), after (user-reviewer) | `pipeline_cli evidence` |
 | Criteria results | user-reviewer only |
+| User-check proof files (opened by ccd, per head) and one observation per criterion, kept apart (CC-104) | user-reviewer, `pipeline_cli user-check --proof` |
 | Closing note | lead |
 | History: who had it, when, what they handed over | ccd, from the event trail |
 
@@ -126,6 +127,10 @@ question through the existing AskUserQuestion path. File the request once Jay ha
 - When the last child closes and the parent is otherwise finished, the parent waits for its lead's closing note.
   Nothing closes it automatically.
 - `blocks` stays for order between tickets that are not parent and child.
+- **One reviewed PR per ticket (CC-075).** Work split into several PRs is split at plan time into child tickets; the
+  parent keeps the last slice. Once a ticket's reviewed PR has merged, a review or user check on any other PR of that
+  ticket is refused with 409 that names the merged PR and the `intake --parent` route. A fix after that merge is a new
+  ticket, never a rework of the parent. The one exception: a fix after a failed verification of the anchor stays on the same ticket. The exception ends when a later verification passes, or when a later reviewed fix merges and becomes the anchor. A stray unreviewed merge does not change which PR was reviewed.
 
 ## Limits that stop half-finished work
 

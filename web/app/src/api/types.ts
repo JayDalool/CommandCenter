@@ -783,3 +783,15 @@ export interface DevDevice {
   id: string; label: string; kind: "plain" | "ssh" | "remember"; remembered: boolean;
   createdAt: number; lastUsedAt: number; expiresAt: number; current: boolean;
 }
+
+/** One HQ QC card (CC-122): a feature shipped to live, with Jay's latest pass or fail. */
+export interface QcCard {
+  key: string; title: string; version: string;
+  link: string;        // the feature's UI_TESTS link ("#/..."), or the ticket when there is none
+  ticketLink: string;  // "#/tasks/KEY"
+  changed: string; shippedAt: string; releaseNote: string; uiLink: string;
+  steps: string; expected: string;
+  evidence: { userCheck: string; screenshots: string[] };
+  result: "open" | "pass" | "fail"; note: string; sent: boolean; closed: boolean;
+}
+export interface QcState { live: { stamp: string | null; sha: string | null }; cards: QcCard[] }

@@ -2,6 +2,7 @@
 check, the closing note, WIP limits, children before parents, stale tickets, and the flow / handoffs read shapes."""
 import datetime
 import json
+import tempfile
 import unittest
 from unittest import mock
 from zoneinfo import ZoneInfo
@@ -9,6 +10,7 @@ from zoneinfo import ZoneInfo
 from ccd import flow, pipeline, pipeline_cli, tasks
 from ccd.pipeline import Pipeline
 from ccd.tasks import TaskError, TaskStore
+from tests.helpers import make_proof, seen_marks
 
 PROJECTS = [{"key": "samvision", "name": "SamVision", "prefix": "SV"}, {"key": "gyst", "name": "GYST", "prefix": "GYST"}]
 PLAN = {"summary": "Show the valuation comparison", "approach": "new view", "reproduced": "yes",
@@ -22,6 +24,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.ts = TaskStore(":memory:", PROJECTS)
         self.pl = Pipeline(self.ts)
+        self.pl.evidence_root = tempfile.mkdtemp(prefix="ev-")      # CC-104: a private root, synthetic files only
 
     def ticket(self, project="samvision", description="Comps table is empty for sold homes", **fields):
         return self.ts.create(project, "Valuation comparison", description=description, **fields)[0]["key"]
@@ -32,7 +35,9 @@ class Base(unittest.TestCase):
         return k
 
     def pr(self, head=HEAD):
-        return {"ref": "JayDalool/SamVisionAI#1", "head": head, "ciGreen": True, "draft": False}
+        # CC-104 c7: the changed files at this head (a test file: no UI work), as the poll reads them.
+        return {"ref": "JayDalool/SamVisionAI#1", "head": head, "ciGreen": True, "draft": False,
+                "files": [{"path": "server/tests/test_x.py", "changeType": "MODIFIED"}], "filesComplete": True}
 
     def planned(self, size="standard", **fields):
         k = self.sized(size, **fields)
@@ -50,10 +55,20 @@ class Base(unittest.TestCase):
         self.pl.start(k, f"{k}-valuation", WT + k, "agent:coordinator")
         self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="PR #1 is open")
 
-    def passed(self, k, head=HEAD):
-        ids = [c["id"] for c in self.pl.work(k)["criteria"]]
-        return self.pl.user_check(k, "pass", head, "agent:user-reviewer", "tried both", {i: "pass" for i in ids},
-                                  pr=self.pr(head), session="ur-1")
+    seed = 0
+
+    def proof(self, k, head=HEAD, ui=False):
+        Base.seed += 1      # each call makes bytes no other proof has had (the same bytes are another ticket's)
+        return make_proof(self.pl.evidence_root, self.ts.get(k)["project"], k, head, ui=ui, seed=Base.seed)
+
+    def marks(self, k, tag=""):
+        return seen_marks([c["id"] for c in self.pl.work(k)["criteria"]], tag)
+
+    def passed(self, k, head=HEAD, ui=None):
+        if ui is None:      # a label or flag that puts UI work on the route asks for the two views
+            ui = bool(pipeline.policy(self.ts.get(k)).get("ui"))
+        return self.pl.user_check(k, "pass", head, "agent:user-reviewer", "tried both", self.marks(k),
+                                  pr=self.pr(head), session="ur-1", proof=self.proof(k, head, ui))
 
     def status(self, k):
         return self.ts.get(k)["status"]
@@ -1033,6 +1048,205 @@ class UserCheck(Base):
         self.refused(409, self.pl.user_check, k, "pass", HEAD, "agent:user-reviewer", "ok", pr=self.pr(), session="u")
 
 
+class ReviewedMerge(Base):
+    """CC-075: after a ticket's reviewed PR merged, a review or user check on another PR is refused (409) and
+    the message names the anchor and the intake route. A stray unreviewed merge does not anchor anything, and a
+    failed verification of the anchor is the one exception (the fix stays on the ticket)."""
+    B = "JayDalool/SamVisionAI#2"
+
+    def pr_b(self, head=HEAD2):
+        return dict(self.pr(head), ref=self.B)
+
+    def refused_by_guard(self, fn, *a, **kw):
+        msg = self.refused(409, fn, *a, **kw)
+        self.assertIn(self.pr()["ref"], msg)
+        self.assertIn("intake --parent", msg)
+        return msg
+
+    def merged_reviewed(self, k):
+        self.in_review(k)
+        self.passed(k)
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr=self.pr())
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="PR merged")
+        self.pl.merged(k, self.pr()["ref"], "f" * 40)
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="rework")
+
+    def merge_row(self, k):
+        return self.pl._row(self.ts._id_of(k))["merge"]
+
+    def test_a_second_pr_after_the_reviewed_merge_is_refused_and_names_the_anchor(self):
+        k = self.approved()
+        self.merged_reviewed(k)
+        self.refused_by_guard(self.pl.user_check, k, "pass", HEAD2, "agent:user-reviewer", "ok", pr=self.pr_b(),
+                              session="ur-1")
+        self.refused_by_guard(self.pl.review, k, "APPROVE", HEAD2, "agent:reviewer", session="cr-2", pr=self.pr_b())
+
+    def test_request_changes_on_the_second_pr_is_refused_and_changes_nothing(self):
+        k = self.approved()
+        self.merged_reviewed(k)
+        before = self.pl.work(k)
+        self.refused_by_guard(self.pl.review, k, "REQUEST_CHANGES", HEAD2, "agent:reviewer",
+                              [{"summary": "fix the row", "category": "code"}], session="cr-2", pr=self.pr_b())
+        after = self.pl.work(k)
+        for key in ("review", "criteria", "userCheck", "roles", "findings"):
+            self.assertEqual(after.get(key), before.get(key), key)
+        self.assertEqual(self.merge_row(k)["reviewedPr"], self.pr()["ref"])
+
+    def test_no_visible_pr_is_refused_after_the_reviewed_merge(self):
+        k = self.approved()
+        self.merged_reviewed(k)
+        self.refused_by_guard(self.pl.review, k, "APPROVE", HEAD2, "agent:reviewer", session="cr-2", pr=None)
+
+    def test_the_anchor_survives_a_stray_unreviewed_merge(self):
+        k = self.approved()
+        self.merged_reviewed(k)
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="stray merged")
+        self.pl.merged(k, self.B, "e" * 40)
+        m = self.merge_row(k)
+        self.assertEqual((m["pr"], m["reviewed"], m["reviewedPr"]), (self.B, False, self.pr()["ref"]))
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="rework")
+        self.refused_by_guard(self.pl.review, k, "APPROVE", HEAD2, "agent:reviewer", session="cr-2", pr=self.pr_b())
+
+    def test_an_unreviewed_merge_anchors_nothing_and_the_next_pr_is_accepted(self):
+        k = self.approved()
+        self.in_review(k)
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="PR merged")
+        self.pl.merged(k, self.pr()["ref"], "f" * 40)
+        m = self.merge_row(k)
+        self.assertFalse(m["reviewed"])
+        self.assertIsNone(m["reviewedPr"])
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="rework")
+        t, _, _ = self.pl.review(k, "REQUEST_CHANGES", HEAD2, "agent:reviewer",
+                                 [{"summary": "fix the row", "category": "code"}], session="cr-2", pr=self.pr_b())
+        self.assertEqual(t["status"], "IN_REVIEW")     # accepted (not 409): the unreviewed merge anchored nothing
+
+    def test_a_legacy_merge_record_with_the_reviewed_pr_still_anchors(self):
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr=self.pr())
+        self.pl.db.execute("UPDATE ticket_work SET merge=? WHERE ticket_id=?",
+                           (json.dumps({"pr": self.pr()["ref"], "sha": "f" * 40, "at": "2026-12-04T10:00:00Z"}),
+                            self.ts._id_of(k)))
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="rework")
+        self.refused_by_guard(self.pl.review, k, "APPROVE", HEAD2, "agent:reviewer", session="cr-2", pr=self.pr_b())
+
+    def test_a_legacy_merge_record_with_a_stray_merge_carries_the_legacy_anchor(self):
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr=self.pr())
+        self.pl.db.execute("UPDATE ticket_work SET merge=? WHERE ticket_id=?",
+                           (json.dumps({"pr": self.pr()["ref"], "sha": "f" * 40, "at": "2026-12-04T10:00:00Z"}),
+                            self.ts._id_of(k)))
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="stray merged")
+        self.pl.merged(k, self.B, "e" * 40)
+        self.assertEqual(self.merge_row(k)["reviewedPr"], self.pr()["ref"])
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="rework")
+        self.refused_by_guard(self.pl.review, k, "APPROVE", HEAD2, "agent:reviewer", session="cr-2", pr=self.pr_b())
+
+    def test_a_legacy_merge_record_for_another_pr_anchors_nothing(self):
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr=self.pr())
+        self.pl.db.execute("UPDATE ticket_work SET merge=? WHERE ticket_id=?",
+                           (json.dumps({"pr": self.B, "sha": "e" * 40, "at": "2026-12-04T10:00:00Z"}),
+                            self.ts._id_of(k)))
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="rework")
+        t, _, _ = self.pl.review(k, "REQUEST_CHANGES", HEAD2, "agent:reviewer",
+                                 [{"summary": "fix the row", "category": "code"}], session="cr-2", pr=self.pr_b())
+        self.assertEqual(t["status"], "IN_REVIEW")
+
+    def test_a_failed_verification_of_the_anchor_lets_the_fix_stay_on_the_ticket(self):
+        k = self.approved()
+        self.merged_reviewed(k)
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="verify")
+        t, _, _ = self.pl.verify(k, "fail", "health 500", "agent:verifier")
+        self.assertEqual(t["status"], "BLOCKED")
+        self.pl.rework(k, "fix the 500", "agent:coordinator")
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="fix PR open")
+        t, _, _ = self.pl.review(k, "REQUEST_CHANGES", HEAD2, "agent:reviewer",
+                                 [{"summary": "fix the row", "category": "code"}], session="cr-2", pr=self.pr_b())
+        self.assertEqual(t["status"], "IN_REVIEW")     # accepted: the failed verification lifts the guard
+
+    def test_a_later_reviewed_fix_pr_becomes_the_anchor_so_the_exception_expires(self):
+        k = self.approved()
+        self.merged_reviewed(k)
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="verify")
+        t, _, _ = self.pl.verify(k, "fail", "health 500", "agent:verifier")
+        self.assertEqual(t["status"], "BLOCKED")
+        self.pl.rework(k, "fix the 500", "agent:coordinator")
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="fix PR open")
+        self.pl.user_check(k, "pass", HEAD2, "agent:user-reviewer", "tried both", self.marks(k),
+                           pr=self.pr_b(), session="ur-2", proof=self.proof(k, HEAD2))
+        self.pl.review(k, "APPROVE", HEAD2, "agent:reviewer", session="cr-3", pr=self.pr_b())
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="fix PR merged")
+        self.pl.merged(k, self.B, "d" * 40)
+        self.assertEqual(self.merge_row(k)["reviewedPr"], self.B)
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="rework")
+        self.refused_by_guard_for(self.pl.review, k, "APPROVE", "JayDalool/SamVisionAI#3", HEAD2,
+                                  "agent:reviewer", session="cr-4", pr={"ref": "JayDalool/SamVisionAI#3",
+                                  "head": HEAD2, "ciGreen": True, "draft": False}, anchor=self.B)
+
+    def refused_by_guard_for(self, fn, k, verdict, ref, head, actor, session, pr, anchor):
+        msg = self.refused(409, fn, k, verdict, head, actor, session=session, pr=pr)
+        self.assertIn(anchor, msg)
+        self.assertIn("intake --parent", msg)
+        return msg
+
+    def test_a_later_passing_verification_ends_the_exception(self):
+        k = self.approved()
+        self.merged_reviewed(k)
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="verify")
+        t, _, _ = self.pl.verify(k, "fail", "health 500", "agent:verifier")
+        self.assertEqual(t["status"], "BLOCKED")
+        self.pl.rework(k, "fix the 500", "agent:coordinator")
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="fix PR merged")
+        t, _, _ = self.pl.verify(k, "pass", "looks fine", "agent:verifier")
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="rework")
+        self.refused_by_guard_for(self.pl.review, k, "REQUEST_CHANGES", "JayDalool/SamVisionAI#2", HEAD2,
+                                  "agent:reviewer", session="cr-5", pr=self.pr_b(), anchor=self.pr()["ref"])
+
+    def test_a_pinned_reviewed_merge_moves_the_anchor(self):
+        k = self.approved()
+        self.merged_reviewed(k)                                    # anchor: PR A
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="verify")
+        self.pl.verify(k, "fail", "health 500", "agent:verifier")  # the exception applies to the fix PR
+        self.pl.rework(k, "fix the 500", "agent:coordinator")
+        with mock.patch.object(self.pl, "_pin_of", return_value=self.B), \
+                mock.patch.object(self.pl, "pins", return_value={self.B.lower(): k}):
+            self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="fix PR open")
+            self.pl.user_check(k, "pass", HEAD2, "agent:user-reviewer", "tried both", self.marks(k),
+                               pr=self.pr_b(), session="ur-2", proof=self.proof(k, HEAD2))
+            self.pl.review(k, "APPROVE", HEAD2, "agent:reviewer", session="cr-3", pr=self.pr_b())
+            self.pl.pin_merged(k, self.B, HEAD2, "d" * 40)
+        self.assertEqual(self.merge_row(k)["reviewedPr"], self.B)
+
+    def test_a_plain_block_in_verifying_keeps_the_refusal(self):
+        k = self.approved()
+        self.merged_reviewed(k)
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="verify")
+        self.pl.block(k, "waiting on Jay", "agent:coordinator")
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="unblocked")
+        self.refused_by_guard(self.pl.review, k, "APPROVE", HEAD2, "agent:reviewer", session="cr-2", pr=self.pr_b())
+
+    def test_a_child_names_its_parent_in_the_refusal(self):
+        parent = self.ticket()
+        child = self.approved()
+        self.ts.update(child, {"parent": parent}, "jay")
+        self.in_review(child)
+        self.passed(child)
+        self.pl.review(child, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr=self.pr())
+        self.ts.update(child, {"status": "VERIFYING"}, "system:automation", trigger="PR merged")
+        self.pl.merged(child, self.pr()["ref"], "f" * 40)
+        self.ts.update(child, {"status": "IN_REVIEW"}, "system:automation", trigger="rework")
+        msg = self.refused(409, self.pl.review, child, "APPROVE", HEAD2, "agent:reviewer", session="cr-2",
+                           pr=self.pr_b())
+        self.assertIn(f"intake --parent {parent}", msg)
+        self.assertNotIn(f"intake --parent {child}", msg)
+
+
 class Closing(Base):
     def verified(self, k):
         self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="PR merged")
@@ -1359,3 +1573,54 @@ class Cli(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BaseChangedAlert(Base):
+    """CC-110: a delivery PR (approved at its head, or pinned) whose base is not the project branch raises one
+    pipeline.base_changed per (PR, base, stage). Only the GitHub poll writes it; the merge decision is untouched."""
+    B = "JayDalool/SamVisionAI#5"
+
+    def test_approved_at_head_needs_the_latest_review_to_be_an_approve_at_that_head(self):
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        self.assertFalse(self.pl.approved_at_head(k, HEAD, self.B))
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr={"ref": self.B, "head": HEAD, "ciGreen": True, "draft": False})
+        self.assertTrue(self.pl.approved_at_head(k, HEAD, self.B))
+        self.assertFalse(self.pl.approved_at_head(k, "1" * 40, self.B), "a new head is not approved")
+        self.assertFalse(self.pl.approved_at_head(k, "", self.B), "no head, no approval")
+
+    def test_one_event_per_pr_base_and_stage(self):
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        _, _, ev = self.pl.base_changed(k, self.B, "feature/x", "main", "before_merge")
+        self.assertEqual([e[0] for e in ev], ["pipeline.base_changed"])
+        self.assertEqual(ev[0][2], {"pr": self.B, "base": "feature/x", "target": "main", "stage": "before_merge"})
+        _, _, again = self.pl.base_changed(k, self.B, "feature/x", "main", "before_merge")
+        self.assertEqual(again, [], "a second poll writes nothing")
+        _, _, after = self.pl.base_changed(k, self.B, "feature/x", "main", "after_merge")
+        self.assertEqual([e[2]["stage"] for e in after], ["after_merge"], "the merge stage is a separate event")
+
+    def test_a_repeat_poll_writes_nothing_and_leaves_the_ticket_untouched(self):
+        # CC-110 review: a repeat base-change poll must not open the write transaction (it used to touch updated_at
+        # and insert a work row on every poll).
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        self.pl.base_changed(k, self.B, "feature/x", "main", "before_merge")
+        before = self.ts.get(k)["updatedAt"] if "updatedAt" in self.ts.get(k) else None
+        before_row = self.ts.db.execute("SELECT COUNT(*) FROM ticket_work").fetchone()[0]
+        self.pl.base_changed(k, self.B, "feature/x", "main", "before_merge")
+        self.assertEqual(self.ts.db.execute("SELECT COUNT(*) FROM ticket_work").fetchone()[0], before_row)
+        if before is not None:
+            self.assertEqual(self.ts.get(k)["updatedAt"], before, "a repeat poll does not touch the ticket")
+
+    def test_the_merge_decision_is_unchanged_by_the_alert(self):
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr={"ref": self.B, "head": HEAD, "ciGreen": True, "draft": False})
+        self.pl.base_changed(k, self.B, "feature/x", "main", "before_merge")
+        self.assertEqual(self.pl.merged_pr(k), None, "an alert records no merge")
+        self.assertTrue(self.pl.approved_at_head(k, HEAD, self.B), "the approval itself is unchanged")

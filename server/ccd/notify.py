@@ -68,7 +68,7 @@ import urllib.request
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import registry
+from . import github, registry
 from .pipeline import plan_digest, unshown
 from .releasemail import ReleaseMail
 from .security import redact
@@ -152,7 +152,9 @@ SEEN_EVENTS_MAX = 500
 IDS_REFRESH_S = 60              # at most one re-read of the channel list a minute per unknown channel
 ALERT_KINDS = ("pr.opened", "pr.closed", "ci.main_changed", "pr.ci_changed", "task.pipeline")
 PIPELINE_ALERTS = {"pipeline.merged": "merged", "pipeline.auto_merged": "auto-merged", "pipeline.deployed": "deployed",
-                   "pipeline.done": "done", "pipeline.auto_merge_failed": "auto-merge failed"}
+                   "pipeline.done": "done", "pipeline.auto_merge_failed": "auto-merge failed",
+                   "pipeline.base_changed": "base changed"}  # CC-110
+MERGE_NOTICES = frozenset({"pipeline.merged", "pipeline.auto_merged", "pipeline.auto_merge_failed"})
 # Who posts a ticket's steps in its Slack thread: the seat of the actor that recorded the step (pipeline_cli
 # --role), with its icon. Anything else (Jay, ccd's own GitHub poll) posts as the app itself.
 SEATS = {"agent:coordinator": ("Lead", ":compass:"), "agent:planner": ("Investigator", ":mag:"),
@@ -637,6 +639,20 @@ def esc(text):
     """Untrusted text (agent-set reasons, question text, lead replies, PR titles) as plain Slack text: no
     <!channel>, no mentions, no links that look like ccd's own."""
     return str(text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def one_line(text):
+    # CC-119: the verifier found that Slack escaping leaves control characters in merge notices.
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", str(text or "")).strip()
+
+
+def merge_notice_text(kind, text):
+    line = one_line(text)
+    if kind == "pipeline.auto_merge_failed":
+        # Keep the merge head without publishing gh stderr, which can name client paths.
+        summary = re.match(r"auto-merge failed at [0-9a-f]{7}(?=:|$)", line)
+        line = summary[0] if summary else "auto-merge failed"
+    return esc(line)
 
 
 def _digest(text):
@@ -1263,7 +1279,8 @@ class Notifier:
                 return None
             if self.client(proj):
                 return f"{esc(ev.get('ref'))} {what}"
-            return esc(ev.get("text"))
+            text = ev.get("text")
+            return merge_notice_text(data.get("kind"), text) if data.get("kind") in MERGE_NOTICES else esc(text)
         if self.client(proj):
             return f"{esc(ev.get('ref') or '')} {kind}".strip()
         return esc(ev.get("text"))
@@ -1333,8 +1350,9 @@ class Notifier:
         root = await self._ticket_thread(key, ev.get("project"), chan)
         if root is None:
             return
-        body = esc(text)
-        if data.get("kind") == "pipeline.questions":
+        kind = data.get("kind")
+        body = merge_notice_text(kind, text) if kind in MERGE_NOTICES else esc(text)
+        if kind == "pipeline.questions":
             # The questions themselves, not only "Claude needs 1 answer": Jay answers where he reads them, and a
             # bare pick in this thread answers exactly these (ticket_pick).
             mine = [x for x in self.open_by_id(ev.get("project")).values() if x[1] == key]
@@ -1451,6 +1469,68 @@ class Notifier:
             if not self.client(key):
                 await self.post(chan, self.tech_summary(key, now))
         return True
+
+    # ----- evening merge list (CC-084) -----
+
+    MERGE_LIST_AT = "18:00"
+    # c1 fixes the evening at America/Winnipeg, not at the configurable notification timezone: with another
+    # setting the schedule and the once-a-day key would otherwise move (CC-084 review).
+    MERGE_LIST_SETTINGS = {"timezone": "America/Winnipeg"}
+    MERGE_LIST_MAX = 3500       # under POST_LIMIT, so post() never cuts a line or a link in half
+
+    def merge_list_text(self):
+        """One line per PR Jay can merge now, or None when there is none. Uses the daemon's own merge_batch (the
+        Ready to merge press), not the Needs Jay queue: that queue swaps a gate for an open question and carries
+        the gate reason, not the title. Read-only: it never merges, approves or touches a ticket (Jay merges)."""
+        rows = []
+        for p in self.d._projects():
+            if registry.paused(p["key"]):
+                # The Merge ready dialog hides a paused project (Merge.tsx; api.py reads the same registry flag),
+                # so the digest must not offer what Jay cannot press (CC-084).
+                continue
+            try:
+                ready, _ = self.d.merge_batch(p["key"])
+            except Exception as e:  # noqa: BLE001 — one project's failure must not hide the others
+                self._fail("merge list " + str(p.get("key")), e)  # CC-127: the exception itself, as the other sinks pass it
+                continue
+            for r in ready:
+                if self.client(p["key"]):
+                    # A client project's details stay in CommandCenter, as in need_text().
+                    rows.append(f"- {esc(r['key'])} (client project: details in CommandCenter)")
+                    continue
+                pr = r.get("pr")
+                url = github.pr_ref_url(pr) if pr else None
+                tail = f" <{url}|{esc(pr)}>" if url else (f" {esc(pr)}" if pr else "")
+                rows.append(f"- {esc(r['key'])} {esc(str(r.get('title') or '')[:90])}{tail}")
+        if not rows:
+            return None
+        head = f"{len(rows)} PR{'s' if len(rows) != 1 else ''} ready to merge:\n"
+        if len(head) + sum(len(x) + 1 for x in rows) <= self.MERGE_LIST_MAX:
+            return head + "\n".join(rows)
+        # One DM, whole lines only; the rest is named by count and points at the full list in CommandCenter.
+        kept, size = [], len(head) + 90
+        for line in rows:
+            if size + len(line) + 1 > self.MERGE_LIST_MAX:
+                break
+            kept.append(line)
+            size += len(line) + 1
+        return (head + "\n".join(kept) + f"\n+{len(rows) - len(kept)} more: the full list is under Merge ready "
+                "in CommandCenter")
+
+    async def merge_list(self):
+        """The 18:00 Winnipeg DM. Marked sent for the day before it is posted, so a restart or a second tick that
+        evening never sends it again; nothing ready (or quiet hours) sends nothing."""
+        now = self.clock()
+        if not due(self.MERGE_LIST_SETTINGS, self.MERGE_LIST_AT, self.daily.get("mergeList"), now):
+            return False
+        self.daily["mergeList"] = local_day(self.MERGE_LIST_SETTINGS, now)
+        self.store.put("notify:daily", self.daily)
+        # Quiet hours win (Jay, Messages #340): the day is already marked sent above, so a list that falls in quiet
+        # hours is skipped for that evening, not held until they end. Merge ready in Command Center shows the same list.
+        text = self.merge_list_text()
+        if text is None or in_quiet(self.settings, now):
+            return False
+        return bool(await self.post("dm", text))
 
     # ----- Jay's replies -----
 
@@ -2104,6 +2184,7 @@ class Notifier:
                 await self.check_needs()
                 if self.settings["slack"]:
                     await self.summaries()
+                    await self.merge_list()
             except Exception as e:  # noqa: BLE001 — notifications never take ccd down
                 self._fail("notify tick", e)
         if self.settings["releaseMail"]:

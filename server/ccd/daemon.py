@@ -183,8 +183,9 @@ MERGE_TEMPLATE = (
     "Jay approved exactly these PRs at exactly these heads. For each one, in order:\n"
     "1. Check: the ticket is still Ready to Merge (python -m ccd.pipeline_cli work <KEY>) and still eligible to "
     "merge, which its user check decides by its current route (flow.route in that output): a route with no userCheck stage needs none; on a "
-    "route that has it, the check passed at exactly the approved head with every criterion marked pass, except "
-    "that a pass recorded before criteria were marked with it counts at that head as it always did. A label that "
+    "route that has it, the check passed at exactly the approved head with every criterion marked pass, one "
+    "observation each and proof files ccd opened (CC-104); a pass recorded before proof existed has none and does "
+    "not count: it is held with proof owed, so skip it and say so. A label that "
     "puts a user check on its route (e.g. ui) makes the existing pass subject to that route's check, and a pass "
     "still eligible under the current rule stays valid (a pass from before scoping is told apart by its absent "
     "scope key); a real edit of criteria, requirements or stored size drops the approval and Jay's merge OK, and "
@@ -345,6 +346,9 @@ class Daemon(LeadChat, HqDaemon):
         self.releases = release_mod.Release(cfg.get("release_path") or STATE_DIR / "release.json")
         if self.pipeline is not None:
             self.pipeline.releases = self.releases
+            # CC-104: user-check proof files live here, one folder per project, ticket and PR head (ccd/evidence.py).
+            # None (no config) means a user check cannot pass: nothing is read from an unprepared root.
+            self.pipeline.evidence_root = cfg.get("evidence_root") or None
         # Work mode: per project, Jay's switch for reminding an idle lead of tickets it can move (ccd/workmode.py).
         self.work = workmode_mod.WorkMode(cfg.get("work_mode_path") or STATE_DIR / "work-mode.json")
         # Auto-merge (CC-025): the config switch is read once, here. `gh_cli(args) -> (code, stdout, stderr)` is the
@@ -1799,8 +1803,11 @@ class Daemon(LeadChat, HqDaemon):
             if self.pipeline.pins().get(pin.lower()) != ticket["key"] or not entry or entry.get("error") is not None \
                     or not entry.get("asOf") or entry["asOf"] < self.started:
                 return []
+            target = (self._project(ticket["project"]) or {}).get("branch") or "main"
             for pr in (entry.get("data") or {}).get("prs") or []:
                 if isinstance(pr, dict) and f"{slug}#{pr.get('number')}".lower() == pin.lower():
+                    if pr.get("baseRefName") and pr["baseRefName"] != target:
+                        return []  # CC-110: a retargeted pin is not held for Merge ready; the poll alerts once
                     return [self._pr_of(pin, pr)]
             return []
         g = (self.gh.get(ticket["project"]) or {}).get("data") or {}
@@ -1821,8 +1828,13 @@ class Daemon(LeadChat, HqDaemon):
     @staticmethod
     def _pr_of(ref, pr):
         ci = model.ci_mark(pr.get("statusCheckRollup"))
-        return {"ref": ref, "head": pr.get("headRefOid") or "", "ciGreen": ci in ("✓", "–"),
-                "ciNone": ci == "–", "draft": bool(pr.get("isDraft"))}
+        out = {"ref": ref, "head": pr.get("headRefOid") or "", "ciGreen": ci in ("✓", "–"),
+               "ciNone": ci == "–", "draft": bool(pr.get("isDraft"))}
+        # CC-104 c7: the changed files read in the same poll node as the head, so they belong to that head; a poll
+        # without them (or cut short) gives no list and the user check cannot assume a lower proof requirement.
+        if isinstance(pr.get("files"), list):
+            out.update(files=pr["files"], filesComplete=pr.get("filesComplete") is True)
+        return out
 
     def _open_prs(self, ticket):
         return self._ticket_prs(ticket)
@@ -1910,7 +1922,8 @@ class Daemon(LeadChat, HqDaemon):
             if len(self._open_prs(t)) > 1:
                 raise ActionError(409, f"{t['key']} has several open PRs linked; one PR per user check")
             r = self._wrap(pl.user_check, key, body.get("result"), body.get("head"), actor, body.get("note"),
-                           body.get("criteria"), pr=self._pr_state(t), open_prs=self._open_prs(t), **meta)
+                           body.get("criteria"), pr=self._pr_state(t), open_prs=self._open_prs(t),
+                           proof=body.get("proof"), **meta)
         elif op == "close":
             r = self._wrap(pl.close, key, body.get("note"), actor)
         elif op == "deploy-plan":
@@ -2510,7 +2523,7 @@ class Daemon(LeadChat, HqDaemon):
                                                       "pipeline.unreviewed_merge", "pipeline.questions",
                                                       "pipeline.deploy_requested", "pipeline.replan",
                                                       "pipeline.auto_merge_held", "pipeline.auto_merged",
-                                                      "pipeline.auto_merge_failed") else "info")
+                                                      "pipeline.auto_merge_failed", "pipeline.base_changed") else "info")
         if events:
             self._record_soon(ticket["key"])
             self._shadow_record(ticket, events)
@@ -3300,6 +3313,7 @@ class Daemon(LeadChat, HqDaemon):
                     ref = f"{p['repo']}#{n}"
                     if ref.lower() in pins:
                         if fresh:
+                            self._base_alert(pins[ref.lower()], ref, pr.get("baseRefName"), "before_merge")  # CC-110
                             self._pin_open(pins[ref.lower()], pr, ref)
                         continue
                     keys = [k for k in self.tasks.pr_keys(pr.get("title", ""), pr.get("headRefName", "")) if mine(k)
@@ -3319,6 +3333,8 @@ class Daemon(LeadChat, HqDaemon):
                                                    "system:automation", trigger=f"PR #{n} title or branch leads with {k}")
                             self._task_event("task.updated", t, f"linked PR #{n}", {"kind": "links"})
                         if pr.get("baseRefName") and pr["baseRefName"] != target:
+                            if fresh and self.pipeline.participating(k) and self.pipeline.approved_at_head(k, pr_state["head"], ref):
+                                self._base_alert(k, ref, pr["baseRefName"], "before_merge")  # CC-110
                             continue  # linked for context; a stacked PR is not this ticket's delivery
                         t = self.tasks.get(k)
                         if not t["branch"] and pr.get("headRefName"):
@@ -3357,11 +3373,17 @@ class Daemon(LeadChat, HqDaemon):
                     # ticket's delivery, and pin_merged still needs an approval at the merged head.
                     if ref.lower() in pins:
                         if fresh:
+                            self._base_alert(pins[ref.lower()], ref, m.get("baseRefName"), "after_merge")  # CC-110
                             self._pipeline_result(*self.pipeline.pin_merged(
                                 pins[ref.lower()], ref, m.get("headRefOid"), (m.get("mergeCommit") or {}).get("oid")))
                         continue
                     base = m.get("baseRefName")
                     if base != target:
+                        for k in self.tasks.pr_keys(m.get("title", ""), m.get("headRefName") or "") + \
+                                self.tasks.keys_linked("github", "pr", ref):
+                            if fresh and mine(k) and k not in pinned and self.pipeline.participating(k) \
+                                    and self.pipeline.approved_at_head(k, m.get("headRefOid"), ref):
+                                self._base_alert(k, ref, base, "after_merge")  # CC-110
                         if base:
                             # Merged into a feature branch (a stacked PR) before it was ever seen open: keep it as
                             # related work, once (has_link makes a later poll a no-op), and move nothing.
@@ -3398,6 +3420,7 @@ class Daemon(LeadChat, HqDaemon):
                 try:
                     ref = f"{entry['slug']}#{pr['number']}"
                     if ref.lower() in pins:
+                        self._base_alert(pins[ref.lower()], ref, pr.get("baseRefName"), "before_merge")  # CC-110
                         self._pin_open(pins[ref.lower()], pr, ref)
                 except Exception as e:  # noqa: BLE001
                     log.warning(json.dumps({"msg": "ticket automation skipped a pinned PR", "error": repr(e)[:200]}))
@@ -3405,10 +3428,21 @@ class Daemon(LeadChat, HqDaemon):
                 try:
                     ref = f"{entry['slug']}#{m['number']}"
                     if ref.lower() in pins:
+                        self._base_alert(pins[ref.lower()], ref, m.get("baseRefName"), "after_merge")  # CC-110
                         self._pipeline_result(*self.pipeline.pin_merged(
                             pins[ref.lower()], ref, m.get("headRefOid"), (m.get("mergeCommit") or {}).get("oid")))
                 except Exception as e:  # noqa: BLE001
                     log.warning(json.dumps({"msg": "ticket automation skipped a pinned merge", "error": repr(e)[:200]}))
+
+    def _base_alert(self, owner, pr_ref, base, stage):
+        """CC-110: a delivery PR (approved or pinned) whose base is not the project branch. Called only from the GitHub
+        poll; the pipeline writes it once per (PR, base, stage) and the notifier posts it."""
+        if not base or not owner or not self.tasks.exists(owner):
+            return
+        target = (self._project(self.tasks.get(owner)["project"]) or {}).get("branch") or "main"
+        if base == target:
+            return
+        self._pipeline_result(*self.pipeline.base_changed(owner, pr_ref, base, target, stage))
 
     def _pin_open(self, owner, pr, ref):
         """CC-071: a pinned PR is open: its owner reaches review on the PR's first or a new head, and its recorded
@@ -3417,6 +3451,8 @@ class Daemon(LeadChat, HqDaemon):
         st = dict(self._pr_of(pin or ref, pr))
         if not pin or not self.tasks.exists(owner):
             return
+        if pr.get("baseRefName") and pr["baseRefName"] != ((self._project(self.tasks.get(owner)["project"]) or {}).get("branch") or "main"):
+            return  # CC-110: a retargeted pin is not this ticket's delivery; the poll's base alert says so once
         # CC-071 (Codex round 5): a poll node without a head is not an observation; "" would count as a new
         # head and move the pinned ticket to review.
         if not st["head"]:
@@ -3764,6 +3800,68 @@ class Daemon(LeadChat, HqDaemon):
             raise ActionError(502, f"herdr refused: {e}")
         return {"ok": True, "agentId": pid}
 
+    async def act_task_room_ask(self, project, ticket):
+        """Ask the current lead to start a task session using the fixed CC-107 message."""
+        proj = self._project(project)
+        if proj is None:
+            raise ActionError(404, "Unknown project.")
+        if not isinstance(ticket, str) or not TICKET_KEY_RE.fullmatch(ticket):
+            raise ActionError(400, "A valid ticket key is required.")
+        tasks = self._need_tasks()
+        if not tasks.exists(ticket):
+            raise ActionError(404, "Unknown ticket.")
+        if tasks.get(ticket)["project"] != project:
+            raise ActionError(409, "That ticket belongs to another project.")
+        self._not_paused(project, "task room requests")
+        self._throttle(f"task-room-ask:{project}")
+        if not self.herdr_state["ok"]:
+            raise ActionError(503, "herdr unreachable")
+
+        await self.resync("action")
+        r = coordinators.resolution(proj, self.panes)
+        if r["state"] == "multiple":
+            raise ActionError(409, "Several possible project leads are running. Select the lead in Workspace and try again.")
+        if r["state"] != "ready":
+            raise ActionError(409, "No project lead is identified. Check the project lead in Workspace and try again.")
+        pid = r["paneId"]
+        moved = "The project lead moved or left its pane. Try again."
+        try:
+            agent = await self._fresh_agent(pid)
+        except ActionError as e:
+            if e.status != 404:
+                raise
+            raise ActionError(409, moved) from None
+        # CC-109: _fresh_agent takes a second snapshot. A different Claude can now occupy the same pane.
+        current = coordinators.resolution(proj, self.panes)
+        if (current["state"], current["paneId"], current["sessionId"]) != ("ready", pid, r["sessionId"]):
+            raise ActionError(409, moved)
+        if agent["status"] == "blocked":
+            raise ActionError(409, "The project lead is waiting on a question. Answer it before trying again.")
+        if agent["status"] not in ("idle", "done"):
+            raise ActionError(409, "The project lead is not idle. Wait until it is idle and try again.")
+
+        lead, key = coordinators.canonical(proj), ticket.lower()
+        text = (f"Start the Claude task session for {ticket}. "
+                f"Start Claude in a new herdr pane, then name that new agent {key} (herdr agent rename <new pane> {key}); "
+                f"Command Center's Task Room attaches to that name. The project lead (canonical name {lead}) never "
+                f"renames its own agent or pane: Command Center finds it by its recorded session, then by that name. "
+                f"Then continue {ticket} in that new session from its recorded work state "
+                f"(python -m ccd.pipeline_cli work {ticket}).")
+        self._event("action", "action.task_room_ask", f"task session requested from {lead}", project=project,
+                    ref=ticket, agent_id=pid, data={"count": len(text)})
+        self._broker("pane.input", project, f"task room {ticket} -> coordinator pane {pid}")
+        try:
+            await self.herdr.prompt(pid, text)
+        except (OSError, herdr_mod.HerdrError, asyncio.TimeoutError) as e:
+            # CC-130: a failed delivery is logged as action.failed, as _to_coordinator does (the audit trail must show it).
+            self._event("action", "action.failed", f"task room ask to {lead} failed", severity="warn",
+                        project=project, ref=ticket, agent_id=pid,
+                        # CC-130 review: HerdrError can carry the remote's own text; the audit event stores only the
+                        # exception class, never its message (EventStore.append keeps the error key unsanitized).
+                        data={"kind": "task_room_ask", "error": type(e).__name__})
+            raise ActionError(502, "herdr could not deliver the task room message.") from None
+        return {"ok": True}
+
     async def act_key(self, ident, key):
         """One whitelisted key into a Claude pane: esc (interrupt) or enter."""
         k = self.KEYS.get(str(key or "").lower())
@@ -3925,6 +4023,168 @@ class Daemon(LeadChat, HqDaemon):
         name = await self._to_coordinator(project, "ui-test", text, {})
         return {"ok": True, "project": project, "coordinator": name}
 
+    def qc_state(self, repo=None, only=None):
+        """The HQ QC cards (CC-122). A card is a Command Center ticket that has a line in docs/jay/UI_TESTS.md (what Jay
+        must check) and whose PR merge commit is in the release web/current serves (cto's rule; release time: the
+        earliest kept release that has it). Each card carries the plan's summary, the recorded user check, its
+        screenshots and links, and Jay's latest pass or fail (sent or not). Read only; runs on a thread (api.py), never
+        on the event loop. only: one ticket key, for the one card a fail needs."""
+        if self.tasks is None:
+            raise ActionError(503, "the task system is off")
+        from . import qc as qc_mod
+        # Runs on a worker thread: its own read-only connection, closed after the read (as task_import_preview does).
+        reader = self.tasks.reader()
+        def read(db, repo):
+            share = Path(os.environ.get("CCD_SHARE_DIR", Path.home() / ".local" / "share" / "command-center"))
+            stamp, live_sha = qc_mod.live_release(share / "web" / "current")
+            repo = Path(repo) if repo else Path(__file__).resolve().parents[2]
+            ui_lines = qc_mod.ui_test_lines(self._qc_ui_text())
+            wanted = {line["ticket"] for line in ui_lines}
+            if only:
+                wanted &= {str(only).upper()}
+            has_flow = self.pipeline is not None and self.pipeline._has_flow()
+            # Whether a recorded check counts is flow.user_check_owed's answer (CC-116), on the ticket's own flow; the card
+            # shows that answer and who checked on which head, and never reads the check's result itself.
+            checks = {}
+            if has_flow:
+                for tid, key in db.execute("SELECT t.id, t.key FROM ticket_flow f JOIN tickets t ON t.id=f.ticket_id "
+                                           "WHERE f.user_check IS NOT NULL").fetchall():
+                    f = self.pipeline._flow(tid)
+                    uc = f.get("userCheck") or {}
+                    if uc:
+                        # CC-104: the label's UI requirement counts here too, so QC agrees with the guards.
+                        tickets = getattr(self.pipeline, "ts", None)
+                        owed = flow_mod.user_check_owed(f, head=uc.get("head"),
+                                                        ui=bool(tickets and pipeline_mod.policy(tickets.get(key)).get("ui")))
+                        checks[key] = {"by": uc.get("by"), "head": uc.get("head"), "owed": owed}
+            shots = {}
+            for key, ref in db.execute(
+                    "SELECT t.key, e.ref FROM ticket_evidence e JOIN tickets t ON t.id=e.ticket_id "
+                    "WHERE e.kind IN ('screenshot','image','link') ORDER BY e.id"):
+                shots.setdefault(key, []).append(ref)
+            merges = []
+            for tid, key, title, plan, merge in db.execute(
+                    "SELECT t.id, t.key, t.title, w.plan, w.merge FROM tickets t JOIN ticket_work w ON w.ticket_id=t.id "
+                    "WHERE w.merge IS NOT NULL AND t.project='commandcenter' ORDER BY t.id DESC LIMIT 2000").fetchall():
+                if key not in wanted:
+                    continue
+                # The expected result: the ticket's acceptance criteria, as written (the first 400 characters).
+                criteria = [str(c.get("text") or "").strip() for c in (self.pipeline._flow(tid).get("criteria") or [])
+                            if isinstance(c, dict)] if has_flow else []
+                expected = "; ".join(x for x in criteria if x)[:400]
+                m = json.loads(merge or "{}")
+                if not m.get("sha"):
+                    continue
+                uc = checks.get(key)
+                user_check = (f"user check {'counts' if uc['owed'] is None else 'does not count yet (' + uc['owed'] + ')'}"
+                              f" by {uc['by']} on {str(uc['head'] or '')[:7]}" if uc else "")
+                merges.append({"key": key, "title": title, "sha": m["sha"],
+                               "changed": (json.loads(plan or "{}") or {}).get("summary") or "",
+                               "expected": expected, "userCheck": user_check, "screenshots": shots.get(key, [])[-10:]})
+            shipped = []
+            if live_sha:
+                releases = qc_mod.release_names(share / "web" / "releases")
+                shipped = qc_mod.shipped_records(repo, merges, releases, live_sha)
+                for s_ in shipped:
+                    s_["version"] = live_sha
+            verdicts = {}
+            for key, kind, data in db.execute(
+                    "SELECT t.key, e.kind, e.data FROM ticket_events e JOIN tickets t ON t.id=e.ticket_id "
+                    "WHERE e.kind IN ('qc.pass','qc.fail','qc.sent') ORDER BY e.id"):
+                v = verdicts.setdefault(key, {"result": None, "note": "", "sent": False})
+                if kind == "qc.sent":
+                    v["sent"] = v["result"] == "fail" and json.loads(data or "{}").get("delivery") in qc_mod.DELIVERED
+                    continue
+                v.update(result="pass" if kind == "qc.pass" else "fail", note=json.loads(data or "{}").get("note", ""),
+                         sent=False)
+            cards = qc_mod.build_cards(shipped, [l for l in ui_lines if l["ticket"] in wanted], verdicts)
+            return {"live": {"stamp": stamp, "sha": live_sha}, "cards": cards}
+        try:
+            return read(reader.db, repo)
+        finally:
+            if reader is not self.tasks:
+                reader.close()
+
+    def qc_sent(self, key, delivery, actor="jay"):
+        """Records where a fail went (qc.sent): only a delivery the lead received counts, so a fail that did not reach
+        the lead can be sent again (act_qc allows it)."""
+        tid = self.tasks._id_of(str(key).upper())
+        at = tasks_mod._now()
+        db = self.tasks.db
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            self.tasks._audit(tid, actor, "qc.sent", data={"delivery": delivery}, at=at)
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+
+    def act_qc(self, key, result, note, actor="jay", developer=False):
+        """Jay's pass or fail on one QC card (CC-122). Recorded as a ticket event, so it survives a restart. Only a card
+        can be decided (a Command Center ticket with a UI_TESTS line and a merged PR). A fail needs a note; a fail is
+        refused again only while the last one is known to have reached the lead (qc.sent), so a fail that did not get
+        through can be sent again."""
+        from . import qc as qc_mod
+        if actor != "jay" or not developer:
+            raise ActionError(403, "Developer Unlock required: deciding a QC card")
+        if self.tasks is None:
+            raise ActionError(503, "the task system is off")
+        if result not in ("pass", "fail"):
+            raise ActionError(400, "result must be pass or fail")
+        # A note is text or nothing: a list or an object would be stored as its Python repr in the lead's message.
+        if note is not None and not isinstance(note, str):
+            raise ActionError(400, "the note must be text")
+        try:
+            text = qc_mod.check_note(note)
+        except ValueError as e:
+            raise ActionError(400, str(e))
+        if result == "fail" and not text:
+            raise ActionError(400, "a fail needs a note")
+        key = str(key or "").upper()
+        db = self.tasks.db
+        row = db.execute("SELECT t.id, t.project, w.merge FROM tickets t LEFT JOIN ticket_work w ON w.ticket_id=t.id "
+                         "WHERE t.key=?", (key,)).fetchone()
+        if row is None:
+            raise ActionError(404, "no such ticket")
+        tid, project, merge = row
+        if project != "commandcenter" or not json.loads(merge or "{}").get("sha") \
+                or key not in {l["ticket"] for l in qc_mod.ui_test_lines(self._qc_ui_text())}:
+            raise ActionError(409, "not a QC card: only a Command Center ticket with a UI_TESTS line and a merged PR")
+        # A card exists only once its merge is in the live release (qc_state's rule). Merged but not live is not decided.
+        # Merged is not enough: the change must be in the live release (qc_state's rule), or the card is not decided yet.
+        share = Path(os.environ.get("CCD_SHARE_DIR", Path.home() / ".local" / "share" / "command-center"))
+        _stamp, live_sha = qc_mod.live_release(share / "web" / "current")
+        shipped = []
+        if live_sha:
+            shipped = qc_mod.shipped_records(Path(__file__).resolve().parents[2],
+                                             [{"key": key, "sha": json.loads(merge)["sha"]}],
+                                             qc_mod.release_names(share / "web" / "releases"), live_sha)
+        if not any(r.get("key") == key for r in shipped):
+            raise ActionError(409, "not live yet: this change is merged but is not in the live release")
+        last = db.execute("SELECT id, kind FROM ticket_events WHERE ticket_id=? AND kind IN ('qc.pass','qc.fail') "
+                          "ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
+        if result == "fail" and last and last[1] == "qc.fail":
+            reached = [json.loads(d or "{}").get("delivery") for (d,) in db.execute(
+                "SELECT data FROM ticket_events WHERE ticket_id=? AND kind='qc.sent' AND id > ?", (tid, last[0]))]
+            if any(d in qc_mod.DELIVERED for d in reached):
+                raise ActionError(409, "this card already failed and the lead has the note")
+        at = tasks_mod._now()
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            self.tasks._audit(tid, actor, f"qc.{result}", data={"note": text}, at=at)
+            self.tasks._touch(tid, at)
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+        return {"ok": True, "key": key, "result": result, "project": project}
+
+    def _qc_ui_text(self):
+        try:
+            return (Path(__file__).resolve().parents[2] / "docs" / "jay" / "UI_TESTS.md").read_text(encoding="utf-8")
+        except OSError:
+            return ""
+
     def ui_tests_state(self):
         """Every project's latest UI test run (report, findings with Jay's decisions), its fix mode, recent runs."""
         out = {}
@@ -3980,13 +4240,17 @@ class Daemon(LeadChat, HqDaemon):
         """Why a Ready to Merge ticket's user check does not count, with the way out, or None (CC-116: the one rule,
         flow.user_check_owed, behind merge_batch, act_merge and Slack's merge)."""
         f = {"userCheck": w.get("userCheck"), "criteria": w.get("criteria"), "requirements": w.get("requirements")}
-        code = flow_mod.user_check_owed(f, tuple(w["flow"]["route"]), head=w["review"].get("head"))
+        code = flow_mod.user_check_owed(f, tuple(w["flow"]["route"]), head=w["review"].get("head"),
+                                        ui=bool(pipeline_mod.policy(t).get("ui")))
         if not code:
             return None
         way = ("the lead has no criteria to pass: it replans the ticket (pipeline_cli replan) and adds one"
                if not w.get("criteria") else
                "the lead runs rework and a new commit is checked again, or Jay moves it to In Review in HQ, or drops "
                "the label that put a user check on its route")
+        if code in ("proof", "observations"):
+            # CC-104 c8: proof owed. The row stays where it is, with its history; the way back is the one above.
+            way = "proof owed: " + way
         return f"{flow_mod.OWED[code]}; {way}"
 
     def merge_batch(self, project, keys=None):
