@@ -4,7 +4,7 @@ export interface Route { screen: string; id: string | null; params: URLSearchPar
 
 export const SCREENS = ["dashboard", "overview", "projects", "tasks", "development", "console", "agents", "server",
   "activity", "alerts", "settings", "prs", "workspaces", "workspace", "files", "room", "pane", "pop", "needs",
-  "approvals", "budgets", "messages", "revenue"] as const;
+  "approvals", "budgets", "messages", "revenue", "qc"] as const;
 export type Screen = (typeof SCREENS)[number];
 
 export function parse(hash: string): Route {

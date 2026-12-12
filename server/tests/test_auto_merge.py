@@ -14,7 +14,8 @@ from ccd.store import Store
 from ccd.tasks import TaskStore
 
 from .helpers import cfg, new_db
-from .test_merge_policy import HEAD, REF, f, view
+from .test_merge_policy import GREEN, HEAD, REF, f, run, view
+from .test_notify import ReplyBase, need
 
 PLAN = {"summary": "add tests", "requirements": [], "approach": "tests", "affected": [], "risk": "low",
         "tests": ["unit"], "questions": []}
@@ -47,10 +48,35 @@ class FakeGh:
         return [c for c in self.calls if c[:3] == ["gh", "pr", verb]]
 
 
+def size_ticket(pl, key, size):
+    """Size a ticket as the lead's intake would have (its flow row), whatever stage it is in now."""
+    if size is not None:
+        pl._flow_set(pl.ts._id_of(key), time.time(), size=size)
+
+
+def checked(pl, key, head=HEAD):
+    """CC-116: record a passed user check for `key` as the user reviewer's pass would have (every criterion marked in
+    that call, scope stored). A ticket whose route has a user check needs one before Jay's merge OK counts."""
+    from ccd import flow
+    tid = pl.ts._id_of(key)
+    crit = [{"id": "c1", "text": "it works", "state": "pass", "by": "agent:user-reviewer", "at": 1.0, "head": head}]
+    # CC-104: and the proof and observation a pass now carries (a stored record is all eligibility reads); a ui
+    # label asks for the desktop and phone views.
+    from ccd import pipeline as pipeline_mod
+    ui = bool(pipeline_mod.policy(pl.ts.get(key)).get("ui"))
+    proof = ([{"ref": "d.png", "kind": "screenshot", "view": "desktop", "bytes": 90, "sha256": "e" * 64},
+              {"ref": "p.png", "kind": "screenshot", "view": "phone", "bytes": 80, "sha256": "f" * 64}] if ui else
+             [{"ref": "out.txt", "kind": "file", "view": None, "bytes": 24, "sha256": "d" * 64}])
+    pl._flow_set(tid, time.time(), criteria=crit, user_check={
+        "result": "pass", "head": head, "pr": None, "scope": flow.scope_digest({"criteria": crit, "requirements": []}),
+        "ui": ui, "observations": {"c1": "clicked through it and saw it work"}, "proof": proof})
+
+
 class Base(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.mkdtemp(prefix="am-")
-        self.config = cfg(auto_merge=True)
+        # CC-105: zaylolabs holds tickets here, or the owner-projects loop below skips it and proves nothing.
+        self.config = cfg(auto_merge=True, task_projects=[{"key": "commandcenter"}, {"key": "zaylolabs"}])
         self.store = Store(new_db())
         self.tickets = TaskStore(os.path.join(self.tmp, "tasks.db"), task_projects(self.config))
         self.gh = FakeGh()
@@ -64,8 +90,9 @@ class Base(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         self.store.close()
 
-    def ready(self, project="commandcenter", number=7, head=HEAD, cache=True, **fields):
-        """A ticket in READY_TO_MERGE: planned, started, its PR linked, an approving review recorded at `head`."""
+    def ready(self, project="commandcenter", number=7, head=HEAD, cache=True, size="small", pin=False, **fields):
+        """A ticket in READY_TO_MERGE: planned, started, its PR linked, an approving review recorded at `head`,
+        sized `size` (CC-080: only a small ticket merges by itself)."""
         d, pl = self.daemon, self.daemon.pipeline
         t, _ = self.tickets.create(project, "Add tests", **fields)
         k = t["key"]
@@ -74,6 +101,8 @@ class Base(unittest.IsolatedAsyncioTestCase):
         pl.plan(k, PLAN, "agent:planner")
         if pl.work(k)["gate"] == "plan":
             pl.confirm(k, "plan", "jay")
+        if pin:    # CC-071: the lead pinned the ticket to this PR
+            pl.link(k, ref, "agent:coordinator")
         pl.start(k, f"{k}-tests", f"/srv/server/worktrees/x/{k}", "agent:coordinator")
         self.tickets.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger=f"PR #{number} is open")
         self.tickets.link(k, "github", "pr", ref, None, "x", "system:automation")
@@ -84,6 +113,7 @@ class Base(unittest.IsolatedAsyncioTestCase):
                 d.gh[project] = {"data": {"prs": []}, "asOf": 1, "error": None}
             d.gh[project]["data"]["prs"].append({"number": number, "headRefOid": head, "statusCheckRollup": [],
                                                  "isDraft": False})
+        size_ticket(pl, k, size)
         return k
 
     def kinds(self, key):
@@ -106,16 +136,15 @@ class Merges(Base):
         self.assertEqual(len(self.gh.calls), 2)
         self.assertEqual(self.daemon.pipeline.work(k)["gate"], None)
         merged = [e for e in self.tickets.get(k)["timeline"] if e["kind"] == "pipeline.auto_merged"]
+        # CC-080: only a PR whose required checks passed merges (no checks at all is now a hold, Holds below).
         self.assertEqual([(e["actor"], e["data"]["head"], e["data"]["ci"]) for e in merged],
-                         [("system:auto-merge", HEAD, "none")])
-        self.assertIn("no CI checks", merged[0]["trigger"])
-        self.assertNotIn("green", merged[0]["trigger"])
+                         [("system:auto-merge", HEAD, "green")])
         sec = self.events("merge.auto")
         self.assertEqual([(e["source"], e["ref"]) for e in sec], [("security", k)])
 
     async def test_green_ci_is_said_as_green(self):
         k = self.ready()
-        self.gh.pr = view(statusCheckRollup=[{"conclusion": "SUCCESS"}])
+        self.gh.pr = view(statusCheckRollup=GREEN)
         await self.daemon._auto_merge()
         self.assertEqual(len(self.gh.of("merge")), 1)
         text = [e["trigger"] for e in self.tickets.get(k)["timeline"] if e["kind"] == "pipeline.auto_merged"][0]
@@ -164,6 +193,42 @@ class Merges(Base):
         self.assertEqual(order, ["automation", "auto-merge"])
 
 
+class Pinned(Base):
+    """CC-071: a PR the lead pinned is merged by Jay, never by ccd; an unpinned merge is dropped if the ticket's PR
+    changed during the awaited gh call."""
+    async def test_a_pinned_ticket_is_held_and_gh_is_never_called(self):
+        k = self.ready(pin=True)
+        await self.daemon._auto_merge()
+        self.assertEqual(self.gh.calls, [])
+        w = self.daemon.pipeline.work(k)
+        self.assertEqual(w["gate"], "merge")
+        self.assertIn("linked by hand; Jay merges it", w["gateReason"])
+
+    async def _decided_elsewhere(self, k, change):
+        self.gh.on_view = change
+        await self.daemon._auto_merge()
+        self.assertEqual(self.gh.of("merge"), [])
+        self.assertEqual(self.tickets.get(k)["status"], "READY_TO_MERGE")
+
+    async def test_a_pin_added_while_gh_view_runs_stops_the_merge(self):
+        k = self.ready()
+        ref = f"{REPO}#7"
+        await self._decided_elsewhere(k, lambda: self.daemon.pipeline._tx(
+            k, "agent:coordinator", lambda tid, t, w, at: ({}, {}, [("pipeline.linked", "pinned", {"pr": ref})])))
+
+    async def test_a_review_on_another_pr_while_gh_view_runs_stops_the_merge(self):
+        k = self.ready()
+        await self._decided_elsewhere(k, lambda: self.daemon.pipeline._tx(
+            k, "agent:reviewer", lambda tid, t, w, at: ({}, {"review_pr": f"{REPO}#8"}, [])))
+
+    async def test_a_second_link_added_while_gh_view_runs_stops_the_merge(self):
+        k = self.ready()
+        d = self.daemon
+        d.gh["commandcenter"]["data"]["prs"].append({"number": 8, "headRefOid": "cd" * 20, "statusCheckRollup": [],
+                                                     "isDraft": False})
+        await self._decided_elsewhere(k, lambda: self.tickets.link(k, "github", "pr", f"{REPO}#8", None, "x", "jay"))
+
+
 class Skips(Base):
     async def assertQuiet(self, k, daemon=None):
         await (daemon or self.daemon)._auto_merge()
@@ -210,6 +275,25 @@ class Skips(Base):
         self.assertEqual(w["gate"], "merge")
         self.assertIn("needs Jay", w["gateReason"])
 
+    async def test_a_scope_edit_while_gh_view_runs_merges_nothing_and_writes_no_hold(self):
+        # CC-116: Jay edits the requirements (or drags the ticket to Verifying and back) while `gh pr view` runs: the
+        # edit drops the approval in its own transaction, so the late re-read sees a ticket that is not ready.
+        for label, edit in (("scope edit", lambda k: self.daemon.pipeline.define(k, "jay", requirements=["new"],
+                                                                                 developer=True)),
+                            ("hand move through Verifying", lambda k: (self.tickets.update(k, {"status": "VERIFYING"}, "jay"),
+                                                                       self.tickets.update(k, {"status": "READY_TO_MERGE"},
+                                                                                           "jay")))):
+            with self.subTest(label):
+                self.gh.calls.clear()
+                k = self.ready(number=20 + len(label))
+                self.gh.on_view = lambda k=k, edit=edit: edit(k)
+                await self.daemon._auto_merge()
+                self.assertEqual(self.gh.of("merge"), [])
+                self.assertEqual(self.tickets.get(k)["status"], "IN_REVIEW")
+                self.assertNotIn("pipeline.auto_merge_held", self.kinds(k))
+                self.assertIsNone(self.daemon.pipeline.work(k)["review"]["verdict"])
+                self.gh.on_view = None
+
     async def test_the_stop_file_is_checked_right_before_the_merge(self):
         k = self.ready()
         self.gh.on_view = lambda: open(self.daemon.auto_merge_stop, "w").close()   # appears while gh view runs
@@ -227,7 +311,7 @@ class Skips(Base):
 
     async def test_owner_projects_never_reach_gh(self):
         self.assertEqual(self.daemon._auto_merge_projects(), ["commandcenter"])
-        for project in ("gyst", "mfe", "gauzemate", "samvision"):
+        for project in ("gyst", "mfe", "gauzemate", "samvision", "zaylolabs"):
             if project not in {p["key"] for p in task_projects(self.config)}:
                 continue
             k = self.ready(project)
@@ -242,6 +326,10 @@ class Skips(Base):
 
     async def test_a_project_without_an_allowlist_is_not_a_candidate_even_if_low_risk(self):
         with mock.patch.dict(registry.PROJECTS["gyst"], {"pipeline": {"merge": "low-risk"}}):
+            self.assertEqual(self.daemon._auto_merge_projects(), ["commandcenter"])
+
+    async def test_zaylolabs_is_never_a_candidate_even_if_its_registry_value_says_low_risk(self):
+        with mock.patch.dict(registry.PROJECTS["zaylolabs"], {"pipeline": {"merge": "low-risk"}}):
             self.assertEqual(self.daemon._auto_merge_projects(), ["commandcenter"])
 
     async def test_a_stale_head_is_skipped_without_a_gate(self):
@@ -260,7 +348,7 @@ class Skips(Base):
 
     async def test_pending_ci_and_unknown_mergeability_wait_without_a_gate(self):
         k = self.ready()
-        self.gh.pr = view(statusCheckRollup=[{"status": "IN_PROGRESS", "conclusion": ""}])
+        self.gh.pr = view(statusCheckRollup=[run("backend"), run("web", "", status="IN_PROGRESS")])
         await self.daemon._auto_merge()
         await self.daemon._auto_merge()      # looked at once, then left alone for a minute
         self.assertEqual((len(self.gh.of("view")), self.gh.of("merge")), (1, []))
@@ -477,6 +565,7 @@ class Gates(Base):
 
     async def test_jays_decision_stops_ccd_from_opening_a_second_gate(self):
         k = self.ready(labels=["ui"])          # ui: the classifier would hold it
+        checked(self.daemon.pipeline, k)       # CC-116: a ui ticket's merge OK needs its user check
         self.ungate(k)
         self.daemon.pipeline.hold_merge(k, HEAD, "first hold")
         self.daemon.pipeline.confirm(k, "merge", "jay")
@@ -487,6 +576,7 @@ class Gates(Base):
 
     async def test_jay_confirming_a_gate_before_any_hold_also_blocks_the_candidate(self):
         k = self.ready(labels=["ui"])
+        checked(self.daemon.pipeline, k)       # CC-116: a ui ticket's merge OK needs its user check
         self.daemon.pipeline.confirm(k, "merge", "jay") if self.daemon.pipeline.work(k)["gate"] else None
         self.assertIn(f"merge:{HEAD}", self.daemon.pipeline.work(k)["confirmed"])
         await self.daemon._auto_merge()
@@ -496,7 +586,7 @@ class Gates(Base):
 class Pending(Base):
     async def test_a_pr_pending_too_long_opens_a_gate(self):
         k = self.ready()
-        self.gh.pr = view(statusCheckRollup=[{"status": "QUEUED", "conclusion": ""}])
+        self.gh.pr = view(statusCheckRollup=GREEN + [run("e2e", "", workflow="web-e2e", status="QUEUED")])
         await self.daemon._auto_merge()
         self.assertEqual(self.daemon.pipeline.work(k)["gate"], None)
         self.daemon._am_next.clear()
@@ -552,3 +642,202 @@ class Pending(Base):
         d._am_next.clear()
         await d._auto_merge()
         self.assertEqual(d.pipeline.work(k)["gate"], None)                 # the old clock would have opened a gate
+
+
+class LateGuard(Base):
+    """CC-080 c3: what ticket_reasons adds is re-checked after the last await (Codex ff35a39 High 2)."""
+
+    async def held_with(self, k, *why):
+        await self.daemon._auto_merge()
+        self.assertEqual(self.gh.of("merge"), [])
+        w = self.daemon.pipeline.work(k)
+        self.assertEqual(w["gate"], "merge")
+        for reason in why:
+            self.assertIn(reason, w["gateReason"])
+
+    async def test_size_raised_to_risky_while_gh_view_runs_holds_the_merge(self):
+        k = self.ready()
+        self.gh.on_view = lambda: size_ticket(self.daemon.pipeline, k, "risky")
+        await self.held_with(k, "the ticket is risky, not small")
+
+    async def test_a_plan_gate_label_added_while_gh_view_runs_holds_the_merge(self):
+        k = self.ready()
+        self.gh.on_view = lambda: self.tickets.update(k, {"labels": ["migration"]}, "jay")
+        await self.held_with(k, "the ticket is risky, not small")     # the shown size: a plan-gate label is risky
+
+    async def test_a_user_check_stage_appearing_while_gh_view_runs_holds_the_merge(self):
+        k = self.ready()
+        self.gh.on_view = lambda: self.tickets.update(k, {"labels": ["ui"]}, "jay")     # the route gains userCheck
+        await self.held_with(k, "the ui label", f"the user check has not passed at the reviewed head {HEAD[:7]}")
+
+    async def test_an_unsized_or_standard_ticket_is_held_and_a_small_one_merges(self):
+        for size, why in ((None, "the ticket is not sized, not small"), ("standard", "the ticket is standard, not small")):
+            k = self.ready(number=8 if size else 9, head=("cd" if size else "ef") * 20, size=size)
+            self.gh.pr = view(headRefOid=("cd" if size else "ef") * 20)
+            self.gh.calls.clear()
+            await self.daemon._auto_merge()
+            self.assertEqual(self.gh.of("merge"), [], size)
+            self.assertIn(why, self.daemon.pipeline.work(k)["gateReason"])
+        self.ready()
+        self.gh.pr = view()
+        await self.daemon._auto_merge()
+        self.assertEqual(len(self.gh.of("merge")), 1)
+
+
+class RequiredCiInTheDaemon(Base):
+    async def test_a_required_check_running_too_long_opens_a_gate_naming_it(self):
+        k = self.ready()
+        self.gh.pr = view(statusCheckRollup=[run("backend"), run("web", "", status="IN_PROGRESS")])
+        await self.daemon._auto_merge()
+        self.assertEqual(self.daemon.pipeline.work(k)["gate"], None)
+        self.daemon._am_next.clear()
+        self.daemon._am_waiting[k] = (self.daemon._review_stamp(self.daemon.pipeline.work(k)),
+                                      time.monotonic() - self.daemon.AUTO_MERGE_WAIT_LIMIT - 5)
+        await self.daemon._auto_merge()
+        w = self.daemon.pipeline.work(k)
+        self.assertEqual(w["gate"], "merge")
+        self.assertIn("required check ci/web is still running", w["gateReason"])
+        self.assertIn("for over 30 minutes", w["gateReason"])
+        self.assertEqual(self.gh.of("merge"), [])
+
+
+class Replays(Base):
+    """CC-080 c6: the merge mistakes the ticket names, replayed against ccd's automatic merge. The retargeted PR
+    (and a stacked PR GitHub retargets to main) is slice 2; the Slack replies are in SlackReplays below."""
+
+    async def test_stale_approval_merges_nothing(self):
+        k = self.ready()                                         # approved at HEAD; the PR has moved on since
+        self.gh.pr = view(headRefOid="cd" * 20)
+        await self.daemon._auto_merge()
+        self.assertEqual(self.gh.of("merge"), [])
+        self.assertEqual(self.tickets.get(k)["status"], "READY_TO_MERGE")
+
+    async def test_a_commit_between_approval_and_merge_merges_nothing(self):
+        k = self.ready()
+        new = "cd" * 20
+        pl = self.daemon.pipeline
+        # The push lands while `gh pr view` runs (which still saw the reviewed head): the GitHub poll records it.
+        self.gh.on_view = lambda: pl.sync_pr(k, {"ref": REF, "head": new, "ciGreen": True, "draft": False})
+        await self.daemon._auto_merge()
+        self.assertEqual(self.gh.of("merge"), [])
+        self.assertNotEqual(self.tickets.get(k)["status"], "READY_TO_MERGE")
+
+    async def test_a_pr_with_no_checks_is_held_with_the_reason(self):
+        k = self.ready()
+        self.gh.pr = view(statusCheckRollup=[])
+        await self.daemon._auto_merge()
+        self.assertEqual(self.gh.of("merge"), [])
+        self.assertIn("required check ci/backend did not report at this head", self.daemon.pipeline.work(k)["gateReason"])
+
+    async def test_a_stacked_pr_is_held_for_its_base(self):
+        k = self.ready()
+        self.gh.pr = view(baseRefName="CC-054-manitoba-tz")
+        await self.daemon._auto_merge()
+        self.assertEqual(self.gh.of("merge"), [])
+        self.assertIn("the PR is based on CC-054-manitoba-tz, not main", self.daemon.pipeline.work(k)["gateReason"])
+
+
+class SlackReplays(ReplyBase):
+    """CC-080 c6: Jay's merge reply in Slack (notify.Notifier.approve) is exact: one merge per DM, the word merge."""
+
+    def merge_dm(self, key):
+        self.n.update_settings({"replyScope": "all"})
+        self.d.work[key] = {"review": {"verdict": "APPROVE", "head": HEAD, "pr": f"{REPO}#7"}}
+        return self.send(need(key, "gate", "merge", project="commandcenter",
+                              text=f"Ready to merge: PR {REPO}#7 approved and green"))
+
+    def test_a_duplicate_merge_reply_merges_nothing_more(self):
+        ts = self.merge_dm("CC-41")
+        merge = self.d.slack_merge
+
+        async def merge_and_close(key, head):
+            # What Daemon.act_merge does: it confirms the merge gate, so that gate leaves the Needs Jay list.
+            self.d.needs_list = [n for n in self.d.needs_list if n["ref"] != key]
+            return await merge(key, head)
+        self.d.slack_merge = merge_and_close
+        self.assertEqual(self.reply("merge", ts)["did"], "approved_merge")
+        self.assertEqual(self.reply("merge", ts)["did"], "approval_stale")
+        self.assertEqual(self.d.merged, [("CC-41", HEAD)])
+
+    def test_an_ambiguous_reply_merges_nothing(self):
+        ts = self.merge_dm("CC-42")
+        for text in ("merge?", "ok", "merge it but wait", "merge after lunch", "yes"):
+            self.assertNotEqual(self.reply(text, ts)["did"], "approved_merge", text)
+        self.assertEqual((self.d.merged, self.d.confirmed), ([], []))
+
+
+class BaseChangedPoll(Base):
+    """CC-110: the GitHub poll alerts once per delivery PR (approved at its head, or pinned) whose base is not the
+    project branch. A pinned PR on another base is not returned for Merge ready; a reads never write the alert."""
+
+    def poll(self, *prs, merged=()):
+        # The poll walks cfg["projects"]; these tickets live in commandcenter, which the Merges fixture leaves out.
+        if not any(p["key"] == "commandcenter" for p in self.daemon.cfg["projects"]):
+            self.daemon.cfg["projects"].append({"key": "commandcenter", "repo": REPO})
+        self.daemon.gh["commandcenter"] = {"data": {"prs": list(prs), "merged": list(merged)},
+                                           "asOf": time.time() + 1, "error": None}
+        self.daemon._ticket_automation()
+
+    def pr(self, number, base, head=HEAD, title="Add tests"):
+        return {"number": number, "title": title, "headRefName": f"cc-{number}-tests", "headRefOid": head,
+                "baseRefName": base, "statusCheckRollup": [], "isDraft": False, "reviewDecision": "APPROVED"}
+
+    def alerts(self, key, stage=None):
+        return [e for e in self.tickets.get(key)["timeline"] if e["kind"] == "pipeline.base_changed"
+                and (stage is None or e["data"].get("stage") == stage)]
+
+    async def test_an_approved_pr_retargeted_before_merge_alerts_once(self):
+        k = self.ready(number=7, cache=False)
+        self.poll(self.pr(7, "feature/x"))
+        self.poll(self.pr(7, "feature/x"))
+        self.assertEqual(len(self.alerts(k, "before_merge")), 1, "one alert across two polls")
+
+    async def test_a_cached_snapshot_from_before_this_start_raises_no_alert(self):
+        # CC-110 review: at startup self.gh holds the persisted GitHub data. A base alert from that cached snapshot
+        # would fire before GitHub confirms the PR's base, and would use up its dedup key. A snapshot taken after
+        # this process started is the only one that may raise it.
+        k = self.ready(number=7, cache=False)
+        self.daemon.started = time.time()
+        if not any(p["key"] == "commandcenter" for p in self.daemon.cfg["projects"]):
+            self.daemon.cfg["projects"].append({"key": "commandcenter", "repo": REPO})
+        self.daemon.gh["commandcenter"] = {"data": {"prs": [self.pr(7, "feature/x")], "merged": []},
+                                           "asOf": self.daemon.started - 600, "error": None}
+        self.daemon._ticket_automation()
+        self.assertEqual(self.alerts(k), [], "a cached snapshot from before this start alerts nothing")
+        self.daemon.gh["commandcenter"]["asOf"] = time.time() + 1   # the same PR, from a snapshot taken now
+        self.daemon._ticket_automation()
+        self.assertEqual(len(self.alerts(k, "before_merge")), 1, "a fresh snapshot alerts once")
+
+    async def test_an_unapproved_pr_retargeted_is_silent(self):
+        k = self.ready(number=7, cache=False)
+        self.poll(self.pr(7, "feature/x", head="1" * 40))   # the approval was for HEAD, this PR is a new head
+        self.assertEqual(self.alerts(k), [])
+
+    async def test_a_pinned_pr_retargeted_is_not_returned_for_merge_ready_and_alerts_before_merge(self):
+        k = self.ready(number=7, pin=True, cache=False)
+        self.poll(self.pr(7, "feature/x"))
+        self.assertEqual(self.daemon._ticket_prs(self.tickets.get(k)), [], "a retargeted pin is not held")
+        self.assertEqual(len(self.alerts(k, "before_merge")), 1)
+
+    async def test_an_approved_pr_merged_into_another_branch_alerts_after_merge(self):
+        k = self.ready(number=7, cache=False)
+        self.poll(merged=[self.pr(7, "feature/x")])
+        self.assertEqual(len(self.alerts(k, "after_merge")), 1)
+
+    async def test_a_pinned_pr_merged_into_another_branch_alerts_after_merge(self):
+        k = self.ready(number=7, pin=True, cache=False)
+        self.poll(merged=[self.pr(7, "feature/x")])
+        self.assertEqual(len(self.alerts(k, "after_merge")), 1)
+
+    async def test_a_merge_into_main_records_no_base_alert(self):
+        k = self.ready(number=7, cache=False)
+        self.poll(merged=[self.pr(7, "main")])
+        self.assertEqual(self.alerts(k), [])
+
+    async def test_the_alert_is_an_action_event_on_the_activity_feed(self):
+        self.ready(number=7, cache=False)
+        self.poll(self.pr(7, "feature/x"))
+        rows = [e for e in self.store.since(0) if e["kind"] == "task.pipeline"
+                and (e.get("data") or {}).get("kind") == "pipeline.base_changed"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["severity"], "action")

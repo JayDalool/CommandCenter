@@ -56,15 +56,17 @@ function useTaskSession(key: string | null) {
 function TaskClaude({ room, proj, active }: { room: RoomT; proj: WorkspaceProject; active: boolean }) {
   const theme = useTheme();
   const s = useTaskSession(room.key);
+  // CC-126: the label reads the lead's name from the live store, not the workspace load (which goes stale when the
+  // lead is renamed or moves). The send itself is resolved by ccd at press time; this only changes what the button says.
+  const liveLead = useSelector(app.store, (d) => d.state?.coordinators[proj.key]?.name ?? null);
   const [asked, setAsked] = useState(false);
   if (!s || !s.paneId) {
     const coord = proj.coordinator;
     const ask = async () => {
       if (!devOr(() => void ask())) return;
-      if (!coord?.id) { app.toast(`${proj.name} has no coordinator running`, "bad"); return; }
-      const ok = await app.action(() => app.api.prompt(coord.id!, `Start the Claude task session for ${room.key} (a herdr pane named ` +
-        `${room.key!.toLowerCase()}, so Command Center can attach to it) and continue the ticket from its recorded work state ` +
-        `(python -m ccd.pipeline_cli work ${room.key}).`), `Asked ${coord.name ?? proj.key} to start ${room.key!.toLowerCase()}`);
+      const ticket = room.key!;
+      const ok = await app.action(() => app.api.askTaskRoom(proj.key, ticket),
+        `Asked the coordinator to start ${ticket.toLowerCase()}`);
       if (ok) setAsked(true);
     };
     return <div className="pane-empty" role="status">
@@ -72,7 +74,7 @@ function TaskClaude({ room, proj, active }: { room: RoomT; proj: WorkspaceProjec
       <p className="muted">{s?.status === "multiple" ? `More than one Claude is named ${room.key!.toLowerCase()} — close the extra one in herdr.`
         : `No Claude task session for ${room.key} is running (it would be named ${room.key!.toLowerCase()}). Command Center never starts one itself.`}</p>
       {!s && <button type="button" className="btn is-sm" disabled={asked} onClick={() => void ask()}>
-        {asked ? "Asked the coordinator" : `Ask ${coord?.name ?? "the coordinator"} to start it`}</button>}
+        {asked ? "Asked the coordinator" : `Ask ${liveLead ?? coord?.name ?? "the coordinator"} to start it`}</button>}
     </div>;
   }
   return <TerminalView key={`claude:${room.key}`} name={`claude:${room.key}`} label={`Claude · ${room.key}`} active={active} theme={theme}

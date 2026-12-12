@@ -223,6 +223,12 @@ class Chat:
             raise
         return self.get(mid)
 
+    def last_at(self, ref, author):
+        """When the lead side last wrote a message with this ref as this author, or None. CC-085: the weekly quiet
+        list is its own once-a-week stamp (a row, so a failed write is no stamp and a restart cannot resend it)."""
+        return self.db.execute("SELECT MAX(at) FROM messages WHERE ref=? AND author=? AND side='lead'",
+                               (ref, author)).fetchone()[0]
+
     def history(self, conversation, before=None, limit=50):
         limit = max(1, min(int(limit), LIST_MAX))
         if before is not None:

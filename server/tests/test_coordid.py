@@ -94,6 +94,37 @@ class Resolve(unittest.TestCase):
         cc = [agent("wC:p1", S5, CC, "command-center")]
         self.assertEqual(coordid.resolve("commandcenter", CC, cc)["paneId"], "wC:p1")
 
+    def test_a_task_session_in_a_new_pane_leaves_the_lead_reachable(self):
+        # A named lead plus a ticket Claude in its own pane: the lead resolves by label, the exclusion comes from
+        # coordinator_panes, and the ticket session is the new pane.
+        lead, task = agent("wC:p1", S5, CC, name="command-center"), agent("wC:p2", S1, CC + "/wt/CC-001", name="cc-001")
+        r = coordid.resolve("commandcenter", CC, [lead, task])
+        self.assertEqual((r["state"], r["paneId"], r["how"]), ("ready", "wC:p1", "label"))
+        skip = coordid.coordinator_panes([lead, task], {"commandcenter": CC}, bindings={})
+        self.assertEqual(skip, {"wC:p1"})
+        t = coordid.task_session("CC-001", [lead, task], exclude=skip)
+        self.assertEqual((t["state"], t["paneId"]), ("ready", "wC:p2"))
+
+    def test_a_lead_named_like_the_ticket_is_never_its_task_session_only_when_bound(self):
+        # CC-103: what the brief's rule protects. Only a recorded binding keeps a lead named cc-001 out of the
+        # task lookup; unbound or stale, it resolves "found" and is taken as the ticket's session (CC-108's gap).
+        lead = agent("wC:p1", S5, CC, name="cc-001")
+        bound = {"sessionId": S5}
+        r = coordid.resolve("commandcenter", CC, [lead], bound)
+        self.assertEqual((r["state"], r["how"], r["paneId"]), ("ready", "binding", "wC:p1"))
+        skip = coordid.coordinator_panes([lead], {"commandcenter": CC}, bindings={"commandcenter": bound})
+        self.assertEqual(skip, {"wC:p1"})
+        self.assertEqual(coordid.task_session("CC-001", [lead], exclude=skip)["state"], "none")
+        for binding in (None, {"sessionId": S1}):
+            with self.subTest(binding=binding):
+                r = coordid.resolve("commandcenter", CC, [lead], binding)
+                self.assertEqual((r["state"], r["paneId"]), ("found", None))
+                skip = coordid.coordinator_panes([lead], {"commandcenter": CC},
+                                                 bindings={"commandcenter": binding} if binding else {})
+                self.assertEqual(skip, set())
+                t = coordid.task_session("CC-001", [lead], exclude=skip)
+                self.assertEqual((t["state"], t["paneId"]), ("ready", "wC:p1"))
+
     def test_non_claude_and_malformed_rows_are_ignored(self):
         junk = [agent("wE:p2", S1, SV, "samvision", kind="codex"), agent("wE:p2;id", S1, SV, "samvision"),
                 agent("wE:p3", "", SV, "samvision"), agent("wE:p4", "a b", SV, "samvision"),
