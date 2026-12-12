@@ -555,12 +555,13 @@ class Hold(Base):
         self.assertIsNone(good)
         self.assertIsNotNone(bad)
 
-    def test_a_non_finite_ticket_deploy_time_is_ignored_by_the_hold(self):
+    def test_a_non_finite_ticket_deploy_time_counts_as_failing_now_so_it_holds(self):
+        """Was "ignored" in e51887c; an unreadable failure time must not hide the failure (CC-081 plan, step 2)."""
         self.ready()
         key = self.ticket()
         self.set_deploy(key, result="fail", deployedAt=float("inf"))
         self.tick(DUE + 60)
-        self.assertFalse((self.led() or {}).get("hold"))
+        self.assertTrue(self.led()["hold"])
 
     def test_the_release_response_stays_serializable_after_off_whatever_is_stored(self):
         for hold in ({"since": float("inf"), "at": float("nan")}, {"since": 1e300, "at": "x"}, "junk"):
@@ -572,6 +573,59 @@ class Hold(Base):
                     out = self.make(mode).public(["commandcenter"])
                     json.dumps(out, allow_nan=False)
                     self.assertIsNotNone(out["projects"]["commandcenter"]["held"])   # still held; bad times are None
+
+    BAD_TIMES = ["1e999", "-1e999", "NaN", "Infinity", "-Infinity", "1e300", "-5", "0", "true", "null", "[1]", '{"a":1}',
+                 '"x"', '"9999-12-31T23:59:59Z"', '"0001-01-01T00:00:00Z"', '"1969-12-31T23:59:59Z"',
+                 '"2023-12-31T23:59:59Z"', "253402300799", "2.5e11", "99999999999999999999999"]
+
+    def test_every_bad_time_is_unreadable_and_never_hides_a_failure_or_shows_health(self):
+        """The findings of every review round, one table: read_time, the log, the hold, the ticket facts, the page."""
+        for bad in self.BAD_TIMES:
+            with self.subTest(bad):
+                self.setUp()
+                self.assertIsNone(autorelease.read_time(json.loads(bad)))
+                # as a failed row: fails closed (counts as now) and holds
+                self.ready()
+                self.log_line("commandcenter", "releases.jsonl", '{"at": %s, "result": "failed"}' % bad)
+                good, last_bad = autorelease.release_log("commandcenter", self.deploys)
+                self.assertAlmostEqual(last_bad, time.time(), delta=30)
+                self.tick(DUE + 60)
+                self.assertTrue(self.led()["hold"])
+                json.dumps(self.ar.public(["commandcenter"]), allow_nan=False)
+                # as a healthy row after a real failure: ignored, so the failure still holds
+                self.setUp()
+                self.log_line("commandcenter", "releases.jsonl", {"at": "2026-11-11T00:00:00Z", "result": "failed"})
+                self.log_line("commandcenter", "releases.jsonl", '{"at": %s, "result": "healthy"}' % bad)
+                self.assertIsNone(autorelease.release_log("commandcenter", self.deploys)[0])
+                self.ready()
+                self.tick(DUE + 60)
+                self.assertTrue(self.led()["hold"])
+                # as a ticket's deployedAt: a bad fail holds, a bad pass shows no health
+                self.setUp()
+                self.ready()
+                key = self.ticket()
+                self.set_deploy(key, result="fail", deployedAt=json.loads(bad))
+                self.assertAlmostEqual(self.pipe.release_facts("commandcenter", [], 0)["lastFail"], time.time(), delta=30)
+                self.set_deploy(key, result="pass")
+                self.assertIsNone(self.pipe.release_facts("commandcenter", [], 0)["lastPass"])
+                # as a saved hold or decision window: the page still answers
+                self.store.db.execute("INSERT OR REPLACE INTO kv(key, value, at) VALUES (?,?,0)",
+                                      ("auto_release:commandcenter", '{"rows": [{"phase": "decision", "window": %s}], '
+                                       '"hold": {"since": %s, "at": %s}}' % (bad, bad, bad)))
+                for mode in (self.MODE, "off"):
+                    out = self.make(mode).public(["commandcenter"])
+                    json.dumps(out, allow_nan=False)
+                    self.assertTrue(out["projects"]["commandcenter"]["held"])
+
+    def test_a_bad_saved_ledger_never_breaks_the_page(self):
+        for raw in ("not json", "[1]", '{"rows": 5, "hold": 7}', '{"rows": [1, null, {"x": 1}, {"phase": 3}]}',
+                    '{"rows": [{"phase": "decision"}]}'):
+            with self.subTest(raw):
+                self.setUp()
+                self.store.db.execute("INSERT OR REPLACE INTO kv(key, value, at) VALUES (?,?,0)",
+                                      ("auto_release:commandcenter", raw))
+                json.dumps(self.ar.public(["commandcenter"]), allow_nan=False)
+                self.tick(DUE + 60)         # and the worker does not raise
 
     def test_an_absent_or_unreadable_release_log(self):
         self.assertEqual(autorelease.release_log("commandcenter", self.deploys), (None, None))

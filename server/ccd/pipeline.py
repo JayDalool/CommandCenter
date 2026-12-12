@@ -27,6 +27,7 @@ import time
 import unicodedata
 import zoneinfo
 
+from . import autorelease as autorelease_mod
 from . import evidence as evidence_mod
 from . import flow as flow_mod
 from . import github
@@ -1579,8 +1580,14 @@ class Pipeline:
                 "SELECT t.key, t.status, w.merge, w.deploy, w.verification FROM tickets t "
                 "LEFT JOIN ticket_work w ON w.ticket_id=t.id WHERE t.project=?", (project,)):
             d = json.loads(deploy) if deploy else {}
-            if d.get("env") == "live" and d.get("result") in last and d.get("deployedAt"):
-                last[d["result"]] = max(last[d["result"]] or 0, d["deployedAt"])
+            if d.get("env") == "live" and d.get("result") in last:
+                # one time check for everything the dry run reads (CC-081): an unreadable pass is ignored, an
+                # unreadable fail counts as failing now, so a bad deployedAt can neither show health nor hide a fail
+                t = autorelease_mod.read_time(d.get("deployedAt"))
+                if t is None and d["result"] == "fail":
+                    t = time.time()
+                if t is not None:
+                    last[d["result"]] = max(last[d["result"]] or 0, t)
             if key not in want:
                 continue
             m = json.loads(merge) if merge else {}

@@ -24,6 +24,7 @@ import calendar
 import datetime
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -137,31 +138,40 @@ def _tail_rows(path):
     return out
 
 
-TIME_MAX = 253402300799.0      # 9999-12-31T23:59:59Z: the latest time datetime and strptime can hold
+TIME_MIN = 1704067200.0        # 2024-01-01Z: before CC-063's first release log, so earlier is not a real release time
+TIME_SKEW = 300.0              # a clock a few minutes ahead is still "now"; more is a forged or broken time
+TIME_TEXT = "%Y-%m-%dT%H:%M:%SZ"
 
 
-def _time(x):
-    """x as unix seconds, or None. json.loads turns 1e999 into infinity and NaN into nan, and a huge finite number
-    would outrank every real time: all of them are unreadable, never a time (CC-081 review: 1e999 in the log was saved
-    in the hold and broke GET /api/release)."""
-    if isinstance(x, bool) or not isinstance(x, (int, float)):
+def read_time(x, now=None):
+    """THE one check for every time that reaches the dry run: a log row's `at`, a ticket's deployedAt, a saved hold.
+    Unix seconds, or None when x is not a real time: expected types only (a number or CC-063's text, never a bool,
+    list or other), finite, not before TIME_MIN, not more than TIME_SKEW ahead of now. json.loads turns 1e999 into
+    infinity, a pre-1970 text time is negative seconds, and a far-future one outranks every real failure: each is
+    unreadable, and the callers fail closed on unreadable (a failure counts as now, a healthy time is ignored), so an
+    unreadable value can never hide a failure or show health (CC-081 reviews: 1e999 in the hold broke GET
+    /api/release; a year-9999 healthy row hid every failure)."""
+    if isinstance(x, bool):
         return None
-    try:
-        x = float(x)
-    except OverflowError:       # an int too big for a float
+    if isinstance(x, (int, float)):
+        try:
+            x = float(x)
+        except OverflowError:       # an int too big for a float
+            return None
+    elif isinstance(x, str):
+        try:
+            x = float(calendar.timegm(time.strptime(x, TIME_TEXT)))
+        except (ValueError, OverflowError):
+            return None
+    else:
         return None
-    return x if 0 <= x <= TIME_MAX else None
+    now = time.time() if now is None else now
+    return x if math.isfinite(x) and TIME_MIN <= x <= now + TIME_SKEW else None
 
 
 def _when(row):
-    """A row's time as unix seconds: a number, or CC-063's "YYYY-MM-DDTHH:MM:SSZ"; None when it has neither."""
-    at = row.get("at")
-    if isinstance(at, (int, float)) and not isinstance(at, bool):
-        return _time(at)
-    try:
-        return float(calendar.timegm(time.strptime(str(at), "%Y-%m-%dT%H:%M:%SZ")))
-    except ValueError:
-        return None
+    """A row's time as unix seconds (see read_time); None when it has none that is readable."""
+    return read_time(row.get("at"))
 
 
 def release_log(project, base=None):
@@ -328,16 +338,26 @@ class AutoRelease:
     @staticmethod
     def _kv(db, key, default=None):
         row = db.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
-        return json.loads(row[0]) if row else default
+        try:
+            return json.loads(row[0]) if row else default
+        except (ValueError, TypeError):     # a saved value that is not JSON reads as absent, never raises
+            return default
 
     def ledger(self, project, db=None):
+        """The saved ledger with every value checked on the way out: rows must be objects with a phase (a decision
+        also a readable window), a hold keeps holding but carries only readable times. Nothing here raises, so
+        GET /api/release always answers (CC-081 review)."""
         led = self._kv(db or self.store.db, f"auto_release:{project}")
         led = led if isinstance(led, dict) else {}
+        rows = led.get("rows")
+        rows = [r for r in rows if isinstance(r, dict) and isinstance(r.get("phase"), str)
+                and (r["phase"] != "decision" or read_time(r.get("window"), now=float("inf")) is not None)] \
+            if isinstance(rows, list) else []
         hold = led.get("hold")
-        if hold:        # a stored hold stays a hold, but only finite times leave here (json.dumps would emit Infinity)
+        if hold:
             hold = hold if isinstance(hold, dict) else {}
-            hold = {"since": _time(hold.get("since")), "at": _time(hold.get("at"))}
-        return {"rows": list(led.get("rows") or []), "hold": hold or None}
+            hold = {"since": read_time(hold.get("since")), "at": read_time(hold.get("at"))}
+        return {"rows": rows, "hold": hold or None}
 
     def _save(self, db, project, led, window=None):
         """True when written. The stop file is checked once the write lock is held, immediately before the write, and
@@ -390,9 +410,14 @@ class AutoRelease:
         changes nothing. No clear in this slice: Jay's clear is slice 3 (Codex finding 1)."""
         if led["hold"]:
             return
-        # facts come from ticket_work JSON, which can hold the same non-finite numbers as the log
-        last_good = max([t for t in map(_time, (good, facts["lastPass"])) if t is not None], default=None)
-        last_bad = max([t for t in map(_time, (bad, facts["lastFail"])) if t is not None], default=None)
+        # facts come from ticket_work JSON, which can hold the same bad numbers as the log: an unreadable pass is
+        # ignored, an unreadable fail counts as failing now (release_facts already does that; this keeps the rule
+        # in one place for anything else that reaches here)
+        last_good = max([t for t in map(read_time, (good, facts["lastPass"])) if t is not None], default=None)
+        last_bad = max([t for t in ((bad if bad is None else read_time(bad) or time.time()),
+                                    (facts["lastFail"] if facts["lastFail"] is None
+                                     else read_time(facts["lastFail"]) or time.time())) if t is not None],
+                       default=None)
         if last_bad is None or (last_good is not None and last_good >= last_bad) or not self.on():
             return
         led["hold"] = {"since": last_bad, "at": now}
@@ -465,9 +490,15 @@ class AutoRelease:
         for p in ALLOWED:
             if p not in projects:
                 continue
-            led = self.ledger(p)
-            dec = next((r for r in led["rows"] if r["phase"] == "decision"), None)
-            out["projects"][p] = {
-                "wouldRelease": {k: dec.get(k) for k in ("window", "at", "eligible", "blockers", "items")} if dec else None,
-                "held": led["hold"]}
+            try:
+                led = self.ledger(p)
+                dec = next((r for r in led["rows"] if r["phase"] == "decision"), None)
+                out["projects"][p] = {
+                    "wouldRelease": {k: dec.get(k) for k in ("window", "at", "eligible", "blockers", "items")}
+                    if dec else None,
+                    "held": led["hold"]}
+            except Exception as e:  # noqa: BLE001 — a bad saved value must not 500 the whole release page
+                log.warning(json.dumps({"msg": "auto-release ledger unreadable", "project": p,
+                                        "error": type(e).__name__}))
+                out["projects"][p] = {"wouldRelease": None, "held": None, "unreadable": True}
         return out
