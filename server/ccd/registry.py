@@ -91,7 +91,8 @@ PROJECTS = {
                           "**/crypto/**",
                           # Jay, 2026-12-12 "082 docs yes": rule and authority files under docs/ stay Jay's to approve.
                           "docs/RULES.md", "docs/adr/0003-recovery-delegation.md",
-                          "docs/audit/vnext/09_SECURITY_FOUNDATION.md", "docs/audit/vnext/17A_GALAXY_PRESERVATION.md")}},   # Jay accepts every GYST merge (2026-10-09)
+                          "docs/audit/vnext/09_SECURITY_FOUNDATION.md", "docs/audit/vnext/17A_GALAXY_PRESERVATION.md",
+                          "docs/audit/vnext/05A_PRODUCT_DECISIONS.md", "docs/audit/vnext/08A_INTEGRATION_DECISIONS.md", "docs/audit/vnext/10A_SECURITY_DECISIONS.md", "docs/audit/vnext/13A_DESIGN_DECISIONS.md")}},   # Jay accepts every GYST merge (2026-10-09)
     "zaylolabs":     {"name": "Zaylo Labs Website", "prefix": "ZL", "legacy": (),
                       "root": "/srv/server/repos/Zaylolabs-Web",    "github": "JayDalool/Zaylolabs-Web",
                       "pipeline": {"merge": "owner"},

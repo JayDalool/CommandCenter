@@ -205,6 +205,34 @@ def _folders_in_tree(project, folders):
         return set()
 
 
+def _not_plain_files(project, entries):
+    """The entries that exist at origin's default branch as anything but a regular file (a symlink, a submodule), or
+    None when the tree cannot be read. _folders_in_tree only proves the folders are trees; the last path part can still
+    be a symlink to a rail (docs/x.md -> ../AGENTS.md), so it is read here too (CC-082, Codex). A new file is not in the
+    tree yet and is fine."""
+    root = (registry.PROJECTS.get(project) or {}).get("root")
+    if not root:
+        return None
+    try:
+        head = subprocess.run(["git", "-C", root, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"],
+                              capture_output=True, text=True, timeout=10)
+        ref = head.stdout.strip()
+        if head.returncode or not ref:
+            return None
+        out = subprocess.run(["git", "-C", root, "ls-tree", "-z", ref, "--", *sorted(entries)],
+                             capture_output=True, text=True, timeout=10)
+        if out.returncode:
+            return None
+        bad = set()
+        for rec in out.stdout.split("\0"):
+            meta, _, path = rec.partition("\t")
+            if path and meta.split()[:1] not in (["100644"], ["100755"]):
+                bad.add(path)
+        return bad
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def _under(folder, listed):
     return any(folder == f or folder.startswith(f + "/") for f in listed)
 
@@ -240,6 +268,11 @@ def tier1_refusal_paths(project, raw, exts, rails, allow, deny=()):
     missing = sorted(folders - _folders_in_tree(project, folders))
     if missing:
         return f"{missing[0]} is not a folder in the project's checkout at origin's default branch"
+    linked = _not_plain_files(project, raw)
+    if linked is None:
+        return "the project's checkout at origin's default branch could not be read"
+    if linked:
+        return f"{sorted(linked)[0]} is a symlink or other non-regular file in the project's checkout"
     return None
 
 

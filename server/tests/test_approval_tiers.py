@@ -31,11 +31,17 @@ KNOWN = {"server/ccd", "server/ccd/skills", "server/ccd/validation", "web/app/sr
          "db/migrate", "alembic", "db/migrations", "internal/models", "internal/auth", "internal/crypto"}
 
 
+REAL_NOT_PLAIN = pipeline._not_plain_files     # Base stubs the module attribute; the unit test needs the real one
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         patcher = mock.patch.object(pipeline, "_folders_in_tree", lambda project, folders: set(folders) & KNOWN)
         patcher.start()
         self.addCleanup(patcher.stop)
+        plain = mock.patch.object(pipeline, "_not_plain_files", lambda project, entries: set())
+        plain.start()
+        self.addCleanup(plain.stop)
         self.ts = TaskStore(":memory:", PROJECTS)
         self.pl = Pipeline(self.ts)
         # CC-104 c1: a user-check pass opens real proof files from the evidence folder, so the route needs one.
@@ -245,7 +251,8 @@ class Tier1Entries(unittest.TestCase):
 
     def refusal(self, project, entries, allow=None, deny=None):
         meta = registry.pipeline_of(project)
-        with mock.patch.object(pipeline, "_folders_in_tree", lambda p, folders: set(folders) & KNOWN):
+        with mock.patch.object(pipeline, "_folders_in_tree", lambda p, folders: set(folders) & KNOWN), \
+                mock.patch.object(pipeline, "_not_plain_files", lambda p, entries: set()):
             return tier1_refusal_paths(project, entries, self.EXTS, meta["tier2_paths"],
                                        meta["tier1_folders"] if allow is None else allow,
                                        meta["tier1_not"] if deny is None else deny)
@@ -332,6 +339,41 @@ class Tier1Entries(unittest.TestCase):
             self.assertEqual(pipeline._folders_in_tree("gyst", {"a"}), set())
 
 
+class LastPartSymlink(Base):
+    """A symlink as the last path part (docs/x.md -> ../AGENTS.md) is not a plain file, so the plan is Tier 2."""
+    def test_the_last_path_part_is_read_from_git_objects_and_fails_closed(self):
+        ls = lambda out, rc=0: mock.Mock(side_effect=[mock.Mock(returncode=0, stdout="origin/master\n"),
+                                                       mock.Mock(returncode=rc, stdout=out)])
+        ok = "100644 blob abc\tdocs/a.md\0100755 blob def\tdocs/b.sh\0"
+        with mock.patch.object(pipeline.subprocess, "run", ls(ok)):
+            self.assertEqual(REAL_NOT_PLAIN("gyst", ["docs/a.md", "docs/b.sh", "docs/new.md"]), set())
+        for mode in ("120000 blob abc", "160000 commit abc"):
+            run = ls(f"{mode}\tdocs/link.md\0")
+            with mock.patch.object(pipeline.subprocess, "run", run):
+                self.assertEqual(REAL_NOT_PLAIN("gyst", ["docs/link.md"]), {"docs/link.md"}, mode)
+        self.assertEqual(run.call_args_list[1].args[0][-2:], ["--", "docs/link.md"])
+        with mock.patch.object(pipeline.subprocess, "run", ls("", rc=128)):
+            self.assertIsNone(REAL_NOT_PLAIN("gyst", ["docs/a.md"]))
+        for first in (mock.Mock(returncode=1, stdout=""), OSError("no git")):
+            with mock.patch.object(pipeline.subprocess, "run", mock.Mock(side_effect=[first])):
+                self.assertIsNone(REAL_NOT_PLAIN("gyst", ["docs/a.md"]))
+
+    def test_a_symlinked_file_or_an_unreadable_tree_refuses_tier_one_on_the_route(self):
+        for project in ("commandcenter", "gyst"):
+            folder = "docs"
+            for name, result in (("symlink", {f"{folder}/link.md"}), ("unreadable", None)):
+                with self.subTest(project=project, case=name), \
+                        mock.patch.object(pipeline, "_not_plain_files", lambda p, e, r=result: r):
+                    k = self.planned(project, [f"{folder}/link.md"])
+                    self.refused(409, self.review, k, 1, "a doc fix")
+                    self.assertEqual(self.status(k), "RESEARCHING")
+
+    def test_a_regular_file_still_takes_tier_one(self):
+        k = self.planned("commandcenter", ["docs/guide.md"])
+        self.review(k, 1, "a doc fix")
+        self.assertEqual(self.status(k), "READY_TO_IMPLEMENT")
+
+
 class RawPlanRoute(Base):
     """The full route: intake cleans the plan, but Tier 1 reads the entries as sent (Codex 3 finding 1)."""
     def test_an_entry_that_cleaning_would_repair_still_bars_tier_one(self):
@@ -403,7 +445,8 @@ class RuleFilesUnderDocsRoute(Base):
     docs/ is a Tier 1 folder. Each file is refused Tier 1 (409) and routed to Jay's plan gate at Tier 2."""
     FILES = {"commandcenter": ("docs/adr/0010-recovery-delegation.md", "docs/decisions/D-058.md"),
              "gyst": ("docs/RULES.md", "docs/adr/0003-recovery-delegation.md",
-                      "docs/audit/vnext/09_SECURITY_FOUNDATION.md", "docs/audit/vnext/17A_GALAXY_PRESERVATION.md")}
+                      "docs/audit/vnext/09_SECURITY_FOUNDATION.md", "docs/audit/vnext/17A_GALAXY_PRESERVATION.md",
+                      "docs/audit/vnext/05A_PRODUCT_DECISIONS.md", "docs/audit/vnext/08A_INTEGRATION_DECISIONS.md", "docs/audit/vnext/10A_SECURITY_DECISIONS.md", "docs/audit/vnext/13A_DESIGN_DECISIONS.md")}
     ORDINARY = {"commandcenter": "docs/adr/0011-other.md", "gyst": "docs/adr/0004-other.md"}
 
     def test_each_file_is_refused_tier_one_with_a_409(self):
