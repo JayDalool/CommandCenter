@@ -306,7 +306,8 @@ class Tier1Entries(unittest.TestCase):
     def test_an_agent_instruction_file_is_tier_two_in_any_allowed_folder_and_case(self):
         for project, folder in (("commandcenter", "docs"), ("commandcenter", "web/app/src/a"), ("gyst", "docs"),
                                 ("gyst", "internal/handlers")):
-            for name in ("AGENTS.md", "CLAUDE.md", "SKILL.md", "agents.md", "Claude.md", "skill.md"):
+            for name in ("AGENTS.md", "CLAUDE.md", "SKILL.md", "agents.md", "Claude.md", "skill.md", "GEMINI.md",
+                         "AGENT.md", "AGENTS.override.md", "CLAUDE.local.md", "gemini.md"):
                 with self.subTest(project=project, entry=f"{folder}/{name}"):
                     self.assertIn("instruction file", self.refusal(project, [f"{folder}/{name}"]))
                     self.assertIn("instruction file", self.refusal(project, [f"{folder}/ok.md", f"{folder}/{name}"]))
@@ -362,7 +363,7 @@ class RawPlanRoute(Base):
 
 class InstructionFileRoute(Base):
     """AGENTS.md, CLAUDE.md and SKILL.md inside an allowed folder are Tier 2 on the route, not only in the helper (Codex 4)."""
-    NAMES = ("AGENTS.md", "CLAUDE.md", "SKILL.md")
+    NAMES = ("AGENTS.md", "CLAUDE.md", "SKILL.md", "GEMINI.md", "AGENT.md", "AGENTS.override.md", "CLAUDE.local.md")
     FOLDER = {"commandcenter": "docs", "gyst": "internal/handlers"}
 
     def test_an_instruction_file_in_an_allowed_folder_is_refused_tier_one_with_a_409(self):

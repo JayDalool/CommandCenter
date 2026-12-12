@@ -178,7 +178,8 @@ TIER1_ENTRY_RE = re.compile(rf"^({_PART_RE}(?:/{_PART_RE})*)/({_PART_RE})$")
 MIGRATION_DIRS = frozenset({"migrations", "migration", "migrate", "alembic"})
 # Agent instruction files steer agents wherever they sit, so they are Tier 2 at any depth and in any case. The tier2_paths
 # globs anchor AGENTS.md and CLAUDE.md at the root, so docs/AGENTS.md slipped through as Tier 1 (CC-082, Codex 4).
-INSTRUCTION_NAMES = frozenset({"agents.md", "claude.md", "skill.md"})
+INSTRUCTION_NAMES = frozenset({"agents.md", "claude.md", "skill.md", "gemini.md", "agent.md", "agents.override.md",
+                               "claude.local.md"})
 
 
 def _folders_in_tree(project, folders):
