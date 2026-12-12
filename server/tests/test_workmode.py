@@ -7,11 +7,13 @@ import stat
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from ccd import workmode
 from ccd.workmode import WorkMode, movable, reminder_text, triage
 
 from .test_api import JSON, ApiBase
+from .test_budget_week import settings, use
 
 T0 = datetime.datetime(2026, 11, 16, 10, 0, tzinfo=workmode.TZ).timestamp()   # a Monday morning in Winnipeg
 
@@ -342,12 +344,37 @@ class WorkModeApi(ApiBase):
     def test_a_budget_hold_sends_nothing(self):
         self.tickets.create("samvision", "feature", number=56, status="INBOX")
         self.put("samvision", True, self.dev())
-        self.daemon.chat_budget_check = lambda conv: [{"scope": "company", "key": "*", "holdReason": "limit"}]
+        self.daemon.budget_holds_on = True
+        self.tickets.add_budget_change("jay", "hq", "settings", settings())
+        use(self.tickets.db, time.time(), 100)
         self.idle_long_ago()
         self.fake.tails["wE:p2"] = self.EMPTY_PROMPT
         self.tick()
         self.assertEqual(self.prompts(), [])
-        self.assertEqual(self.daemon.work.get("samvision")["why"], "budget on hold")
+        self.assertEqual(self.daemon.work.get("samvision")["why"], "budget hold")
+
+    def test_budget_reminders_rank_live_first_and_only_name_eligible_tickets(self):
+        for number, priority, labels in ((56, "URGENT", []), (57, "LOW", ["live"]), (58, "MEDIUM", [])):
+            self.tickets.create("samvision", "Ticket", number=number, status="IN_PROGRESS",
+                                priority=priority, labels=labels)
+        rows = self.daemon.work_rows("samvision")
+        self.assertEqual([r["key"] for r in movable(rows)], ["SV-056", "SV-057", "SV-058"])
+        for level, expected in ((80, ["SV-057", "SV-056"]), (95, ["SV-057", "SV-056"]), (100, ["SV-057"])):
+            self.assertEqual([r["key"] for r in movable(rows, level)], expected)
+        self.put("samvision", True, self.dev())
+        self.daemon.budget_holds_on = True
+        self.tickets.add_budget_change("jay", "hq", "settings", settings())
+        use(self.tickets.db, time.time(), 100)
+        self.idle_long_ago()
+        self.fake.tails["wE:p2"] = self.EMPTY_PROMPT
+        with mock.patch("ccd.budgets.week_report", side_effect=OSError("budget unavailable")):
+            self.tick()
+        self.assertEqual(self.prompts(), [])
+        self.idle_long_ago()
+        self.tick()
+        self.assertEqual(len(self.prompts()), 1)
+        self.assertIn("SV-057", self.prompts()[0]["text"])
+        self.assertNotIn("SV-056", self.prompts()[0]["text"])
 
     def test_the_next_reminder_names_the_blocked_tickets_the_last_one_left_out(self):
         # CC-076 Codex final round, finding 3, through work_tick: the names are recorded only once the text was typed.
