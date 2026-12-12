@@ -1141,6 +1141,12 @@ class PinnedPr(Automation):
             patcher = mock.patch.object(pipeline, "_folders_in_tree", lambda project, folders: set(folders))
             patcher.start()
             self.addCleanup(patcher.stop)
+            # CI's checkout has no refs/remotes/origin/HEAD, so the real symlink check reads "could not be read" and
+            # refuses every Tier 1 (CC-082 CI, bbf4333). Say no entry is a symlink here; the check itself stays
+            # fail-closed in production, and its own tests use a real repo.
+            patcher = mock.patch.object(pipeline, "_not_plain_files", lambda project, entries: set())
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.step("plan", {"plan": {"summary": "the feature", **({"affected": ["server/tests/test_x.py"]} if tiered else {})},
                            "session": f"inv-{number}"}, "agent:planner")
         review = {"verdict": "APPROVE", "note": "ok", "session": f"tr-{number}"}
