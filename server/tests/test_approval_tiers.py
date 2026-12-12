@@ -303,6 +303,15 @@ class Tier1Entries(unittest.TestCase):
             self.assertIsNotNone(self.refusal("gyst", [e]), e)
         self.assertIn("migrations folder", self.refusal("gyst", ["db/migrate/x.py"]))
 
+    def test_an_agent_instruction_file_is_tier_two_in_any_allowed_folder_and_case(self):
+        for project, folder in (("commandcenter", "docs"), ("commandcenter", "web/app/src/a"), ("gyst", "docs"),
+                                ("gyst", "internal/handlers")):
+            for name in ("AGENTS.md", "CLAUDE.md", "SKILL.md", "agents.md", "Claude.md", "skill.md"):
+                with self.subTest(project=project, entry=f"{folder}/{name}"):
+                    self.assertIn("instruction file", self.refusal(project, [f"{folder}/{name}"]))
+                    self.assertIn("instruction file", self.refusal(project, [f"{folder}/ok.md", f"{folder}/{name}"]))
+            self.assertIsNone(self.refusal(project, [f"{folder}/guide.md"]))     # an ordinary file keeps its tier
+
     def test_a_folder_that_cannot_be_read_is_tier_two(self):
         with mock.patch.object(pipeline, "_folders_in_tree", lambda p, folders: set()):
             self.assertIn("not a folder", tier1_refusal_paths("gyst", ["internal/handlers/x.go"], self.EXTS, (), ("internal/handlers",)))

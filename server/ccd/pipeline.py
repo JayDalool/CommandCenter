@@ -176,6 +176,9 @@ _PART_RE = r"[A-Za-z0-9_][A-Za-z0-9._@+-]*"
 TIER1_ENTRY_RE = re.compile(rf"^({_PART_RE}(?:/{_PART_RE})*)/({_PART_RE})$")
 # A folder that can hold migrations is never Tier 1, whatever else the plan says (GYST keeps them in migrations/).
 MIGRATION_DIRS = frozenset({"migrations", "migration", "migrate", "alembic"})
+# Agent instruction files steer agents wherever they sit, so they are Tier 2 at any depth and in any case. The tier2_paths
+# globs anchor AGENTS.md and CLAUDE.md at the root, so docs/AGENTS.md slipped through as Tier 1 (CC-082, Codex 4).
+INSTRUCTION_NAMES = frozenset({"agents.md", "claude.md", "skill.md"})
 
 
 def _folders_in_tree(project, folders):
@@ -221,6 +224,8 @@ def tier1_refusal_paths(project, raw, exts, rails, allow, deny=()):
         folder, name = m.groups()
         if "." not in name or name.rsplit(".", 1)[1] not in exts:
             return f"{shown} is not a file type on the Tier 1 list"
+        if name.lower() in INSTRUCTION_NAMES:
+            return f"{shown} is an agent instruction file, Tier 2 in any folder"
         if MIGRATION_DIRS & {part.lower() for part in folder.split("/")}:
             return f"{shown} is in a migrations folder"
         for pat in rails:
