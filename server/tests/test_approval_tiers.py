@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from ccd import flow, pipeline, pipeline_cli, registry
+from ccd import flow, pipeline, pipeline_cli, profiles, registry
 from ccd.pipeline import Pipeline, tier1_refusal_paths
 from ccd.tasks import TaskError, TaskStore
 
@@ -358,6 +358,43 @@ class RawPlanRoute(Base):
                                                           "agent:coordinator", priority="MEDIUM"))
                     k = self.planned(project, ["docs/x.md"], labels=[label])
                     self.assertIn("Tier 2", self.refused(409, self.review, k, 1, "a fix"))
+
+
+class InstructionFileRoute(Base):
+    """AGENTS.md, CLAUDE.md and SKILL.md inside an allowed folder are Tier 2 on the route, not only in the helper (Codex 4)."""
+    NAMES = ("AGENTS.md", "CLAUDE.md", "SKILL.md")
+    FOLDER = {"commandcenter": "docs", "gyst": "internal/handlers"}
+
+    def test_an_instruction_file_in_an_allowed_folder_is_refused_tier_one_with_a_409(self):
+        for project, folder in self.FOLDER.items():
+            for name in self.NAMES:
+                with self.subTest(project=project, name=name):
+                    k = self.planned(project, [f"{folder}/{name}"])
+                    self.assertIn("instruction file", self.refused(409, self.review, k, 1, "just a fix"))
+                    self.assertEqual((self.status(k), self.pl.work(k)["planReview"]), ("RESEARCHING", None))
+
+    def test_an_instruction_file_at_tier_two_opens_jays_plan_gate(self):
+        for project, folder in self.FOLDER.items():
+            for name in self.NAMES:
+                with self.subTest(project=project, name=name):
+                    k = self.planned(project, [f"{folder}/{name}"])
+                    self.review(k, 2, "an agent instruction file")
+                    w = self.pl.work(k)
+                    self.assertEqual((self.status(k), w["gate"]), ("RESEARCHING", "plan"))
+                    self.assertEqual(w["flow"]["waitingOn"], "jay")
+                    self.pl.confirm(k, "plan", "jay")
+                    self.assertEqual(self.status(k), "READY_TO_IMPLEMENT")
+
+    def test_ordinary_markdown_in_the_same_folder_still_takes_tier_one(self):
+        for project, folder in self.FOLDER.items():
+            with self.subTest(project=project):
+                k = self.planned(project, [f"{folder}/guide.md"])
+                self.review(k, 1, "a doc fix")
+                self.assertEqual((self.status(k), self.pl.work(k)["gate"]), ("READY_TO_IMPLEMENT", None))
+
+    def test_profile_and_registry_tier_rules_agree(self):
+        for project in self.FOLDER:
+            self.assertEqual(profiles.drift(project, profiles.load().profiles[project]["profile"]), [], project)
 
 
 class OtherProjectsAreUntouched(Base):
