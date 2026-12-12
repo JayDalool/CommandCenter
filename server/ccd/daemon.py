@@ -352,6 +352,7 @@ class Daemon(LeadChat, HqDaemon):
         self.work = workmode_mod.WorkMode(cfg.get("work_mode_path") or STATE_DIR / "work-mode.json")
         # Auto-merge (CC-025): the config switch is read once, here. `gh_cli(args) -> (code, stdout, stderr)` is the
         # only way ccd writes to GitHub; tests give it a fake. The stop file is checked before every merge.
+        self.budget_holds_on = cfg.get("budget_holds") is True
         self.auto_merge_on = cfg.get("auto_merge") is True
         if self.pipeline is not None:
             self.pipeline.auto_merge = self.auto_merge_on
@@ -1128,6 +1129,10 @@ class Daemon(LeadChat, HqDaemon):
             status = r.get("status") if r["state"] == "ready" else None
             action = self.night.decide(key, status, self._activity.get(key))
             if action == "nudge":
+                hold = self._reminder_hold(key)
+                if hold is None or hold:
+                    self.night.skipped(key, "budget unavailable" if hold is None else "budget hold")
+                    continue
                 try:
                     agent = await self._fresh_agent(r["paneId"])
                     if agent["status"] in ("idle", "done"):   # busy or blocked now: nothing sent, nothing counted
@@ -1176,7 +1181,7 @@ class Daemon(LeadChat, HqDaemon):
             w = pl.work_row(t["id"])
             fl, _hs = pl.flow_of(key, t, w)
             out.append({"key": t["key"], "status": t["status"], "type": t.get("type"), "flags": t.get("flags") or [],
-                        "priority": t.get("priority"), "dueAt": t.get("dueAt"),
+                        "priority": t.get("priority"), "dueAt": t.get("dueAt"), "labels": t.get("labels"),
                         "number": t.get("number"), "stage": fl["stage"], "holder": fl["holder"],
                         "waitingOn": fl["waitingOn"], "stale": fl["stale"],
                         # CC-076: a build that is fixing review findings is closer to done than a fresh one.
@@ -1184,9 +1189,9 @@ class Daemon(LeadChat, HqDaemon):
                         "needsTriage": pl.needs_triage(t, w)})
         return out
 
-    def work_next(self, project, rows=None):
+    def work_next(self, project, rows=None, hold=0):
         """movable() for a project. No build lanes fill up any more (Jay, 2026-11-26), so every build is listed."""
-        return workmode_mod.movable(self.work_rows(project) if rows is None else rows)
+        return workmode_mod.movable(self.work_rows(project) if rows is None else rows, hold)
 
     async def work_tick(self, now=None):
         """Remind each idle lead of a project in work mode that tickets can move without Jay (workmode.decide)."""
@@ -1200,11 +1205,18 @@ class Daemon(LeadChat, HqDaemon):
             if self.night is not None and self.night.active(key):
                 self.work.note(key, "night shift running")
                 continue
-            if self.chat_budget_check(key):
-                self.work.note(key, "budget on hold")
+            hold = self._reminder_hold(key, now)
+            if hold is None:
+                self.work.note(key, "budget unavailable")
                 continue
             rows = self.work_rows(key)
-            nxt, tri = self.work_next(key, rows), self.work.triage_order(key, workmode_mod.triage(rows), now)
+            nxt = self.work_next(key, rows, hold)
+            if hold == 100 and not nxt:
+                self.work.note(key, "budget hold")
+                continue
+            # CC-086: only the exempt tickets may be named at 100%, including in the triage list.
+            triage_rows = [r for r in rows if workmode_mod.budget_movable(r, hold)]
+            tri = self.work.triage_order(key, workmode_mod.triage(triage_rows), now)
             # With herdr down there is no status: never a reminder.
             r = coordinators.resolution(proj, self.panes) if self.herdr_state["ok"] else {"state": "none"}
             status = r.get("status") if r["state"] == "ready" else None
@@ -1691,7 +1703,9 @@ class Daemon(LeadChat, HqDaemon):
             raise ActionError(400, f"cannot set {', '.join(sorted(extra))} on create")
         fields = {k: v for k, v in body.items() if k in CREATE_FIELDS}
         if actor != "jay":
-            self._not_paused(str(body.get("project") or ""), "agent work")
+            project = str(body.get("project") or "")
+            self._not_paused(project, "agent work")
+            self.budget_gate("create", project, {}, actor)
         ticket, changes = self._wrap(ts.create, str(body.get("project") or ""), body.get("title"), actor, **fields)
         self._task_event("task.created", ticket, f"created · {ticket['title']}", {"status": ticket["status"]})
         return self._with_work([ticket])[0]
@@ -1701,6 +1715,10 @@ class Daemon(LeadChat, HqDaemon):
     GATE_FIELDS = {"labels", "type", "flags", "archived"} | set(tasks_mod.FLAGS)
 
     def task_update(self, key, body, actor="jay", developer=False):
+        if (self.budget_holds_on and actor != "jay" and isinstance(body, dict)
+                and self.tasks is not None and self.tasks.exists(key)):
+            ticket = self.tasks.get(key)
+            self.budget_gate("edit", ticket["project"], ticket, actor, fields=body)
         if isinstance(body, dict) and self.pipeline is not None and self.tasks.exists(key):
             w = self._wrap(self.pipeline.work, key)
             owner = actor == "jay" and developer
@@ -1797,12 +1815,16 @@ class Daemon(LeadChat, HqDaemon):
         self._need_tasks()
         if op not in self.PIPELINE_OPS:
             raise ActionError(404, f"unknown pipeline step {op}")
-        if actor != "jay" and self.tasks.exists(key):
-            self._not_paused(self.tasks.get(key)["project"], "agent work")
+        ticket = self.tasks.get(key) if actor != "jay" and self.tasks.exists(key) else None
+        if ticket is not None:
+            self._not_paused(ticket["project"], "agent work")
         if not isinstance(body, dict):
             raise ActionError(400, "body must be an object")
         pl = self.pipeline
         meta = {"model": body.get("model"), "session": body.get("session")}
+        # CC-086: a budget refusal must happen before metering or recording any step.
+        if ticket is not None and op in ("start", "role", "intake", "rework", "replan", "criteria"):
+            self.budget_gate(op, ticket["project"], ticket, actor, model=meta["model"], fields=body if op in ("intake", "criteria") else None)
         # CC-072: a review is metered only after Pipeline.review accepted it (below), so a refused review
         # (400/409) writes no usage row. The other steps keep their order: metering first, as before.
         if "usage" in body and op != "review":
@@ -2986,7 +3008,92 @@ class Daemon(LeadChat, HqDaemon):
         row = self.tasks.latest_budget_change("settings") if db is not None else None
         return row["body"] if row else None
 
-    def budget_week_state(self, now=None):
+    def budget_lines(self, project, now=None):
+        if not self.budget_holds_on:
+            return []
+        return [line for line in self.budget_week_state(now)["lines"]
+                if line["holdLevel"] and (line["scope"] == "account" or line["key"] == project)]
+
+    def budget_level(self, project, now=None):
+        return max((line["holdLevel"] for line in self.budget_lines(project, now)), default=0)
+
+    def _reminder_hold(self, project, now=None):
+        try:
+            return self.budget_level(project, now)
+        except Exception as e:  # CC-086: a failed read must not send a reminder or stop the loop.
+            log.warning("budget hold read failed for %s: %s", project, repr(e)[:160])
+            return None
+
+    def budget_gate(self, op, project, ticket, actor, model=None, fields=None):
+        if actor == "jay" or not self.budget_holds_on:
+            return
+        fields = fields or {}
+        # CC-086: a legacy status edit can start work without going through the pipeline.
+        starts_work = (op == "edit" and fields.get("status") in workmode_mod.STARTED
+                       and ticket.get("status") not in workmode_mod.STARTED)
+        if op in ("edit", "criteria") and not starts_work:
+            # Most edits are result steps. Read the budget only for a possible priority or exemption change.
+            if not fields.keys() & {"priority", "type", "labels", "flags", "needs_jay"}:
+                return
+        lines = self.budget_lines(project)
+        if not lines:
+            return
+        line = max(lines, key=lambda item: item["holdLevel"])
+        level = line["holdLevel"]
+        priorities = workmode_mod.PRIORITY_RANK
+        labels = fields.get("labels")
+        flags = fields.get("flags")
+        raises_priority = priorities.get(str(fields.get("priority")), 4) < priorities.get(ticket.get("priority"), 4)
+        adds_exemption = (
+            (fields.get("type") == "SECURITY" and ticket.get("type") != "SECURITY")
+            or (isinstance(labels, list) and any(isinstance(label, str) and label in workmode_mod.EXEMPT_LABELS
+                and label not in (ticket.get("labels") or ()) for label in labels))
+            or ("needs_jay" not in (ticket.get("flags") or ()) and
+                (fields.get("needs_jay") if "needs_jay" in fields else
+                 isinstance(flags, dict) and flags.get("needs_jay")))
+        )
+        # CC-086: intake requires an initial priority even for tickets already exempt from holds.
+        initial_intake = op == "intake" and ticket.get("priority") == "NO_PRIORITY"
+        if op == "create" or adds_exemption:
+            allowed = False
+        elif workmode_mod.budget_exempt(ticket) and (initial_intake or not raises_priority):
+            allowed = True
+        elif raises_priority:
+            allowed = False
+        elif level >= 95 and (starts_work or op in ("intake", "start")):
+            allowed = False
+        elif op in ("edit", "criteria") and not starts_work:
+            allowed = True
+        else:
+            allowed = workmode_mod.budget_movable(ticket, level)
+            if allowed and op == "role" and isinstance(model, str):
+                model = model.lower().strip()
+                if model.startswith("fable"):
+                    allowed = False
+                elif model.startswith("opus"):
+                    size = self.pipeline.flow_of(ticket["key"], ticket)[0]["size"]
+                    allowed = size == "risky" or "needs_jay" in (ticket.get("flags") or ())
+        if not allowed:
+            raise ActionError(409, f"Budget hold (Estimate): {line['name']} at {level}% this week. "
+                                   "Jay can release it on Budgets.")
+
+    def budget_press(self, op, project, over_budget_ok, *, lines=None):
+        if lines is None:
+            lines = self.budget_lines(project)
+        if not lines:
+            return None
+        if over_budget_ok is not True:
+            # Messages already renders period and pct; the weekly report uses spentUsd for assessed spend.
+            return {"ok": False, "needsApproval": True, "overBudget": [
+                        dict(line, period="week", assessedUsd=line["spentUsd"]) for line in lines],
+                    "error": "Estimate: this press is over the weekly budget. Agents remain held on LOW and "
+                             "MEDIUM work and night-shift reminders stay off. See Release on Budgets.",
+                    "releasePath": "#/budgets"}
+        self._event("budget", "budget.over_budget_press", f"Jay approved {op} over budget",
+                    project=project, severity="warn", data={"operation": op, "count": len(lines)})
+        return None
+
+    def budget_week_state(self, now=None, *, include_holds=True):
         """The weekly budget for /api/usage: lines with levels, the settings, who last saved them. Works with the
         onboarding groundwork off. Every dollar figure is an estimate and says so."""
         now = time.time() if now is None else now
@@ -2994,6 +3101,7 @@ class Daemon(LeadChat, HqDaemon):
         apps = self._budget_apps()
         if db is None:
             return {"enabled": False, "lines": [], "apps": [], "currency": "USD", "estimate": True,
+                    "holds": {"on": self.budget_holds_on},
                     "note": budgets_mod.ESTIMATE}
         row = self.tasks.latest_budget_change("settings")
         settings = row["body"] if row else None
@@ -3001,11 +3109,39 @@ class Daemon(LeadChat, HqDaemon):
         if settings is not None:
             # CC-064: a paused app owns no share, even if it was paused after the save (its line reads "no budget").
             settings = dict(settings, shares={a: 0 if registry.paused(a) else settings["shares"].get(a, 0) for a in apps})
-        out = budgets_mod.week_report(db, now, settings, apps, meter_at=self.meter_read_at, names=apps)
+        releases = None
+        if settings is not None and include_holds and self.budget_holds_on:
+            releases = self.tasks.budget_releases(budgets_mod.week_key(now, settings.get("week")))
+        out = budgets_mod.week_report(db, now, settings, apps, meter_at=self.meter_read_at, names=apps,
+                                      releases=releases)
+        out["holds"] = {"on": self.budget_holds_on}
+        if releases is None:
+            for line in out["lines"]:
+                line.update(holdLevel=0, release=None)
         out["apps"] = [{"key": k, "name": n, "paused": bool(registry.paused(k))} for k, n in apps.items()]
         out["defaultWeek"] = dict(budgets_mod.DEFAULT_WEEK)
         out["changedAt"], out["changedBy"] = (row["at"], row["actor"]) if row else (None, None)
         return out
+
+    def budget_release(self, body, actor="jay", developer=False):
+        if actor != "jay" or not developer:
+            raise ActionError(403, "Developer Unlock required: the budget is Jay's")
+        ts = self._need_tasks()
+        try:
+            release = budgets_mod.clean_release(body)
+        except budgets_mod.BudgetError as e:
+            raise ActionError(400, str(e))
+        now = time.time()
+        state = self.budget_week_state(now)
+        if release["week"] != (state.get("weekKey") or budgets_mod.week_key(now)):
+            raise ActionError(400, "release must name the current budget week")
+        line = next((line for line in state["lines"] if
+                     (line["scope"], line["key"]) == (release["scope"], release["key"])), None)
+        if not line or not line["holdLevel"]:
+            raise ActionError(409, "Estimate: this line has no hold to release on Budgets")
+        ts.add_budget_change(actor, "hq", "release", release)
+        self._event("budget", "budget.release", "weekly budget release saved", data=release)
+        return {"ok": True, "budgetWeek": self.budget_week_state(now)}
 
     def budget_settings_set(self, body, actor="jay", developer=False):
         """POST /api/budgets/week {weekUsd, weekTokens?, shares, week?}: Jay with Developer Unlock saves the
@@ -3043,7 +3179,7 @@ class Daemon(LeadChat, HqDaemon):
                 return posted
             for k, o in list(self._budget_owed.items()):   # what an earlier tick posted but could not write yet
                 self._budget_settle(k, o)
-            state = self.budget_week_state(now)
+            state = self.budget_week_state(now, include_holds=False)
             if state["stale"]:
                 return posted
             for line in state["lines"]:
@@ -3104,7 +3240,8 @@ class Daemon(LeadChat, HqDaemon):
         budgets = self._profile_budgets()
         return dict(self.meter.summary(days, budgets), available=True, budgetWeek=self.budget_week_state(),
                     note="Estimate at Anthropic list prices; subscription plans are not billed per token. "
-                         "Codex usage is counted in tokens only. Budgets are shown, not enforced.")
+                         "Codex usage is counted in tokens only. " +
+                         ("Weekly budget holds are on." if self.budget_holds_on else "Budgets are shown, not enforced."))
 
     def _ledger_start(self):
         """At start: Jay's policy decisions become Decision records; every open gate gets its pending Approval."""
@@ -3935,7 +4072,7 @@ class Daemon(LeadChat, HqDaemon):
             raise ActionError(502, f"herdr refused: {e}")
         return name
 
-    async def act_night_shift(self, project, actor="jay", developer=False, copy=False):
+    async def act_night_shift(self, project, actor="jay", developer=False, copy=False, over_budget_ok=False):
         """Night shift: the project's idle coordinator works its open tasks under the pipeline until morning —
         plan, implement, review, merge where no gate is open, verify; never deploy (skills/night-shift/SKILL.md). Jay with
         Developer Unlock. With copy, nothing is sent: the message comes back to paste by hand."""
@@ -3948,12 +4085,15 @@ class Daemon(LeadChat, HqDaemon):
         text = night_shift_text(project)
         if copy:
             return {"ok": True, "project": project, "coordinator": None, "text": text}
+        approval = self.budget_press("night shift", project, over_budget_ok)
+        if approval:
+            return approval
         name = await self._to_coordinator(project, "night-shift", text, {})
         if self.night is not None:
             self.night.start(project)
         return {"ok": True, "project": project, "coordinator": name}
 
-    async def act_ui_test(self, project, actor="jay", developer=False, copy=False):
+    async def act_ui_test(self, project, actor="jay", developer=False, copy=False, over_budget_ok=False):
         """A UI test run, when Jay asks: the project's idle coordinator tests the UI features merged since its last
         run with Playwright, keeps the tests, and reports findings for Jay to decide (skills/ui-test/SKILL.md)."""
         if actor != "jay" or not developer:
@@ -3965,6 +4105,9 @@ class Daemon(LeadChat, HqDaemon):
         text = ui_test_text(project)
         if copy:
             return {"ok": True, "project": project, "coordinator": None, "text": text}
+        approval = self.budget_press("UI test", project, over_budget_ok)
+        if approval:
+            return approval
         name = await self._to_coordinator(project, "ui-test", text, {})
         return {"ok": True, "project": project, "coordinator": name}
 
@@ -4414,7 +4557,7 @@ class Daemon(LeadChat, HqDaemon):
                 return f"the last Go Live for {project} is unfinished: {key} is approved but not recorded deployed yet"
         return None
 
-    async def act_task_check(self, project, actor="jay", developer=False, copy=False):
+    async def act_task_check(self, project, actor="jay", developer=False, copy=False, over_budget_ok=False):
         """Ask the project's coordinator Claude to check its open tasks against the repo (TASK_CHECK_TEMPLATE).
         Jay with Developer Unlock (it types into Claude). Never into a busy or blocked coordinator. With copy,
         nothing is sent: the message comes back for Jay to paste into any Claude in that repo."""
@@ -4429,10 +4572,13 @@ class Daemon(LeadChat, HqDaemon):
             text, n = self.task_check_text(project)
             return {"ok": True, "project": project, "coordinator": None, "openTasks": n, "text": text}
         text, n = self.task_check_text(project)
+        approval = self.budget_press("task check", project, over_budget_ok)
+        if approval:
+            return approval
         name = await self._to_coordinator(project, "task-check", text, {"count": n})
         return {"ok": True, "project": project, "coordinator": name, "openTasks": n}
 
-    async def act_dispatch(self, project, task, verb, note=""):
+    async def act_dispatch(self, project, task, verb, note="", actor="jay", over_budget_ok=False):
         """Send one task to a coordinator, under the dispatch skill's rules.
 
         Coordinators only (lanes are the coordinator's call), canonical name
@@ -4457,6 +4603,14 @@ class Daemon(LeadChat, HqDaemon):
             raise ActionError(409, f"{task} belongs to another project")
         if not isinstance(note, str) or not NOTE_RE.match(note):
             raise ActionError(400, "note must be printable, one line, at most 500 characters")
+        # CC-086 R1: stopping work must remain possible during a hold for both Jay and agents.
+        if verb != "stop":
+            if actor == "jay":
+                approval = self.budget_press("dispatch", project, over_budget_ok)
+                if approval:
+                    return approval
+            else:
+                self.budget_gate("dispatch", project, self.tasks.get(task) if is_ticket else {}, actor)
         self._throttle(f"dispatch:{project}", 5.0)
         name = coordinators.canonical(proj)
         # The one resolver decides which Claude is the coordinator (a session binding, not a name).
