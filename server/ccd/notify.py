@@ -53,6 +53,7 @@ A message outside a thread goes to the lead of that channel's project; in #cto o
 """
 import asyncio
 import collections
+import contextlib
 import datetime
 import errno
 import hashlib
@@ -1797,14 +1798,24 @@ class Notifier:
         quoted = "\n".join(f"> {esc(line)}" for line in str(text).splitlines() if line.strip())
         body = f"*{self.name(project)}* · {esc(key)} · The agent answers:\n{quoted}"
         where = self._questions_thread(key)
-        if where is None:
-            return bool(await self.post("dm", body, item={"type": "ticket", "project": project, "ref": key}))
+        # CC-083: the agent's text lands where Jay reads decisions, so it counts as a newer post by someone other than
+        # ccd: pending before the post, stamped after it, under the same keys a lead relay uses.
         try:
-            await self._call(self.slack().post, where[0], redact(body)[0][:POST_LIMIT], where[1], None)
-        except SlackError as e:
-            self._fail("slack agent reply", e)
-            return False
-        return True
+            cid = where[0] if where else await self.dm_id()
+        except SlackError:
+            cid = None
+        keys = [project, f"slack:{cid}"] if cid else [project]
+        if cid is None or self._cto_cid(cid):
+            keys.append("cto")
+        with self._lead_mark(keys):
+            if where is None:
+                return bool(await self.post("dm", body, item={"type": "ticket", "project": project, "ref": key}))
+            try:
+                await self._call(self.slack().post, where[0], redact(body)[0][:POST_LIMIT], where[1], None)
+            except SlackError as e:
+                self._fail("slack agent reply", e)
+                return False
+            return True
 
     async def answer(self, key, text, qids):
         """Answers exactly the questions that message showed. If any of them was answered since, or there are
@@ -2001,13 +2012,37 @@ class Notifier:
         except (TypeError, ValueError):
             return 0
 
+    def _lead_keys(self, conversation, project, channel):
+        """Where a lead's or an agent's text may have reached Jay that this reply could be about: the conversation, the
+        Slack channel it is typed in, and the candidate project's own lead. CC-083: the project key applies on every
+        path, not only Messages, since a project lead's post in its channel is newer than a plan shown in the DM."""
+        return [conversation, f"slack:{channel}", project]
+
     def _lead_pending(self, conversation, project, channel, via):
         """CC-083: a lead's message is on its way to Slack and not yet acknowledged, so Jay may already see it while
         ccd cannot yet date it. A bare approval then cannot tell which decision he meant."""
-        keys = [conversation, f"slack:{channel}"]
-        if via == "messages" and conversation == "cto":
-            keys.append(project)
-        return any(self.lead_pending.get(k) for k in keys)
+        return any(self.lead_pending.get(k) for k in self._lead_keys(conversation, project, channel))
+
+    @contextlib.contextmanager
+    def _lead_mark(self, keys):
+        """Marks text by a lead or an agent as in flight before it is posted, and stamps it afterwards whether or not
+        Slack answered: the socket loop can read a decision while the post waits for Slack's acknowledgement, and a
+        lost acknowledgement (post returns None, ccd stops, the task is cancelled) must leave the cutoff, never the gap."""
+        keys = list(dict.fromkeys(keys))
+        for k in keys:
+            self.lead_pending[k] = self.lead_pending.get(k, 0) + 1
+        self._pending_save()
+        try:
+            yield
+        finally:
+            for k in keys:
+                self.lead_posts[k] = self.clock()
+                self.lead_pending[k] -= 1
+            self.store.put("notify:lead_posts", self.lead_posts)
+            self._pending_save()
+
+    def _cto_cid(self, cid):
+        return bool(cid) and (cid == self._dm or self._ids.get(self.conf["cto_channel"]) == cid)
 
     def _pending_save(self):
         self.store.put("notify:lead_pending", sorted(k for k, v in self.lead_pending.items() if v))
@@ -2020,13 +2055,8 @@ class Notifier:
         chat = getattr(self.d, "chat", None)
         if self._lead_pending(conversation, project, channel, via):
             return None
-        last_lead = max((chat.last_lead_at(conversation) if chat is not None else None) or 0,
-                        self.lead_posts.get(conversation, 0), self.lead_posts.get(f"slack:{channel}", 0))
-        if via == "messages" and conversation == "cto":
-            # The CTO conversation spans every project: a newer message from the candidate project's own lead
-            # also supersedes what Jay was shown (board finding 5).
-            last_lead = max(last_lead, (chat.last_lead_at(project) if chat is not None else None) or 0,
-                            self.lead_posts.get(project, 0))
+        last_lead = max([(chat.last_lead_at(k) if chat is not None else None) or 0 for k in {conversation, project}]
+                        + [self.lead_posts.get(k, 0) for k in self._lead_keys(conversation, project, channel)])
         digest = None
         if gate in PLAN_GATES:
             plan = self._plan(key)
@@ -2048,6 +2078,38 @@ class Notifier:
                 shown.append((posted, item))
         return max(shown, key=lambda entry: entry[0])[1] if shown else None
 
+    BARE_OPEN_KINDS = {"gate"}    # the only open kind a bare "approve" may close (and only an allowed gate, shown)
+
+    def _open_decisions(self, scope, needs):
+        """CC-083: everything in this scope that still waits on Jay, as (kind, ref, detail) tuples: gates (hidden ones
+        too), open questions, an open deploy plan DM, and anything of a kind this code does not know ("unknown:...").
+        `needs` is the caller's list, so one read feeds both. Raises when a read fails: the caller then refuses."""
+        def mine(project):
+            return project == scope if scope != "cto" else not self.client(project)
+        out = []
+        for n in needs:
+            if not mine(n.get("project")):
+                continue
+            kind = n.get("kind")
+            if kind == "gate":
+                out.append(("gate", n["ref"], n.get("gate")))
+            elif kind == "questions":
+                out.append(("questions", n["ref"], None))
+            else:
+                out.append((f"unknown:{kind}", n.get("ref"), None))
+        for item in self.threads.values():
+            kind = item.get("type")
+            if kind in ("need", "ticket", "origin", "test"):
+                continue       # needs are read live above; ccd's own ticket and test posts decide nothing
+            if kind != "deploy_go":
+                out.append((f"unknown:{kind}", item.get("ref"), None))
+            elif mine(item.get("project")) and not item.get("stale"):
+                d = self._deploy(item["ref"])
+                if d.get("plan") and plan_digest(d["plan"]) == item.get("planHash") and not d.get("goAt") \
+                        and not d.get("result"):
+                    out.append(("deploy_go", item["ref"], None))
+        return out
+
     async def match_bare_approve(self, text, scope, *, at, via="slack", channel=None):
         match = BARE_APPROVE_RE.fullmatch(text)
         if not match:
@@ -2063,9 +2125,17 @@ class Notifier:
                          if n["kind"] == "gate" and n["ref"] not in shown_refs)
         gates = [n for n in needs if n.get("kind") == "gate" and
                  (n.get("project") == scope if scope != "cto" else not self.client(n.get("project")))]
-        candidates = [(n, self._shown_for_bare(n, scope, at, via, channel) if n["ref"] in shown_refs else None)
-                      for n in gates]
+        try:
+            decisions = self._open_decisions(scope, needs)
+            candidates = [(n, self._shown_for_bare(n, scope, at, via, channel) if n["ref"] in shown_refs else None)
+                          for n in gates]
+        except Exception:  # noqa: BLE001 — a read that fails is an unknown: nothing is recorded, Jay is asked
+            decisions, candidates = None, [(n, None) for n in gates]
         relevant = [(n, item) for n, item in candidates if not key or n["ref"] == key]
+        # CC-083 allow rule: a bare word closes a decision only when it is the one open decision in scope. A named
+        # "approve KEY" is Jay's own choice of decision and keeps the shown-and-newest checks only.
+        alone = bool(key) or (decisions is not None and len(decisions) == 1 and decisions[0][0] in self.BARE_OPEN_KINDS
+                              and relevant and decisions[0][1] == relevant[0][0]["ref"])
 
         def label(n):
             ref, gate = n["ref"], n["gate"]
@@ -2078,7 +2148,7 @@ class Notifier:
             line = f"{ref} · {gate}"
             return line + (f" · {esc(title) if via == 'slack' else title}" if title else "")
 
-        if len(relevant) == 1 and relevant[0][1]:
+        if len(relevant) == 1 and relevant[0][1] and alone:
             need, item = relevant[0]
             ref, gate = need["ref"], need["gate"]
             result = await self.approve(ref, gate, item, via=via)
@@ -2086,7 +2156,7 @@ class Notifier:
 
         available = {n["ref"] for n, item in candidates if item}
         lines = ["I couldn’t match that approval. Which decision did you mean?"]
-        if not gates:
+        if not gates and decisions == []:
             lines = ["There are no open gates in this conversation’s scope."]
         for index, n in enumerate(gates, 1):
             ref = n["ref"]
@@ -2101,6 +2171,13 @@ class Notifier:
                     instruction += f" <{link}|Open ticket>" if via == "slack" else f" {link}"
                 line += f" — {instruction}"
             lines.append(line)
+        for kind, ref, _ in (decisions or []):
+            if kind != "gate":
+                # Never a title or a text: only what kind of decision waits and where to answer it.
+                how = "answer in its thread" if kind in ("questions", "deploy_go") else "open in CommandCenter"
+                lines.append(f"{len(lines)}. {esc(str(ref))} · {esc(kind)} — {how}")
+        if decisions is None:
+            lines.append("I could not read everything that is open, so I recorded nothing.")
         return {"did": "bare_approval_choice", "say": "\n".join(lines), "project": scope, "bare": True}
 
     def allows(self, gate, project=None):
@@ -2276,37 +2353,27 @@ class Notifier:
         if not origin:
             where = self.conf["cto_channel"] if conv == "cto" else self.conf["channels"][conv] \
                 if self.conf["channels"].get(conv) and not self.client(conv) else "dm"
-        keys = []
+        keys, channel = [], None
         if not from_ccd:
-            # Block bare approvals before the post leaves: the socket loop can read a decision while this relay waits
-            # for Slack's acknowledgement. A lost acknowledgement (post returns None, ccd stops, or the task is
-            # cancelled) leaves the cutoff stamped, never the gap.
+            # A lookup that fails here can still succeed inside post() below, so the key must not depend on it (CC-083):
+            # a post meant for the DM or #cto marks "cto" whether or not the channel id was found.
             channel = origin["channel"] if origin else None
             if channel is None:
                 try:
                     channel = await (self.dm_id() if where == "dm" else self.channel_id(where))
                 except SlackError:
-                    channel = None   # the post below fails the same way and is treated as uncertain
+                    channel = None
             keys = [conv] + ([f"slack:{channel}"] if channel else [])
-            for k in keys:
-                self.lead_pending[k] = self.lead_pending.get(k, 0) + 1
-            self._pending_save()
+            if (where in ("dm", self.conf["cto_channel"])) or self._cto_cid(channel):
+                keys.append("cto")
         posted = None
-        try:
+        with (self._lead_mark(keys) if keys else contextlib.nullcontext()):
             if origin:
                 cid, thread = origin["channel"], origin["ts"]
                 posted = await self._reply(cid, thread, body, as_)
             else:
                 thread = posted = await self.post(where, body, who=as_)
                 cid = (await (self.dm_id() if where == "dm" else self.channel_id(where))) if posted else None
-        finally:
-            if keys:
-                # Stamped whether or not Slack answered: an unknown outcome refuses bare approvals older than now.
-                for k in keys:
-                    self.lead_posts[k] = self.clock()
-                    self.lead_pending[k] -= 1
-                self.store.put("notify:lead_posts", self.lead_posts)
-                self._pending_save()
         if upload and posted:
             await self.upload_files(cid, thread, files, conv)
 

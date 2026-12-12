@@ -855,6 +855,103 @@ class BareApprovals(ReplyBase):
             self.assertEqual(self.reply("approve", ts)["did"], "approval_refused")
         self.assertEqual(self.d.confirmed, [])
 
+    # CC-083 allow rule: a bare "approve" closes a decision only when it is the one open decision in scope, it was
+    # shown, and nothing newer by anyone but ccd was shown or is pending. Each row is a case found in review.
+    def after_plan(self, offset=5):
+        self.clock_at(at(12) + offset)
+
+    def row_question_dm_for_another_ticket(self, channel):
+        self.after_plan()
+        self.send(need("CC-90", "questions", None, "commandcenter"),
+                  [{"id": 501, "text": "A or B?", "kind": "text", "answer": None}])
+
+    def row_deploy_plan_dm_for_another_ticket(self, channel):
+        self.after_plan()
+        self.d.work["CC-91"] = {"deploy": {"env": "live", "approvedAt": 5.0, "approvedBy": "jay:slack", "result": None,
+                                           "plan": {"summary": "1. restart ccd", "at": 6.0, "by": "agent:lead"}}}
+        run(self.n.on_event({"kind": "task.pipeline", "project": "commandcenter", "ref": "CC-91",
+                             "text": "CC-91 deploy plan", "data": {"kind": "pipeline.deploy_prepared"}}))
+
+    def row_project_lead_post(self, channel):
+        # Slack DM and #cto: the candidate project's own lead posted in its channel after the plan DM.
+        self.after_plan()
+        self.n.lead_posts["commandcenter"] = self.now
+
+    def row_failed_channel_lookup(self, channel):
+        # A relay for a project with no channel lands in the DM; its channel lookup failed once before the post.
+        self.after_plan()
+        self.n.conf["channels"].pop("samvision")
+        self.d.chat = mock.Mock()
+        self.d.chat.get.side_effect = {2: {"id": 2, "conversation": "samvision", "author": "agent:lead-samvision",
+                                           "text": "new decision"}}.get
+        self.d.chat.last_lead_at.return_value = None
+        real, calls = self.n.dm_id, []
+
+        async def flaky():
+            calls.append(1)
+            if len(calls) == 1:
+                raise notify.SlackError("timeout")
+            return await real()
+
+        self.n.dm_id = flaky
+        run(self.n.on_event({"source": "chat", "kind": "chat.reply", "data": {"messageId": 2}}))
+
+    def row_agent_reply_posted(self, channel):
+        self.after_plan()
+        self.assertTrue(run(self.n.agent_reply("CC-90", "commandcenter", "my answer")))
+
+    def row_unknown_need_kind(self, channel):
+        self.after_plan()
+        self.d.needs_list.append(need("CC-95", "weird", None, "commandcenter"))
+
+    def row_read_fails(self, channel):
+        self.after_plan()
+        self.n._open_decisions = mock.Mock(side_effect=RuntimeError("db locked"))
+
+    def row_unknown_thread_type(self, channel):
+        self.after_plan()
+        self.n.threads["DJAY:77.0"] = {"type": "mystery", "project": "commandcenter", "ref": "CC-96", "at": self.now,
+                                       "started": self.now}
+
+    def test_a_bare_approval_needs_the_only_open_decision_and_nothing_newer(self):
+        rows = [self.row_question_dm_for_another_ticket, self.row_deploy_plan_dm_for_another_ticket,
+                self.row_project_lead_post, self.row_failed_channel_lookup, self.row_agent_reply_posted,
+                self.row_unknown_need_kind, self.row_read_fails, self.row_unknown_thread_type]
+        for row in rows:
+            for channel in ("DJAY", "CCTO"):
+                with self.subTest(row=row.__name__, channel=channel):
+                    self.setUp()
+                    self.clock_at(at(12))
+                    self.send(self.plan())
+                    row(channel)
+                    self.clock_at(self.now + 5)
+                    result = self.reply("approve", channel=channel)
+                    self.assertEqual(result["did"], "bare_approval_choice")
+                    self.assertEqual(self.d.confirmed, [])
+        # The control row: the same plan alone, nothing else shown or pending, is approved.
+        self.setUp()
+        self.clock_at(at(12))
+        self.send(self.plan())
+        self.clock_at(at(12) + 5)
+        self.assertEqual(self.reply("approve")["did"], "approved_plan")
+        self.assertEqual(self.d.confirmed, [("CC-83", "plan")])
+
+    def test_an_agent_reply_is_pending_while_it_posts_and_stamped_after(self):
+        self.clock_at(at(12))
+        seen = []
+        real = self.slack.post
+
+        def post(*a, **k):
+            seen.append(dict(self.n.lead_pending))
+            return real(*a, **k)
+
+        self.slack.post = post
+        self.assertTrue(run(self.n.agent_reply("CC-90", "commandcenter", "answer")))
+        self.assertEqual(seen[0]["commandcenter"], 1)
+        self.assertEqual(self.n.lead_pending["commandcenter"], 0)
+        self.assertEqual(self.n.lead_posts["commandcenter"], at(12))
+        self.assertIn("cto", self.n.lead_posts)
+
 
 class Replies(ReplyBase):
     def test_only_jays_own_messages_are_read(self):
