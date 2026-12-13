@@ -92,6 +92,26 @@ class SwitchTests(Base):
         self.assertEqual(e.exception.status, 500)
         self.assertFalse(sw.read()["on"])
 
+    def test_turning_off_over_a_read_error_does_not_report_success(self):
+        # CC-128 review: an unreadable record is not "already off"; the caller must hear it.
+        sw = Switch(self.audit, sign)
+        unreadable = {"on": False, "auditId": None, "invalid": autodeploy.READ_ERROR}
+        with mock.patch.object(sw, "read", return_value=unreadable):
+            with self.assertRaises(SwitchError) as e:
+                sw.turn(False)
+        self.assertEqual(e.exception.status, 500)
+
+    def test_a_change_the_record_does_not_show_is_not_acknowledged(self):
+        sw = Switch(self.audit, sign)
+        sw.turn(True)
+        real = sw.read
+        # the write succeeds, but the read afterwards still says On (a transient read problem)
+        with mock.patch.object(sw, "read", side_effect=[real(full=True), real(full=True),
+                                                         {"on": True, "auditId": 1, "invalid": None}]):
+            with self.assertRaises(SwitchError) as e:
+                sw.turn(False)
+        self.assertEqual(e.exception.status, 500)
+
     def test_a_forged_row_with_a_wrong_signature_reads_off_until_jay_signs_again(self):
         self.audit.record(actor="jay", verified=True, via="developer", method="SWITCH", path=autodeploy.SWITCH_PATH,
                           status=200, summary="auto-deploy on seq=1 at=10 prev=" + "0" * 64 + " sig=" + "0" * 64)
@@ -260,6 +280,60 @@ class AutoDeployedTests(Base):
         self.assertEqual((d["auto"]["from"], d["auto"]["to"], d["auto"]["web"], d["auto"]["ci"]), (FROM, TO, WEB, {"run": 77, "attempt": 2}))
         self.assertEqual(self.ts.db.execute("SELECT COUNT(*) FROM audit_events WHERE actor=? AND ref=?", (autodeploy.ACTOR, k)).fetchone()[0], 1)
 
+    def test_the_live_record_is_clean_and_a_manual_pass_after_off_needs_a_fresh_approval(self):
+        for env in ("preview", "dev"):
+            k = self.ticket(sha=TO if env == "preview" else "7" * 40)
+            self.pl._tx(k, "system:automation", lambda tid, tk, w, at, env=env: (
+                {}, {"deploy": {"env": env, "requestedAt": 1.0, "approvedAt": 1.0, "approvedBy": "policy"}}, []))
+            rel = self.release(self.on, shas=(TO, "7" * 40))
+            self.pl.auto_deployed(k, "pass", rel, audit=self.audit_fn())
+            d = self.pl.work(k)["deploy"]
+            self.assertEqual((d["env"], d["auto"]["approvedBy"]), ("live", "jay"))
+            self.assertNotIn("approvedAt", d)
+            self.assertNotIn("approvedBy", d)
+            self.switch.turn(False)
+            with self.assertRaises(TaskError):
+                self.pl.deployed(k, "live", "pass", "by hand", "agent:coordinator")
+            self.switch.turn(True)
+            self.on = self.switch.read()["auditId"]
+
+    def test_a_manual_record_over_an_automatic_one_drops_the_policy_provenance(self):
+        k = self.ticket(sha=TO)
+        self.pl._tx(k, "system:automation", lambda tid, tk, w, at: (
+            {}, {"deploy": {"env": "live", "requestedAt": 1.0, "approvedAt": 1.0, "approvedBy": "jay:gate"}}, []))
+        self.pl.auto_deployed(k, "pass", self.release(self.on), audit=self.audit_fn())
+        self.assertEqual(self.pl.work(k)["deploy"]["approvedBy"], "jay:gate")      # Jay's own request is kept
+        self.pl.deployed(k, "live", "pass", "by hand", "agent:coordinator")
+        self.assertNotIn("auto", self.pl.work(k)["deploy"])
+
+    def test_a_small_ticket_with_an_automatic_failure_does_not_close_on_a_later_verify_pass(self):
+        k = self.ticket(sha=TO)
+        self.pl.auto_deployed(k, "fail", self.release(self.on), audit=self.audit_fn())
+        self.pl._tx(k, "jay", lambda tid, tk, w, at: ({"status": "VERIFYING"}, {"gate": None, "gate_reason": None,
+                                                                                 "blocked": None}, []))
+        self.pl.verify(k, "pass", "checked it", "agent:verifier")
+        self.assertNotEqual(self.ts.get(k)["status"], "DONE")
+        # and when the verification came before the failure
+        k2 = self.ticket(sha="6" * 40)
+        self.pl.verify(k2, "pass", "checked it", "agent:verifier")
+        self.pl.auto_deployed(k2, "fail", self.release(self.on, shas=("6" * 40,)), audit=self.audit_fn())
+        self.pl._tx(k2, "jay", lambda tid, tk, w, at: ({"status": "VERIFYING"}, {"gate": None, "gate_reason": None,
+                                                                                  "blocked": None}, []))
+        self.pl.close(k2, "closing note", "agent:coordinator")      # reaches _after_verify
+        self.assertNotEqual(self.ts.get(k2)["status"], "DONE")
+
+    def test_a_risky_ticket_verified_before_the_automatic_pass_loses_the_satisfied_deploy_gate(self):
+        k = self.ticket(sha=TO, size="risky")
+        self.pl.verify(k, "pass", "checked it", "agent:verifier")
+        self.assertEqual(self.pl.work(k)["gate"], "deploy")
+        self.pl.auto_deployed(k, "pass", self.release(self.on), audit=self.audit_fn())
+        self.assertIsNone(self.pl.work(k)["gate"])
+        # the other ordering: the pass first, then verify, never opens it
+        k2 = self.ticket(sha="5" * 40, size="risky")
+        self.pl.auto_deployed(k2, "pass", self.release(self.on, shas=("5" * 40,)), audit=self.audit_fn())
+        self.pl.verify(k2, "pass", "checked it", "agent:verifier")
+        self.assertNotEqual(self.pl.work(k2)["gate"], "deploy")
+
     def test_the_verifier_then_closes_a_small_ticket_and_the_verification_carries_policy_and_release(self):
         k = self.ticket(sha=TO)
         self.pl.auto_deployed(k, "pass", self.release(self.on), audit=self.audit_fn())
@@ -341,6 +415,27 @@ class AutoDeployedTests(Base):
         self.pl.auto_authority = None
         with self.assertRaises(TaskError):
             self.pl.auto_deployed(k, "pass", self.release(self.on), audit=self.audit_fn())
+
+
+class GoLiveTextTests(unittest.TestCase):
+    """CC-128 review (P2): the Go Live message tells the coordinator not to record while ccd will."""
+
+    def text(self, project, on):
+        from ccd import daemon
+        stub = mock.Mock()
+        stub._auto_deploy_on.return_value = on
+        return daemon.Daemon._go_live_text(stub, project, ["CC-1"])
+
+    def test_on_for_commandcenter_says_wait_for_ccd_and_keeps_the_manual_fallback(self):
+        t = self.text("commandcenter", True)
+        self.assertIn("do NOT record tickets yourself", t)
+        self.assertIn("record it by hand", t)
+
+    def test_off_or_another_project_is_the_unchanged_template(self):
+        from ccd import daemon
+        want = daemon.GO_LIVE_TEMPLATE.format(project="commandcenter", approved="CC-1")
+        self.assertEqual(self.text("commandcenter", False), want)
+        self.assertNotIn("AUTOMATIC RECORDS", self.text("gyst", True))
 
 
 class FakeChat:
@@ -458,6 +553,68 @@ class Flow(Base):
         self.append(self.line())
         self.assertEqual(self.ad.prepare(), {"done": True})
         self.assertIn("no matching launch context", self.notes())
+
+    def test_a_fifo_at_the_journal_path_does_not_block_the_loop(self):
+        import signal
+        os.mkfifo(self.journal)
+        self.context_file()
+        self.start()
+        hit = []
+        signal.signal(signal.SIGALRM, lambda *a: (hit.append(1), (_ for _ in ()).throw(KeyboardInterrupt())))
+        signal.alarm(3)
+        try:
+            r = self.ad.prepare()
+        finally:
+            signal.alarm(0)
+        self.assertEqual(hit, [], "the journal read blocked on a FIFO")
+        self.assertEqual(r, {"done": True})
+        self.assertEqual(self.deploys()[self.keys[0]], None)
+
+    def test_an_unterminated_fragment_before_startup_makes_the_next_healthy_append_unusable(self):
+        self.context_file()
+        self.start(journal_before='{"result": "healt')
+        self.append(self.line())
+        self.assertEqual(self.ad.prepare(), {"done": True})
+        self.assertEqual(set(self.deploys().values()), {None})
+        self.assertIn("release journal", self.notes())
+
+    def test_an_error_on_the_second_ticket_reports_what_was_recorded_and_where_it_stopped(self):
+        self.context_file()
+        self.start()
+        self.append(self.line())
+        real, calls = self.pl.auto_deployed, []
+
+        def flaky(key, *a, **kw):
+            calls.append(key)
+            if len(calls) == 2:
+                raise sqlite3.OperationalError("disk I/O error")
+            return real(key, *a, **kw)
+        with mock.patch.object(self.pl, "auto_deployed", side_effect=flaky):
+            r = self.decide()
+        self.assertEqual(r["recorded"], self.keys[:1])
+        self.assertIn(f"stopped on an error at {self.keys[1]}", self.notes())
+        self.assertIn(self.keys[0], self.notes())
+
+    def test_the_final_recheck_rereads_the_journal_so_a_late_failure_refuses_a_pass(self):
+        self.context_file()
+        self.start()
+        self.append(self.line())
+        p = self.ad.prepare()
+        facts = self.ad.check_external(p)
+        self.append(self.line("failed"))
+        self.ad.write_records(p, facts)
+        self.assertEqual(set(self.deploys().values()), {None})
+        self.assertIn("journal changed", self.notes())
+
+    def test_a_failure_is_still_recorded_when_main_moves_during_the_checks(self):
+        self.context_file()
+        self.start()
+        self.append(self.line("failed"))
+        p = self.ad.prepare()
+        facts = self.ad.check_external(p)
+        self.origin = "f" * 40               # moved after the thread's reads, before the final recheck
+        self.ad.write_records(p, facts)
+        self.assertEqual(set(self.deploys().values()) - {None}, {"fail"})
 
     def test_a_written_failure_records_fail_and_alerts_even_when_main_moved(self):
         self.context_file()

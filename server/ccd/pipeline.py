@@ -1571,7 +1571,13 @@ class Pipeline:
                         f"{'passed' if result == 'pass' else 'failed'}"
                         + (f"; CI run {release['ci']['run']} attempt {release['ci']['attempt']}" if release.get("ci") else "")
                         + ("; released outside the weekly window" if release.get("outsideWindow") else ""))
-            d = dict(d, env="live", result=result, evidence=evidence, deployedAt=at, deployedBy="system:auto-deploy",
+            # CC-128 review (P1): build a clean live record. A pending preview/dev request carries approvedAt and
+            # approvedBy="policy"; inheriting them would let a manual live pass after Off ride on that approval.
+            # Only an existing LIVE request keeps its own request and approval (Jay's, for that request).
+            keep = {k: v for k, v in d.items() if k in ("what", "verification", "requestedAt", "requestedBy",
+                                                         "approvedAt", "approvedBy", "urgent")} if d.get("env") == "live" else {}
+            auto["approvedBy"] = "jay"
+            d = dict(keep, env="live", result=result, evidence=evidence, deployedAt=at, deployedBy="system:auto-deploy",
                      auto=auto)
             self.db.execute("INSERT INTO ticket_evidence(ticket_id, at, actor, stage, kind, ref, note) "
                             "VALUES (?,?,?,?,?,?,?)",
@@ -1591,7 +1597,12 @@ class Pipeline:
                 return {"status": "BLOCKED"}, work, events + [("pipeline.blocked", reason, {"stage": "VERIFY"})]
             work = {"deploy": d}
             if (w["verification"] or {}).get("result") == "pass":
-                status, more, ev = self._after_verify(t, dict(w, deploy=d))
+                # CC-128 review (P2): verify opened the deploy gate before this pass; the policy now stands in for it.
+                # Clear only that gate (a ui gate or another hold is _after_verify's to keep or reopen).
+                gate_was_deploy = w["gate"] == "deploy"
+                status, more, ev = self._after_verify(t, dict(w, deploy=d, gate=None if gate_was_deploy else w["gate"]))
+                if gate_was_deploy:
+                    work.update(gate=None, gate_reason=None)
                 work.update(more)
                 return status, work, events + ev
             return {}, work, events
@@ -1608,7 +1619,9 @@ class Pipeline:
                 return {}, {"gate": g, "gate_reason": "verified; owner check left"}, \
                     [("pipeline.gate_opened", f"{g} gate", {"gate": g})]
         d = w.get("deploy") or {}
-        if d.get("requestedAt") and d.get("result") != "pass":
+        if d.get("result") == "fail" or (d.get("requestedAt") and d.get("result") != "pass"):
+            # CC-128 review (P1): an automatic failure has no requestedAt, yet a failed live release must never close
+            # as DONE; it needs a successful replacement deployment first.
             # A live deployment was asked for: the ticket closes only once it is deployed and verified live.
             # Its deploy gate (if Jay has not approved yet) stays open.
             return {}, {}, []
@@ -2196,7 +2209,9 @@ class Pipeline:
                 if held:
                     when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(held))
                     raise TaskError(409, f"{t['project']} is live: this deploy waits for the release window ({when})")
-            d = dict(d, result=result, evidence=evidence, deployedAt=at, deployedBy=actor)
+            # CC-128 review: a manual record never keeps the automatic one's policy provenance.
+            d = dict({k: v for k, v in d.items() if k != "auto"}, result=result, evidence=evidence, deployedAt=at,
+                     deployedBy=actor)
             self.db.execute("INSERT INTO ticket_evidence(ticket_id, at, actor, stage, kind, ref, note) VALUES (?,?,?,?,?,?,?)",
                             (tid, at, actor, "VERIFY", "deploy", f"{env} deployment {result}", evidence))
             work = {"deploy": d}

@@ -134,6 +134,15 @@ GO_LIVE_TEMPLATE = (
     "<rollback target>."
 )
 
+# CC-128 review (P2): with the policy on, ccd records the CommandCenter tickets itself after the restart; a coordinator
+# who records them first leaves the policy provenance out of the record.
+GO_LIVE_AUTO_NOTE = (
+    "\nAUTOMATIC RECORDS ARE ON for this project (Jay's standing policy): after the release check, ccd records each "
+    "carried ticket's deployed result itself and tells you in one note. So on exit 0 or 3 do NOT record tickets "
+    "yourself; wait for that note. Only if the note says ccd refused or recorded nothing for a ticket, or no note "
+    "arrives within 15 minutes of the restart, record it by hand as above."
+)
+
 # The per-ticket deploy gate (GateCard "Approve live deploy", WorkPanel "Approve deploy"): the same rule as Go Live.
 # The approval is a real live-deploy approval, but the message only asks Claude to PREPARE; Jay confirms the deploy
 # in the task pane. Nothing in ccd enforces that wait: it rests on this text.
@@ -2062,6 +2071,19 @@ class Daemon(LeadChat, HqDaemon):
         self._event("tasks", "release.auto_deploy", f"auto-deploy is {'on' if body['on'] else 'off'}",
                     project=autodeploy_mod.PROJECT, data={"on": body["on"]})
         return self.release_state()
+
+    def _go_live_text(self, project, pending):
+        text = GO_LIVE_TEMPLATE.format(project=project, approved=", ".join(pending) or "none")
+        if project == autodeploy_mod.PROJECT and self._auto_deploy_on():
+            text += GO_LIVE_AUTO_NOTE
+        return text
+
+    def _auto_deploy_on(self):
+        try:
+            ad = self._autodeploy()
+            return bool(ad is not None and ad.switch.read()["on"])
+        except Exception:  # noqa: BLE001 — an unreadable switch is off: the manual instructions stand
+            return False
 
     def _autodeploy_prev_start(self):
         """(commit, at) of the last daemon.started event, read before this start's own is written."""
@@ -4613,7 +4635,7 @@ class Daemon(LeadChat, HqDaemon):
         open_now = [a["key"] for a in self.go_live_review(project)["approves"]]
         pending = [k for k in shown if k in open_now]
         skipped = [{"key": k, "reason": "its live-deploy gate is no longer open"} for k in shown if k not in open_now]
-        text = GO_LIVE_TEMPLATE.format(project=project, approved=", ".join(pending) or "none")
+        text = self._go_live_text(project, pending)
         self._broker("go_live.approve", project, ("Go Live: " + (", ".join(pending) or "none"))[:200])
         # The coordinator must be reachable before anything is approved: no approval without the message. Every
         # check that can refuse (409) runs before it; after it, a ticket that cannot be approved (its gate moved

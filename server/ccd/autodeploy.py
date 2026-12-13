@@ -17,6 +17,7 @@ import hmac
 import json
 import os
 import re
+import stat
 import subprocess
 import calendar
 import time
@@ -27,6 +28,7 @@ from .tasks import TaskError
 PROJECT = "commandcenter"
 ACTOR = "system:auto-deploy"
 POLICY_ID = "commandcenter-auto-deploy-v1"
+READ_ERROR = "the stored record could not be read"
 METHOD = "SWITCH"                  # a method ccd's routes never use; the HMAC in the row is what makes it count
 SWITCH_PATH = "/api/release/projects/commandcenter/policy"
 PRESS_PATH = "/api/jay/go-live"    # Jay's audited Go Live press (daemon.act_go_live, via the generic audit row)
@@ -107,7 +109,7 @@ class Switch:
                 return off(f"audit row {rid} has a wrong signature")
             return {"on": state, "auditId": rid if state else None, "invalid": None}
         except Exception:  # noqa: BLE001 — an unreadable record is off
-            return off("the stored record could not be read")
+            return off(READ_ERROR)
 
     def turn(self, on):
         """Jay's change. The audit row is committed (Audit.record owns its transaction) before this returns, and so
@@ -117,6 +119,10 @@ class Switch:
         cur = self.read(full=True)
         if cur["invalid"]:
             if not on:
+                if cur["invalid"] == READ_ERROR:
+                    # CC-128 review: a read error is not "already off". Reporting success without a write would tell
+                    # Jay the switch is off when ccd could not read it, so say so.
+                    raise SwitchError(500, "the switch record could not be read, so off could not be confirmed")
                 return cur          # already off; there is nothing to write over a record Jay has not looked at
             if cur["invalid"] == "the audit chain is broken":
                 raise SwitchError(409, "the audit chain is broken; a new switch row cannot fix that. "
@@ -136,7 +142,11 @@ class Switch:
                               profile_hash=self.profile_hash)
         except Exception:  # noqa: BLE001
             raise SwitchError(500, "the audit row could not be saved; the switch is unchanged")
-        return self.read(full=True)
+        after = self.read(full=True)
+        if after["on"] != on or after["invalid"]:
+            # CC-128 review (P2): never acknowledge a state the record does not show.
+            raise SwitchError(500, "the switch change could not be confirmed from the record")
+        return after
 
 
 def git_runner(repo):
@@ -262,7 +272,19 @@ class AutoDeploy:
             return {"ok": True, "id": None, "offset": 0}     # the first release: every line it writes is new
         except OSError:
             return {"ok": False, "id": None, "offset": 0}
-        return {"ok": True, "id": (st.st_dev, st.st_ino), "offset": st.st_size}
+        clean = True
+        if st.st_size > 0:
+            # Is the byte before the cursor a newline? If not, the file ends in an unterminated fragment (CC-128 review).
+            try:
+                fd = os.open(self.journal_path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+                with os.fdopen(fd, "rb") as f:
+                    if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                        return {"ok": False, "id": None, "offset": 0}
+                    f.seek(st.st_size - 1)
+                    clean = f.read(1) == b"\n"
+            except OSError:
+                return {"ok": False, "id": None, "offset": 0}
+        return {"ok": True, "id": (st.st_dev, st.st_ino), "offset": st.st_size, "clean": clean}
 
     # ---- step 1, on the event loop: what was written, and is it this release ----
     def _read_journal(self):
@@ -279,11 +301,23 @@ class AutoDeploy:
         if st.st_size - c["offset"] > MAX_JOURNAL_BYTES:
             return [], ["the release journal had too much appended"]
         try:
-            with open(self.journal_path, "rb") as f:
+            # CC-128 review: a plain open() of a FIFO blocks the event loop until a writer appears. Open non-blocking
+            # and read only a regular file; the bytes read from a regular file are unchanged.
+            fd = os.open(self.journal_path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+            with os.fdopen(fd, "rb") as f:
+                fst = os.fstat(f.fileno())
+                if not stat.S_ISREG(fst.st_mode):
+                    return [], ["the release journal could not be read"]
+                if c["id"] is not None and (fst.st_dev, fst.st_ino) != c["id"]:
+                    return [], ["the release journal was replaced or truncated"]
                 f.seek(c["offset"])
                 data = f.read(MAX_JOURNAL_BYTES + 1)
         except OSError:
             return [], ["the release journal could not be read"]
+        if c["offset"] > 0 and not c.get("clean", False):
+            # CC-128 review (P2): startup fell inside an unterminated line, so the first bytes read now finish that
+            # old fragment; a healthy-looking suffix of it is not a verdict line.
+            return [], ["the release journal began mid-line at startup"]
         lines = []
         chunks = data.split(b"\n")
         if chunks and chunks[-1] != b"":
@@ -393,8 +427,20 @@ class AutoDeploy:
             cur = self.switch.read()
             if not cur["on"] or cur["auditId"] != self.auth["auditId"]:
                 return self._stop("the policy was switched off or switched again during the checks", notice=False)
-            if self.git(["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"]) != facts["origin"]:
+            # Jay's Q1 A: a written failure is recorded even when main moved; only a pass needs main unmoved.
+            if p["result"] == "pass" and \
+                    self.git(["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"]) != facts["origin"]:
                 return self._stop("main moved during the checks")
+            # Reread the journal before deciding (Q1 A): a failure line written during the slow checks turns a pass
+            # into a refusal, and a failure must still be there to be recorded.
+            lines, problems = self._read_journal()
+            if any(x.startswith("the release journal") for x in problems):
+                return self._stop(problems[0])
+            if {(l["to"], l["from"], l["web"]) for l in lines} != {(to, p["from"], p["web"])}:
+                return self._stop("the journal changed during the checks")
+            now_failed = any(l["result"] == "failed" for l in lines)
+            if (p["result"] == "fail") != now_failed:
+                return self._stop("the journal changed during the checks")
             if os.path.basename(os.readlink(self.web_link)) != p["web"]:
                 return self._stop("the live UI release changed during the checks")
         except Exception:  # noqa: BLE001
@@ -405,7 +451,7 @@ class AutoDeploy:
                    "web": p["web"], "shas": set(facts["shas"]), "releasedAt": p["releasedAt"],
                    "ci": facts["ci"] and {"run": facts["ci"]["run"], "attempt": facts["ci"]["attempt"]},
                    "outsideWindow": bool(self.releases is not None and self.releases.hold(PROJECT, None, self.clock()))}
-        recorded, skipped, stopped = [], 0, False
+        recorded, skipped, stopped, errored = [], 0, False, None
         for key in self._candidates(release["shas"]):
             try:
                 t, changes, events = self.pipeline.auto_deployed(key, p["result"], release, audit=self._system_audit)
@@ -416,6 +462,9 @@ class AutoDeploy:
                     stopped = True                      # off between two tickets: the rest are not written
                     break
                 continue
+            except Exception:  # noqa: BLE001 — e.g. an audit I/O error on this ticket; earlier tickets are durable
+                errored = key
+                break
             recorded.append(key)
             self.on_result(t, changes, events)
         self._run("finished", recorded=len(recorded))
@@ -424,6 +473,10 @@ class AutoDeploy:
                 f"{skipped} skipped as not eligible.")
         if stopped:
             text += " The policy was switched off part-way; the rest were not written."
+        if errored:
+            # CC-128 review (P2): earlier tickets are already durable, so say what was recorded and where it stopped.
+            text += (f" It stopped on an error at {errored}: that ticket and any after it may not be recorded, and "
+                     "the tickets listed above are. Check only the rest with `work`, and record those by hand.")
         if p["result"] == "fail":
             text += " The release check failed: those tickets are blocked for the lead."
             if moved:
