@@ -825,7 +825,7 @@ user, so these are checks against mistakes, stale files, wrong branches and a ca
 that user that is set on forging**):
 
 - **The switch (F2, F4).** Its authority is only the signed audit rows `method=SWITCH` (a method ccd's routes never use; the signature is what
-  makes a row count). The signature guards against a writer that lacks the token file (a plain insert into the audit table, a stray row); a process running as the same user can read developer.token (the file is 0600 in a 0700 folder, owner jay), so it does not guard against that user, read back with the audit chain checked. The state is read from the **newest** switch row only. It counts only if
+  makes a row count), read back with the audit chain checked. The signature guards against a writer that lacks the token file (a plain insert into the audit table, a stray row); a process running as the same user can read developer.token (the file is 0600 in a 0700 folder, owner jay), so it does not guard against that user. The state is read from the **newest** switch row only. It counts only if
   it is Jay's, its audit time matches its own `at=`, its number is exactly one more than the row immediately before it, its `prev=` equals
   the HMAC (developer.token) of that row's audit id and text, and its `sig` is the HMAC of its number, state, actor, time and `prev`,
   made by `DeveloperGate.sign` inside ccd (the token is never read, printed or returned by the code that signs). A copy of an old row

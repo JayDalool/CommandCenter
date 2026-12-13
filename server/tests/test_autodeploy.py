@@ -131,14 +131,13 @@ class SwitchTests(Base):
                         accepted += 1
         self.assertEqual(accepted, 0)
 
-    def test_a_planted_row_with_the_largest_number_does_not_make_one_press_fail(self):
-        # seq has at most 9 digits; the next number after 999999999 wraps to 1 so the first press is confirmed.
-        for want in (False, True):
-            self.setUp()
-            self._plant("auto-deploy on seq=999999999 at=10 prev=" + autodeploy.GENESIS + " sig=" + "f" * 64, actor="x")
+    def test_a_planted_row_with_the_largest_number_does_not_make_any_press_fail(self):
+        # seq has at most 9 digits; the next number after 999999999 wraps to 1, and later presses carry on from there.
+        self._plant("auto-deploy on seq=999999999 at=10 prev=" + autodeploy.GENESIS + " sig=" + "f" * 64, actor="x")
+        for want in (False, True, False, True):
             self.assertEqual(self.switch.turn(want)["on"], want)
-            self.assertEqual(self.switch.read(full=True)["on"], want)
-            self.assertIsNone(self.switch.read(full=True)["invalid"])
+            r = self.switch.read(full=True)
+            self.assertEqual((r["on"], r["invalid"]), (want, None))
 
     def test_off_over_a_stray_row_writes_a_signed_off_that_survives_the_stray_rows_removal(self):
         self.switch.turn(True)
@@ -166,8 +165,10 @@ class SwitchTests(Base):
             self.ts.db.execute(f"DROP TRIGGER {t}")
         self.ts.db.execute("UPDATE audit_events SET path='/tampered' WHERE method='SWITCH'")
         self.assertEqual(self.switch.read(full=True)["invalid"], "the audit chain is broken")
+        before = self.ts.db.execute("SELECT COUNT(*) FROM audit_events").fetchone()[0]
         with self.assertRaises(SwitchError) as e:
             self.switch.turn(False)
+        self.assertEqual(self.ts.db.execute("SELECT COUNT(*) FROM audit_events").fetchone()[0], before)           # a refused press writes no row
         self.assertEqual(e.exception.status, 409)
         for part in ("counts as off now", "could not be saved", "runbooks/auto-deploy-policy.md"):
             self.assertIn(part, e.exception.message)
@@ -176,9 +177,11 @@ class SwitchTests(Base):
         # CC-128 review: an unreadable record is not "already off"; the caller must hear it.
         sw = Switch(self.audit, sign)
         unreadable = {"on": False, "auditId": None, "invalid": autodeploy.READ_ERROR}
+        before = self.ts.db.execute("SELECT COUNT(*) FROM audit_events").fetchone()[0]
         with mock.patch.object(sw, "read", return_value=unreadable):
             with self.assertRaises(SwitchError) as e:
                 sw.turn(False)
+        self.assertEqual(self.ts.db.execute("SELECT COUNT(*) FROM audit_events").fetchone()[0], before)           # a refused press writes no row
         self.assertEqual(e.exception.status, 500)
         for part in ("not confirmed", "Nothing is recorded automatically", "Try again", "do not press Go Live until Off shows"):
             self.assertIn(part, e.exception.message)
