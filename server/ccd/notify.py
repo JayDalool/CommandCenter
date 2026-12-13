@@ -508,7 +508,9 @@ class SlackWeb:
             if not isinstance(out, dict):
                 raise SlackError(f"{method}: unreadable answer", uncertain=True)
             if out.get("ok") is not True:          # exactly true: "true", 1, [] or a missing ok are failures
-                raise SlackError(f"{method}: {slack_code(out.get('error'))}")
+                # Only an explicit ok:false is Slack refusing. Any other shape of a 200 (missing ok, "true", 1) is a
+                # reply we cannot trust, so the request may have been done: uncertain, never retried (CC-088).
+                raise SlackError(f"{method}: {slack_code(out.get('error'))}", uncertain=out.get("ok") is not False)
             return out
         raise SlackError(f"{method}: rate limited")
 

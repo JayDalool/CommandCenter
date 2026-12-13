@@ -1247,8 +1247,12 @@ class CodexRound1(PullBase):
                  (b'', True),                                      # empty body reads as {} with no ok
                  (urllib.error.HTTPError("u", 503, "unavailable", {}, None), True),
                  (urllib.error.HTTPError("u", 429, "slow down", {}, None), False),   # retried, then Slack refused
-                 (b'{"ok": "true"}', False),                       # ok must be exactly true: a refusal
-                 (b'{}', False)]
+                 # An answer whose ok is neither true nor false is not Slack refusing, and the post may have gone
+                 # through: only an explicit ok:false is a definite failure (CC-088).
+                 (b'{"ok": "true"}', True),
+                 (b'{"ok": 1}', True),
+                 (b'{"ok": null}', True),
+                 (b'{}', True)]
         for answer, uncertain in cases:
             with unittest.mock.patch("ccd.notify.time.sleep"), self.assertRaises(notify.SlackError) as e:
                 web(answer).post("DJAY", "x")
