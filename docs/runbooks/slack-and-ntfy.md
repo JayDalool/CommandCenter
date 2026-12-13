@@ -97,7 +97,9 @@ ccd reads only messages whose author is `jay_member_id`, never edits or bot mess
   `fix` and `replan` words work on any project whose blockers the scope lets Slack clear. Client projects never.
 - **Merges** (scope `all`): the "Ready to merge" DM shows the PR, its head and the review. Only `merge` (or "merge
   it", "merge now") merges that one PR at that head, exactly as the Merge button does (`Daemon.slack_merge` →
-  `act_merge`): the lead merges it, and nothing is merged if the head, the review, CI or another gate moved. `ok`,
+  `act_merge`): ccd checks the head, review, CI and gates when Jay replies. The lead rechecks readiness before
+  merging with the full SHA in `--match-head-commit`. GitHub refuses a head mismatch, and a new head requires a
+  new reply from Jay. `ok`,
   `yes` or 👍 merges nothing (ccd says so); other text goes to the lead.
 - **Deploys** (scope `all`), two replies (Jay, 2026-11-16: "only deploy if asked to"): `approve` (or `deploy`) on the
   "Deploy approval" DM asks the agent to PREPARE (`daemon.SLACK_DEPLOY_TEMPLATE`). It records its plan with

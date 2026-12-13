@@ -558,12 +558,12 @@ describe("the task check", () => {
     if (asked.includes("gyst")) expect(await screen.findByText(/not identified/)).toBeInTheDocument();
   });
 
-  it("Night shift starts every project's coordinator and says it never deploys", async () => {
+  it("Night shift starts every project's coordinator and explains the merge and deploy limits", async () => {
     act(() => developer.set({ active: true, expiresAt: null, error: null }));
     const night = vi.spyOn(app.api, "nightShift").mockImplementation(async (p) => ({ ok: true, project: p, coordinator: p }));
     render(<TaskCheckDialog mode="night" onClose={() => {}} />);
     expect(screen.getByText(/never deploys or goes live/)).toBeInTheDocument();
-    expect(screen.getByText(/SamVision and GauzeMate stop at Ready to Merge/)).toBeInTheDocument();
+    expect(screen.getByText(/Agents never merge without Jay's own “merge it”/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Start night shift in all projects" }));
     await waitFor(() => expect(night.mock.calls.length).toBeGreaterThan(1));
     expect((await screen.findAllByText(/is on the night shift/)).length).toBeGreaterThan(1);
