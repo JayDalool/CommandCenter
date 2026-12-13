@@ -1734,13 +1734,12 @@ class Pipeline:
                 work.update(gate="failure", gate_reason=reason, blocked={"stage": "VERIFY", "reason": reason, "at": at})
                 return {"status": "BLOCKED"}, work, events + [("pipeline.blocked", reason, {"stage": "VERIFY"})]
             work = {"deploy": d}
+            # CC-128 review (P2): a stored deploy gate (opened by verify or by a live request) is satisfied by this
+            # pass whatever order they came in; clear only that gate (a ui gate or another hold is kept).
+            if w["gate"] == "deploy":
+                work.update(gate=None, gate_reason=None)
             if (w["verification"] or {}).get("result") == "pass":
-                # CC-128 review (P2): verify opened the deploy gate before this pass; the policy now stands in for it.
-                # Clear only that gate (a ui gate or another hold is _after_verify's to keep or reopen).
-                gate_was_deploy = w["gate"] == "deploy"
-                status, more, ev = self._after_verify(t, dict(w, deploy=d, gate=None if gate_was_deploy else w["gate"]))
-                if gate_was_deploy:
-                    work.update(gate=None, gate_reason=None)
+                status, more, ev = self._after_verify(t, dict(w, deploy=d, gate=None if w["gate"] == "deploy" else w["gate"]))
                 work.update(more)
                 return status, work, events + ev
             return {}, work, events

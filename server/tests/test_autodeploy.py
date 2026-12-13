@@ -100,6 +100,8 @@ class SwitchTests(Base):
             with self.assertRaises(SwitchError) as e:
                 sw.turn(False)
         self.assertEqual(e.exception.status, 500)
+        for part in ("not confirmed", "Nothing is recorded automatically", "Try again", "do not press Go Live until Off shows"):
+            self.assertIn(part, e.exception.message)
 
     def test_a_change_the_record_does_not_show_is_not_acknowledged(self):
         sw = Switch(self.audit, sign)
@@ -279,6 +281,35 @@ class AutoDeployedTests(Base):
                          ("pass", "system:auto-deploy", autodeploy.POLICY_ID, self.on))
         self.assertEqual((d["auto"]["from"], d["auto"]["to"], d["auto"]["web"], d["auto"]["ci"]), (FROM, TO, WEB, {"run": 77, "attempt": 2}))
         self.assertEqual(self.ts.db.execute("SELECT COUNT(*) FROM audit_events WHERE actor=? AND ref=?", (autodeploy.ACTOR, k)).fetchone()[0], 1)
+
+    def test_a_live_request_gate_cleared_by_the_automatic_pass_does_not_strand_a_risky_ticket(self):
+        k = self.ticket(sha=TO, size="risky")
+        self.pl.deploy_request(k, "live", "ship it", "checked", "agent:verifier")
+        self.assertEqual(self.pl.work(k)["gate"], "deploy")
+        self.pl.auto_deployed(k, "pass", self.release(self.on), audit=self.audit_fn())
+        self.assertIsNone(self.pl.work(k)["gate"])
+        self.pl.verify(k, "pass", "checked it", "agent:verifier")
+        self.pl.close(k, "closing note", "agent:coordinator")
+        w = self.pl.work(k)
+        self.assertEqual((self.ts.get(k)["status"], w["gate"]), ("DONE", None))
+
+    def test_switching_off_between_verify_and_the_pass_leaves_jays_own_gate_which_he_can_clear(self):
+        k = self.ticket(sha=TO, size="risky")
+        self.pl.verify(k, "pass", "checked it", "agent:verifier")
+        self.assertEqual(self.pl.work(k)["gate"], "deploy")
+        self.switch.turn(False)
+        with self.assertRaises(TaskError):
+            self.pl.auto_deployed(k, "pass", self.release(self.on), audit=self.audit_fn())
+        self.assertEqual(self.pl.work(k)["gate"], "deploy")          # Jay's gate, not an automatic one
+        self.pl.confirm(k, "deploy", "jay", "gate")
+        self.assertNotEqual(self.pl.work(k)["gate"], "deploy")
+
+    def test_an_open_ui_gate_survives_the_automatic_pass(self):
+        k = self.ticket(sha=TO, size="risky")
+        self.pl._tx(k, "system:automation", lambda tid, tk, w, at: (
+            {}, {"gate": "ui", "gate_reason": "owner check"}, []))
+        self.pl.auto_deployed(k, "pass", self.release(self.on), audit=self.audit_fn())
+        self.assertEqual(self.pl.work(k)["gate"], "ui")
 
     def test_the_live_record_is_clean_and_a_manual_pass_after_off_needs_a_fresh_approval(self):
         for env in ("preview", "dev"):
@@ -594,12 +625,13 @@ class Flow(Base):
         self.context_file()
         self.start()
         hit = []
-        signal.signal(signal.SIGALRM, lambda *a: (hit.append(1), (_ for _ in ()).throw(KeyboardInterrupt())))
+        old = signal.signal(signal.SIGALRM, lambda *a: (hit.append(1), (_ for _ in ()).throw(KeyboardInterrupt())))
         signal.alarm(3)
         try:
             r = self.ad.prepare()
         finally:
             signal.alarm(0)
+            signal.signal(signal.SIGALRM, old)
         self.assertEqual(hit, [], "the journal read blocked on a FIFO")
         self.assertEqual(r, {"done": True})
         self.assertEqual(self.deploys()[self.keys[0]], None)
@@ -642,6 +674,29 @@ class Flow(Base):
                 self.ad.write_records(p, facts)
                 self.assertEqual(set(self.deploys().values()), {None})
 
+    def test_an_announce_error_after_a_commit_still_counts_the_ticket_and_finishes_the_run(self):
+        self.context_file()
+        self.start()
+        self.append(self.line())
+        def boom(*a):
+            raise sqlite3.OperationalError("ccd.db I/O error")
+        self.ad.on_result = boom
+        r = self.decide()
+        self.assertEqual(r["recorded"], self.keys[:2])
+        self.assertEqual(self.deploys()[self.keys[1]], "pass")
+        self.assertEqual(self.store.get(autodeploy.RUN_KEY)[0]["state"], "finished")
+        self.assertIn("recorded on 2", self.notes())
+
+    def test_a_second_identical_healthy_line_during_the_checks_refuses_both_tickets(self):
+        self.context_file()
+        self.start()
+        self.append(self.line())
+        p = self.ad.prepare()
+        facts = self.ad.check_external(p)
+        self.append(self.line())
+        self.ad.write_records(p, facts)
+        self.assertEqual(set(self.deploys().values()), {None})
+
     def test_the_final_recheck_rereads_the_journal_so_a_late_failure_refuses_a_pass(self):
         self.context_file()
         self.start()
@@ -662,6 +717,7 @@ class Flow(Base):
         self.origin = "f" * 40               # moved after the thread's reads, before the final recheck
         self.ad.write_records(p, facts)
         self.assertEqual(set(self.deploys().values()) - {None}, {"fail"})
+        self.assertIn("Main moved", self.notes())          # moved is read again at the final read and said
 
     def test_a_written_failure_records_fail_and_alerts_even_when_main_moved(self):
         self.context_file()

@@ -870,7 +870,7 @@ that user that is set on forging**):
   fresh live deploy request, his approval and a manual `deployed pass`, which replaces the record and drops the automatic
   provenance; the automatic path never overwrites an existing result. The automatic live record is built clean: it never
   inherits an approval from an earlier preview or dev request, names no approver (only the policy id and the enable audit
-  row), and keeps only a live request's own approval. The final recheck rereads the journal and any new problem stops it.
+  row), and keeps only a live request's own approval. The final recheck rereads the journal and must find exactly the lines the decision used, count included; for a pass any journal problem stops it, and for a failure a problem stops it only if the decision had not already seen one.
   Go Live's message tells the coordinator not to record by hand while the policy is on, and a write error part-way is
   reported with what was and was not recorded.
 - **What the records hold.** Ticket keys, commit ids, web release names, CI run and attempt numbers, the policy id and

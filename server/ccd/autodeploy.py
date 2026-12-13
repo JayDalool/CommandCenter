@@ -122,7 +122,8 @@ class Switch:
                 if cur["invalid"] == READ_ERROR:
                     # CC-128 review: a read error is not "already off". Reporting success without a write would tell
                     # Jay the switch is off when ccd could not read it, so say so.
-                    raise SwitchError(500, "the switch record could not be read, so off could not be confirmed")
+                    raise SwitchError(500, "The change is not confirmed. Nothing is recorded automatically while the record cannot be "
+                                           "read. Try again, and do not press Go Live until Off shows.")
                 return cur          # already off; there is nothing to write over a record Jay has not looked at
             if cur["invalid"] == "the audit chain is broken":
                 raise SwitchError(409, "the audit chain is broken; a new switch row cannot fix that. "
@@ -384,7 +385,7 @@ class AutoDeploy:
             except (TypeError, ValueError):
                 released = int(self.clock())
             return {"done": False, "result": "fail" if failed else "pass", "to": to, "from": from_, "web": web,
-                    "releasedAt": released, "problems": bool(problems)}
+                    "releasedAt": released, "problems": bool(problems), "lines": lines}
         except Exception:  # noqa: BLE001
             return self._stop("the step failed while it checked the release")
 
@@ -428,9 +429,10 @@ class AutoDeploy:
             if not cur["on"] or cur["auditId"] != self.auth["auditId"]:
                 return self._stop("the policy was switched off or switched again during the checks", notice=False)
             # Jay's Q1 A: a written failure is recorded even when main moved; only a pass needs main unmoved.
-            if p["result"] == "pass" and \
-                    self.git(["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"]) != facts["origin"]:
+            origin_now = self.git(["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"])
+            if p["result"] == "pass" and origin_now != facts["origin"]:
                 return self._stop("main moved during the checks")
+            moved = moved or origin_now != to          # checked again at the final read; a failure's note says so
             # Reread the journal before deciding (Q1 A): a failure line written during the slow checks turns a pass
             # into a refusal, and a failure must still be there to be recorded.
             lines, problems = self._read_journal()
@@ -439,10 +441,8 @@ class AutoDeploy:
             if problems and (p["result"] == "pass" or not p["problems"]):
                 # Any other problem (a malformed or partial line) that prepare did not see is new, ambiguous evidence.
                 return self._stop("the journal changed during the checks")
-            if {(l["to"], l["from"], l["web"]) for l in lines} != {(to, p["from"], p["web"])}:
-                return self._stop("the journal changed during the checks")
-            now_failed = any(l["result"] == "failed" for l in lines)
-            if (p["result"] == "fail") != now_failed:
+            if lines != p["lines"]:
+                # The exact lines prepare used, count included: a second identical healthy line is ambiguous evidence.
                 return self._stop("the journal changed during the checks")
             if os.path.basename(os.readlink(self.web_link)) != p["web"]:
                 return self._stop("the live UI release changed during the checks")
@@ -454,7 +454,7 @@ class AutoDeploy:
                    "web": p["web"], "shas": set(facts["shas"]), "releasedAt": p["releasedAt"],
                    "ci": facts["ci"] and {"run": facts["ci"]["run"], "attempt": facts["ci"]["attempt"]},
                    "outsideWindow": bool(self.releases is not None and self.releases.hold(PROJECT, None, self.clock()))}
-        recorded, skipped, stopped, errored = [], 0, False, None
+        recorded, skipped, stopped, errored, announce_failed = [], 0, False, None, 0
         for key in self._candidates(release["shas"]):
             try:
                 t, changes, events = self.pipeline.auto_deployed(key, p["result"], release, audit=self._system_audit)
@@ -469,7 +469,10 @@ class AutoDeploy:
                 errored = key
                 break
             recorded.append(key)
-            self.on_result(t, changes, events)
+            try:
+                self.on_result(t, changes, events)
+            except Exception:  # noqa: BLE001 — telling people never changes what was recorded: the ticket is committed
+                announce_failed += 1
         self._run("finished", recorded=len(recorded))
         text = (f"Automatic deploy records for release {to[:12]} (web {p['web']}): {p['result']} recorded on "
                 f"{len(recorded)} CommandCenter ticket(s){': ' + ', '.join(recorded[:30]) if recorded else ''}; "
@@ -480,6 +483,8 @@ class AutoDeploy:
             # CC-128 review (P2): earlier tickets are already durable, so say what was recorded and where it stopped.
             text += (f" It stopped on an error at {errored}: that ticket and any after it may not be recorded, and "
                      "the tickets listed above are. Check only the rest with `work`, and record those by hand.")
+        if announce_failed:
+            text += f" The live update could not be announced for {announce_failed} recorded ticket(s); the records stand."
         if p["result"] == "fail":
             text += " The release check failed: those tickets are blocked for the lead."
             if moved:
