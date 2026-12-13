@@ -134,7 +134,18 @@ def pulled(store, project):
     a pull with Slack, Release email or the notifier off (tech review A2). A pull lasts until the app's next digest
     row, not until its window ends: Go Live is Jay's press at any time (A1)."""
     rows = store.get(f"release_mail:{project}", [])[0] or []
-    return set(rows[0].get("pulls") or {}) if rows else set()
+    if not rows:
+        return set()                  # no digest: nobody pulled anything
+    # CC-128 (Codex p3): a record that is not what the writer makes is UNREADABLE, never "none pulled": the callers
+    # then approve nothing and record nothing. A missing or empty `pulls` is the normal "none pulled".
+    if not isinstance(rows, list) or not isinstance(rows[0], dict):
+        raise ValueError("the release mail record is malformed")
+    p = rows[0].get("pulls")
+    if p is None or p == {}:
+        return set()
+    if not isinstance(p, dict) or not all(isinstance(k, str) and KEY_RE.fullmatch(k) for k in p):
+        raise ValueError("the pulls record is malformed")
+    return set(p)
 
 
 def parse_pull(text):

@@ -443,9 +443,10 @@ class AutoDeploy:
                 (e[0], e[1]) for e in (k if isinstance(k, list) else [])
                 if isinstance(e, list) and len(e) == 2 and isinstance(e[0], str) and isinstance(e[1], str))
             pl = rec.get("pulled")
-            # An older record without the list (written before this field) is NOT "none pulled": None makes the
-            # run record nothing and say why.
-            self.press_pulled = (frozenset(x for x in pl if isinstance(x, str)) if isinstance(pl, list) else None)
+            # An older record without the list (written before this field), or one that is not a list of ticket keys,
+            # is NOT "none pulled": None makes the run record nothing and say why.
+            ok = (isinstance(pl, list) and all(isinstance(x, str) and releasemail.KEY_RE.fullmatch(x) for x in pl))
+            self.press_pulled = frozenset(pl) if ok else None     # malformed counts as unreadable, like a missing list
             return rec["at"] if ctx["at"] - PRESS_WINDOW_S <= rec["at"] <= ctx["at"] else None
         except Exception:  # noqa: BLE001 — an unreadable record is no match
             return None
@@ -646,7 +647,8 @@ class AutoDeploy:
                      + ", ".join(withheld[:30]) + ".")
         if pulls_note:
             text += (f" {pulls_note}, so nothing was recorded automatically"
-                     + ("" if not recorded else " for the rest") + ": " + ", ".join(known_c[:30]) + ".")
+                     + ("" if not recorded else " for the rest") + ": "
+                     + ", ".join([k for k in known_c if k not in recorded and k not in withheld][:30]) + ".")
         if later:
             text += (" Not recorded automatically, needs your approval (merged after you pressed Go Live, or an earlier "
                      "deploy result is on the ticket): " + ", ".join(later[:30]) + ".")

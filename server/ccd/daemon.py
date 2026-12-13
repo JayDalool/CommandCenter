@@ -4795,7 +4795,10 @@ class Daemon(LeadChat, HqDaemon):
         # Approve only what Jay saw AND is still open: a gate that opened after the page loaded stays open for him.
         open_now = [a["key"] for a in self.go_live_review(project)["approves"]]
         pending = [k for k in shown if k in open_now]
-        pulled = releasemail.pulled(self.store, project)
+        try:
+            pulled = releasemail.pulled(self.store, project)
+        except Exception as e:  # noqa: BLE001 — unreadable pulls: nothing approved, nothing sent (CC-128, Codex p3)
+            raise ActionError(503, "Go Live could not run: the Slack pulls could not be read, nothing was sent") from e
         skipped = [{"key": k, "reason": releasemail.PULL_REASON if k in pulled
                     else "its live-deploy gate is no longer open"} for k in shown if k not in open_now]
         # CC-128 x CC-088 order: the pull checks above run first, so a press they stop stores no launch ID and
@@ -4824,8 +4827,13 @@ class Daemon(LeadChat, HqDaemon):
             approved, errors = [], []
             for key in pending:
                 # Defense in depth (tech review A4): pulls are read again right before each approval.
-                if key in releasemail.pulled(self.store, project):
-                    skipped.append({"key": key, "reason": releasemail.PULL_REASON})
+                try:
+                    held = key in releasemail.pulled(self.store, project)
+                    reason = releasemail.PULL_REASON
+                except Exception:  # noqa: BLE001 — unreadable counts as pulled: not approved, its gate stays open
+                    held, reason = True, "the Slack pulls could not be read, so it was not approved"
+                if held:
+                    skipped.append({"key": key, "reason": reason})
                     continue
                 try:
                     self._pipeline_result(*self._wrap(self.pipeline.confirm, key, "deploy", actor, "go-live"),
@@ -4851,7 +4859,12 @@ class Daemon(LeadChat, HqDaemon):
         open_ = sorted((t for t in self.tasks.list(project=project) if t["status"] not in tasks_mod.CLOSED),
                        key=lambda t: t["number"])
         marks = self.pipeline.compact(t["id"] for t in open_)
-        pulled = releasemail.pulled(self.store, project)
+        try:
+            pulled = releasemail.pulled(self.store, project)
+        except Exception:  # noqa: BLE001 — the HQ page must not break: approve nothing and say why
+            out["warnings"].append({"key": "Slack", "title": "Slack pulls",
+                                    "reason": "the Slack pulls could not be read: nothing can be approved until they can"})
+            return out
         for t in open_:
             m = marks.get(t["id"]) or {}
             row = {"key": t["key"], "title": CONTROL_RE.sub(" ", str(t["title"])).strip()[:100]}

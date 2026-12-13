@@ -724,6 +724,33 @@ class GoLivePressStoresIdTests(unittest.IsolatedAsyncioTestCase):
         s.ad.abandon_launch_id.assert_called_once_with("a" * 32, s.ad.store_launch_id.return_value)
 
 
+class PulledStrictTests(unittest.TestCase):
+    """CC-128 (Codex p3): a pulls record that is not what the writer makes is unreadable, never "none pulled"."""
+
+    def read(self, row):
+        from ccd import releasemail
+        store = mock.Mock()
+        store.get.return_value = (row, 1)
+        return releasemail.pulled(store, "commandcenter")
+
+    def test_malformed_records_raise(self):
+        for pulls in ("CC-1", ["CC-1"], [None], {"not a key": {}}, {"CC-1": {}, 5: {}}, 5):
+            with self.assertRaises(ValueError, msg=repr(pulls)):
+                self.read([{"pulls": pulls}])
+        for row in ({"pulls": {}}, "text", [["x"]], [None]):
+            if row == {"pulls": {}}:
+                continue
+            with self.assertRaises(ValueError, msg=repr(row)):
+                self.read(row)
+
+    def test_a_real_record_a_missing_field_and_no_digest_are_read_as_before(self):
+        self.assertEqual(self.read([{"pulls": {"CC-1": {"at": 1, "by": "jay:slack"}, "cc-22": {}}}]), {"CC-1", "cc-22"})
+        self.assertEqual(self.read([{"sentAt": 1}]), set())
+        self.assertEqual(self.read([{"pulls": {}}]), set())
+        self.assertEqual(self.read([]), set())
+        self.assertEqual(self.read(None), set())
+
+
 class FakeChat:
     def __init__(self):
         self.sent = []
@@ -1243,7 +1270,7 @@ class Flow(Base):
 
     # -- CC-128 round 3 (P1): the ID is stored before the delivery; a failed store sends nothing, a failed delivery
     # gives the older press back
-    def real_daemon(self, send, lid="b" * 32, on=True):
+    def real_daemon(self, send, lid="b" * 32, on=True, real_review=False):
         from ccd import daemon
         s = mock.Mock()
         s._go_live_locks = {}
@@ -1252,6 +1279,15 @@ class Flow(Base):
         s.cfg = {"projects": [{"key": "commandcenter"}]}
         s._go_live_blocked.return_value = None
         s.go_live_review.return_value = {"approves": []}
+        if real_review:
+            # The real review and approval path over the Flow's tickets: a ticket with an open deploy gate is
+            # approved (pipeline.confirm is recorded) unless Jay pulled it.
+            import types
+            s.tasks, s.store = self.ts, self.store
+            s.pipeline = types.SimpleNamespace(compact=self.pl.compact, confirm=mock.Mock())
+            s.go_live_review = lambda project: daemon.Daemon.go_live_review(s, project)
+            s._wrap = lambda f, *a: (f, *a)
+            s._pipeline_result = lambda f, *a, actor=None: f(*a)
         if not on:
             self.switch.turn(False)                 # a CONFIRMED off: the record reads, on is False, nothing invalid
         s.night = None
@@ -1559,7 +1595,7 @@ class Flow(Base):
         self.assertNotIn("LAUNCH ID", sent[0])
 
     # -- CC-088 x CC-128 merge: the order of the pull checks, the going_live counter and the launch ID
-    def merged_press(self, send, pulled=None, **kw):
+    def merged_press(self, send, pulled=None, **kw):                # kw: real_daemon options
         from ccd import daemon
         s = self.real_daemon(send, **kw)
         seen = {"counter": [], "stores": 0}
@@ -1586,8 +1622,10 @@ class Flow(Base):
             raise RuntimeError("pull read failed")
         s, seen, pulls = self.merged_press(send, pulled=boom)
         before = self.store.get(autodeploy.LAUNCH_KEY)[0]
-        with pulls, self.assertRaises(RuntimeError):
+        from ccd import daemon
+        with pulls, self.assertRaises(daemon.ActionError) as cm:     # unreadable pulls: a clear 503 (Codex p3)
             self.run_press(s)
+        self.assertEqual(cm.exception.status, 503)
         self.assertEqual(seen["stores"], 0)
         self.assertEqual(self.store.get(autodeploy.LAUNCH_KEY)[0], before)
         self.assertEqual(s.going_live, 0)
@@ -1609,17 +1647,20 @@ class Flow(Base):
     def test_merge_the_set_is_stored_while_the_pull_hold_is_on_and_a_pulled_ticket_is_skipped_not_approved(self):
         from ccd import releasemail
         stored_at_send = []
+        self.open_gate(self.keys[0])                          # really open deploy gates: the pulled one and another
+        self.open_gate(self.keys[1])
 
         async def send(*a):
             stored_at_send.append((self.store.get(autodeploy.LAUNCH_KEY)[0]["id"], s.going_live))
             return "lead"
-        s, seen, pulls = self.merged_press(send, pulled={"CC-9"})
+        s, seen, pulls = self.merged_press(send, pulled={self.keys[0]}, real_review=True)
         with pulls:
-            r = self.run_press(s, ["CC-9"])
+            r = self.run_press(s, self.keys[:2])
         self.assertEqual(seen["counter"], [1])               # taken with the hold on, as the message goes out
         self.assertEqual(stored_at_send, [("b" * 32, 1)])    # on record before the message, hold still on
-        self.assertEqual(r["skipped"], [{"key": "CC-9", "reason": releasemail.PULL_REASON}])
-        self.assertEqual(r["approved"], [])
+        self.assertEqual(r["skipped"], [{"key": self.keys[0], "reason": releasemail.PULL_REASON}])
+        self.assertEqual(r["approved"], [self.keys[1]])
+        self.assertEqual([c.args[0] for c in s.pipeline.confirm.call_args_list], [self.keys[1]])   # never the pulled one
         self.assertEqual(s.going_live, 0)
 
     def test_merge_a_503_from_the_launch_id_leaves_the_counter_clean_and_a_failed_delivery_restores_the_older_record(self):
@@ -1724,6 +1765,68 @@ class Flow(Base):
         self.assertEqual(set(self.deploys().values()), {None})
         self.assertEqual(self.pl.work(self.keys[0])["gate"], "deploy")
         self.assertIn("The Slack pulls could not be read, so nothing was recorded automatically", self.notes())
+
+    def test_pulled_unreadable_part_way_names_only_the_tickets_not_yet_recorded_or_withheld(self):
+        from ccd import releasemail
+        with mock.patch.object(releasemail, "pulled", return_value=set()):
+            self.clock.t = PRESS_AT
+            self.ad.store_launch_id(self.launch_id)
+            self.clock.t = START_AT
+        # reads: before the loop, before the first ticket (both fine), before the second (fails)
+        with mock.patch.object(releasemail, "pulled", side_effect=[set(), set(), RuntimeError("store")]):
+            r = self.run_release()
+        self.assertEqual(r["recorded"], [self.keys[0]])
+        note = self.notes().split("could not be read part-way")[1]
+        self.assertIn("for the rest", note)
+        self.assertIn(self.keys[1], note)
+        self.assertNotIn(self.keys[0], note)
+
+    def test_pulled_a_launch_record_whose_pull_list_is_not_ticket_keys_records_nothing(self):
+        for bad in ("CC-1", [None], ["not a key"], {"CC-1": 1}):
+            self.setUp()
+            rec = dict(self.store.get(autodeploy.LAUNCH_KEY)[0], pulled=bad)
+            self.store.put(autodeploy.LAUNCH_KEY, rec)
+            self.assertEqual(self.run_release()["recorded"], [], bad)
+            self.assertIn("The press record has no list of Slack pulls", self.notes())
+
+    def test_pulled_unreadable_pulls_stop_the_press_with_a_503_and_nothing_is_approved_or_sent(self):
+        from ccd import daemon, releasemail
+        sent = []
+
+        async def send(*a):
+            sent.append(a)
+            return "lead"
+        self.open_gate(self.keys[0])
+        s, seen, _p = self.merged_press(send, real_review=True)
+        with mock.patch.object(releasemail, "pulled", side_effect=ValueError("bad")):
+            with self.assertRaises(daemon.ActionError) as cm:
+                self.run_press(s, self.keys[:1])
+        self.assertEqual(cm.exception.status, 503)
+        self.assertIn("Slack pulls could not be read", str(cm.exception))
+        self.assertEqual((sent, s.pipeline.confirm.call_count, s.going_live), ([], 0, 0))
+
+    def test_pulled_unreadable_pulls_make_the_hq_review_say_so_instead_of_breaking(self):
+        from ccd import daemon, releasemail
+        self.open_gate(self.keys[0])
+        s = self.real_daemon(None, real_review=True)
+        with mock.patch.object(releasemail, "pulled", side_effect=ValueError("bad")):
+            out = daemon.Daemon.go_live_review(s, "commandcenter")
+        self.assertEqual(out["approves"], [])
+        self.assertIn("Slack pulls could not be read", out["warnings"][0]["reason"])
+
+    def test_pulled_unreadable_pulls_after_the_message_skip_the_ticket_instead_of_approving_it(self):
+        from ccd import releasemail
+        self.open_gate(self.keys[0])
+
+        async def send(*a):
+            return "lead"
+        s, seen, _p = self.merged_press(send, real_review=True)
+        # reads: the review, the press check, the stored set at the press, then the per-ticket read fails
+        with mock.patch.object(releasemail, "pulled", side_effect=[set(), set(), set(), ValueError("bad")]):
+            r = self.run_press(s, self.keys[:1])
+        self.assertEqual(r["approved"], [])
+        self.assertIn("could not be read", r["skipped"][0]["reason"])
+        self.assertEqual(s.pipeline.confirm.call_count, 0)
 
     def test_pulled_a_press_record_without_the_pull_list_records_nothing_and_says_so(self):
         rec = dict(self.store.get(autodeploy.LAUNCH_KEY)[0])
