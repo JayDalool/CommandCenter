@@ -800,6 +800,10 @@ in that project. If ccd cannot read the board state it refuses. Rows stored befo
 never qualify. Accepted leftover: "sounds good, go ahead" after a lead message with no question still files as a
 request. The lead decides whether to file it, every gate still applies, and the result is only a backlog ticket. The check cannot recognise three kinds of answer: (a) an answer written as a sentence ("yes go ahead please"); (b) a lead's question without "?", or with a status line after it; (c) an answer spread over two messages. What protects against them: only the project's lead can file, the lead must name the message and write the summary itself, and the result is a backlog ticket with every gate in place.
 
+Known limit: a plain-text quotation that Jay typed himself (text in ordinary quotation marks, with no quote block) is not
+detected, and the lead still judges it. Section blocks come from apps and are already refused by `bot_id`. A ticket only
+lands in the inbox and approves nothing.
+
 ## User-check proof files (CC-104)
 
 A user check passes only with proof files ccd opened itself, tied to the reviewed head, and an observation per criterion
