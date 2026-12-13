@@ -662,6 +662,42 @@ class MessageRequests(unittest.TestCase):
         everything = " ".join(bodies) + events + json.dumps(ticket, default=str)
         self.assertNotIn(private, everything)
 
+    def test_a_request_ticket_has_the_same_policy_flow_and_gates_as_a_plain_create(self):
+        from ccd import pipeline
+
+        message = self.source_message()
+        filed = self.daemon.task_create(self.request(message["id"]), self.lead, self.tokens["gyst"])
+        plain, _ = self.tasks.create("gyst", "Add synthetic backlog item", "agent:lead-gyst",
+                                     description="Track the requested example.")
+
+        def shape(key):
+            ticket = self.tasks.get(key)
+            work = self.daemon.pipeline.work(key)
+            return ({f: ticket[f] for f in ("status", "type", "priority", "assignee", "labels", "flags", "archived")},
+                    pipeline.policy(ticket), work["stage"], work["size"], work["gate"])
+
+        self.assertEqual(shape(filed["key"]), shape(plain["key"]))
+
+    def test_a_refused_pipeline_cli_add_prints_ccds_reason_and_exits_1(self):
+        import contextlib
+        import io
+
+        from ccd.daemon import ActionError
+
+        def through_ccd(method, path, body=None, actor=None, **kw):
+            try:
+                return 0, self.daemon.task_create(body, actor, self.tokens["gyst"])
+            except ActionError as e:
+                return 1, {"error": e.message}
+
+        err = io.StringIO()
+        with mock.patch.object(pipeline_cli, "call", through_ccd), contextlib.redirect_stderr(err):
+            code = pipeline_cli.main(["add", "gyst", "--from-message", "999", "--title", "A request",
+                                      "--note", "Summary"])
+        self.assertEqual(code, 1)
+        self.assertEqual(err.getvalue().strip(), "refused: The source message could not be found.")
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
     def test_a_four_word_request_with_nothing_open_still_files_once(self):
         import asyncio
 

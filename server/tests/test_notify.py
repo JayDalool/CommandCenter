@@ -1330,6 +1330,19 @@ class TeamThreads(ReplyBase):
         self.assertEqual(r["did"], "lead_nudged")
         self.assertEqual(self.d.delivered[-1][:4], ("samvision", "why risky?", "slack", "SV-43"))
 
+    def test_yes_1_and_approve_in_a_request_thread_go_to_the_lead_as_text_and_confirm_no_gate(self):
+        # CC-093: a reply inside the thread of a ticket (or of an unknown thread in the channel) is chat for the lead,
+        # never an approval of the gate that is open on the board.
+        self.step("SV-43", "pipeline.gate_opened", "plan gate opened: risky")
+        root = self.channel_posts()[0]
+        for thread in (root["ts"], "999.0001"):
+            for text in ("yes", "1", "approve"):
+                with self.subTest(thread=thread, text=text):
+                    r = self.reply(text, thread, channel="CSV")
+                    self.assertTrue(r["did"].startswith("lead_"), r["did"])
+                    self.assertEqual(self.d.delivered[-1][1], text)
+        self.assertEqual(self.d.confirmed, [])
+
     def test_a_reply_still_finds_its_ticket_after_the_root_was_pruned(self):
         self.step("SV-46", "pipeline.plan", "plan recorded", "agent:planner")
         root = self.channel_posts()[0]
