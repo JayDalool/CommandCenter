@@ -11,6 +11,7 @@ import smtplib
 import tempfile
 import threading
 import unittest
+import unittest.mock
 import zoneinfo
 from pathlib import Path
 from unittest import mock
@@ -1236,11 +1237,26 @@ class CodexRound1(PullBase):
         cases = [(socket.timeout("timed out"), True), (b"{not json", True), (ConnectionResetError(), True),
                  (urllib.error.HTTPError("u", 502, "bad gateway", {}, None), True),
                  (urllib.error.HTTPError("u", 400, "bad request", {}, None), False),
-                 (b'{"ok": false, "error": "channel_not_found"}', False)]
+                 (b'{"ok": false, "error": "channel_not_found"}', False),
+                 # Every other way out of post(), so no path decides "not posted" when Slack may have posted (CC-088):
+                 (b'{"ok": true}', True),                          # ok, no message id
+                 (b'{"ok": true, "ts": "not-a-ts"}', True),        # ok, malformed id
+                 (b'{"ok": true, "ts": 1700000000.1}', True),      # ok, id not a string
+                 (b'{"ok": true, "ts": null}', True),
+                 (b'[]', True),                                    # body is not an object
+                 (b'', True),                                      # empty body reads as {} with no ok
+                 (urllib.error.HTTPError("u", 503, "unavailable", {}, None), True),
+                 (urllib.error.HTTPError("u", 429, "slow down", {}, None), False),   # retried, then Slack refused
+                 (b'{"ok": "true"}', False),                       # ok must be exactly true: a refusal
+                 (b'{}', False)]
         for answer, uncertain in cases:
-            with self.assertRaises(notify.SlackError) as e:
+            with unittest.mock.patch("ccd.notify.time.sleep"), self.assertRaises(notify.SlackError) as e:
                 web(answer).post("DJAY", "x")
             self.assertEqual(e.exception.uncertain, uncertain, answer)
+        # the one way out that is a success: ok with a well-formed id
+        with unittest.mock.patch("ccd.notify.time.sleep"):
+            self.assertEqual(web(b'{"ok": true, "ts": "1700000000.000100"}').post("DJAY", "x")["ts"],
+                             "1700000000.000100")
 
     def test_4_a_list_slack_took_but_whose_answer_was_lost_is_never_posted_again(self):
         self.tick(DUE)
