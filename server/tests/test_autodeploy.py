@@ -1426,7 +1426,7 @@ class Flow(Base):
         self.store.put(autodeploy.LAUNCH_KEY, dict(self.store.get(autodeploy.LAUNCH_KEY)[0], known=rows))
 
     def notice_count(self):
-        return sum("Not known as merged when you pressed Go Live" in t for _c, t in self.chat.sent)
+        return sum("Not recorded automatically, needs your approval" in t for _c, t in self.chat.sent)
 
     def test_the_press_stores_the_tickets_the_board_knew_as_merged_with_their_merge_sha(self):
         rec = self.store.get(autodeploy.LAUNCH_KEY)[0]

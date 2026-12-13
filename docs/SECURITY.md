@@ -398,6 +398,8 @@ button (and WorkPanel's) is the same: a real live-deploy approval, marked `appro
 text, and the message typed into the task session (`daemon.GATE_DEPLOY_TEMPLATE`) asks Claude to PREPARE the deploy and
 wait for Jay to confirm in the pane. That wait rests on the message text only; `deployed` checks just `approvedAt`.
 
+*Known limits of the Go Live record.* (a) The set of tickets a press covers is read when the press is stored; a merge that lands between opening the confirm box and pressing can be in it. Those merges went through the normal rules and seconds apart, and the release must carry them, so they are recorded. (c) The set never ages out: it is capped at 5000 and holds a few hundred tickets; turning the automatic-deploy policy off always clears the way for Go Live.
+
 **Roots.** The explorer, editor and uploads reach only a registered project's
 `root` in `ccd/registry.py`. The browser sends a project key and a relative
 path, never a root. Every path is refused if it holds NUL, control characters,

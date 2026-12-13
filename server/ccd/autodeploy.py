@@ -612,8 +612,8 @@ class AutoDeploy:
                 f"{len(recorded)} CommandCenter ticket(s){': ' + ', '.join(recorded[:30]) if recorded else ''}; "
                 f"{skipped} skipped as not eligible.")
         if later:
-            text += (" Not known as merged when you pressed Go Live, needs your approval (nothing was recorded for "
-                     "them): " + ", ".join(later[:30]) + ".")
+            text += (" Not recorded automatically, needs your approval (merged after you pressed Go Live, or an earlier "
+                     "deploy result is on the ticket): " + ", ".join(later[:30]) + ".")
         if stopped:
             text += " The policy was switched off part-way; the rest were not written."
         if errored:
