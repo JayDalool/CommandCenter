@@ -54,7 +54,7 @@ row taken out of the middle), or a rotated developer.token (above). ccd fails cl
 is recorded automatically, and a note names this runbook at every start.
 
 Recovery is the same as after a rotation: Jay presses **On** with Developer Unlock, which writes the next row, signed with the current token and linked after the newest row; the
-stray or old rows are then history. **Off** over an invalid record writes nothing, and Off over a record ccd could not read at all is refused with a 500 (it is not reported as done); try again. No audit row is ever edited or
+stray or old rows are then history. **Off** over an invalid record writes a normal signed Off row, linked to the newest row, so it sticks even if the stray row is removed or the old token comes back. Over a broken audit chain Off is refused (409): the record already counts as off, the press could not be saved, and this runbook says what to do. Off over a record ccd could not read at all is refused with a 500 (it is not reported as done); try again. No audit row is ever edited or
 deleted.
 
 One case is different: if the note says the audit chain is broken, **On** is refused (409) because a new row cannot repair

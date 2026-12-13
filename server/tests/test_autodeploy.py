@@ -4,8 +4,10 @@ Fake clocks, git, journal, context and GitHub throughout: no real repository, to
 Fixture tokens only (the signer is an HMAC under a made-up secret)."""
 import hashlib
 import hmac
+import itertools
 import json
 import os
+import re
 import sqlite3
 import tempfile
 import unittest
@@ -92,6 +94,75 @@ class SwitchTests(Base):
         self.assertEqual(e.exception.status, 500)
         self.assertFalse(sw.read()["on"])
 
+    def _plant(self, summary, actor="jay"):
+        # Through ccd's own Audit.record so the audit hash chain stays valid: the strongest same-user insert.
+        self.audit.record(actor=actor, verified=True, via="developer", method="SWITCH", path=autodeploy.SWITCH_PATH,
+                          status=200, summary=summary)
+
+    def test_planted_row_link_oracle_never_yields_an_on(self):
+        # From the security seat's probe. Fixture secret only; in-memory DB; never the live token file.
+        genesis, hexre = autodeploy.GENESIS, re.compile(r"[0-9a-f]{64}")
+        for plant in ["|1|on|jay|10|" + genesis, "auto-deploy|1|on|jay|10|" + genesis,
+                      "auto-deploy on seq=1 at=10 prev=" + genesis + " sig=" + "f" * 64]:
+            self._plant(plant)
+            self.assertFalse(self.switch.read(full=True)["on"])
+            self.assertTrue(self.switch.turn(True)["on"])
+            self.assertFalse(self.switch.turn(False)["on"])
+        for rid, summ in self.ts.db.execute("SELECT id, summary FROM audit_events WHERE method='SWITCH'").fetchall():
+            link_msg = f"auto-deploy-link|{rid}|{summ}"
+            for seq, on in itertools.product(range(1, 12), (True, False)):
+                self.assertNotEqual(link_msg, Switch.message(seq, on, "jay", 10, genesis))
+        stolen = set()
+        for (summ,) in self.ts.db.execute("SELECT summary FROM audit_events WHERE method='SWITCH'"):
+            stolen.update(hexre.findall(summ or ""))
+        stolen.discard(genesis)
+        self.assertGreaterEqual(len(stolen), 12)
+        newest = self.ts.db.execute("SELECT id, summary FROM audit_events WHERE method='SWITCH' "
+                                    "ORDER BY id DESC LIMIT 1").fetchone()
+        need_seq = Switch._seq_of(newest[1]) + 1
+        self.assertNotIn(self.switch._link(*newest), stolen)
+        self.assertNotIn(sign(Switch.message(need_seq, True, "jay", 10, self.switch._link(*newest))), stolen)
+        accepted = 0
+        for seq in sorted({1, 2, 3, need_seq, need_seq + 1}):
+            for prev in sorted(stolen | {genesis}):
+                for sig in sorted(stolen):
+                    self._plant(f"auto-deploy on seq={seq} at=10 prev={prev} sig={sig}")
+                    if self.switch.read(full=True)["on"]:
+                        accepted += 1
+        self.assertEqual(accepted, 0)
+
+    def test_off_over_a_stray_row_writes_a_signed_off_that_survives_the_stray_rows_removal(self):
+        self.switch.turn(True)
+        self._plant("stray", actor="x")                                     # a stray row over Jay's signed On
+        self.assertFalse(self.switch.read(full=True)["on"])
+        n = self.ts.db.execute("SELECT COUNT(*) FROM audit_events WHERE method='SWITCH'").fetchone()[0]
+        self.assertFalse(self.switch.turn(False)["on"])
+        self.assertEqual(self.ts.db.execute("SELECT COUNT(*) FROM audit_events WHERE method='SWITCH'").fetchone()[0], n + 1)
+        for (t,) in self.ts.db.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='audit_events'").fetchall():
+            self.ts.db.execute(f"DROP TRIGGER {t}")
+        self.ts.db.execute("DELETE FROM audit_events WHERE summary='stray'")
+        self.assertFalse(Switch(self.audit, sign).read(full=True)["on"])    # the old On is not back
+
+    def test_off_after_a_token_change_sticks_when_the_old_token_comes_back(self):
+        self.switch.turn(True)
+        new = Switch(self.audit, lambda m: sign("rotated" + m))
+        self.assertTrue(new.read(full=True)["invalid"])
+        self.assertFalse(new.turn(False)["on"])                             # Jay's Off under the new token
+        self.assertFalse(Switch(self.audit, sign).read(full=True)["on"])    # the old token: not On again
+
+    def test_off_over_a_broken_chain_says_it_counts_as_off_and_was_not_saved(self):
+        self.switch.turn(True)
+        self.ts.db.execute("DROP TRIGGER IF EXISTS audit_events_no_update")
+        for (t,) in self.ts.db.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='audit_events'").fetchall():
+            self.ts.db.execute(f"DROP TRIGGER {t}")
+        self.ts.db.execute("UPDATE audit_events SET path='/tampered' WHERE method='SWITCH'")
+        self.assertEqual(self.switch.read(full=True)["invalid"], "the audit chain is broken")
+        with self.assertRaises(SwitchError) as e:
+            self.switch.turn(False)
+        self.assertEqual(e.exception.status, 409)
+        for part in ("counts as off now", "could not be saved", "runbooks/auto-deploy-policy.md"):
+            self.assertIn(part, e.exception.message)
+
     def test_turning_off_over_a_read_error_does_not_report_success(self):
         # CC-128 review: an unreadable record is not "already off"; the caller must hear it.
         sw = Switch(self.audit, sign)
@@ -120,12 +191,12 @@ class SwitchTests(Base):
         r = self.switch.read(full=True)
         self.assertFalse(r["on"])
         self.assertIn("wrong signature", r["invalid"])
-        self.assertFalse(self.switch.turn(False)["on"])                     # off over a bad record is a no-op
-        self.assertEqual(self.ts.db.execute("SELECT COUNT(*) FROM audit_events WHERE method='SWITCH'").fetchone()[0], 1)
+        self.assertFalse(self.switch.turn(False)["on"])                     # Jay's Off over a bad record is a signed row
+        self.assertEqual(self.ts.db.execute("SELECT COUNT(*) FROM audit_events WHERE method='SWITCH'").fetchone()[0], 2)
         # CC-128: Jay's On re-signs with the current developer.token; the forged row is history, never believed
         now = self.switch.turn(True)
         self.assertTrue(now["on"])
-        self.assertEqual(self.ts.db.execute("SELECT COUNT(*) FROM audit_events WHERE method='SWITCH'").fetchone()[0], 2)
+        self.assertEqual(self.ts.db.execute("SELECT COUNT(*) FROM audit_events WHERE method='SWITCH'").fetchone()[0], 3)
         self.assertTrue(self.switch.read(full=True)["on"])
         self.assertFalse(self.switch.turn(False)["on"])
         self.assertTrue(self.switch.turn(True)["on"])

@@ -118,18 +118,20 @@ class Switch:
             raise SwitchError(503, "ccd has no developer token to sign the switch with")
         cur = self.read(full=True)
         if cur["invalid"]:
-            if not on:
-                if cur["invalid"] == READ_ERROR:
-                    # CC-128 review: a read error is not "already off". Reporting success without a write would tell
-                    # Jay the switch is off when ccd could not read it, so say so.
-                    raise SwitchError(500, "The change is not confirmed. Nothing is recorded automatically while the record cannot be "
-                                           "read. Try again, and do not press Go Live until Off shows.")
-                return cur          # already off; there is nothing to write over a record Jay has not looked at
+            if cur["invalid"] == READ_ERROR and not on:
+                # CC-128 review: a read error is not "already off". Reporting success without a write would tell
+                # Jay the switch is off when ccd could not read it, so say so.
+                raise SwitchError(500, "The change is not confirmed. Nothing is recorded automatically while the record cannot be "
+                                       "read. Try again, and do not press Go Live until Off shows.")
             if cur["invalid"] == "the audit chain is broken":
+                if not on:
+                    raise SwitchError(409, "The record counts as off now, but this Off press could not be saved: the audit chain is "
+                                           "broken and a new row cannot fix that. Look at docs/runbooks/auto-deploy-policy.md")
                 raise SwitchError(409, "the audit chain is broken; a new switch row cannot fix that. "
                                        "Look at docs/runbooks/auto-deploy-policy.md")
-            # Jay's On over a record that is not valid (a rotated developer.token, a stray row, rows from before
-            # `prev=`) re-signs: the new row links to whatever row is newest, so it is a normal next row.
+            # Jay's On or Off over a record that is not valid (a rotated developer.token, a stray row, rows from before
+            # `prev=`) writes a normal signed row linked to the newest row. An Off must stick: a no-op here would let
+            # the old On row read as On again once a stray row is removed or the old token comes back (CC-128 review).
         elif cur["on"] == on:
             return cur
         newest = self.audit.db.execute("SELECT id, summary FROM audit_events WHERE method=? ORDER BY id DESC LIMIT 1",
