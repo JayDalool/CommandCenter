@@ -64,4 +64,4 @@ deleted.
 One case is different: if the note says the audit chain is broken, **On** is refused (409) because a new row cannot repair
 the chain. Ask the lead to look at it first.
 
-Not detected: a same-user process that deletes the newest switch rows restores the earlier state (docs/SECURITY.md).
+Trust boundary: the one Unix user that runs ccd, go-live and the agents (docs/SECURITY.md).

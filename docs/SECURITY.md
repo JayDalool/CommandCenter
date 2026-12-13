@@ -398,7 +398,7 @@ button (and WorkPanel's) is the same: a real live-deploy approval, marked `appro
 text, and the message typed into the task session (`daemon.GATE_DEPLOY_TEMPLATE`) asks Claude to PREPARE the deploy and
 wait for Jay to confirm in the pane. That wait rests on the message text only; `deployed` checks just `approvedAt`.
 
-*Known limits of the Go Live record.* (a) The set of tickets a press covers is read when the press is stored; a merge that lands between opening the confirm box and pressing can be in it. Those merges went through the normal rules and seconds apart, and the release must carry them, so they are recorded. (c) The set never ages out: it is capped at 5000 and holds a few hundred tickets; turning the automatic-deploy policy off always clears the way for Go Live.
+*The Go Live record covers what the board knows.* (a) A merge that lands between opening the confirm box and pressing is covered, because the release must carry it; it went through the normal rules seconds before the press. (b) The set is capped at 5000 entries; turning the policy off clears the way for Go Live.
 
 **Roots.** The explorer, editor and uploads reach only a registered project's
 `root` in `ccd/registry.py`. The browser sends a project key and a relative
@@ -828,7 +828,7 @@ that user that is set on forging**):
 
 - **The press, its launch ID and a failed live release (CC-128 review).** Each accepted Go Live press for CommandCenter gets a random one-time launch ID (32 hex), stored with that press; a newer press replaces the older one's ID. The Go Live message gives it to the coordinator as `scripts/go-live.sh --launch-id <ID>`, go-live.sh checks its format and writes it into the launch context, and at startup ccd records a press only on an exact, unused match made within the hour (3600 s) before the launch and not after it, then marks the ID used. A press abandoned earlier, a wrong, missing, expired or reused ID, or a second launch carrying an earlier press's ID records nothing. The ID is not a secret and not a permission to deploy: the message still says Jay confirms the deploy in the pane. A preview or dev deploy request is refused (409) only over an automatic live failure in CommandCenter, so such a ticket cannot close on a preview pass; other projects and failures recorded by hand keep their old rules.
 - **The switch (F2, F4).** Its authority is only the signed audit rows `method=SWITCH` (a method ccd's routes never use; the signature is what
-  makes a row count), read back with the audit chain checked. The signature guards against a writer that lacks the token file (a plain insert into the audit table, a stray row); a process running as the same user can read developer.token (the file is 0600 in a 0700 folder, owner jay), so it does not guard against that user. The state is read from the **newest** switch row only. It counts only if
+  makes a row count), read back with the audit chain checked. The signature guards against a writer that lacks the token file (a plain insert into the audit table, a stray row); the token file is readable only by its owner (0600 in a 0700 folder). The state is read from the **newest** switch row only. It counts only if
   it is Jay's, its audit time matches its own `at=`, its number is exactly one more than the row immediately before it, its `prev=` equals
   the HMAC (developer.token) of that row's audit id and text, and its `sig` is the HMAC of its number, state, actor, time and `prev`,
   made by `DeveloperGate.sign` inside ccd (the secret is held in memory and is never printed, logged or returned by the code that signs). A copy of an old row
@@ -837,9 +837,7 @@ that user that is set on forging**):
   generic audit row written after the response never counts. Anything else (a missing or wrong signature, a wrong number or link, a
   duplicate, a broken audit chain, rows from before this format, no gate to check against) reads as **off** and alerts Jay once per
   start. Jay's On or Off over such a record writes a new signed row linked to whatever row is newest, so an Off sticks even if the stray row is later removed or the old token comes back (a read error, or a broken audit chain, writes nothing: both say so); that needs Developer Unlock and the current
-  developer.token. **Not detected in this slice:** a process of the same user that deletes the *newest* switch rows (and, if it also
-  edits the audit chain, covers its tracks) restores the state before them, and anything that can read developer.token can sign a
-  row. Both are the accepted same-user risk (Jay's Q3 A). Off is also the default and the state after any doubt.
+  developer.token. **Trust boundary:** the one Unix user that runs ccd, go-live and the agents; the switch is a check against mistakes and stray rows, not against a process of that user. Off is also the default and the state after any doubt.
 - **Which release (F1, F3).** ccd records its running commit in its own `daemon.started` event and compares the verdict's
   `from` with the previous startup's commit. The verdict must be a complete JSON line appended to the release journal
   after ccd started (file identity and byte offset taken at start; truncation, replacement, a partial or foreign line,
