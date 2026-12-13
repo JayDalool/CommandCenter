@@ -795,6 +795,30 @@ What it does **not** hold, said plainly:
   write a stored pass without a `scope` key straight into tasks.db, and it counts as a pass written before CC-116. The
   API never writes one without it.
 
+### Backlog requests from Messages (CC-093)
+
+A GYST or Command Center lead can file a backlog ticket from a same-project message attributed to Jay and received via
+Slack or Messages. ccd checks the source row and project eligibility before writing the ticket and its provenance
+together. The link and creation event carry the conversation and message ID. The lead supplies a summary and ccd
+does not copy the source text. The ordinary links route cannot create or remove this provenance.
+
+Filing requires a current agent token for the asserted lead scoped to that project. Slack verifies Jay's sender ID.
+For direct Messages sends, ccd marks provenance only while Jay has a valid Developer Unlock session. Generated
+relays and older or unverified rows cannot be used as request sources. Filing a request does not approve
+implementation or any ticket gate.
+
+When a message can become a ticket: ccd decides this once, when the message arrives, and stores the result in the
+message's ref. The message must be top-level (not a Slack thread reply and not a Messages reply), have four or more
+words, not read as a pick or an approve (the same parsers that read Jay's answers), not follow a lead message that
+asked a question, not arrive while the project has an open question for Jay, and not name the key or PR of an open item
+in that project. If ccd cannot read the board state it refuses. Rows stored before this rule have no such mark and
+never qualify. Accepted leftover: "sounds good, go ahead" after a lead message with no question still files as a
+request. The lead decides whether to file it, every gate still applies, and the result is only a backlog ticket. The check cannot recognise three kinds of answer: (a) an answer written as a sentence ("yes go ahead please"); (b) a lead's question without "?", or with a status line after it; (c) an answer spread over two messages. What protects against them: only the project's lead can file, the lead must name the message and write the summary itself, and the result is a backlog ticket with every gate in place.
+
+Known limit: a plain-text quotation that Jay typed himself (text in ordinary quotation marks, with no quote block) is not
+detected, and the lead still judges it. Section blocks come from apps and are already refused by `bot_id`. A ticket only
+lands in the inbox and approves nothing.
+
 ## User-check proof files (CC-104)
 
 A user check passes only with proof files ccd opened itself, tied to the reviewed head, and an observation per criterion
