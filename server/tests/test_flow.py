@@ -549,6 +549,96 @@ class MessageRequests(unittest.TestCase):
         self.assertEqual(self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])["status"],
                          "INBOX")
 
+    def test_a_budget_hold_stops_an_agent_from_filing_a_request_and_writes_nothing(self):
+        message = self.source_message()
+        before = list(self.tasks.db.iterdump())
+        self.daemon.budget_holds_on = True
+        with mock.patch.object(self.daemon, "budget_lines", return_value=[{"holdLevel": 80, "name": "All apps"}]):
+            self.refused(409, self.daemon.task_create, self.request(message["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(list(self.tasks.db.iterdump()), before)
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+        # With the hold switched off the same request files.
+        self.daemon.budget_holds_on = False
+        self.assertEqual(self.daemon.task_create(self.request(message["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+
+    def test_the_copy_check_ignores_punctuation_and_looks_across_both_fields(self):
+        message = self.source_message()
+        source = self.source                      # "Please implement the synthetic request with private scratch details."
+        words = source.rstrip(".").split()
+        cases = {"final period removed": {"title": source.rstrip(".")},
+                 "quoted": {"description": f'Jay said "{source}"'},
+                 "split over both fields": {"title": " ".join(words[:3]), "description": " ".join(words[3:])},
+                 "punctuation swapped": {"description": source.replace(" ", ", ")}}
+        for name, fields in cases.items():
+            with self.subTest(name):
+                body = dict(self.request(message["id"]), **fields)
+                self.refused(400, self.daemon.task_create, body, self.lead, self.tokens["gyst"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+        # A real summary files.
+        fresh = self.source_message()
+        self.assertEqual(self.daemon.task_create(self.request(fresh["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+
+    def test_a_non_latin_message_is_compared_by_its_letters(self):
+        text = "Пожалуйста, добавьте еженедельный экспорт списка чтения"
+        msg = self.daemon.chat.add("gyst", "jay", "jay", text, via="app", ref="direct-jay")
+        body = dict(self.request(msg["id"]), description=text.rstrip(".").upper().replace(",", ""))
+        self.refused(400, self.daemon.task_create, body, self.lead, self.tokens["gyst"])
+        self.assertEqual(self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+
+    def test_two_creates_on_separate_connections_give_one_ticket_one_link_and_one_409(self):
+        import os
+        import threading
+        from pathlib import Path
+
+        path = os.path.join(self.enterContext(tempfile.TemporaryDirectory()), "tasks.db")
+        projects = [{"key": "gyst", "name": "GYST", "prefix": "GYST"}]
+        stores = [TaskStore(path, projects), TaskStore(path, projects)]
+        for st in stores:
+            self.addCleanup(st.close)
+        gate, outcomes = threading.Barrier(2), []
+
+        def file_one(store):
+            gate.wait()
+            try:
+                outcomes.append(("ok", store.create_requested("gyst", "A summary", "More", self.lead, "gyst", 5)["key"]))
+            except TaskError as e:
+                outcomes.append((e.status, str(e.message)))
+
+        threads = [threading.Thread(target=file_one, args=(st,)) for st in stores]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sorted(str(o[0]) for o in outcomes), ["409", "ok"])
+        self.assertEqual(stores[0].db.execute("SELECT COUNT(*) FROM tickets").fetchone()[0], 1)
+        self.assertEqual(stores[0].db.execute("SELECT COUNT(*) FROM ticket_links WHERE provider='messages'").fetchone()[0], 1)
+
+    def test_only_the_known_callers_deliver_to_the_lead_and_only_slack_marks_a_verified_request(self):
+        import re
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parent.parent / "ccd"
+        callers, verified = {}, set()
+        for f in sorted(root.glob("*.py")):
+            for line in f.read_text().splitlines():
+                code = line.split("#", 1)[0]
+                if "deliver_to_lead" in code and not re.search(r"\bdef deliver_to_lead\b", code) and \
+                        ("deliver_to_lead(" in code or '"deliver_to_lead"' in code):
+                    callers[f.name] = callers.get(f.name, 0) + 1
+                if "verified_jay=True" in code:
+                    verified.add(f.name)
+        # A new caller must be read for the request rule (CC-093) before this list grows.
+        self.assertEqual(callers, {"api.py": 1, "daemon.py": 1, "notify.py": 1})
+        self.assertEqual(verified, {"notify.py"})
+
+    def test_pull_request_wording_names_the_pr_of_an_open_ticket(self):
+        _, needs = self.board("gyst")
+        msg = self.send_with(needs, "please look at pull request 210 for me")
+        self.refused(403, self.daemon.task_create, self.request(msg["id"]), self.lead, self.tokens["gyst"])
+
     def test_a_four_word_request_with_nothing_open_still_files_once(self):
         import asyncio
 

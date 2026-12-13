@@ -4,6 +4,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from unittest import mock
 
 from ccd import import_tasks, importer
 from ccd.tasks import TaskError, TaskStore
@@ -144,6 +145,17 @@ class Apply(unittest.TestCase):
         self.assertTrue(self.s.exists("SV-056"))  # other projects are unaffected
         self.s.create = orig
         self.assertEqual(self.apply()["created"], 2)  # and the failed project imports cleanly next time
+
+    def test_import_refuses_the_reserved_messages_provider_and_rolls_back(self):
+        # CC-093: only create_requested may write a messages link, so an imported link cannot forge provenance.
+        real = importer.preview(self.projects, self.gh, self.s, self.handoff)
+        bad = dict(real, wouldCreate=[dict(c, links=[{"provider": "messages", "kind": "request", "ref": "gyst:1"}])
+                                      for c in real["wouldCreate"] if c["project"] == "gyst"])
+        with mock.patch.object(importer, "preview", return_value=bad):
+            r = self.apply()
+        self.assertEqual([e["project"] for e in r["errors"]], ["gyst"])
+        self.assertEqual(self.s.db.execute("SELECT COUNT(*) FROM tickets WHERE project='gyst'").fetchone()[0], 0)
+        self.assertEqual(self.s.db.execute("SELECT COUNT(*) FROM ticket_links WHERE provider='messages'").fetchone()[0], 0)
 
     def test_batch_rolls_back_every_write(self):
         before = self.s.db.execute("SELECT COUNT(*) FROM tickets").fetchone()[0]

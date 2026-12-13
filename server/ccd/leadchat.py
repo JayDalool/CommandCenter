@@ -235,7 +235,7 @@ class LeadChat:
                     continue
                 # Needs carry no PR field: a ticket's PR comes from its link. "#210", "PR 210" and the PR URL, as
                 # whole numbers, so "#21" does not name PR 210.
-                if any(re.search(rf"(?:#|\bpr[\s:#-]*|/pull/){num}(?!\d)", text, re.I) for num in numbers):
+                if any(re.search(rf"(?:#|\b(?:pr|pull\s+request)[\s:#-]*|/pull/){num}(?!\d)", text, re.I) for num in numbers):
                     return False
         except Exception:  # noqa: BLE001
             return False  # cannot tell what is open: treat it as an answer

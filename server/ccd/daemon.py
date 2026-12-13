@@ -1726,6 +1726,8 @@ class Daemon(LeadChat, HqDaemon):
         hit = self.actor_tokens.lookup(actor_token) if actor_token and self.actor_tokens else None
         if not hit or hit["kind"] != "agent" or hit["actor"] != actor or hit["project"] != project:
             raise ActionError(403, "Supply an actor token for this project's lead, scoped to this project.")
+        # The same hold that stops an agent creating any other ticket, before anything is read or written (CC-093).
+        self.budget_gate("create", project, {}, actor)
         raw = body["fromMessage"]
         # Reject types int() would silently coerce, such as floats and booleans.
         if isinstance(raw, str) and re.fullmatch(r"[0-9]{1,19}", raw):
@@ -1761,8 +1763,11 @@ class Daemon(LeadChat, HqDaemon):
         if not isinstance(title, str) or not isinstance(description, str):
             raise ActionError(400, "Supply a title and a text description for the request.")
         # The ticket carries the lead's summary and a reference, never a verbatim copy of the source.
-        squash = lambda t: " ".join(t.split()).casefold()  # noqa: E731
-        if squash(source_text) in squash(title) or squash(source_text) in squash(description):
+        # Letters and digits in any language count; case, spacing and punctuation do not, and the two fields are also
+        # read as one so a message split across title and description is caught (CC-093 review).
+        squash = lambda t: " ".join(re.sub(r"[\W_]+", " ", t).split()).casefold()  # noqa: E731
+        wanted = squash(source_text)
+        if any(wanted in squash(t) for t in (title, description, f"{title} {description}")):
             raise ActionError(400, "Summarize the request without copying the source message.")
         ticket = self._wrap(tasks.create_requested, project, title, description, actor, project, raw)
         self._task_event("task.created", ticket, "created from a message",
