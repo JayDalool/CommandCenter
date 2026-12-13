@@ -1238,13 +1238,14 @@ class CodexRound1(PullBase):
                  (urllib.error.HTTPError("u", 502, "bad gateway", {}, None), True),
                  (urllib.error.HTTPError("u", 400, "bad request", {}, None), False),
                  (b'{"ok": false, "error": "channel_not_found"}', False),
+                 (b'{"ok": false}', False),                       # explicit refusal with no error code is still definite
                  # Every other way out of post(), so no path decides "not posted" when Slack may have posted (CC-088):
                  (b'{"ok": true}', True),                          # ok, no message id
                  (b'{"ok": true, "ts": "not-a-ts"}', True),        # ok, malformed id
                  (b'{"ok": true, "ts": 1700000000.1}', True),      # ok, id not a string
                  (b'{"ok": true, "ts": null}', True),
                  (b'[]', True),                                    # body is not an object
-                 (b'', True),                                      # empty body reads as {} with no ok
+                 (b'', True),                                      # empty 200 body is unreadable, so uncertain (not {})
                  (urllib.error.HTTPError("u", 503, "unavailable", {}, None), True),
                  (urllib.error.HTTPError("u", 429, "slow down", {}, None), False),   # retried, then Slack refused
                  # An answer whose ok is neither true nor false is not Slack refusing, and the post may have gone

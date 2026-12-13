@@ -290,7 +290,7 @@ digest. Ledger fields on the digest's row:
 
 | field | meaning |
 |---|---|
-| `slack` | the list's post: `state` `posting` (written before the post), `posted` (with `channel` and `ts`), or `failed` (retried once after 300 s; `uncertain` when ccd stopped during the post, never re-posted). A final failure raises `mail:<project>:<window>:slack` ("pulls by Slack unavailable") |
+| `slack` | the list's post: `state` `posting` (written before the post), `posted` (with `channel` and `ts`), or `failed` (retried once after 300 s; `uncertain`, never re-posted, when ccd stopped during the post or Slack's answer cannot be trusted: a 200 whose `ok` is not exactly `false`, a missing or malformed `ts` on `ok`, or an empty or non-object body. Only an explicit `ok:false` is a definite refusal, with or without an error code). A final failure raises `mail:<project>:<window>:slack` ("pulls by Slack unavailable") |
 | `pulls` | `{KEY: {at, by: "jay:slack"}}` |
 | `corrections` | `[{n, keys, urgent, state, uncertain, attempts, at, sentAt, messageId, error}]`, with the digest's states and retry rules; a failure raises `mail:<project>:<window>:c<n>` |
 
