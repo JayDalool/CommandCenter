@@ -492,7 +492,8 @@ class SlackWeb:
         for attempt in range(retries + 1):
             try:
                 with self.open(req, timeout=15) as r:
-                    out = json.loads(r.read() or b"{}")
+                    # An empty 200 is an unreadable answer, not "{}": the request was sent and done (CC-088).
+                    out = json.loads(r.read())
                     granted = (getattr(r, "headers", None) or {}).get("x-oauth-scopes")
                     if granted is not None and (token or self.bot) == self.bot:
                         self.scopes = {x.strip() for x in granted.split(",") if x.strip()}
