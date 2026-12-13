@@ -148,8 +148,9 @@ GO_LIVE_AUTO_NOTE = (
 GO_LIVE_LAUNCH_NOTE = (
     "\nLAUNCH ID for this press: {launch}. It is one-time, not a secret, and not a permission to deploy: Jay still "
     "confirms the deploy in this pane. Only after he has, pass it to the go-live command: scripts/go-live.sh "
-    "--launch-id {launch} (with the options the runbook gives). ccd uses it once, within one hour, to match that "
-    "release to this press; without it ccd records nothing automatically."
+    "--launch-id {launch} (with the options the runbook gives). ccd "
+    "uses it once, within one hour, to match that release to this press; without it ccd records nothing "
+    "automatically."
 )
 
 # The per-ticket deploy gate (GateCard "Approve live deploy", WorkPanel "Approve deploy"): the same rule as Go Live.
@@ -2092,7 +2093,8 @@ class Daemon(LeadChat, HqDaemon):
         return text
 
     def _issue_launch_id(self, project):
-        """The one-time launch ID of this Go Live press (CC-128), or None: no ID only costs the automatic records."""
+        """A new launch ID for this Go Live press (CC-128), or None: no ID only costs the automatic records. Not stored
+        yet: _keep_launch_id does that once the coordinator has the text (review P1)."""
         if project != autodeploy_mod.PROJECT:
             return None
         try:
@@ -2100,6 +2102,17 @@ class Daemon(LeadChat, HqDaemon):
             return ad.issue_launch_id() if ad is not None else None
         except Exception:  # noqa: BLE001
             return None
+
+    def _keep_launch_id(self, project, launch_id):
+        """Store the ID of a press whose message went through; a press that failed never replaced an earlier one."""
+        if launch_id is None or project != autodeploy_mod.PROJECT:
+            return
+        try:
+            ad = self._autodeploy()
+            if ad is not None:
+                ad.store_launch_id(launch_id)
+        except Exception:  # noqa: BLE001 — an unstored ID only costs the automatic records
+            pass
 
     def _auto_deploy_on(self):
         try:
@@ -4667,12 +4680,14 @@ class Daemon(LeadChat, HqDaemon):
         open_now = [a["key"] for a in self.go_live_review(project)["approves"]]
         pending = [k for k in shown if k in open_now]
         skipped = [{"key": k, "reason": "its live-deploy gate is no longer open"} for k in shown if k not in open_now]
-        text = self._go_live_text(project, pending, self._issue_launch_id(project))
+        launch_id = self._issue_launch_id(project)
+        text = self._go_live_text(project, pending, launch_id)
         self._broker("go_live.approve", project, ("Go Live: " + (", ".join(pending) or "none"))[:200])
         # The coordinator must be reachable before anything is approved: no approval without the message. Every
         # check that can refuse (409) runs before it; after it, a ticket that cannot be approved (its gate moved
         # since the page loaded) is reported in `errors` and never undoes the others.
         name = await self._to_coordinator(project, "go-live", text, {"approved": pending})
+        self._keep_launch_id(project, launch_id)    # only now: a press that failed above left the earlier ID valid
         approved, errors = [], []
         for key in pending:
             try:

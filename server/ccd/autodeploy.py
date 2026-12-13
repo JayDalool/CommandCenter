@@ -41,6 +41,7 @@ WEB_RE = re.compile(r"[A-Za-z0-9._-]{1,120}")
 MAX_RANGE = 5000
 MAX_JOURNAL_BYTES = 1_000_000
 MAX_LINE_BYTES = 4000
+PRESS_TIE_BEFORE_S, PRESS_TIE_AFTER_S = 60, 300   # the audit row of the press whose ID was stored: written just after it
 PRESS_WINDOW_S = 3600              # CC-128 review: a press authorizes only a launch within this long after it
 CONTEXT_SLACK_S = 900              # go-live writes the context just before the restart; older is not this release
 MARGIN_S = 60
@@ -203,6 +204,7 @@ class AutoDeploy:
         self.ci, self.clock, self.mono, self.margin = ci, clock, mono, margin
         self.commit = self.prev_commit = self.prev_at = self.start_at = self.auth = self.cursor = self.ctx = None
         self.id_ok = False
+        self.press_at = None             # when the press whose ID this launch carried stored it
         self.deadline = 0.0
         self.blockers = []
         self.done = True
@@ -271,7 +273,8 @@ class AutoDeploy:
         # prepare() matches against the verdict is the context this process started under, not whatever is on disk later.
         self.ctx = launch_context.read(self.context_path)
         # CC-128 review (P1): the launch ID is spent at startup whatever follows, so one press covers one launch only.
-        self.id_ok = self._take_launch_id(self.ctx)
+        self.press_at = self._take_launch_id(self.ctx)
+        self.id_ok = self.press_at is not None
         self.deadline = self.mono() + release_check.GRACE_S + release_check.WINDOW_S + release_check.SLACK_S + self.margin
         self.done = True
         if self.auth["invalid"]:
@@ -359,42 +362,47 @@ class AutoDeploy:
         return lines, problems
 
     def issue_launch_id(self):
-        """One random one-time launch ID for an accepted Go Live press, stored with that press (CC-128 review, P1).
-        A newer press replaces the older one's ID, so only the newest press can be matched. The ID names no secret and
-        grants no permission: Jay still confirms the deploy in the coordinator's pane."""
-        lid = secrets.token_hex(16)
+        """A fresh random launch ID for a Go Live press. It is only made here, not stored: the press stores it with
+        store_launch_id once the coordinator has the text, so a press that fails cannot replace an earlier press's ID
+        (CC-128 review, P1). The ID names no secret and grants no permission: Jay confirms the deploy in the pane."""
+        return secrets.token_hex(16)
+
+    def store_launch_id(self, lid):
+        """Keep `lid` as the ID of the newest press that went through; it replaces the older press's ID. Its time ties
+        the ID to that press's audit row (_press)."""
         self.store.put(LAUNCH_KEY, {"id": lid, "at": int(self.clock()), "used": False})
-        return lid
 
     def _take_launch_id(self, ctx):
-        """True only for an exact, unused match of the launch context's ID with the stored press, made within
-        PRESS_WINDOW_S before the launch; the ID is marked used either way it matches, so a second launch with it
-        fails. No ID in the context (go-live run without it) records nothing."""
+        """The time the press stored its ID, only for an exact, unused match of the launch context's ID with the
+        stored press, made within PRESS_WINDOW_S before the launch; the ID is marked used either way it matches, so a second launch with it
+        fails. No ID in the context (go-live run without it) records nothing; None is no match."""
         lid = ctx.get("launch") if ctx else None
         if not lid:
-            return False
+            return None
         try:
             rec = self.store.get(LAUNCH_KEY)[0]
             if (not isinstance(rec, dict) or rec.get("used") is not False or not isinstance(rec.get("id"), str)
                     or not isinstance(rec.get("at"), int) or isinstance(rec.get("at"), bool)
                     or not hmac.compare_digest(rec["id"].encode(), lid.encode())):
-                return False
+                return None
             self.store.put(LAUNCH_KEY, dict(rec, used=True))
-            return ctx["at"] - PRESS_WINDOW_S <= rec["at"] <= ctx["at"]
+            return rec["at"] if ctx["at"] - PRESS_WINDOW_S <= rec["at"] <= ctx["at"] else None
         except Exception:  # noqa: BLE001 — an unreadable record is no match
-            return False
+            return None
 
     def _press(self, launched):
         """Jay's audited Go Live press for this project, after the previous startup and before this one, and made for
         THIS launch (CC-128 review, P1): within PRESS_WINDOW_S before the launch context was written and not after it,
-        and the launch carried the one-time ID of that press (id_ok, spent in begin). An abandoned earlier press must
+        and the launch carried the one-time ID of that press (id_ok, spent in begin), whose audit row is the one that counts
+        (the one written just after the ID was stored; a failed later press stored nothing). An abandoned earlier press must
         not authorize a later, unrelated release."""
         if self.prev_at is None or not self.id_ok:
             return False
         row = self.audit.db.execute(
             "SELECT 1 FROM audit_events WHERE method='POST' AND path=? AND project=? AND actor='jay' AND verified=1 "
-            "AND status BETWEEN 200 AND 299 AND at > ? AND at < ? AND at >= ? AND at <= ? LIMIT 1",
-            (PRESS_PATH, PROJECT, self.prev_at, self.start_at, launched - PRESS_WINDOW_S, launched)).fetchone()
+            "AND status BETWEEN 200 AND 299 AND at > ? AND at < ? AND at >= ? AND at <= ? AND at >= ? AND at <= ? LIMIT 1",
+            (PRESS_PATH, PROJECT, self.prev_at, self.start_at, launched - PRESS_WINDOW_S, launched,
+             self.press_at - PRESS_TIE_BEFORE_S, self.press_at + PRESS_TIE_AFTER_S)).fetchone()
         return row is not None
 
     def prepare(self):

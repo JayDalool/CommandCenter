@@ -656,6 +656,56 @@ class GoLiveLaunchIdTextTests(unittest.TestCase):
         self.assertIsNone(daemon.Daemon._issue_launch_id(stub, "commandcenter"))
 
 
+class GoLivePressStoresIdTests(unittest.IsolatedAsyncioTestCase):
+    """CC-128 review (P1): the ID is stored only once the coordinator has the press, so a failed press changes nothing."""
+
+    def stub(self, send):
+        from ccd import daemon
+        s = mock.Mock()
+        s.cfg = {"projects": [{"key": "commandcenter"}]}
+        s._go_live_blocked.return_value = None
+        s.go_live_review.return_value = {"approves": []}
+        s._auto_deploy_on.return_value = False
+        s._to_coordinator = send
+        s.night = None
+        s.ad = mock.Mock()
+        s.ad.issue_launch_id.side_effect = ["a" * 32, "b" * 32]
+        s._autodeploy.return_value = s.ad
+        s._issue_launch_id = lambda project: daemon.Daemon._issue_launch_id(s, project)
+        s._keep_launch_id = lambda project, lid: daemon.Daemon._keep_launch_id(s, project, lid)
+        s._go_live_text = lambda *a, **k: daemon.Daemon._go_live_text(s, *a, **k)
+        return s
+
+    async def test_a_failed_second_press_stores_nothing_and_the_first_ids_stays(self):
+        from ccd import daemon
+        sends = [mock.DEFAULT, daemon.ActionError(409, "the coordinator is busy")]
+
+        async def send(*a):
+            r = sends.pop(0)
+            if isinstance(r, Exception):
+                raise r
+            return "lead"
+        s = self.stub(send)
+        await daemon.Daemon.act_go_live(s, "commandcenter", developer=True, keys=[])
+        with self.assertRaises(daemon.ActionError):
+            await daemon.Daemon.act_go_live(s, "commandcenter", developer=True, keys=[])
+        s.ad.store_launch_id.assert_called_once_with("a" * 32)       # B's ID was made, never stored
+
+    # -- the same press, no ID stored before the message
+    async def test_the_id_is_in_the_text_but_not_stored_when_the_message_fails(self):
+        from ccd import daemon
+        seen = []
+
+        async def send(project, kind, text, data):
+            seen.append(text)
+            raise daemon.ActionError(502, "unreachable")
+        s = self.stub(send)
+        with self.assertRaises(daemon.ActionError):
+            await daemon.Daemon.act_go_live(s, "commandcenter", developer=True, keys=[])
+        self.assertIn("a" * 32, seen[0])
+        s.ad.store_launch_id.assert_not_called()
+
+
 class FakeChat:
     def __init__(self):
         self.sent = []
@@ -696,6 +746,7 @@ class Flow(Base):
         self.keys = [self.ticket(sha=s) for s in SHAS[:2]] + [self.ticket(sha="9" * 40)]
         self.clock.t = PRESS_AT                      # the press hands out its launch ID when it is accepted
         self.launch_id = self.ad.issue_launch_id()
+        self.ad.store_launch_id(self.launch_id)      # the daemon stores it only after the coordinator has the text
         self.clock.t = START_AT
 
     def git(self, args):
@@ -1032,6 +1083,7 @@ class Flow(Base):
         self.audit.record(actor="jay", verified=True, via="developer", method="POST", path=autodeploy.PRESS_PATH,
                           status=200, project="commandcenter")
         lid = self.ad.issue_launch_id()
+        self.ad.store_launch_id(lid)
         self.clock.t = START_AT
         return lid
 
@@ -1096,6 +1148,21 @@ class Flow(Base):
         self.decide()
         self.assertIsNone((self.pl.work(k2)["deploy"] or {}).get("result"))
         self.assertIn("press is not on record", self.notes())
+
+    def test_an_id_that_was_only_issued_and_never_stored_is_not_a_press(self):
+        # CC-128 review (P1): issuing is not storing; a press whose message failed leaves the stored ID alone.
+        stored = self.store.get(autodeploy.LAUNCH_KEY)[0]
+        failed = self.ad.issue_launch_id()
+        self.assertEqual(self.store.get(autodeploy.LAUNCH_KEY)[0], stored)
+        self.run_release(launch=failed)
+        self.assertNothing("press is not on record")
+
+    def test_the_audit_row_that_counts_is_the_one_of_the_press_whose_id_was_stored(self):
+        # CC-128 review (P1): the audited press of the setUp is at PRESS_AT; an ID stored long after it belongs to a
+        # press with no audit row of its own: the earlier audited press is not that press.
+        self.store.put(autodeploy.LAUNCH_KEY, {"id": self.launch_id, "at": int(PRESS_AT) + 400, "used": False})
+        self.run_release()
+        self.assertNothing("press is not on record")
 
     def test_a_newer_press_replaces_the_older_ones_id(self):
         newer = self.press_again(PRESS_AT + 100)
