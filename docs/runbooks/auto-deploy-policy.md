@@ -26,6 +26,10 @@ had no launch context, no Go Live press was on record, ccd restarted during the 
 CI was not green, or the first release after rollout (no previous start on record), or go-live could not write its launch context (the writer is cut off after 10 s, `LAUNCH_CONTEXT_TIMEOUT`; the release still restarts and is checked, and go-live says so on stderr). Record each carried ticket by
 hand with `deployed`, as before.
 
+## Press window and a failed live release
+
+ccd counts a Go Live press only if it was made within the hour (3600 s) before the launch and not after it; an abandoned press must not authorize a later release, so an older press leaves the "no Go Live press was on record" note above. A preview or dev deploy request is refused (409) over a failed live record, so a ticket with a failed live release stays open until a live record succeeds: redeploy live, then record it.
+
 ## After an upgrade that changes the row format
 
 Rows written before the `prev=` link existed do not match the current format, so after such an upgrade the switch reads

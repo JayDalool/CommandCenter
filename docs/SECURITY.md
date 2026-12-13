@@ -824,6 +824,7 @@ Checks, and how strong each is (the trust model is the same Unix user, Q3 A: eve
 user, so these are checks against mistakes, stale files, wrong branches and a casual forger, **not against a process of
 that user that is set on forging**):
 
+- **The press window and a failed live release (CC-128 review).** A Go Live press authorizes an auto-deploy only if it was made within the hour (3600 s) before the launch and not after it, so an abandoned press cannot authorize a later, unrelated release. A preview or dev deploy request cannot replace a failed live record: a ticket with a failed live release is refused (409) until a live record succeeds, so it cannot close on a preview pass.
 - **The switch (F2, F4).** Its authority is only the signed audit rows `method=SWITCH` (a method ccd's routes never use; the signature is what
   makes a row count), read back with the audit chain checked. The signature guards against a writer that lacks the token file (a plain insert into the audit table, a stray row); a process running as the same user can read developer.token (the file is 0600 in a 0700 folder, owner jay), so it does not guard against that user. The state is read from the **newest** switch row only. It counts only if
   it is Jay's, its audit time matches its own `at=`, its number is exactly one more than the row immediately before it, its `prev=` equals
