@@ -288,7 +288,9 @@ class AutoDeployedTests(Base):
             rel = self.release(self.on, shas=(TO, "7" * 40))
             self.pl.auto_deployed(k, "pass", rel, audit=self.audit_fn())
             d = self.pl.work(k)["deploy"]
-            self.assertEqual((d["env"], d["auto"]["approvedBy"]), ("live", "jay"))
+            self.assertEqual(d["env"], "live")
+            self.assertEqual((d["auto"]["policy"], d["auto"]["enableAuditId"]), (autodeploy.POLICY_ID, self.on))
+            self.assertNotIn("jay", json.dumps(d).lower().replace("jay:gate", ""))
             self.assertNotIn("approvedAt", d)
             self.assertNotIn("approvedBy", d)
             self.switch.turn(False)
@@ -296,6 +298,38 @@ class AutoDeployedTests(Base):
                 self.pl.deployed(k, "live", "pass", "by hand", "agent:coordinator")
             self.switch.turn(True)
             self.on = self.switch.read()["auditId"]
+
+    def test_no_automatic_record_names_jay_without_a_live_request_he_approved(self):
+        k = self.ticket(sha=TO)                                   # no earlier request
+        self.pl.auto_deployed(k, "pass", self.release(self.on), audit=self.audit_fn())
+        d = self.pl.work(k)["deploy"]
+        self.assertNotIn("approvedBy", d)
+        self.assertNotIn("approvedBy", d["auto"])
+        k2 = self.ticket(sha="4" * 40)                            # earlier live request Jay approved: his, kept as is
+        self.pl._tx(k2, "system:automation", lambda tid, tk, w, at: (
+            {}, {"deploy": {"env": "live", "requestedAt": 1.0, "approvedAt": 1.0, "approvedBy": "jay:gate"}}, []))
+        self.pl.auto_deployed(k2, "pass", self.release(self.on, shas=("4" * 40,)), audit=self.audit_fn())
+        self.assertEqual(self.pl.work(k2)["deploy"]["approvedBy"], "jay:gate")
+        self.assertNotIn("approvedBy", self.pl.work(k2)["deploy"]["auto"])
+
+    def test_a_failed_ticket_recovers_by_a_new_request_and_closes_citing_the_new_release(self):
+        k = self.ticket(sha=TO)
+        self.pl.auto_deployed(k, "fail", self.release(self.on), audit=self.audit_fn())
+        self.assertEqual(self.pl.work(k)["gate"], "failure")
+        # auto_deployed refuses a ticket that already has a result, so recovery is Jay plus the manual path.
+        with self.assertRaises(TaskError):
+            self.pl.auto_deployed(k, "pass", self.release(self.on), audit=self.audit_fn())
+        self.pl._tx(k, "jay", lambda tid, tk, w, at: ({"status": "VERIFYING"}, {"gate": None, "gate_reason": None,
+                                                                                 "blocked": None}, []))
+        self.pl.verify(k, "pass", "checked it", "agent:verifier")
+        self.assertNotEqual(self.ts.get(k)["status"], "DONE")                  # the failed release still holds it
+        self.pl.deploy_request(k, "live", "retry the release", "checked", "agent:coordinator")
+        self.pl.confirm(k, "deploy", "jay", "gate")
+        self.pl.deployed(k, "live", "pass", "second release healthy", "agent:coordinator")
+        w = self.pl.work(k)
+        self.assertEqual((self.ts.get(k)["status"], w["deploy"]["result"]), ("DONE", "pass"))
+        self.assertEqual(w["deploy"]["evidence"], "second release healthy")
+        self.assertNotIn("auto", w["deploy"])                                  # not the failed release's record
 
     def test_a_manual_record_over_an_automatic_one_drops_the_policy_provenance(self):
         k = self.ticket(sha=TO)
@@ -594,6 +628,19 @@ class Flow(Base):
         self.assertEqual(r["recorded"], self.keys[:1])
         self.assertIn(f"stopped on an error at {self.keys[1]}", self.notes())
         self.assertIn(self.keys[0], self.notes())
+
+    def test_a_malformed_line_appended_during_the_checks_stops_the_final_recheck(self):
+        for result in ("healthy", "failed"):
+            with self.subTest(result):
+                self.setUp()
+                self.context_file()
+                self.start()
+                self.append(self.line(result))
+                p = self.ad.prepare()
+                facts = self.ad.check_external(p)
+                self.append("{not json}\n")
+                self.ad.write_records(p, facts)
+                self.assertEqual(set(self.deploys().values()), {None})
 
     def test_the_final_recheck_rereads_the_journal_so_a_late_failure_refuses_a_pass(self):
         self.context_file()

@@ -865,6 +865,14 @@ that user that is set on forging**):
 - **Crash and restart (F1).** A run record (`autodeploy:run` in ccd.db's kv) says waiting, recording or finished. A ccd
   that starts and finds a run left waiting or recording alerts Jay in Messages and never replays it; a decision that
   crashes alerts instead of recording.
+- **A failed release is never closed over (CC-128 review).** An automatic fail leaves `deploy.result = fail`; `verify pass`
+  and the closing note keep the ticket open while it stands. It recovers through Jay clearing the failure gate and a
+  fresh live deploy request, his approval and a manual `deployed pass`, which replaces the record and drops the automatic
+  provenance; the automatic path never overwrites an existing result. The automatic live record is built clean: it never
+  inherits an approval from an earlier preview or dev request, names no approver (only the policy id and the enable audit
+  row), and keeps only a live request's own approval. The final recheck rereads the journal and any new problem stops it.
+  Go Live's message tells the coordinator not to record by hand while the policy is on, and a write error part-way is
+  reported with what was and was not recorded.
 - **What the records hold.** Ticket keys, commit ids, web release names, CI run and attempt numbers, the policy id and
   Jay's enable audit row id. No journal text, no reason, no path.
 - **Turning it off.** `PUT .../policy {"on": false}` (Settings, Live projects and release day) stops later

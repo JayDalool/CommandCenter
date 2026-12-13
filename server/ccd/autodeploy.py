@@ -436,6 +436,9 @@ class AutoDeploy:
             lines, problems = self._read_journal()
             if any(x.startswith("the release journal") for x in problems):
                 return self._stop(problems[0])
+            if problems and (p["result"] == "pass" or not p["problems"]):
+                # Any other problem (a malformed or partial line) that prepare did not see is new, ambiguous evidence.
+                return self._stop("the journal changed during the checks")
             if {(l["to"], l["from"], l["web"]) for l in lines} != {(to, p["from"], p["web"])}:
                 return self._stop("the journal changed during the checks")
             now_failed = any(l["result"] == "failed" for l in lines)

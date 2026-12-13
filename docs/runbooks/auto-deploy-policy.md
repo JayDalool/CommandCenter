@@ -43,7 +43,7 @@ deliberate: nothing signed by the old token is believed. It also ends every Deve
 2. At startup ccd posts the "stored switch record is not valid" note in Messages. Automatic records stay off; record
    each carried ticket by hand with `deployed` until step 3.
 3. Jay unlocks Developer mode with the new token and presses **On** (HQ, Settings, Live projects and release day). That
-   writes a new switch row signed with the new token and starting a new record; the old rows stay in the audit trail and
+   writes a new switch row signed with the new token, numbered and linked after the newest row; the old rows stay in the audit trail and
    read as off history. Nothing is restored or deleted.
 4. Check the row shows On. It takes effect for the next ccd start, as always.
 
@@ -53,8 +53,8 @@ Cause: a `SWITCH` audit row that Jay did not make through the Settings button (a
 row taken out of the middle), or a rotated developer.token (above). ccd fails closed: the policy is **off**, no ticket
 is recorded automatically, and a note names this runbook at every start.
 
-Recovery is the same as after a rotation: Jay presses **On** with Developer Unlock, which signs a new record; the
-stray or old rows are then history. **Off** over an invalid record writes nothing. No audit row is ever edited or
+Recovery is the same as after a rotation: Jay presses **On** with Developer Unlock, which writes the next row, signed with the current token and linked after the newest row; the
+stray or old rows are then history. **Off** over an invalid record writes nothing, and Off over a record ccd could not read at all is refused with a 500 (it is not reported as done); try again. No audit row is ever edited or
 deleted.
 
 One case is different: if the note says the audit chain is broken, **On** is refused (409) because a new row cannot repair

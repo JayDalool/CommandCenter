@@ -1576,7 +1576,6 @@ class Pipeline:
             # Only an existing LIVE request keeps its own request and approval (Jay's, for that request).
             keep = {k: v for k, v in d.items() if k in ("what", "verification", "requestedAt", "requestedBy",
                                                          "approvedAt", "approvedBy", "urgent")} if d.get("env") == "live" else {}
-            auto["approvedBy"] = "jay"
             d = dict(keep, env="live", result=result, evidence=evidence, deployedAt=at, deployedBy="system:auto-deploy",
                      auto=auto)
             self.db.execute("INSERT INTO ticket_evidence(ticket_id, at, actor, stage, kind, ref, note) "
