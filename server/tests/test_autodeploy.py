@@ -1298,6 +1298,16 @@ class Flow(Base):
         self.run_release(launch=self.launch_id)
         self.assertNothing("press is not on record")
 
+    def test_a_press_delivered_whose_audit_row_failed_leaves_neither_the_older_nor_its_own_id_recording(self):
+        # B was stored and delivered, its audit row never landed: A's ID is replaced and B's has no press behind it.
+        async def send(*a):
+            return "lead"
+        self.real_press(send)()
+        self.run_release(launch="b" * 32)
+        self.assertNothing("press is not on record")
+        self.run_release(launch=self.launch_id)
+        self.assertNothing("press is not on record")
+
     def test_a_press_whose_store_and_audit_both_fail_delivers_nothing_and_a_launch_records_only_the_older_press(self):
         from ccd import daemon
         sent = []
