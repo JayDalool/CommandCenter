@@ -109,6 +109,10 @@ SLACK_GATES = LOW_RISK_GATES | PLAN_GATES | SHIP_GATES
 UNBLOCK_PROJECTS = frozenset({"commandcenter", "gyst"})
 REPLY_SCOPES = ("answers", "answers_low_risk", "all")
 _TOP_LEVEL = contextvars.ContextVar("cc_slack_top_level", default=False)
+# CC-093: seen_events keeps only the last SEEN_EVENTS_MAX events, so Slack delivering an older message again gets a
+# new chat id and could file a second ticket. Only a message that is fresh when it arrives may be a request.
+REQUEST_MAX_AGE_S = 3600
+REQUEST_MAX_FUTURE_S = 60
 APPROVE_RE = re.compile(r"^\s*(approve|approved|yes|y|ok|okay|go|go ahead|lgtm|:\+1:|👍|✅)\s*[.!]*\s*$", re.I)
 # Only these words merge or deploy: an "ok" or 👍 on a merge DM or a deploy plan does neither (handle_reply).
 MERGE_RE = re.compile(r"^\s*(merge|merge it|merge now)\s*[.!]*\s*$", re.I)
@@ -1578,7 +1582,12 @@ class Notifier:
             item = self._ticket_item(cid, thread)
         # CC-093: top-level means no thread, or the thread's own parent; carried to to_lead without changing the
         # many handler signatures between. Default False, so a path that never sets it is never a request.
-        token = _TOP_LEVEL.set(not thread or thread == ev.get("ts"))
+        try:
+            age = self.clock() - float(ev.get("ts"))
+        except (TypeError, ValueError):
+            age = None   # no readable ts: cannot show it is fresh, so it is not a request
+        fresh = age is not None and -REQUEST_MAX_FUTURE_S <= age <= REQUEST_MAX_AGE_S
+        token = _TOP_LEVEL.set(bool(fresh and (not thread or thread == ev.get("ts"))))
         try:
             result = await self.handle_reply(cid, item, text)
         finally:

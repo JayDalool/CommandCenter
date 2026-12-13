@@ -331,6 +331,7 @@ class MessageRequests(unittest.TestCase):
         notifier._ids = {"gyst": "C_GYST"}
         notifier._dm = "D_JAY"
         notifier._reply = mock.AsyncMock()
+        notifier.clock = lambda: 10.0   # CC-093: the fixtures' small ts values must be fresh
         event = {"type": "message", "channel": "C_GYST", "text": self.source, "ts": "1.0"}
         self.assertIsNone(asyncio.run(notifier.on_slack({"event": dict(event, user="U_OTHER")})))
         self.assertEqual(self.daemon.chat.history("gyst"), [])
@@ -349,6 +350,7 @@ class MessageRequests(unittest.TestCase):
         notifier._ids = {"gyst": "C_GYST"}
         notifier._dm = "D_JAY"
         notifier._reply = mock.AsyncMock()
+        notifier.clock = lambda: 10.0   # CC-093: the fixtures' small ts values must be fresh
         return notifier
 
     def slack_message(self, notifier, text=None, channel="C_GYST", **extra):

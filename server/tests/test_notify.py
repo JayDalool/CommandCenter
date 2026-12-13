@@ -228,6 +228,7 @@ class FakeDaemon:
     async def deliver_to_lead(self, conversation, text, *, via="slack", ref=None, author="jay", verified_jay=False,
                               top_level=False):
         self.delivered.append((conversation, text, via, ref, author))
+        self.top_levels = getattr(self, "top_levels", []) + [top_level]
         return {"ok": True, "message": {"id": 7}, "delivery": "nudged"}
 
 
@@ -1925,6 +1926,34 @@ class InTheDaemon(unittest.IsolatedAsyncioTestCase):
             await self.d.slack_confirm(t2["key"], "plan", plan_hash=seen)
         self.assertIn("client projects", e.exception.message)
         self.assertEqual(self.d.task_work(t2["key"])["gate"], "plan")
+
+
+class RequestCandidates(unittest.TestCase):
+    """CC-093: which Slack messages may become a request ticket (top_level True), and that the lead gets all of them."""
+    NOW = 1_000_000.0
+
+    def send(self, **extra):
+        n, d, _, _ = make(clock=lambda: self.NOW, settings={"slack": True}, conf={"channels": {"gyst": "gyst"}})
+        n._ids = {"gyst": "C_GYST"}
+        ev = dict({"type": "message", "user": JAY, "text": "Please add the export button to the report page",
+                   "channel": "C_GYST", "ts": f"{self.NOW - 5:.6f}"}, **extra)
+        run(n.on_slack({"event": ev}))
+        self.assertEqual(len(d.delivered), 1)          # the lead gets it either way
+        return d.top_levels[-1]
+
+    def test_a_fresh_message_is_a_candidate(self):
+        self.assertTrue(self.send())
+
+    def test_a_message_older_than_an_hour_is_delivered_but_not_a_candidate(self):
+        self.assertFalse(self.send(ts=f"{self.NOW - 3601:.6f}"))
+        self.assertTrue(self.send(ts=f"{self.NOW - 3599:.6f}"))
+
+    def test_a_message_from_the_future_is_not_a_candidate(self):
+        self.assertFalse(self.send(ts=f"{self.NOW + 61:.6f}"))
+        self.assertTrue(self.send(ts=f"{self.NOW + 30:.6f}"))
+
+    def test_a_message_without_a_readable_ts_is_not_a_candidate(self):
+        self.assertFalse(self.send(ts="soon"))
 
 
 if __name__ == "__main__":
