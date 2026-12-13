@@ -140,6 +140,30 @@ test.describe("390px", () => {
     expect(f.page && f.main).toBe(true);
   });
 
+  // CC-136 review: the taller phone rows let the hidden .sr labels (position:absolute) escape the unpositioned
+  // scrolling list, so the page grew to 2712px and the last task sat off screen. The list must scroll, not the page.
+  for (const width of [390, 375]) {
+    test(`CC-136: all 17 tasks are reachable by scrolling the list at ${width}px, and the page does not scroll`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 844 });
+      await open(page, "tasks");
+      const rows = page.locator('.tasks-list table[aria-label="Tasks"] tbody tr');
+      await expect(rows).toHaveCount(17);
+      const doc = await page.evaluate(() => ({ sh: document.documentElement.scrollHeight, h: window.innerHeight }));
+      expect(doc.sh).toBeLessThanOrEqual(doc.h);
+      const list = page.locator(".tasks-list");
+      const box = await list.boundingBox();
+      await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2);
+      for (let i = 0; i < 30; i++) await page.mouse.wheel(0, 400);
+      await expect.poll(async () => list.evaluate((e) => e.scrollTop + e.clientHeight >= e.scrollHeight - 1)).toBe(true);
+      const last = rows.last();
+      await expect(last).toContainText("SV-014");
+      const r = await last.evaluate((e) => { const b = e.getBoundingClientRect(); return { top: b.top, bottom: b.bottom }; });
+      expect(r.top).toBeGreaterThanOrEqual(0);
+      expect(r.bottom).toBeLessThanOrEqual(doc.h);
+      expect(await page.evaluate(() => window.scrollY)).toBe(0);
+    });
+  }
+
   test("the Dashboard fits, with the button in its header", async ({ page }) => {
     await open(page, "dashboard");
     const f = await fits(page);

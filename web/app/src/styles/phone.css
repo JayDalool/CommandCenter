@@ -49,6 +49,9 @@
   :root:not([data-ui="hq"]) .tasks:not(.is-embedded) :is(.tasks-bar .search, .filters select) { max-width: 100%; }
   :root:not([data-ui="hq"]) .tasks:not(.is-embedded) .tasks-bar .search .input { width: min(240px, 100%); }
 
+  /* The hidden .sr labels are position:absolute; with taller rows and an unpositioned scroller they escaped it and
+     stretched the page to 2712px, leaving the last task off screen. Contain them so the list scrolls, not the page. */
+  :root:not([data-ui="hq"]) .tasks:not(.is-embedded) .tasks-list { position: relative; }
   :root:not([data-ui="hq"]) .tasks:not(.is-embedded) .tbl[aria-label="Tasks"] :is(thead, tbody) { display: block; }
   :root:not([data-ui="hq"]) .tasks:not(.is-embedded) .tbl[aria-label="Tasks"] thead tr { display: flex; flex-wrap: wrap; }
   :root:not([data-ui="hq"]) .tasks:not(.is-embedded) .tbl[aria-label="Tasks"] th { position: static; height: auto; padding: 6px 8px; }
