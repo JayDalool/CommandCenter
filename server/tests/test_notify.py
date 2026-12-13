@@ -225,7 +225,7 @@ class FakeDaemon:
         self.asked_back = getattr(self, "asked_back", []) + [(key, text)]
         return getattr(self, "ask_back_result", {"delivered": True, "reason": None})
 
-    async def deliver_to_lead(self, conversation, text, *, via="slack", ref=None, author="jay"):
+    async def deliver_to_lead(self, conversation, text, *, via="slack", ref=None, author="jay", slack_verified=False):
         self.delivered.append((conversation, text, via, ref, author))
         return {"ok": True, "message": {"id": 7}, "delivery": "nudged"}
 

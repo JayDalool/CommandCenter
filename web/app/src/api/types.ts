@@ -670,6 +670,8 @@ export interface BudgetWeek {
   settings?: { weekUsd: string; weekTokens: number | null; shares: Record<string, number>; week: BudgetWeekReset };
   meter: { lastReadAt: number | null; stale: boolean; staleAfterSeconds: number };
   changedAt?: number | null; changedBy?: string | null;
+  changes?: { at: number; actor: string; via: "hq" | "cto"; jayMessageId: number | null;
+    moved: { app: string; from: number; to: number }[] }[];
 }
 export interface BudgetWeekSave { weekUsd: string; weekTokens?: number; shares: Record<string, number>; week: BudgetWeekReset }
 /** GET /api/onboarding/budgets (D-033 in shadow, ccd/budgets.py). 404 while the onboarding groundwork is off. */
