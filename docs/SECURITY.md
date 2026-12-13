@@ -798,7 +798,7 @@ words, not read as a pick or an approve (the same parsers that read Jay's answer
 asked a question, not arrive while the project has an open question for Jay, and not name the key or PR of an open item
 in that project. If ccd cannot read the board state it refuses. Rows stored before this rule have no such mark and
 never qualify. Accepted leftover: "sounds good, go ahead" after a lead message with no question still files as a
-request. The lead decides whether to file it, every gate still applies, and the result is only a backlog ticket.
+request. The lead decides whether to file it, every gate still applies, and the result is only a backlog ticket. The check cannot recognise three kinds of answer: (a) an answer written as a sentence ("yes go ahead please"); (b) a lead's question without "?", or with a status line after it; (c) an answer spread over two messages. What protects against them: only the project's lead can file, the lead must name the message and write the summary itself, and the result is a backlog ticket with every gate in place.
 
 ## User-check proof files (CC-104)
 
