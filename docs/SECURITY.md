@@ -792,6 +792,14 @@ For direct Messages sends, ccd marks provenance only while Jay has a valid Devel
 relays and older or unverified rows cannot be used as request sources. Filing a request does not approve
 implementation or any ticket gate.
 
+When a message can become a ticket: ccd decides this once, when the message arrives, and stores the result in the
+message's ref. The message must be top-level (not a Slack thread reply and not a Messages reply), have four or more
+words, not read as a pick or an approve (the same parsers that read Jay's answers), not follow a lead message that
+asked a question, not arrive while the project has an open question for Jay, and not name the key or PR of an open item
+in that project. If ccd cannot read the board state it refuses. Rows stored before this rule have no such mark and
+never qualify. Accepted leftover: "sounds good, go ahead" after a lead message with no question still files as a
+request. The lead decides whether to file it, every gate still applies, and the result is only a backlog ticket.
+
 ## User-check proof files (CC-104)
 
 A user check passes only with proof files ccd opened itself, tied to the reviewed head, and an observation per criterion

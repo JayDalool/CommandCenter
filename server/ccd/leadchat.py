@@ -198,11 +198,11 @@ class LeadChat:
         return {"ok": True, "message": msg, "delivery": delivery}
 
     def _may_be_request(self, conv, text):
-        """CC-093: decided once, when the message arrives, and stored as the direct-jay ref. Refused when it is under
-        four words or read as a pick or an approve by notify's parsers; when the project has an open question for Jay or the lead's last message asked one; or
-        when it names the ticket key or PR of any open need in the project, in any letter case ("approve the plan
-        for GYST-210"). Other open gates, tasks and actions do not block a request. If the state cannot be read,
-        refuse."""
+        """CC-093: decided once, when the message arrives, and stored as the direct-jay ref. Refused when it is
+        under four words or read as a pick or an approve by notify's parsers; when the project has an open
+        question for Jay or the lead's last message asked one; or when it names the ticket key or PR of any open
+        need in the project, in any letter case ("approve the plan for GYST-210"). Other open gates, tasks and
+        actions do not block a request. If the state cannot be read, refuse."""
         from .notify import APPROVE_RE, looks_like_pick, named_answers
 
         text = str(text or "")
