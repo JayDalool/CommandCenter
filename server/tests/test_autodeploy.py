@@ -1386,8 +1386,10 @@ class LaunchContextTests(unittest.TestCase):
             args = ["--file", p, "--branch", "main", "--to", TO, "--from", FROM, "--web", WEB]
             self.assertEqual(launch_context.main(args + ["--launch", lid]), 0)
             self.assertEqual(launch_context.read(p)["launch"], lid)
+            # CC-128 review (P2): `--launch=<value>`, so a value that starts with a dash reaches our format check
+            # instead of failing in argparse before it.
             for bad in ("", "g" * 32, lid.upper(), lid[:-1], lid + "0", "-" + lid[1:], lid + "\n"):
-                self.assertEqual(launch_context.main(args + ["--launch", bad]), 1, bad)
+                self.assertEqual(launch_context.main(args + [f"--launch={bad}"]), 1, bad)
             self.assertEqual(launch_context.read(p)["launch"], lid)            # refusals wrote nothing
             self.assertEqual(launch_context.main(args), 0)
             self.assertNotIn("launch", launch_context.read(p))                  # without it, as today
