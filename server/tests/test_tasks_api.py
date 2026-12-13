@@ -905,6 +905,8 @@ class PipelineApi(Automation):
         w = self.get("/api/tasks/SV-056/work").json()
         self.assertEqual((w["status"], w["merge"]["pr"]), ("VERIFYING", other))
         self.assertEqual((w["merge"]["allowedBy"], w["merge"]["reviewed"], w["merge"]["head"]), ("nobody", False, head))
+        # #94 never merged, so there is no reviewed anchor; the unreviewed merge of #95 must not become one (CC-075).
+        self.assertIsNone(w["merge"]["reviewedPr"])
         flagged = [e for e in self.get("/api/activity?limit=200").json()["events"] if e["kind"] == "task.pipeline"
                    and e["data"].get("kind") == "pipeline.unreviewed_merge"]
         self.assertEqual(len(flagged), 1, flagged)
