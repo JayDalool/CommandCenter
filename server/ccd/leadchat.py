@@ -208,15 +208,35 @@ class LeadChat:
             return False
         try:
             needs = [n for n in self.state().get("needs") or [] if n.get("project") == conv]
-        except Exception:  # noqa: BLE001
-            return False
-        if any(n.get("kind") == "questions" for n in needs):
-            return False
-        for n in needs:
-            for ref in (n.get("ref"), n.get("pr")):
-                if ref and re.search(rf"(?<![A-Za-z0-9-]){re.escape(str(ref))}(?![A-Za-z0-9])", text, re.I):
+            if any(n.get("kind") == "questions" for n in needs):
+                return False
+            for n in needs:
+                ref = str(n.get("ref") or "")
+                # Only a ticket key or a PR number is a name; refs like "actions" or "CI" are board labels, and
+                # comparing them would refuse "add a filter to the actions page".
+                if self._KEY_REF.fullmatch(ref):
+                    if re.search(rf"(?<![A-Za-z0-9-]){re.escape(ref)}(?![A-Za-z0-9])", text, re.I):
+                        return False
+                    numbers = self._linked_pr_numbers(ref)
+                elif re.fullmatch(r"#\d{1,9}", ref):
+                    numbers = [int(ref[1:])]
+                else:
+                    continue
+                # Needs carry no PR field: a ticket's PR comes from its link. "#210", "PR 210" and the PR URL, as
+                # whole numbers, so "#21" does not name PR 210.
+                if any(re.search(rf"(?:#|\bpr[\s:#-]*|/pull/){num}(?!\d)", text, re.I) for num in numbers):
                     return False
+        except Exception:  # noqa: BLE001
+            return False  # cannot tell what is open: treat it as an answer
         return True
+
+    _KEY_REF = re.compile(r"[A-Z][A-Z0-9-]{0,20}-\d{1,6}")
+
+    def _linked_pr_numbers(self, key):
+        """PR numbers linked to a ticket; none when it has no PR or is not a task-store ticket."""
+        if self.tasks is None or not self.tasks.exists(key):
+            return []
+        return [l["number"] for l in self.tasks.get(key)["links"] if l["kind"] == "pr" and l.get("number")]
 
     async def deliver_to_lead(self, conversation, text, *, via="slack", ref=None, author="jay", verified_jay=False,
                               top_level=False):

@@ -437,14 +437,56 @@ class MessageRequests(unittest.TestCase):
                                                  self.tokens["commandcenter"])["status"], "INBOX")
         self.assertEqual(self.tasks.list(project="gyst"), [])
 
-    def test_a_request_naming_an_open_items_key_or_pr_is_refused_in_any_case(self):
-        needs = [{"project": "gyst", "kind": "gate", "ref": "GYST-210", "pr": "#45"}]
-        for text in ("approve the plan for GYST-210", "please approve the plan for gyst-210 now",
-                     "merge pr #45 when it is ready"):
+    def board(self, project):
+        """Needs built by the functions that build the live board: tasks.needs() for a flagged ticket with a linked
+        PR, and model.derive() for the project's My actions need. No hand-written fields."""
+        import tempfile
+        from pathlib import Path
+
+        from ccd import model
+
+        from .helpers import PROJECTS, cfg
+
+        ticket, _ = self.tasks.create(project, "Needs Jay with a pull request")
+        self.tasks.update(ticket["key"], {"flags": {"needs_jay": True}})
+        self.tasks.link(ticket["key"], "github", "pr", "JayDalool/CommandCenter#210")
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "docs" / "jay").mkdir(parents=True)
+        (root / "docs" / "jay" / "MY_ACTIONS.md").write_text("- [ ] a step only Jay can do\n")
+        c = cfg()
+        for p in c["projects"]:
+            p["path"] = str(root) if p["key"] == "gyst" else "/nonexistent"
+        empty = {"issues": [], "prs": [], "merged": [], "closed": [], "ci": []}
+        snap = model.derive(c, {p["key"]: empty for p in PROJECTS}, [], {}, {}, {p["key"]: [] for p in PROJECTS}, {})
+        needs = snap["needs"] + self.tasks.needs()
+        self.assertIn("actions", [n["ref"] for n in needs])
+        self.assertIn(ticket["key"], [n["ref"] for n in needs])
+        return ticket["key"], needs
+
+    def test_a_request_naming_an_open_items_key_in_any_letter_case_is_refused(self):
+        key, needs = self.board("gyst")
+        for text in (f"approve the plan for {key}", f"please approve the plan for {key.lower()} now"):
             with self.subTest(text=text):
                 msg = self.send_with(needs, text)
                 self.refused(403, self.daemon.task_create, self.request(msg["id"]), self.lead, self.tokens["gyst"])
-        self.assertEqual(self.tasks.list(project="gyst"), [])
+        self.assertEqual(len(self.tasks.list(project="gyst")), 1)    # only the board's own ticket
+
+    def test_the_actions_board_label_is_not_a_name_so_an_actions_page_request_files(self):
+        _, needs = self.board("gyst")
+        msg = self.send_with(needs, "add a filter to the actions page")
+        self.assertEqual(self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+
+    def test_a_request_naming_the_pr_linked_to_an_open_ticket_is_refused_whole_number_only(self):
+        _, needs = self.board("gyst")
+        for text in ("please merge PR 210 for me now", "please merge #210 for me now", "check the PR 210 link please",
+                     "see https://github.com/JayDalool/CommandCenter/pull/210 and merge"):
+            with self.subTest(text=text):
+                msg = self.send_with(needs, text)
+                self.refused(403, self.daemon.task_create, self.request(msg["id"]), self.lead, self.tokens["gyst"])
+        near = self.send_with(needs, "please fix the bug in #21 for me")
+        self.assertEqual(self.daemon.task_create(self.request(near["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
 
     def test_a_request_naming_a_ticket_with_nothing_open_still_files(self):
         needs = [{"project": "gyst", "kind": "gate", "ref": "GYST-210"}]
