@@ -698,6 +698,33 @@ class MessageRequests(unittest.TestCase):
         self.assertEqual(err.getvalue().strip(), "refused: The source message could not be found.")
         self.assertEqual(self.tasks.list(project="gyst"), [])
 
+    def test_samvision_mfe_gauzemate_and_an_empty_text_request_are_refused(self):
+        message = self.source_message()
+        for project in ("samvision", "mfe", "gauzemate"):
+            with self.subTest(project=project):
+                self.refused(403, self.daemon.task_create, self.request(message["id"], project),
+                             self.daemon.lead_actor(project), self.tokens["gyst"])
+        # An empty message cannot be stored, so it has no id to file from; the store refuses it first.
+        from ccd.chat import ChatError
+
+        with self.assertRaises(ChatError):
+            self.daemon.chat.add("gyst", "jay", "jay", "   ", via="app", ref="direct-jay")
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_a_request_ticket_never_counts_as_waiting_four_hours_for_a_review(self):
+        import time
+
+        message = self.source_message()
+        self.daemon.task_create(self.request(message["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(self.daemon.pipeline.unseated("gyst", now=time.time() + 30 * 86400), [])
+
+    def test_the_message_link_carries_no_title(self):
+        message = self.source_message()
+        ticket = self.daemon.task_create(self.request(message["id"]), self.lead, self.tokens["gyst"])
+        rows = self.tasks.db.execute("SELECT provider, kind, title FROM ticket_links").fetchall()
+        self.assertEqual([(p, k, bool(t)) for p, k, t in rows], [("messages", "request", False)])
+        self.assertFalse(self.tasks.get(ticket["key"])["links"][0]["title"])
+
     def test_a_four_word_request_with_nothing_open_still_files_once(self):
         import asyncio
 

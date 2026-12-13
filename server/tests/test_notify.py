@@ -1335,6 +1335,11 @@ class TeamThreads(ReplyBase):
         # never an approval of the gate that is open on the board.
         self.step("SV-43", "pipeline.gate_opened", "plan gate opened: risky")
         root = self.channel_posts()[0]
+        # One plan gate is open and shown to Jay in his DM, as test_a_plan_is_approved_from_the_dm shows one.
+        self.d.plans["SV-43"] = dict(Replies.PLAN)
+        self.d.reviews["SV-43"] = {"verdict": "APPROVE", "note": "sound", "blast": "x"}
+        self.send(dict(need("SV-43", "gate", "plan", text="Plan needs approval: technical review approved"), since=50.0))
+        self.assertIn("Reply *approve* to approve this plan", self.slack.posts[-1]["text"])
         for thread in (root["ts"], "999.0001"):
             for text in ("yes", "1", "approve"):
                 with self.subTest(thread=thread, text=text):
@@ -1342,6 +1347,7 @@ class TeamThreads(ReplyBase):
                     self.assertTrue(r["did"].startswith("lead_"), r["did"])
                     self.assertEqual(self.d.delivered[-1][1], text)
         self.assertEqual(self.d.confirmed, [])
+        self.assertEqual((self.d.answered, getattr(self.d, "unblocked", [])), ([], []))
 
     def test_a_reply_still_finds_its_ticket_after_the_root_was_pruned(self):
         self.step("SV-46", "pipeline.plan", "plan recorded", "agent:planner")
