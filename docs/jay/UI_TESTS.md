@@ -3,6 +3,7 @@
 Screens Jay must check. Newest first. Delete a line when it's done.
 
 - [ ] CC-088 · Go Live box: pulled item under warnings, not approved · http://127.0.0.1:7777/#/dashboard
+- [ ] CC-082 · Ticket Work panel shows a Tier row; Settings > Policies lists tier2_paths at 375px · http://127.0.0.1:7777/#/tickets
 - [ ] CC-135 · Classic on the iPhone: Menu opens nav; Needs You, ticket fit · http://127.0.0.1:7777/#/dashboard
 - [ ] CC-122 · QC: pass a shipped card, and fail one with a note (a fail goes to the lead once) · http://127.0.0.1:7777/#/qc
 - [ ] CC-085 · Weekly quiet-ticket list in Messages: keys and links, no titles · http://127.0.0.1:7777/#/messages
