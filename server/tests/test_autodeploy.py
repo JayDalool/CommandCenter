@@ -84,6 +84,17 @@ class SwitchTests(Base):
             blind.turn(True)
         self.assertEqual(e.exception.status, 503)
 
+    def test_a_press_with_no_signer_writes_no_row_for_on_or_off(self):
+        self.switch.turn(True)
+        blind = Switch(self.audit, None)
+        count = lambda: self.ts.db.execute("SELECT COUNT(*) FROM audit_events").fetchone()[0]
+        before = count()
+        for want in (True, False):
+            with self.assertRaises(SwitchError) as e:
+                blind.turn(want)
+            self.assertEqual(e.exception.status, 503)
+        self.assertEqual(count(), before)
+
     def test_an_audit_failure_leaves_it_off_and_says_500(self):
         class Boom(audit_mod.Audit):
             def record(self, **kw):
