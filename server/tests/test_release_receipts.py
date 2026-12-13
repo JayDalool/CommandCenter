@@ -815,6 +815,41 @@ class Expect(Gate):
         self.expected(predicted=self.pred[:1])      # the build credits a merge nobody predicted
         self.assertEqual(self.dry(), 3)
 
+    def test_expect_version_must_be_the_integer_1(self):
+        for v in (True, 1.0, "1"):
+            self.expected(version=v)
+            self.assertEqual(self.dry(), 2, v)
+        self.expected()
+        self.assertEqual(self.dry(), 0)
+
+    def test_expect_missing_log_exits_2_not_3(self):
+        self.expected()
+        self.log.unlink()
+        self.assertEqual(self.dry(), 2)
+
+    def test_expect_exits_2_when_the_boundary_cannot_be_judged_like_the_gate_holds(self):
+        self.append(self.L3)
+        self.expected()
+        real = receipts.subprocess.run
+
+        def broken(cmd, *a, **kw):
+            if "cat-file" in cmd and any(str(c).endswith(":server/ccd/receipts.py") for c in cmd):
+                return subprocess.CompletedProcess(cmd, 128, "", "fatal: bad object")
+            return real(cmd, *a, **kw)
+        with mock.patch.object(receipts.subprocess, "run", broken):
+            self.assertEqual(self.dry(), 2)
+
+    def test_expect_exits_3_when_line_n1_is_not_the_first_build_with_receipts(self):
+        """The gate refuses (class `lines`) when M != N+1, so --expect must not say 0."""
+        m4 = self.commit("m4", parent=self.d)
+        k5 = self.ticket(m4)
+        self.log.write_text(self.L1 + self.line(self.m1, self.d) + self.line(self.d, m4))
+        l2 = json.loads(self.log.read_text().splitlines()[1])
+        rows = [self.rows[0]] + [{"key": k, "sha": s_, "line": 2, "web": l2["web"], "at": AT}
+                                 for k, s_ in ((self.k2, self.m2), (self.k3, self.m3), (self.k4, self.d))]
+        self.expected(receipts=rows, deploySha=m4, predicted=[{"key": k5, "sha": m4}])
+        self.assertEqual(self.dry(), 3)
+
     async def test_post_deploy_expect_after_pass_wrote_exits_0(self):
         self.append(self.L3)
         self.expected()
@@ -994,6 +1029,39 @@ class PassGate(Gate):
         with self.assertNoLogs("ccd", "WARNING"):
             await self.run_pass()
         self.assertEqual(self.snapshot(), before)
+
+    async def test_pass_second_git_look_failing_never_turns_the_gate_off(self):
+        """One judgment per pass: compute() and gate() share it, so a git failure on a repeated question cannot read
+        as a fresh install and write everything without the expected file."""
+        self.append(self.L3)
+        real, seen = receipts.subprocess.run, set()
+
+        def flaky(cmd, *a, **kw):
+            if "merge-base" in cmd:
+                if tuple(cmd) in seen:
+                    return subprocess.CompletedProcess(cmd, 128, "", "fatal")
+                seen.add(tuple(cmd))
+            return real(cmd, *a, **kw)
+        before = self.snapshot()
+        with mock.patch.object(receipts.subprocess, "run", flaky), self.logged():
+            await self.run_pass()
+        self.assertEqual(self.snapshot(), before)
+
+    async def test_pass_unjudgeable_boundary_holds_then_retries_without_a_file_change(self):
+        self.append(self.L3)
+        self.expected()
+        real, state = receipts.subprocess.run, {"fail": True}
+
+        def once(cmd, *a, **kw):
+            if state["fail"] and "cat-file" in cmd and any(str(c).endswith(":server/ccd/receipts.py") for c in cmd):
+                return subprocess.CompletedProcess(cmd, 128, "", "fatal: bad object")
+            return real(cmd, *a, **kw)
+        with mock.patch.object(receipts.subprocess, "run", once), self.logged():
+            await self.run_pass()
+        self.assertEqual(self.events(), 0)
+        state["fail"] = False
+        await self.run_pass()                       # nothing changed on disk: the failed pass must not have set the mark
+        self.assertEqual(self.events(), 4)
 
     async def test_pass_fresh_install_writes_without_expected_file(self):
         self.setUp_fresh = True

@@ -885,7 +885,7 @@ class Daemon(LeadChat, HqDaemon):
             res = await asyncio.to_thread(receipts_mod.compute, log_path, repo, merges, ())
             allowed, held = await asyncio.to_thread(
                 receipts_mod.gate, res.lines, res.credits, expected, repo, have=have, unreadable=res.unreadable,
-                retry=res.retry, git=res.git)
+                retry=res.retry, git=res.git, judgment=res.judgment)
             if res.diag and res.diag != self._receipt_diag:     # a retrying pass runs every git_seconds: log it once
                 log.warning(json.dumps({"msg": "release receipts", "note": res.diag}))
             self._receipt_diag = res.diag
@@ -895,7 +895,7 @@ class Daemon(LeadChat, HqDaemon):
             for c in allowed:
                 self._pipeline_result(*self.pipeline.live_release(c.key, c.sha, c.build, c.at, c.to))
                 await asyncio.sleep(0)      # a backfill of many receipts must not stop ccd answering requests
-            if not res.retry:
+            if not res.retry and "unreadable-input" not in held:    # git could not answer: ask again next pass
                 self._receipt_mark = mark
         await self._refresh_live(current, repo)
 

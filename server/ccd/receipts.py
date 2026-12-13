@@ -53,6 +53,7 @@ class Result:
     lines: list = field(default_factory=list)   # the log's complete lines, for receipts.gate()
     unreadable: int = 0     # distinct (ticket, sha) merges git cannot read: part of the c4 comparison
     git: object = None
+    judgment: object = None     # judged ONCE per pass; compute(), gate() and --expect all read this one answer
 
 
 class Git:
@@ -165,7 +166,8 @@ def compute(log_path, repo, merges, have=()):
     git = res.git = Git(repo)
     try:
         lines = res.lines = read_lines(log_path)
-        _credit(res, git, lines, merges, have)
+        res.judgment = judge(lines, git)
+        _credit(res, git, lines, merges, have, res.judgment.judged)
         res.unreadable = len({(k, s) for k, s in merges if git.has(s) is not True})
     except (OSError, RuntimeError) as e:
         # A log that cannot be read, or a git failure partway: what is settled stays, the rest is asked again.
@@ -174,7 +176,7 @@ def compute(log_path, repo, merges, have=()):
     return res
 
 
-def _credit(res, git, lines, merges, have):
+def _credit(res, git, lines, merges, have, judged):
     base = None
     for n, line in enumerate(lines, 1):
         frm = line.get("from") if line else None
@@ -195,7 +197,7 @@ def _credit(res, git, lines, merges, have):
     if not todo:
         return
     for n, line in enumerate(lines, 1):
-        ok = accept(line, git)
+        ok = judged[n - 1]
         if ok is None:
             # A healthy line that cannot be judged yet: crediting a LATER line would give a merge that line 'n'
             # contains a later build, and receipts are append-only, so stop here and ask again on a later pass.
@@ -308,7 +310,7 @@ def load_expected(path):
     except ValueError:
         d = None
     top = {"version", "project", "deploySha", "lines", "diagnostics", "receipts", "predicted"}
-    if not (isinstance(d, dict) and set(d) == top and d["version"] == 1 and d["project"] == "commandcenter"
+    if not (isinstance(d, dict) and set(d) == top and type(d["version"]) is int and d["version"] == 1 and d["project"] == "commandcenter"
             and isinstance(d["deploySha"], str) and HEX40.match(d["deploySha"])
             and type(d["lines"]) is int and d["lines"] >= 1
             and isinstance(d["diagnostics"], dict) and set(d["diagnostics"]) == set(DIAG_KEYS)
@@ -327,8 +329,20 @@ def load_expected(path):
     return d, None
 
 
-def _judge(lines, git):
-    return [accept(line, git) for line in lines]
+@dataclass
+class Judgment:
+    judged: list            # per line: True accepted, False not, None git could not tell
+    m: object               # 1-based first accepted line whose build already holds this module, or None
+    before: int             # accepted lines before it
+    unknown: bool           # git could not answer for a line or a tree: nothing may be assumed
+
+
+def judge(lines, git):
+    """The one set of release judgments for a pass (CC-140 p7): every later decision reads it, so a git failure on a
+    repeated question cannot flip the answer between compute() and the gate."""
+    judged = [accept(line, git) for line in lines]
+    m, before, unknown = _backfill_end(lines, judged, git)
+    return Judgment(judged, m, before, unknown)
 
 
 def _backfill_end(lines, judged, git):
@@ -384,85 +398,85 @@ def _compare(lines, judged, rows, exp, unreadable):
             "different": different, "diagnostics": diagnostics}
 
 
-def _n1(lines, judged, rows, exp):
-    """Problems with line N+1, once it exists: accepted, to == deploySha. Returns (bad count, row keys of the line)."""
-    n = exp["lines"]
-    if len(lines) <= n:
-        return None, set()
-    line = lines[n]
-    bad = int(judged[n] is not True or not isinstance(line, dict) or line.get("to") != exp["deploySha"])
-    return bad, {(r.key, r.sha) for r in rows if r.line == n + 1}
+INVALID = {"expected-missing", "expected-invalid", "overlap", "unreadable-input", "predicted-outside"}
 
 
-def _verdict(lines, judged, rows, exp_path, repo, git, unreadable, retry):
-    """({class: count or counts}, exp, pre-deploy). Read-only. Empty classes = the expected file matches."""
+def _verdict(lines, j, rows, exp_path, repo, git, unreadable, retry):
+    """(classes, exp). Read-only; the one verdict the gate and --expect share. Empty classes = the file matches and
+    line N+1 is the deploy build. `n1-absent` (the deploy has not happened yet) is a class here; --expect alone
+    treats it as fine."""
     exp, bad = load_expected(exp_path)
     if exp is None:
         return {bad: 1}, None
     classes = {}
-    if retry:
+    if retry or j.unknown:
         classes["unreadable-input"] = 1
     out = _predicted_outside(exp, lines, git)
     if out is None:
         classes["unreadable-input"] = 1
     elif out:
         classes["predicted-outside"] = out
-    cmp = _compare(lines, judged, rows, exp, unreadable)
+    cmp = _compare(lines, j.judged, rows, exp, unreadable)
     if any(cmp.values()):
         classes["mismatch"] = cmp
+    if "unreadable-input" in classes or "predicted-outside" in classes:
+        return classes, exp
+    n = exp["lines"]
+    if len(lines) <= n:
+        classes["n1-absent"] = 1
+    elif j.judged[n] is not True:
+        classes["n1-not-accepted"] = 1
+    elif j.m != n + 1:
+        classes["lines"] = 1
+    elif lines[n]["to"] != exp["deploySha"]:
+        classes["deploy-sha"] = 1
+    else:
+        pred = {(p["key"], p["sha"]) for p in exp["predicted"]}
+        outside = sum(1 for r in rows if r.line == n + 1 and (r.key, r.sha) not in pred)
+        if outside:
+            classes["n1-outside-predicted"] = outside
     return classes, exp
 
 
-def gate(lines, rows, expected_path, repo, *, have=(), unreadable=0, retry=False, git=None):
+def gate(lines, rows, expected_path, repo, *, have=(), unreadable=0, retry=False, git=None, judgment=None):
     """(allowed_rows, classes): the only path from computed rows to writes.
 
     rows are the FULL computed set (every merge, nothing subtracted); the comparison with the expected file uses all of
     them, and only then are rows already written dropped, so a backfill stopped halfway resumes. Lines after M are
-    written normally. classes names why backfill rows were held (class names and counts only, never a title); it is
-    empty when nothing is held."""
+    written normally. classes names why backfill rows were held (class names and counts only, never a title). The
+    class `unreadable-input` means git could not answer: the caller must ask again on a later pass, not mark it done."""
     git = git or Git(repo)
+    j = judgment or judge(lines, git)
     have = set(have)
     todo = [r for r in rows if (r.key, r.sha) not in have]
-    judged = _judge(lines, git)
-    m, before, unknown = _backfill_end(lines, judged, git)
-    if before == 0:
-        return todo, {}                 # fresh install, tests, no log: nothing predates this module
-    held = [r for r in todo if unknown or m is None or r.line <= m]
+    if j.unknown:
+        return [], {"unreadable-input": 1}      # before the fresh-install exemption: an unjudged line is not "no log"
+    if j.before == 0:
+        return todo, {}                         # fresh install, tests, no log: nothing predates this module
+    held = [r for r in todo if j.m is None or r.line <= j.m]
     free = [r for r in todo if r not in held]
-    classes, exp = _verdict(lines, judged, rows, expected_path, repo, git, unreadable, retry or unknown)
-    if exp is not None and not classes:
-        n = exp["lines"]
-        if len(lines) <= n:
-            classes["n1-absent"] = 1
-        elif judged[n] is not True:
-            classes["n1-not-accepted"] = 1
-        elif m != n + 1:
-            classes["lines"] = 1
-        elif lines[n]["to"] != exp["deploySha"]:
-            classes["deploy-sha"] = 1
-        else:
-            pred = {(p["key"], p["sha"]) for p in exp["predicted"]}
-            outside = sum(1 for r in rows if r.line == n + 1 and (r.key, r.sha) not in pred)
-            if outside:
-                classes["n1-outside-predicted"] = outside
+    classes, _exp = _verdict(lines, j, rows, expected_path, repo, git, unreadable, retry)
     if not classes:
         return todo, {}
-    return free, (classes if held else {})
+    return free, (classes if held or "unreadable-input" in classes else {})
 
 
-def _expect_exit(lines, judged, rows, exp_path, repo, git, unreadable, retry):
-    """The dry run's verdict for --expect: (exit code, classes). 0 match; 3 mismatch; 2 unreadable or invalid input."""
-    classes, exp = _verdict(lines, judged, rows, exp_path, repo, git, unreadable, retry)
-    if exp is None or "unreadable-input" in classes or "predicted-outside" in classes:
+def _expect_exit(lines, j, rows, exp_path, repo, git, unreadable, retry):
+    """The dry run's verdict for --expect: (exit code, classes). 0 match; 3 mismatch; 2 unreadable or invalid input.
+    The same verdict as the gate; the only exception is `n1-absent` (before the deploy, line N+1 does not exist)."""
+    classes, exp = _verdict(lines, j, rows, exp_path, repo, git, unreadable, retry)
+    if exp is None or classes.keys() & INVALID:
         return 2, classes
-    cmp = classes.get("mismatch") or {"extra": 0, "missing": 0, "different": 0, "diagnostics": 0}
+    classes.pop("n1-absent", None)
     n = exp["lines"]
-    bad, r1 = _n1(lines, judged, rows, exp)
-    pred = {(p["key"], p["sha"]) for p in exp["predicted"]}
-    # Before the deploy line N+1 does not exist, so predicted is validated but not compared; after it, it must be equal.
-    n1 = 0 if bad is None else bad + len(r1 ^ pred)
-    cmp = dict(cmp, extra=cmp["extra"] + len({(r.key, r.sha) for r in rows if r.line > n + 1}), n1=n1)
-    return (3, {"mismatch": cmp}) if any(cmp.values()) else (0, {})
+    if len(lines) > n:
+        pred = {(p["key"], p["sha"]) for p in exp["predicted"]}
+        r1 = {(r.key, r.sha) for r in rows if r.line == n + 1}
+        beyond = len({(r.key, r.sha) for r in rows if r.line > n + 1})
+        if r1 != pred or beyond:      # after the deploy the row set of line N+1 must equal the prediction
+            cmp = classes.setdefault("mismatch", {"extra": 0, "missing": 0, "different": 0, "diagnostics": 0})
+            cmp.update(n1=len(r1 ^ pred), extra=cmp["extra"] + beyond)
+    return (3, classes) if classes else (0, {})
 
 
 def main(argv=None):
@@ -489,13 +503,16 @@ def main(argv=None):
     except sqlite3.Error:
         print("the database cannot be read", file=sys.stderr)
         return 2
+    if a.expect and not os.path.exists(a.log):
+        print("the release log does not exist", file=sys.stderr)     # unreadable input (2), not "all rows missing" (3)
+        return 2
     res = compute(a.log, a.repo, merges, ())
     allowed, held = gate(res.lines, res.credits, expected_path(), a.repo, have=have, unreadable=res.unreadable,
-                         retry=res.retry, git=res.git)
+                         retry=res.retry, git=res.git, judgment=res.judgment)
     body = {"credits": [c.__dict__ for c in allowed], "diag": res.diag, "retry": res.retry, "held": held}
     code = 1 if res.retry or res.diag else 0
     if a.expect:
-        code, classes = _expect_exit(res.lines, _judge(res.lines, res.git), res.credits, expected_path(), a.repo, res.git,
+        code, classes = _expect_exit(res.lines, res.judgment or judge(res.lines, res.git), res.credits, expected_path(), a.repo, res.git,
                                      res.unreadable, res.retry)
         body["expect"] = {"exit": code, "classes": classes}
     if a.out:
