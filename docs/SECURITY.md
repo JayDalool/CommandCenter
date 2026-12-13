@@ -824,7 +824,7 @@ Checks, and how strong each is (the trust model is the same Unix user, Q3 A: eve
 user, so these are checks against mistakes, stale files, wrong branches and a casual forger, **not against a process of
 that user that is set on forging**):
 
-- **The press window and a failed live release (CC-128 review).** A Go Live press authorizes an auto-deploy only if it was made within the hour (3600 s) before the launch and not after it, so an abandoned press cannot authorize a later, unrelated release. A preview or dev deploy request cannot replace a failed live record: a ticket with a failed live release is refused (409) until a live record succeeds, so it cannot close on a preview pass.
+- **The press, its launch ID and a failed live release (CC-128 review).** Each accepted Go Live press for CommandCenter gets a random one-time launch ID (32 hex), stored with that press; a newer press replaces the older one's ID. The Go Live message gives it to the coordinator as `scripts/go-live.sh --launch-id <ID>`, go-live.sh checks its format and writes it into the launch context, and at startup ccd records a press only on an exact, unused match made within the hour (3600 s) before the launch and not after it, then marks the ID used. A press abandoned earlier, a wrong, missing, expired or reused ID, or a second launch carrying an earlier press's ID records nothing. The ID is not a secret and not a permission to deploy: the message still says Jay confirms the deploy in the pane. A preview or dev deploy request is refused (409) only over an automatic live failure in CommandCenter, so such a ticket cannot close on a preview pass; other projects and failures recorded by hand keep their old rules.
 - **The switch (F2, F4).** Its authority is only the signed audit rows `method=SWITCH` (a method ccd's routes never use; the signature is what
   makes a row count), read back with the audit chain checked. The signature guards against a writer that lacks the token file (a plain insert into the audit table, a stray row); a process running as the same user can read developer.token (the file is 0600 in a 0700 folder, owner jay), so it does not guard against that user. The state is read from the **newest** switch row only. It counts only if
   it is Jay's, its audit time matches its own `at=`, its number is exactly one more than the row immediately before it, its `prev=` equals
@@ -844,7 +844,7 @@ that user that is set on forging**):
   more than one release, or more than one healthy line give no pass and alert Jay). The release must also have a launch
   context file written by go-live.sh right before the restart (`launch_context.py`: branch `main`, the same `to` and
   `from`, from just before this start) **and** Jay's audited Go Live press for CommandCenter after the previous startup
-  and before this one. A `--branch X --i-know` release, a legacy go-live that left no context and a hand restart are
+  and before this one, matched by the press's one-time launch ID carried in that context. A `--branch X --i-know` release, a legacy go-live that left no context and a hand restart are
   ineligible: the miss alerts Jay and tickets are recorded by hand. A journal line alone proves nothing. Strength: the
   context is a file the same user can write; the press is an audit row the same user could insert; together they stop
   every ordinary mistake, not a deliberate forger.

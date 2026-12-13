@@ -26,9 +26,9 @@ had no launch context, no Go Live press was on record, ccd restarted during the 
 CI was not green, or the first release after rollout (no previous start on record), or go-live could not write its launch context (the writer is cut off after 10 s, `LAUNCH_CONTEXT_TIMEOUT`; the release still restarts and is checked, and go-live says so on stderr). Record each carried ticket by
 hand with `deployed`, as before.
 
-## Press window and a failed live release
+## Press, launch ID and a failed live release
 
-ccd counts a Go Live press only if it was made within the hour (3600 s) before the launch and not after it; an abandoned press must not authorize a later release, so an older press leaves the "no Go Live press was on record" note above. A preview or dev deploy request is refused (409) over a failed live record, so a ticket with a failed live release stays open until a live record succeeds: redeploy live, then record it.
+Each Go Live press for CommandCenter gives the coordinator a one-time launch ID in its message. After you confirm the deploy in the pane, the coordinator runs `scripts/go-live.sh --launch-id <ID>`. ccd counts the press only if the launch carries that exact ID, the ID is unused, and the press was made within the hour (3600 s) before the launch and not after it. A newer press replaces the older press's ID; an ID is spent at the first start that carries it. The ID is not a secret and not a permission to deploy: you still confirm the deploy in the pane. Run go-live without the ID and it works as before, but ccd records nothing automatically and leaves the "no Go Live press was on record" note above; record the tickets by hand. A preview or dev deploy request is refused (409) only over an automatic live failure in CommandCenter, so that ticket stays open until a live record succeeds: redeploy live, then record it. Other projects, and failures recorded by hand, are not affected.
 
 ## After an upgrade that changes the row format
 
