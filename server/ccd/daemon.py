@@ -28,6 +28,7 @@ from . import chat as chat_mod
 from . import flow as flow_mod
 from . import chat as chat_mod
 from . import release as release_mod
+from . import receipts as receipts_mod
 from . import pipeline as pipeline_mod
 from . import workers as workers_mod
 from . import inbox as inbox_mod
@@ -426,6 +427,8 @@ class Daemon(LeadChat, HqDaemon):
         self._closing = set()
         self._dirty = asyncio.Event()
         self._git_now = asyncio.Event()
+        self._receipt_mark = None            # CC-140: in memory only, so every restart re-runs the pass once
+        self._live = {"build": None, "contains": {}}
         self._last_action = {}
 
         self.panes = []
@@ -821,6 +824,7 @@ class Daemon(LeadChat, HqDaemon):
                 self.weekly_quiet_list()
             except Exception as e:  # noqa: BLE001 — class name only: the text of an error may carry a title (CC-085)
                 log.warning(json.dumps({"msg": "weekly quiet list failed", "error": type(e).__name__}))
+            await self.git_receipts_safe()
             self._git_now.clear()
             try:
                 await asyncio.wait_for(self._git_now.wait(), float(self.cfg["git_seconds"]))
@@ -831,6 +835,61 @@ class Daemon(LeadChat, HqDaemon):
                 last_ondemand = _now()
             except asyncio.TimeoutError:
                 pass
+
+    async def git_receipts_safe(self):
+        """CC-140: a receipt pass failure is a log line (class only) and never stops the git loop or touches the
+        release checker's verdict; the mark is not advanced, so the next tick retries."""
+        try:
+            await self.release_receipts_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.warning(json.dumps({"msg": "release receipts failed", "error": type(e).__name__}))
+
+    def _receipt_paths(self):
+        deploy = Path(os.environ.get("CCD_DEPLOY_DIR") or Path.home() / "command-center" / "deploys" / "commandcenter")
+        share = Path(os.environ.get("CCD_SHARE_DIR", Path.home() / ".local" / "share" / "command-center"))
+        repo = self.cfg.get("release_repo") or registry.root_of("commandcenter")
+        return deploy / "releases.jsonl", repo, share / "web" / "current"
+
+    async def release_receipts_once(self):
+        """CC-140: credit each Command Center ticket's merge to the first healthy Go Live build that contained it.
+        Runs in git_loop because go-live restarts ccd before the checker appends its line, so the line is never
+        there at startup. Git runs off the loop; the writes happen on it, one transaction per receipt."""
+        if self.pipeline is None or not self.cfg.get("release_receipts", True):
+            return
+        log_path, repo, current = self._receipt_paths()
+        if not repo:
+            return
+        try:
+            st = os.stat(log_path)
+            stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            stamp = None
+        merges, have, merge_id = self.pipeline.receipt_facts()
+        mark = (stamp, merge_id)
+        if mark != self._receipt_mark:
+            res = await asyncio.to_thread(receipts_mod.compute, log_path, repo, merges, have)
+            if res.diag:
+                log.warning(json.dumps({"msg": "release receipts", "note": res.diag}))
+            for c in res.credits:
+                self._pipeline_result(*self.pipeline.live_release(c.key, c.sha, c.build, c.at, c.to))
+            if not res.retry:
+                self._receipt_mark = mark
+        await self._refresh_live(current, repo)
+
+    async def _refresh_live(self, current, repo):
+        """What web/current serves now, cached for task_work: a runbook rollback writes no log line, so this is
+        read on every pass, after the receipts, so a receipt written in this pass is already judged."""
+        from . import qc as qc_mod
+        _stamp, short = qc_mod.live_release(current)
+        try:
+            name = Path(os.readlink(current)).name
+        except OSError:
+            name = None
+        shas = self.pipeline.receipt_shas()
+        contains = await asyncio.to_thread(receipts_mod.live_state, name, short, repo, shas)
+        self._live = {"build": name, "contains": contains}
 
     # ---------- host ----------
 
@@ -1747,6 +1806,10 @@ class Daemon(LeadChat, HqDaemon):
         w = self._wrap(self.pipeline.work, key)
         w["session"] = self.task_session(w["key"])
         w["project"] = self.tasks.get(w["key"])["project"]
+        # CC-140: worked out by the receipt pass (git is never run on a read); None until that pass has run.
+        w["liveBuild"] = self._live["build"]
+        for r in w.get("liveReleases") or []:
+            r["liveNow"] = self._live["contains"].get(r["sha"])
         return w
 
     def _repo_entry(self, project, slug):
