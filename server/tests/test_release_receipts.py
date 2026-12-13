@@ -25,6 +25,10 @@ def git(repo, *a):
 
 
 class Env(unittest.IsolatedAsyncioTestCase):
+    # c4: the temp repo's root commit already holds server/ccd/receipts.py, so no accepted line predates it and the
+    # backfill gate is off for c1-c3; the Gate tests turn this off and add the file at a later commit.
+    ROOT_HAS_RECEIPTS = True
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="receipts-"))
         self.repo = self.tmp / "repo"
@@ -32,6 +36,8 @@ class Env(unittest.IsolatedAsyncioTestCase):
         git(self.repo, "init", "-q", "-b", "main")
         git(self.repo, "config", "user.email", "t@example.invalid")
         git(self.repo, "config", "user.name", "t")
+        if self.ROOT_HAS_RECEIPTS:
+            self.add_receipts_src("root")
         self.log = self.tmp / "deploys" / "releases.jsonl"
         self.log.parent.mkdir()
         self.share = self.tmp / "share"
@@ -45,6 +51,14 @@ class Env(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.store.close)
         self.daemon = self.new_daemon()
         self.n = 0
+
+    def add_receipts_src(self, msg):
+        f = self.repo / "server" / "ccd" / "receipts.py"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("# placeholder\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", msg)
+        return git(self.repo, "rev-parse", "HEAD")
 
     def new_daemon(self):
         d = Daemon(cfg(release_repo=str(self.repo), release_receipts=True), self.store, None, tasks=self.tasks, policy={})
@@ -78,7 +92,7 @@ class Env(unittest.IsolatedAsyncioTestCase):
             f.write("".join(lines))
 
     async def run_pass(self):
-        await self.daemon.release_receipts_once()
+        await asyncio.wait_for(self.daemon.release_receipts_once(), 5)
 
     def receipts_of(self, key):
         return self.daemon.task_work(key)["liveReleases"]
@@ -669,6 +683,334 @@ class DevCcd(unittest.TestCase):
                 kws.update({k.arg: k.value.value for k in n.keywords if isinstance(k.value, ast.Constant)})
         self.assertIs(kws.get("release_receipts"), False)
         self.assertIs(kws.get("worktree_cleanup"), False)
+
+
+class Gate(Env):
+    """c4: the one-time backfill. c0 < m1 < m2 are lines 1..2 (N=2); m3 and d (the build that adds receipts.py, the
+    deploy sha) are what line 3 will credit."""
+    ROOT_HAS_RECEIPTS = False
+
+    def setUp(self):
+        super().setUp()
+        self.c0 = self.commit("c0")
+        self.m1 = self.commit("m1")
+        self.m2 = self.commit("m2")
+        self.k1, self.k2 = self.ticket(self.m1), self.ticket(self.m2)
+        self.L1, self.L2 = self.line(self.c0, self.m1), self.line(self.m1, self.m2)
+        self.append(self.L1, self.L2)
+        self.m3 = self.commit("m3")
+        self.k3 = self.ticket(self.m3)
+        self.d = self.add_receipts_src("d adds receipts.py")
+        self.k4 = self.ticket(self.d)
+        self.L3 = self.line(self.m2, self.d)
+        self.exp_path = self.log.parent / "receipts-expected.json"
+        self.rows = [{"key": self.k1, "sha": self.m1, "line": 1, "web": json.loads(self.L1)["web"], "at": AT},
+                     {"key": self.k2, "sha": self.m2, "line": 2, "web": json.loads(self.L2)["web"], "at": AT}]
+        self.pred = [{"key": self.k3, "sha": self.m3}, {"key": self.k4, "sha": self.d}]
+
+    def expected(self, **over):
+        d = {"version": 1, "project": "commandcenter", "deploySha": self.d, "lines": 2,
+             "diagnostics": {"rejectedLines": 0, "unreadableShas": 0}, "receipts": self.rows, "predicted": self.pred}
+        d.update(over)
+        self.exp_path.write_text(json.dumps(d))
+
+    def snapshot(self):
+        q = self.tasks.db.execute
+        return (q("SELECT * FROM ticket_events ORDER BY id").fetchall(), q("SELECT * FROM audit_events ORDER BY id").fetchall(),
+                q("SELECT key, updated_at FROM tickets ORDER BY id").fetchall())
+
+    def dry(self, *extra, db=None):
+        import sqlite3
+        n = len(list(self.tmp.glob("dry*.json")))
+        path = db or self.tmp / "dry.db"
+        if db is None:
+            disk = sqlite3.connect(path)
+            self.tasks.db.backup(disk)
+            disk.close()
+        return receipts.main(["--dry-run", "--expect", "--db", str(path), "--log", str(self.log), "--repo", str(self.repo),
+                              "--out", str(self.tmp / f"dry{n}.json"), *extra])
+
+
+class Expect(Gate):
+    def test_expect_exact_match_exits_0(self):
+        self.expected()
+        self.assertEqual(self.dry(), 0)
+
+    def test_expect_extra_receipt_exits_3(self):
+        self.expected(receipts=self.rows[:1])       # the computed set has a row the file does not list
+        self.assertEqual(self.dry(), 3)
+
+    def test_expect_missing_receipt_exits_3(self):
+        self.expected(receipts=self.rows + [{"key": "CC-998", "sha": "b" * 40, "line": 1, "web": "w", "at": AT}])
+        self.assertEqual(self.dry(), 3)
+
+    def test_expect_different_web_or_at_exits_3(self):
+        self.expected(receipts=[dict(self.rows[0], web="20200101T000000Z-" + self.m1[:7]), self.rows[1]])
+        self.assertEqual(self.dry(), 3)
+        self.expected(receipts=[dict(self.rows[0], at="2020-01-01T00:00:00Z"), self.rows[1]])
+        self.assertEqual(self.dry(), 3)
+
+    def test_expect_unlisted_diagnostic_exits_3(self):
+        self.ticket("a" * 40)                       # a merge whose commit git cannot read: unreadableShas 1, file says 0
+        self.expected()
+        self.assertEqual(self.dry(), 3)
+
+    def test_expect_receipt_line_beyond_n_exits_3(self):
+        self.expected(receipts=self.rows + [{"key": self.k3, "sha": self.m3, "line": 3, "web": "w", "at": AT}],
+                      predicted=self.pred[1:])
+        self.assertEqual(self.dry(), 3)
+
+    def test_expect_unreadable_or_malformed_file_exits_2(self):
+        self.assertEqual(self.dry(), 2)             # no file
+        self.exp_path.write_text("{not json")
+        self.assertEqual(self.dry(), 2)
+        self.expected(extra=1)
+        self.assertEqual(self.dry(), 2)             # an extra key is malformed
+        self.expected(deploySha="xyz")
+        self.assertEqual(self.dry(), 2)
+        self.expected(receipts=[dict(self.rows[0], sha="nothex")])
+        self.assertEqual(self.dry(), 2)
+
+    def test_expect_duplicate_rows_exits_2(self):
+        self.expected(receipts=self.rows + [self.rows[0]])
+        self.assertEqual(self.dry(), 2)
+        self.expected(predicted=self.pred + [self.pred[0]])
+        self.assertEqual(self.dry(), 2)
+
+    def test_expect_predicted_overlapping_receipt_exits_2(self):
+        self.expected(predicted=self.pred + [{"key": self.k1, "sha": self.m1}])
+        self.assertEqual(self.dry(), 2)
+
+    def test_expect_predicted_sha_not_in_target_exits_2(self):
+        self.commit("side", parent=self.c0)
+        side = git(self.repo, "rev-parse", "HEAD")      # not an ancestor of the deploy sha
+        git(self.repo, "checkout", "-q", "--detach", self.d)
+        self.expected(predicted=[{"key": "CC-997", "sha": side}])
+        self.assertEqual(self.dry(), 2)
+        self.expected(predicted=[{"key": "CC-997", "sha": self.m1}])    # already inside line N's build
+        self.assertEqual(self.dry(), 2)
+
+    def test_expect_predicted_rows_not_compared_pre_deploy(self):
+        self.expected(predicted=[{"key": self.k3, "sha": self.m3}])     # line 3 does not exist yet: nothing to compare
+        self.assertEqual(self.dry(), 0)
+
+    def test_dry_run_unreadable_db_log_or_repo_exits_2(self):
+        self.expected()
+        self.assertEqual(self.dry(db=self.tmp / "nope.db"), 2)
+        junk = self.tmp / "junk.db"
+        junk.write_bytes(b"not a database" * 100)
+        self.assertEqual(self.dry(db=junk), 2)
+        self.log.rename(self.tmp / "log.moved")
+        self.log.mkdir()
+        self.assertEqual(self.dry(), 2)
+        self.log.rmdir()
+        (self.tmp / "log.moved").rename(self.log)
+        self.repo.rename(self.tmp / "repo.moved")
+        self.assertEqual(self.dry(), 2)
+
+    def test_post_deploy_expect_line_n1_equals_predicted(self):
+        self.append(self.L3)
+        self.expected()
+        self.assertEqual(self.dry(), 0)
+        self.expected(predicted=self.pred[:1])      # the build credits a merge nobody predicted
+        self.assertEqual(self.dry(), 3)
+
+    async def test_post_deploy_expect_after_pass_wrote_exits_0(self):
+        self.append(self.L3)
+        self.expected()
+        await self.run_pass()
+        self.assertEqual(self.events(), 4)
+        self.assertEqual(self.dry(), 0)
+
+    async def test_dry_run_readonly_with_open_wal_writer(self):
+        import sqlite3
+        db = self.tmp / "wal.db"
+        w = sqlite3.connect(db)
+        self.tasks.db.backup(w)
+        w.execute("PRAGMA journal_mode=WAL")
+        w.execute("CREATE TABLE IF NOT EXISTS x(a)")
+        w.execute("INSERT INTO x VALUES (1)")
+        w.commit()
+        self.addCleanup(w.close)
+        self.expected()
+        # the -shm index is shared memory that any reader updates; the database and its WAL must not change
+        # the -shm index is shared memory that any reader updates; the database and its WAL must not change
+        before = [p.read_bytes() for p in sorted(self.tmp.glob("wal.db*")) if not p.name.endswith("-shm")]
+        self.assertEqual(self.dry(db=db), 0)
+        self.assertEqual([p.read_bytes() for p in sorted(self.tmp.glob("wal.db*")) if not p.name.endswith("-shm")], before)
+
+
+class PassGate(Gate):
+    def logged(self):
+        return self.assertLogs("ccd", "WARNING")
+
+    async def test_pass_without_expected_file_writes_nothing(self):
+        self.append(self.L3)
+        before = self.snapshot()
+        with self.logged() as lg:
+            await self.run_pass()
+        self.assertEqual(self.snapshot(), before)
+        self.assertIn("expected-missing", "".join(lg.output))
+
+    async def test_pass_with_mismatched_expected_file_writes_nothing(self):
+        self.append(self.L3)
+        self.expected(receipts=self.rows[:1])
+        before = self.snapshot()
+        with self.logged() as lg:
+            await self.run_pass()
+        self.assertEqual(self.snapshot(), before)
+        self.assertIn("mismatch", "".join(lg.output))
+
+    async def test_pass_writes_exactly_expected_and_predicted(self):
+        self.append(self.L3)
+        self.expected()
+        await self.run_pass()
+        got = {(k, r["sha"], r["build"]) for k in (self.k1, self.k2, self.k3, self.k4) for r in self.receipts_of(k)}
+        self.assertEqual(self.events(), 4)
+        self.assertEqual({(k, s) for k, s, _b in got}, {(self.k1, self.m1), (self.k2, self.m2), (self.k3, self.m3), (self.k4, self.d)})
+
+    async def test_pass_refuses_line_n1_row_outside_predicted(self):
+        self.append(self.L3)
+        self.expected(predicted=self.pred[:1])      # d's ticket is not predicted
+        before = self.snapshot()
+        with self.logged() as lg:
+            await self.run_pass()
+        self.assertEqual(self.snapshot(), before)
+        self.assertIn("n1-outside-predicted", "".join(lg.output))
+
+    async def test_pass_after_line_n1_writes_normally(self):
+        self.append(self.L3)
+        self.expected()
+        await self.run_pass()
+        self.exp_path.unlink()                      # later lines never need the file
+        m5 = self.commit("m5")
+        k5 = self.ticket(m5)
+        self.append(self.line(self.d, m5))
+        await self.run_pass()
+        self.assertEqual([r["sha"] for r in self.receipts_of(k5)], [m5])
+
+    async def test_pass_no_log_no_expected_file_writes_nothing_and_holds_nothing(self):
+        self.log.unlink()
+        before = self.snapshot()
+        with self.assertLogs("ccd", "WARNING") as lg:
+            await self.run_pass()
+        self.assertEqual([m for m in lg.output if "held" in m], [])     # the missing baseline is noted, nothing is held
+        self.assertEqual(self.snapshot(), before)
+
+    async def test_pass_held_backfill_still_writes_later_lines(self):
+        self.append(self.L3)
+        m5 = self.commit("m5")
+        k5 = self.ticket(m5)
+        self.append(self.line(self.d, m5))
+        with self.logged():
+            await self.run_pass()
+        self.assertEqual(self.events(), 1)
+        self.assertEqual([r["sha"] for r in self.receipts_of(k5)], [m5])
+
+    async def test_pass_n1_absent_holds_then_writes_when_line_appended(self):
+        self.expected()
+        with self.logged() as lg:
+            await self.run_pass()
+        self.assertEqual(self.events(), 0)
+        self.assertIn("n1-absent", "".join(lg.output))
+        self.append(self.L3)
+        await self.run_pass()
+        self.assertEqual(self.events(), 4)
+
+    async def test_pass_n1_to_not_deploy_sha_writes_nothing(self):
+        self.append(self.L3)
+        self.expected(deploySha=self.m3, predicted=[{"key": self.k3, "sha": self.m3}])
+        with self.logged() as lg:
+            await self.run_pass()
+        self.assertEqual(self.events(), 0)
+        self.assertIn("deploy-sha", "".join(lg.output))
+
+    async def test_pass_n1_failed_holds_backfill(self):
+        self.append(self.line(self.m2, self.d, result="failed"))
+        self.expected()
+        with self.logged() as lg:
+            await self.run_pass()
+        self.assertEqual(self.events(), 0)
+        self.assertIn("n1-not-accepted", "".join(lg.output))
+
+    async def test_pass_diagnostics_count_difference_writes_nothing(self):
+        self.append(self.L3)
+        self.expected(diagnostics={"rejectedLines": 1, "unreadableShas": 0})
+        with self.logged():
+            await self.run_pass()
+        self.assertEqual(self.events(), 0)
+
+    async def test_pass_late_backfill_row_after_write_refused_later_lines_written(self):
+        self.append(self.L3)
+        self.expected()
+        await self.run_pass()
+        late = self.ticket(self.m1)                 # metadata that arrives after the backfill, inside line 1
+        m5 = self.commit("m5")
+        k5 = self.ticket(m5)
+        self.append(self.line(self.d, m5))
+        with self.logged() as lg:
+            await self.run_pass()
+        self.assertEqual(self.receipts_of(late), [])
+        self.assertEqual(len(self.receipts_of(k5)), 1)
+        self.assertIn("mismatch", "".join(lg.output))
+
+    async def test_pass_expected_file_change_reruns_pass(self):
+        self.append(self.L3)
+        self.expected(receipts=self.rows[:1])
+        with self.logged():
+            await self.run_pass()
+        self.assertEqual(self.events(), 0)
+        self.expected()
+        await self.run_pass()                       # same ccd, same log: the file's stat changed the mark
+        self.assertEqual(self.events(), 4)
+
+    async def test_pass_hold_log_has_classes_and_counts_only(self):
+        self.append(self.L3)
+        self.expected(receipts=self.rows[:1])
+        with self.logged() as lg:
+            await self.run_pass()
+        text = "".join(lg.output)
+        held = json.loads(text.split(":", 2)[2])
+        self.assertEqual(held["classes"], {"mismatch": {"extra": 1, "missing": 0, "different": 0, "diagnostics": 0}})
+        for secret in (self.k1, self.k2, self.m1[:7], "t" + self.m1[:6]):
+            self.assertNotIn(secret, text)
+
+    async def test_pass_crash_midway_backfill_resumes_remaining_rows(self):
+        self.append(self.L3)
+        self.expected()
+        self.daemon.pipeline.live_release(self.k1, self.m1, self.rows[0]["web"], AT, self.m1)
+        self.daemon.pipeline.live_release(self.k2, self.m2, self.rows[1]["web"], AT, self.m2)
+        self.daemon = self.new_daemon()
+        with self.assertNoLogs("ccd", "WARNING"):
+            await self.run_pass()
+        self.assertEqual(self.events(), 4)
+
+    async def test_pass_after_full_backfill_matches_and_logs_nothing(self):
+        self.append(self.L3)
+        self.expected()
+        await self.run_pass()
+        before = self.snapshot()
+        self.daemon = self.new_daemon()
+        with self.assertNoLogs("ccd", "WARNING"):
+            await self.run_pass()
+        self.assertEqual(self.snapshot(), before)
+
+    async def test_pass_fresh_install_writes_without_expected_file(self):
+        self.setUp_fresh = True
+        fresh = self.commit("fresh", parent=self.d)         # a log whose every build already has receipts.py
+        k = self.ticket(fresh)
+        self.log.write_text(self.line(self.d, fresh))
+        with self.assertNoLogs("ccd", "WARNING"):
+            await self.run_pass()
+        self.assertEqual([r["sha"] for r in self.receipts_of(k)], [fresh])
+
+    def test_gate_is_the_only_path_and_returns_rows_and_classes(self):
+        self.append(self.L3)
+        res = receipts.compute(self.log, self.repo, receipts.merge_candidates(self.tasks.db), ())
+        self.assertEqual(receipts.gate(res.lines, res.credits, self.exp_path, self.repo), ([], {"expected-missing": 1}))
+        self.expected()
+        allowed, classes = receipts.gate(res.lines, res.credits, self.exp_path, self.repo)
+        self.assertEqual((len(allowed), classes), (4, {}))
 
 
 if __name__ == "__main__":

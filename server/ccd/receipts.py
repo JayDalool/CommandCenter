@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from pathlib import Path
 import re
 import sqlite3
 import subprocess
@@ -29,6 +30,9 @@ HEX40 = re.compile(r"^[0-9a-f]{40}$")
 WEB = re.compile(r"^\d{8}T\d{6}Z-([0-9a-f]{7,40})$")
 UTC = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 GIT_TIMEOUT = 30
+EXPECTED_NAME = "receipts-expected.json"        # in $CCD_DEPLOY_DIR, built by the verifier seat, never in the repo
+RECEIPTS_SRC = "server/ccd/receipts.py"         # the first build whose tree has it ends the one-time backfill range
+EXPECTED_MAX = 4_000_000
 
 
 @dataclass
@@ -38,6 +42,7 @@ class Credit:
     build: str
     at: str
     to: str
+    line: int = 0           # 1-based log line that earned it (c4: the expected file lists it)
 
 
 @dataclass
@@ -45,6 +50,9 @@ class Result:
     credits: list = field(default_factory=list)
     diag: str = ""
     retry: bool = False     # a commit was unreadable: ask again on a later pass instead of marking this one done
+    lines: list = field(default_factory=list)   # the log's complete lines, for receipts.gate()
+    unreadable: int = 0     # distinct (ticket, sha) merges git cannot read: part of the c4 comparison
+    git: object = None
 
 
 class Git:
@@ -88,6 +96,20 @@ class Git:
                 raise RuntimeError("rev-list failed")
             self._set[sha] = set(p.stdout.split())
         return self._set[sha]
+
+    def has_file(self, sha, path):
+        """True/False: does the tree of `sha` hold `path`; None when git could not answer. sha is 40-hex here."""
+        key = (sha, path)
+        if key not in self._has:
+            p = self._run("cat-file", "-e", f"{sha}:{path}")
+            if p is None:
+                self._has[key] = None
+            elif p.returncode == 0:
+                self._has[key] = True
+            else:       # exit 1, or 128 "path ... does not exist in" / "exists on disk, but not in", is "no such file"
+                err = p.stderr or ""
+                self._has[key] = False if p.returncode == 1 or "does not exist" in err or "but not in" in err else None
+        return self._has[key]
 
     def resolve(self, prefix):
         p = self._run("rev-parse", "--verify", "--quiet", f"{prefix}^{{commit}}")
@@ -140,10 +162,11 @@ def accept(line, git):
 def compute(log_path, repo, merges, have=()):
     """The receipts owed now. merges: [(ticket key, merge sha)]; have: {(key, sha)} already written."""
     res = Result()
-    git = Git(repo)
+    git = res.git = Git(repo)
     try:
-        lines = read_lines(log_path)
+        lines = res.lines = read_lines(log_path)
         _credit(res, git, lines, merges, have)
+        res.unreadable = len({(k, s) for k, s in merges if git.has(s) is not True})
     except (OSError, RuntimeError) as e:
         # A log that cannot be read, or a git failure partway: what is settled stays, the rest is asked again.
         res.retry = True
@@ -184,7 +207,7 @@ def _credit(res, git, lines, merges, have):
         inside = git.contained(line["to"])
         for k, s in list(todo):
             if s in inside:
-                res.credits.append(Credit(k, s, line["web"], line["at"], line["to"]))
+                res.credits.append(Credit(k, s, line["web"], line["at"], line["to"], n))
                 todo.remove((k, s))
         if not todo:
             return
@@ -241,27 +264,247 @@ def live_state(build_name, build_prefix, repo, shas):
     return {s: s in inside for s in shas}
 
 
+# ---------- c4: the one-time backfill gate ----------
+#
+# The irreversible write is done by ccd's own pass after go-live restarts it, so a check before the deploy alone cannot
+# stop a different set being written minutes later. gate() is the only path from computed rows to writes. It holds the
+# BACKFILL RANGE (log lines 1..M, M = the first accepted line whose build already has this module) until the verifier's
+# expected file matches exactly. Fresh installs and tests have no accepted line before M, so the gate is off there.
+
+DIAG_KEYS = ("rejectedLines", "unreadableShas")
+
+
+def expected_path():
+    """The fixed place of the verifier's file: next to releases.jsonl, never in the repo."""
+    return Path(os.environ.get("CCD_DEPLOY_DIR") or Path.home() / "command-center" / "deploys" / "commandcenter") / EXPECTED_NAME
+
+
+def _rows(items, keys):
+    """A validated list of rows, each exactly `keys`, or None."""
+    if not isinstance(items, list):
+        return None
+    out = []
+    for it in items:
+        if not (isinstance(it, dict) and set(it) == set(keys)):
+            return None
+        if not (isinstance(it["key"], str) and it["key"] and isinstance(it["sha"], str) and HEX40.match(it["sha"])):
+            return None
+        out.append(it)
+    return out
+
+
+def load_expected(path):
+    """(expected dict, None), or (None, class): `expected-missing` (no file) or `expected-invalid` (anything that is not
+    exactly the documented shape, a duplicate row, or a (key, sha) in both parts: class `overlap`)."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(EXPECTED_MAX + 1)
+    except FileNotFoundError:
+        return None, "expected-missing"
+    except OSError:
+        return None, "expected-invalid"
+    try:
+        d = json.loads(raw) if len(raw) <= EXPECTED_MAX else None
+    except ValueError:
+        d = None
+    top = {"version", "project", "deploySha", "lines", "diagnostics", "receipts", "predicted"}
+    if not (isinstance(d, dict) and set(d) == top and d["version"] == 1 and d["project"] == "commandcenter"
+            and isinstance(d["deploySha"], str) and HEX40.match(d["deploySha"])
+            and type(d["lines"]) is int and d["lines"] >= 1
+            and isinstance(d["diagnostics"], dict) and set(d["diagnostics"]) == set(DIAG_KEYS)
+            and all(type(d["diagnostics"][k]) is int and d["diagnostics"][k] >= 0 for k in DIAG_KEYS)):
+        return None, "expected-invalid"
+    rec = _rows(d["receipts"], ("key", "sha", "line", "web", "at"))
+    pred = _rows(d["predicted"], ("key", "sha"))
+    if rec is None or pred is None or not all(type(r["line"]) is int and r["line"] >= 1 and isinstance(r["web"], str)
+                                               and isinstance(r["at"], str) for r in rec):
+        return None, "expected-invalid"
+    kr, kp = [(r["key"], r["sha"]) for r in rec], [(r["key"], r["sha"]) for r in pred]
+    if len(set(kr)) != len(kr) or len(set(kp)) != len(kp):
+        return None, "expected-invalid"
+    if set(kr) & set(kp):
+        return None, "overlap"
+    return d, None
+
+
+def _judge(lines, git):
+    return [accept(line, git) for line in lines]
+
+
+def _backfill_end(lines, judged, git):
+    """(M, accepted lines before M, unknown). M is the 1-based first accepted line whose `to` tree has this module,
+    None when there is none yet; unknown when git could not judge a line or a tree before M was found."""
+    before = 0
+    for i, ok in enumerate(judged, 1):
+        if ok is None:
+            return None, before, True
+        if ok:
+            h = git.has_file(lines[i - 1]["to"], RECEIPTS_SRC)
+            if h is None:
+                return None, before + 1, True
+            if h:
+                return i, before, False
+            before += 1
+    return None, before, False
+
+
+def _predicted_outside(exp, lines, git):
+    """How many predicted shas are not in the gap this deploy adds: unreadable, not an ancestor of deploySha, or already
+    inside line N's `to`. None when git cannot answer (unreadable input, never "no")."""
+    n = exp["lines"]
+    prev = lines[n - 1].get("to") if len(lines) >= n and isinstance(lines[n - 1], dict) else None
+    bad = 0
+    for p in exp["predicted"]:
+        sha = p["sha"]
+        have = git.has(sha)
+        under = git.ancestor(sha, exp["deploySha"]) if have else False
+        if have is None or under is None:
+            return None
+        if not under:
+            bad += 1
+        elif isinstance(prev, str) and HEX40.match(prev):
+            inside = git.ancestor(sha, prev)
+            if inside is None:
+                return None
+            bad += int(inside)
+    return bad
+
+
+def _compare(lines, judged, rows, exp, unreadable):
+    """Counts of the c4 mismatch against the expected file for lines 1..N."""
+    n = exp["lines"]
+    want = {(r["key"], r["sha"]): r for r in exp["receipts"]}
+    got = {(r.key, r.sha): r for r in rows if r.line <= n}
+    both = set(want) & set(got)
+    different = sum(1 for k in both if (want[k]["line"], want[k]["web"], want[k]["at"]) != (got[k].line, got[k].build, got[k].at))
+    rejected = sum(1 for ok in judged[:n] if ok is not True)
+    diagnostics = int(rejected != exp["diagnostics"]["rejectedLines"]) + int(unreadable != exp["diagnostics"]["unreadableShas"])
+    # Fewer complete lines than N means lines the verifier saw are gone: counted as missing.
+    return {"extra": len(set(got) - set(want)), "missing": len(set(want) - set(got)) + max(0, n - len(lines)),
+            "different": different, "diagnostics": diagnostics}
+
+
+def _n1(lines, judged, rows, exp):
+    """Problems with line N+1, once it exists: accepted, to == deploySha. Returns (bad count, row keys of the line)."""
+    n = exp["lines"]
+    if len(lines) <= n:
+        return None, set()
+    line = lines[n]
+    bad = int(judged[n] is not True or not isinstance(line, dict) or line.get("to") != exp["deploySha"])
+    return bad, {(r.key, r.sha) for r in rows if r.line == n + 1}
+
+
+def _verdict(lines, judged, rows, exp_path, repo, git, unreadable, retry):
+    """({class: count or counts}, exp, pre-deploy). Read-only. Empty classes = the expected file matches."""
+    exp, bad = load_expected(exp_path)
+    if exp is None:
+        return {bad: 1}, None
+    classes = {}
+    if retry:
+        classes["unreadable-input"] = 1
+    out = _predicted_outside(exp, lines, git)
+    if out is None:
+        classes["unreadable-input"] = 1
+    elif out:
+        classes["predicted-outside"] = out
+    cmp = _compare(lines, judged, rows, exp, unreadable)
+    if any(cmp.values()):
+        classes["mismatch"] = cmp
+    return classes, exp
+
+
+def gate(lines, rows, expected_path, repo, *, have=(), unreadable=0, retry=False, git=None):
+    """(allowed_rows, classes): the only path from computed rows to writes.
+
+    rows are the FULL computed set (every merge, nothing subtracted); the comparison with the expected file uses all of
+    them, and only then are rows already written dropped, so a backfill stopped halfway resumes. Lines after M are
+    written normally. classes names why backfill rows were held (class names and counts only, never a title); it is
+    empty when nothing is held."""
+    git = git or Git(repo)
+    have = set(have)
+    todo = [r for r in rows if (r.key, r.sha) not in have]
+    judged = _judge(lines, git)
+    m, before, unknown = _backfill_end(lines, judged, git)
+    if before == 0:
+        return todo, {}                 # fresh install, tests, no log: nothing predates this module
+    held = [r for r in todo if unknown or m is None or r.line <= m]
+    free = [r for r in todo if r not in held]
+    classes, exp = _verdict(lines, judged, rows, expected_path, repo, git, unreadable, retry or unknown)
+    if exp is not None and not classes:
+        n = exp["lines"]
+        if len(lines) <= n:
+            classes["n1-absent"] = 1
+        elif judged[n] is not True:
+            classes["n1-not-accepted"] = 1
+        elif m != n + 1:
+            classes["lines"] = 1
+        elif lines[n]["to"] != exp["deploySha"]:
+            classes["deploy-sha"] = 1
+        else:
+            pred = {(p["key"], p["sha"]) for p in exp["predicted"]}
+            outside = sum(1 for r in rows if r.line == n + 1 and (r.key, r.sha) not in pred)
+            if outside:
+                classes["n1-outside-predicted"] = outside
+    if not classes:
+        return todo, {}
+    return free, (classes if held else {})
+
+
+def _expect_exit(lines, judged, rows, exp_path, repo, git, unreadable, retry):
+    """The dry run's verdict for --expect: (exit code, classes). 0 match; 3 mismatch; 2 unreadable or invalid input."""
+    classes, exp = _verdict(lines, judged, rows, exp_path, repo, git, unreadable, retry)
+    if exp is None or "unreadable-input" in classes or "predicted-outside" in classes:
+        return 2, classes
+    cmp = classes.get("mismatch") or {"extra": 0, "missing": 0, "different": 0, "diagnostics": 0}
+    n = exp["lines"]
+    bad, r1 = _n1(lines, judged, rows, exp)
+    pred = {(p["key"], p["sha"]) for p in exp["predicted"]}
+    # Before the deploy line N+1 does not exist, so predicted is validated but not compared; after it, it must be equal.
+    n1 = 0 if bad is None else bad + len(r1 ^ pred)
+    cmp = dict(cmp, extra=cmp["extra"] + len({(r.key, r.sha) for r in rows if r.line > n + 1}), n1=n1)
+    return (3, {"mismatch": cmp}) if any(cmp.values()) else (0, {})
+
+
 def main(argv=None):
-    """Dry run: print what a pass would write, from a database, a log and a repo, changing none of them."""
+    """Dry run: print what a pass would write, from a database, a log and a repo, changing none of them. With
+    --expect, also compare lines 1..N with the verifier's expected file (exit 0 match, 3 mismatch, 2 unreadable or
+    invalid input)."""
     p = argparse.ArgumentParser(prog="ccd.receipts", description=main.__doc__)
     p.add_argument("--db", required=True)
     p.add_argument("--log", required=True)
     p.add_argument("--repo", required=True)
-    p.add_argument("--out", required=True)
+    p.add_argument("--out", help="write the result here (never overwrites); without it, print it")
+    p.add_argument("--dry-run", action="store_true", help="the only mode: nothing is ever written to the database or log")
+    p.add_argument("--expect", action="store_true", help="compare with $CCD_DEPLOY_DIR/receipts-expected.json")
     a = p.parse_args(argv)
-    if os.path.lexists(a.out):
+    if a.out and os.path.lexists(a.out):
         print(f"refusing to overwrite {a.out}", file=sys.stderr)
         return 2
-    db = sqlite3.connect(f"file:{a.db}?mode=ro", uri=True)
     try:
-        res = compute(a.log, a.repo, merge_candidates(db), existing(db))
-    finally:
-        db.close()
-    body = {"credits": [c.__dict__ for c in res.credits], "diag": res.diag, "retry": res.retry}
-    with open(a.out, "x") as f:         # never overwrites: the evidence file of an earlier run stays as it was
-        json.dump(body, f, indent=1)
+        db = sqlite3.connect(f"file:{a.db}?mode=ro", uri=True)
+        try:
+            merges, have = merge_candidates(db), existing(db)
+        finally:
+            db.close()
+    except sqlite3.Error:
+        print("the database cannot be read", file=sys.stderr)
+        return 2
+    res = compute(a.log, a.repo, merges, ())
+    allowed, held = gate(res.lines, res.credits, expected_path(), a.repo, have=have, unreadable=res.unreadable,
+                         retry=res.retry, git=res.git)
+    body = {"credits": [c.__dict__ for c in allowed], "diag": res.diag, "retry": res.retry, "held": held}
+    code = 1 if res.retry or res.diag else 0
+    if a.expect:
+        code, classes = _expect_exit(res.lines, _judge(res.lines, res.git), res.credits, expected_path(), a.repo, res.git,
+                                     res.unreadable, res.retry)
+        body["expect"] = {"exit": code, "classes": classes}
+    if a.out:
+        with open(a.out, "x") as f:     # never overwrites: the evidence file of an earlier run stays as it was
+            json.dump(body, f, indent=1)
+    else:
+        print(json.dumps(body, indent=1))
     # Non-zero for an unreadable log, a missing baseline, a retry or any diag: a dry run before Go Live must not read as clean.
-    return 1 if res.retry or res.diag else 0
+    return code
 
 
 if __name__ == "__main__":

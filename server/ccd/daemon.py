@@ -428,6 +428,7 @@ class Daemon(LeadChat, HqDaemon):
         self._dirty = asyncio.Event()
         self._git_now = asyncio.Event()
         self._receipt_diag = ""
+        self._receipt_held = {}
         self._receipt_mark = None            # CC-140: in memory only, so every restart re-runs the pass once
         self._live = {"build": None, "contains": {}}
         self._last_action = {}
@@ -872,13 +873,26 @@ class Daemon(LeadChat, HqDaemon):
         except OSError:
             stamp = None
         merges, have, merge_id = self.pipeline.receipt_facts()
-        mark = (stamp, merge_id)
+        expected = receipts_mod.expected_path()
+        try:
+            st = os.stat(expected)
+            exp_stamp = (st.st_mtime_ns, st.st_size, st.st_ino)     # writing or fixing the file re-runs the pass (c4)
+        except OSError:
+            exp_stamp = None
+        mark = (stamp, merge_id, exp_stamp)
         if mark != self._receipt_mark:
-            res = await asyncio.to_thread(receipts_mod.compute, log_path, repo, merges, have)
+            # c4: the FULL set (nothing subtracted) goes through receipts.gate(), the only path to a write.
+            res = await asyncio.to_thread(receipts_mod.compute, log_path, repo, merges, ())
+            allowed, held = await asyncio.to_thread(
+                receipts_mod.gate, res.lines, res.credits, expected, repo, have=have, unreadable=res.unreadable,
+                retry=res.retry, git=res.git)
             if res.diag and res.diag != self._receipt_diag:     # a retrying pass runs every git_seconds: log it once
                 log.warning(json.dumps({"msg": "release receipts", "note": res.diag}))
             self._receipt_diag = res.diag
-            for c in res.credits:
+            if held and held != self._receipt_held:     # class names and counts only: no title, key or text (CC-085)
+                log.warning(json.dumps({"msg": "release receipts held", "classes": held}))
+            self._receipt_held = held
+            for c in allowed:
                 self._pipeline_result(*self.pipeline.live_release(c.key, c.sha, c.build, c.at, c.to))
                 await asyncio.sleep(0)      # a backfill of many receipts must not stop ccd answering requests
             if not res.retry:
