@@ -251,6 +251,58 @@ class C2Stays(Env):
         self.assertEqual(len(self.receipts_of(k)), 1)
         self.assertIsNone(self.daemon.task_work(k)["deploy"])      # replan reset deploy; the receipt stayed
 
+    async def test_a_receipt_survives_confirm_deploy(self):
+        c0 = self.commit("c0")
+        m1 = self.commit("m1")
+        k = self.ticket(m1, status="VERIFYING")
+        self.append(self.line(c0, m1))
+        await self.run_pass()
+        p = self.daemon.pipeline
+        p.deploy_request(k, "live", "x", "y", "agent:implementer")
+        self.assertEqual(self.daemon.task_work(k)["gate"], "deploy")
+        p.confirm(k, "deploy", "jay")
+        self.assertIsNotNone(self.daemon.task_work(k)["deploy"]["approvedAt"])
+        self.assertEqual([r["sha"] for r in self.receipts_of(k)], [m1])
+
+    def _in_review(self, k):
+        p = self.daemon.pipeline
+        self.tasks.update(k, {"description": "A synthetic ticket: show the thing, and why."}, "agent:coordinator")
+        p.intake(k, "standard", ["It shows", "It saves"], "agent:coordinator", priority="MEDIUM")
+        p.role(k, "planner", "agent:planner", session="inv-1")
+        p.plan(k, {"summary": "s", "approach": "a", "reproduced": "yes", "findings": ["f"]}, "agent:planner", session="inv-1")
+        p.plan_review(k, "APPROVE", "agent:tech-reviewer", "ok", blast="one view", tests=["unit"], session="tr-1")
+        if self.tasks.get(k)["status"] != "READY_TO_IMPLEMENT":     # an owner-plan project waits for Jay
+            p.confirm(k, "plan", "jay")
+        p.start(k, f"{k}-x", "/tmp/wt/" + k, "agent:coordinator")
+        self.tasks.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="PR #1 is open")
+        return p
+
+    async def test_a_receipt_survives_a_failed_user_check_and_rework(self):
+        c0 = self.commit("c0")
+        m1 = self.commit("m1")
+        k = self.ticket(m1)
+        self.append(self.line(c0, m1))
+        await self.run_pass()
+        p = self._in_review(k)
+        head = "abcdef1234567890abcdef1234567890abcdef12"
+        pr = {"ref": "x/y#1", "head": head, "ciGreen": True, "draft": False,
+              "files": [{"path": "server/tests/test_x.py", "changeType": "MODIFIED"}], "filesComplete": True}
+        p.user_check(k, "fail", head, "agent:user-reviewer", "overlaps", ["c1=fail"], pr=pr, open_prs=[pr], session="ur-1")
+        self.assertEqual(self.tasks.get(k)["status"], "IN_PROGRESS")
+        self.assertEqual([r["sha"] for r in self.receipts_of(k)], [m1])
+        self.tasks.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="PR #1 is open")
+        p.rework(k, "defect found", "agent:coordinator")
+        w = self.daemon.task_work(k)
+        self.assertEqual([r["sha"] for r in w["liveReleases"]], [m1])
+        self.assertIsNone(w["deploy"])                              # rework resets deploy; the receipt stayed
+        self.assertNotIn("deploy", w["confirmed"])
+
+    async def test_release_receipts_is_a_config_switch_that_defaults_to_on(self):
+        from ccd import config
+        self.assertIs(config.DEFAULTS["release_receipts"], True)
+        off = Daemon(cfg(release_repo=str(self.repo), release_receipts=False), self.store, None, tasks=self.tasks, policy={})
+        self.assertFalse(off.cfg.get("release_receipts", True))
+
     async def test_a_receipt_writes_no_decision_or_ledger_row(self):
         c0 = self.commit("c0")
         m1 = self.commit("m1")
