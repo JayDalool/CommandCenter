@@ -501,6 +501,40 @@ class MessageRequests(unittest.TestCase):
             msg = asyncio.run(self.daemon.chat_send("gyst", {"text": self.source}, "jay", verified_jay=True))["message"]
         self.refused(403, self.daemon.task_create, self.request(msg["id"]), self.lead, self.tokens["gyst"])
 
+    def test_picks_and_approves_are_answers_however_many_words_they_have(self):
+        for text in ("1, 2 and 3", "1 2 3 4", "approve   ", "Answer: 2 3 1 2"):
+            with self.subTest(text=text):
+                msg = self.send_with([], text)
+                self.refused(403, self.daemon.task_create, self.request(msg["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_a_question_mark_in_the_leads_last_message_holds_the_next_message_on_slack_and_messages(self):
+        import asyncio
+
+        self.daemon.chat.add("gyst", "lead", self.lead, "Which view should change?", via="cli")
+        notifier = self.slack_notifier()
+        slack = self.slack_message(notifier, "2, and include the archived ones too", ts="1.0")
+        # Slack's message is now the last row and Jay's own, so the lead asks again before the Messages one.
+        self.daemon.chat.add("gyst", "lead", self.lead, "Which view should change?", via="cli")
+        app = asyncio.run(self.daemon.chat_send("gyst", {"text": "the overview, and include the archived ones"},
+                                                "jay", verified_jay=True))["message"]
+        self.refused(403, self.daemon.task_create, self.request(slack["message_id"]), self.lead, self.tokens["gyst"])
+        self.refused(403, self.daemon.task_create, self.request(app["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_a_clear_request_after_a_lead_statement_without_a_question_files_once(self):
+        self.daemon.chat.add("gyst", "lead", self.lead, "The export job finished and nothing else is queued.", via="cli")
+        msg = self.send_with([], "Please add a weekly export of the reading list")
+        self.assertEqual(self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+        self.assertEqual(len(self.tasks.list(project="gyst")), 1)
+
+    def test_one_open_need_of_any_other_kind_still_lets_a_clear_request_file(self):
+        needs = [{"project": "gyst", "kind": "merge", "ref": "#7", "text": "merge", "url": None}]
+        msg = self.send_with(needs, "Please add a weekly export of the reading list")
+        self.assertEqual(self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+
     def test_a_four_word_request_with_nothing_open_still_files_once(self):
         import asyncio
 
