@@ -2102,6 +2102,12 @@ class Daemon(LeadChat, HqDaemon):
         scope = bool(body.get("scopeChange"))
         pl = self.pipeline
         before = {q["id"]: q for q in self.task_work(key)["questions"]}
+        if via == "messages":
+            # CC-092: a Messages reply answers questions only. A task-check question cancels or keeps a ticket, and
+            # a scope change replans one; neither is decided from a chat reply.
+            scope = False
+            if any(isinstance(a, dict) and (before.get(a.get("id")) or {}).get("purpose") for a in answers):
+                raise ActionError(403, "a task-check question cannot be answered from Messages")
         if answers:
             self._pipeline_result(*self._wrap(pl.answer, key, answers, actor, via), actor=actor)
         # The task check: Jay's answer to a stale proposal. "Cancel it" cancels the ticket (and ends its
@@ -2505,6 +2511,8 @@ class Daemon(LeadChat, HqDaemon):
                                                       "pipeline.auto_merge_failed", "pipeline.base_changed") else "info")
         if events:
             self._record_soon(ticket["key"])
+            if any(k == "pipeline.questions" for k, _t, _d in events):
+                self._questions_to_messages(ticket)
             self._shadow_record(ticket, events)
             self._ledger_record(ticket, events)
             self._audit_system(ticket, events)

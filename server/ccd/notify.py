@@ -838,6 +838,20 @@ def parse_answers(qs, text):
     return answers, None
 
 
+def answered_say(r):
+    """The line Jay gets after task_answers recorded his answers; the same words in Slack and in Messages."""
+    if r.get("complete") is False:
+        return "Answered. Another question on this task is still open in CommandCenter."
+    to = r.get("deliveredTo")
+    if r.get("delivered"):
+        return "Answered." + (" Sent to the project's lead (no task session is running)." if to == "lead"
+                              else " Sent to the task's session.")
+    if to == "lead":
+        return "Answered. Saved for the project's lead in Messages; it reads it when it runs."
+    # CC-120: the reason is not written (see ask_back); a fixed line.
+    return "Answered. Not delivered yet: no session was reached."
+
+
 def _cut(text, n):
     """Agent text on ONE line of the DM: line breaks collapsed, so it cannot pass a line of its own off as ccd's
     (a "Technical review" or "Reply approve" line); cut at n characters, marked with "…"."""
@@ -1861,18 +1875,7 @@ class Notifier:
             # The class line, never the exception's words: they can carry paths or remote text, and this reply goes to
             # Slack (CC-106; #175 sends it from any thread).
             return {"did": "answer_failed", "say": f"Could not record that: {esc(error_line(e))}."}
-        if r.get("complete") is False:
-            said = "Answered. Another question on this task is still open in CommandCenter."
-        else:
-            to = r.get("deliveredTo")
-            if r.get("delivered"):
-                said = "Answered." + (" Sent to the project's lead (no task session is running)." if to == "lead"
-                                      else " Sent to the task's session.")
-            elif to == "lead":
-                said = "Answered. Saved for the project's lead in Messages; it reads it when it runs."
-            else:
-                # CC-120: the reason is not written (see ask_back); a fixed line.
-                said = "Answered. Not delivered yet: no session was reached."
+        said = answered_say(r)
         return {"did": "answered", "say": said}
 
     # ----- answering from anywhere in Slack (Jay, 2026-11-30) -----
