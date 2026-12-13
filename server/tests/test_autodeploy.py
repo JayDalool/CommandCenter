@@ -640,6 +640,12 @@ class GoLiveLaunchIdTextTests(unittest.TestCase):
         self.assertIn("Jay will confirm the deploy himself in this pane", t)      # the template sentence, unchanged
         self.assertIn("not a permission to deploy: Jay still confirms the deploy in this pane", t)
 
+    def test_the_text_says_the_id_is_for_the_real_run_only_never_a_dry_run(self):
+        # CC-128 review: a --dry-run must not spend or carry the ID.
+        t = self.text("commandcenter", self.LID)
+        self.assertIn("on the real run only, never with --dry-run", t)
+        self.assertIn("Jay still confirms the deploy in this pane", t)
+
     def test_no_id_or_another_project_leaves_the_text_as_it_was(self):
         from ccd import daemon
         want = daemon.GO_LIVE_TEMPLATE.format(project="commandcenter", approved="CC-1")

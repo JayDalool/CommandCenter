@@ -148,7 +148,7 @@ GO_LIVE_AUTO_NOTE = (
 GO_LIVE_LAUNCH_NOTE = (
     "\nLAUNCH ID for this press: {launch}. It is one-time, not a secret, and not a permission to deploy: Jay still "
     "confirms the deploy in this pane. Only after he has, pass it to the go-live command: scripts/go-live.sh "
-    "--launch-id {launch} (with the options the runbook gives). ccd "
+    "--launch-id {launch} (with the options the runbook gives), on the real run only, never with --dry-run. ccd "
     "uses it once, within one hour, to match that release to this press; without it ccd records nothing "
     "automatically."
 )
