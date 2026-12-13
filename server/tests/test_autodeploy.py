@@ -1241,19 +1241,21 @@ class Flow(Base):
 
     # -- CC-128 round 3 (P1): the ID is stored before the delivery; a failed store sends nothing, a failed delivery
     # gives the older press back
-    def real_daemon(self, send, lid="b" * 32, on=False):
+    def real_daemon(self, send, lid="b" * 32, on=True):
         from ccd import daemon
         s = mock.Mock()
         s._go_live_locks = {}
         s.cfg = {"projects": [{"key": "commandcenter"}]}
         s._go_live_blocked.return_value = None
         s.go_live_review.return_value = {"approves": []}
-        s._auto_deploy_on.return_value = on
+        if not on:
+            self.switch.turn(False)                 # a CONFIRMED off: the record reads, on is False, nothing invalid
         s.night = None
         s._to_coordinator = send
         s._autodeploy.return_value = self.ad
         self.ad.issue_launch_id = lambda: lid
-        for n in ("_issue_launch_id", "_keep_launch_id", "_restore_launch_id", "_go_live_text", "_go_live_locked"):
+        for n in ("_issue_launch_id", "_keep_launch_id", "_restore_launch_id", "_go_live_text", "_go_live_locked",
+                  "_auto_deploy_on", "_policy_confirmed_off"):    # the real switch reads: the policy is what it says
             setattr(s, n, getattr(daemon.Daemon, n).__get__(s))
         return s
 
@@ -1505,6 +1507,52 @@ class Flow(Base):
         self.assertEqual(len(sent), 1)
         self.assertNotIn("LAUNCH ID", sent[0])
         self.assertNotIn("b" * 32, sent[0])
+
+    def test_p3_a_store_failure_with_an_unreadable_switch_refuses_the_press_and_leaves_the_older_record(self):
+        # Codex p3: an unreadable switch is not a confirmed Off, so the press must not go out without its ID.
+        from ccd import daemon
+        sent = []
+
+        async def send(*a):
+            sent.append(a)
+            return "lead"
+        before = self.store.get(autodeploy.LAUNCH_KEY)[0]
+        readers = (mock.patch.object(self.ad.switch, "read", side_effect=RuntimeError("db")),
+                   mock.patch.object(self.ad.switch, "read", return_value={"on": False, "auditId": None,
+                                                                           "invalid": autodeploy.READ_ERROR}))
+        for reader in readers:
+            with mock.patch.object(self.store, "put", side_effect=OSError("disk")), reader:
+                with self.assertRaises(daemon.ActionError) as cm:
+                    self.real_press(send, on=True)()
+            self.assertEqual(cm.exception.status, 503)
+        self.assertEqual(sent, [])
+        self.assertEqual(self.store.get(autodeploy.LAUNCH_KEY)[0], before)
+
+    def test_p3_a_store_failure_with_an_invalid_switch_record_refuses_the_press(self):
+        from ccd import daemon
+        sent = []
+
+        async def send(*a):
+            sent.append(a)
+            return "lead"
+        with mock.patch.object(self.store, "put", side_effect=OSError("disk")), \
+                mock.patch.object(self.ad.switch, "read", return_value={"on": False, "auditId": None,
+                                                                        "invalid": "the audit chain is broken"}):
+            with self.assertRaises(daemon.ActionError) as cm:
+                self.real_press(send, on=True)()
+        self.assertEqual(cm.exception.status, 503)
+        self.assertEqual(sent, [])
+
+    def test_p3_a_confirmed_off_with_a_store_failure_still_sends_the_press_without_an_id(self):
+        sent = []
+
+        async def send(project, kind, text, data):
+            sent.append(text)
+            return "lead"
+        with mock.patch.object(self.store, "put", side_effect=OSError("disk")):
+            self.assertTrue(self.real_press(send, on=False)()["ok"])
+        self.assertEqual(len(sent), 1)
+        self.assertNotIn("LAUNCH ID", sent[0])
 
     def test_cancelling_a_press_while_it_is_being_sent_frees_the_lock_and_gives_the_older_id_back(self):
         from ccd import daemon

@@ -2112,17 +2112,31 @@ class Daemon(LeadChat, HqDaemon):
         """Store the press's ID BEFORE the message goes out (CC-128 round 3, P1) and return the older press's record
         (kept in memory for _restore_launch_id). If it cannot be stored the press is refused here, so no press can be
         delivered without its ID on record and an older press never looks like the only one. Returns (the ID to
-        send, the older record). With the auto-deploy policy off (or unreadable) a store failure only drops the ID:
-        the press still goes out and records nothing, which the press count already guarantees."""
+        send, the older record). Only with the auto-deploy policy CONFIRMED off (the switch read, off, nothing invalid) a
+        store failure only drops the ID: the press still goes out and records nothing, which the press count
+        already guarantees. An unreadable or invalid switch refuses like On (503, nothing sent)."""
         if launch_id is None or project != autodeploy_mod.PROJECT:
             return None, None
         try:
             ad = self._autodeploy()
             return (launch_id, ad.store_launch_id(launch_id)) if ad is not None else (None, None)
         except Exception as e:  # noqa: BLE001
-            if not self._auto_deploy_on():
+            if self._policy_confirmed_off():
                 return None, None
             raise ActionError(503, "Go Live could not be recorded, nothing was sent") from e
+
+    def _policy_confirmed_off(self):
+        """True only when the switch was READ and says off with nothing invalid. An unreadable switch (READ_ERROR, an
+        exception) or any other invalid record is not a confirmed Off (CC-128, Codex p3): the press may be On, so
+        its ID must be on record. Unlike _auto_deploy_on, where unreadable stays off."""
+        try:
+            ad = self._autodeploy()
+            if ad is None:
+                return False
+            cur = ad.switch.read()
+            return cur["on"] is False and cur["invalid"] is None
+        except Exception:  # noqa: BLE001
+            return False
 
     def _restore_launch_id(self, project, launch_id, prior):
         """The delivery failed after the ID was stored: give the older press its record back. A ccd restart in

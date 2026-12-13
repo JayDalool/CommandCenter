@@ -398,7 +398,7 @@ button (and WorkPanel's) is the same: a real live-deploy approval, marked `appro
 text, and the message typed into the task session (`daemon.GATE_DEPLOY_TEMPLATE`) asks Claude to PREPARE the deploy and
 wait for Jay to confirm in the pane. That wait rests on the message text only; `deployed` checks just `approvedAt`.
 
-*The Go Live record covers what the board knows.* (a) A merge that lands between opening the confirm box and pressing is covered, because the release must carry it; it went through the normal rules seconds before the press. (b) The set is capped at 5000 entries; turning the policy off clears the way for Go Live.
+*The Go Live record covers what the board knows.* (a) A merge that lands between opening the confirm box and pressing is covered, because the release must carry it; it went through the normal rules before the press. (b) The set is capped at 5000 entries; turning the policy off clears the way for Go Live. (c) If the press's ID cannot be stored, the press is refused unless the switch reads as confirmed off (read, off, nothing invalid); an unreadable or invalid switch is treated as On for this. A process of that user can change or forge the switch's records; the owner accepted that risk.
 
 **Roots.** The explorer, editor and uploads reach only a registered project's
 `root` in `ccd/registry.py`. The browser sends a project key and a relative
@@ -822,7 +822,7 @@ this live deploy" requirement that `deployed()` still asks of a person (`Pipelin
 the switch is on under the same enable that recorded it). The internal write skips the broker's `deploy.record` shadow
 record.
 
-Checks, and how strong each is (the trust model is the same Unix user, Q3 A: every agent, go-live and ccd run as one
+Checks, and how strong each is (the trust model is the same Unix user: every agent, go-live and ccd run as one
 user, so these are checks against mistakes, stale files, wrong branches and a casual forger, **not against a process of
 that user that is set on forging**):
 
@@ -837,7 +837,7 @@ that user that is set on forging**):
   generic audit row written after the response never counts. Anything else (a missing or wrong signature, a wrong number or link, a
   duplicate, a broken audit chain, rows from before this format, no gate to check against) reads as **off** and alerts Jay once per
   start. Jay's On or Off over such a record writes a new signed row linked to whatever row is newest, so an Off sticks even if the stray row is later removed or the old token comes back (a read error, or a broken audit chain, writes nothing: both say so); that needs Developer Unlock and the current
-  developer.token. **Trust boundary:** the one Unix user that runs ccd, go-live and the agents; the switch is a check against mistakes and stray rows, not against a process of that user. Off is also the default and the state after any doubt.
+  developer.token. **Trust boundary:** the one Unix user that runs ccd, go-live and the agents; the switch is a check against mistakes and stray rows, not against a process of that user. A process of that user can change or forge the switch's records; the owner accepted that risk. Off is also the default and the state after any doubt.
 - **Which release (F1, F3).** ccd records its running commit in its own `daemon.started` event and compares the verdict's
   `from` with the previous startup's commit. The verdict must be a complete JSON line appended to the release journal
   after ccd started (file identity and byte offset taken at start; truncation, replacement, a partial or foreign line,
