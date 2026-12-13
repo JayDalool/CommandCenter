@@ -12,7 +12,7 @@ from unittest import mock
 
 from ccd import chat as chat_mod
 from ccd import chat_cli
-from ccd import leadchat, notify, security
+from ccd import leadchat, notify, registry, security
 
 from .test_notify import FakeSlack
 
@@ -391,6 +391,111 @@ class ChatApi(ApiBase):
                                                  developer=True))
         self.assertEqual(cm.exception.status, 403)
         self.assertNotEqual(self.daemon.task_work(key)["status"], "CANCELLED")
+
+    def last_text(self, conv="commandcenter"):
+        return self.get(f"/api/chat/{conv}").json()["messages"][-1]["text"]
+
+    def answers(self, key):
+        return [q["answer"] for q in self.daemon.task_work(key)["questions"]]
+
+    def test_two_batches_open_only_the_newest_message_answers(self):
+        clock, headers = self.bare_fixture()
+        key = self.ask_fixture(questions=[{"text": "A?", "options": ["a1", "a2"]}, "B?"])
+        first = self.question_msg()
+        self.daemon._pipeline_result(*self.daemon.pipeline.ask(key, ["C?"], "agent:coordinator"), actor="agent:coordinator")
+        second = self.question_msg()
+        self.assertNotEqual(first["id"], second["id"])
+        clock[0] += 1
+        self.send("commandcenter", "1. a1\n2. b", headers=headers, replyTo=first["id"])
+        self.assertEqual(self.answers(key), [None, None, None])
+        self.assertIn("newer question message", self.last_text())
+        self.send("commandcenter", "1. a2\n2. b\n3. c", headers=headers, replyTo=second["id"])
+        self.assertEqual(self.answers(key), ["a2", "b", "c"])
+
+    def test_a_replaced_answered_or_unreadable_question_record_nothing_and_say_so(self):
+        clock, headers = self.bare_fixture()
+        # replaced: the message names a question that is no longer the ticket's open one
+        key = self.ask_fixture(questions=[{"text": "Old?", "options": ["x", "y"]}])
+        msg = self.question_msg()
+        rows, _ = self.daemon.store.get("chat:questions")
+        rows[str(msg["id"])]["qids"] = [999999]
+        self.daemon.store.put("chat:questions", rows)
+        self.send("commandcenter", "1", headers=headers, replyTo=msg["id"])
+        self.assertEqual(self.answers(key), [None])
+        self.assertIn("changed since this message", self.last_text())
+        # answered elsewhere first (Decisions or Slack)
+        key2 = self.ask_fixture(questions=[{"text": "Which?", "options": ["x", "y"]}])
+        msg2 = self.question_msg()
+        asyncio.run(self.daemon.task_answers(key2, {"answers": [{"id": self.daemon.task_work(key2)["questions"][0]["id"],
+                                                                 "answer": "x"}]}, developer=True, via="app"))
+        clock[0] += 1
+        self.send("commandcenter", "2", headers=headers, replyTo=msg2["id"])
+        self.assertEqual(self.answers(key2), ["x"])
+        self.assertIn("changed since this message", self.last_text())
+        # its read failed
+        key3 = self.ask_fixture(questions=[{"text": "Third?", "options": ["x", "y"]}])
+        msg3 = self.question_msg()
+        with mock.patch.object(self.daemon, "task_work", side_effect=RuntimeError("db down")):
+            clock[0] += 1
+            self.send("commandcenter", "2", headers=headers, replyTo=msg3["id"])
+        self.assertEqual(self.answers(key3), [None])
+        self.assertIn("Could not read", self.last_text())
+
+    def test_a_digest_mismatch_or_a_paused_project_after_posting_records_nothing(self):
+        clock, headers = self.bare_fixture()
+        key = self.ask_fixture(questions=[{"text": "Pick", "options": ["x", "y"]}])
+        msg = self.question_msg()
+        rows, _ = self.daemon.store.get("chat:questions")
+        rows[str(msg["id"])]["digest"] = "0" * 16
+        self.daemon.store.put("chat:questions", rows)
+        self.send("commandcenter", "2", headers=headers, replyTo=msg["id"])
+        self.assertEqual(self.answers(key), [None])
+        rows[str(msg["id"])]["digest"] = self.daemon._qdigest(self.daemon._open_plain_questions(key))
+        self.daemon.store.put("chat:questions", rows)
+        with mock.patch.object(registry, "paused", return_value="paused for a test"):
+            clock[0] += 1
+            self.send("commandcenter", "2", headers=headers, replyTo=msg["id"])
+        self.assertEqual(self.answers(key), [None])
+        self.assertIn("does not take answers", self.last_text())
+        clock[0] += 1
+        self.send("commandcenter", "2", headers=headers, replyTo=msg["id"])
+        self.assertEqual(self.answers(key), ["y"])
+
+    def test_another_projects_ticket_in_a_ccd_row_is_not_answerable(self):
+        clock, headers = self.bare_fixture()
+        key = self.ask_fixture(questions=[{"text": "Pick", "options": ["x", "y"]}])
+        forged = self.daemon.chat.add("samvision", "lead", "ccd", "questions", ref=f"questions:{key}")
+        rows, _ = self.daemon.store.get("chat:questions")
+        mine = next(r for r in rows.values() if r["key"] == key)
+        rows[str(forged["id"])] = dict(mine, conversation="samvision")
+        self.daemon.store.put("chat:questions", rows)
+        self.send("samvision", "2", headers=headers, replyTo=forged["id"])
+        self.assertEqual(self.answers(key), [None])
+        self.assertIn("not for a ticket of this project", self.last_text("samvision"))
+
+    def test_yes_no_and_a_one_choice_pick(self):
+        clock, headers = self.bare_fixture()
+        key = self.ask_fixture(questions=[{"text": "Ship it?", "kind": "yesno"}])
+        msg = self.question_msg()
+        self.send("commandcenter", "maybe", headers=headers, replyTo=msg["id"])
+        self.assertEqual(self.answers(key), [None])
+        self.assertIn("yes or no", self.last_text())
+        clock[0] += 1
+        self.send("commandcenter", "yes", headers=headers, replyTo=msg["id"])
+        self.assertEqual(self.answers(key), ["yes"])
+        key = self.ask_fixture(questions=[{"text": "Pick", "options": ["first", "second"]}])
+        clock[0] += 1
+        self.send("commandcenter", "2", headers=headers, replyTo=self.question_msg()["id"])
+        self.assertEqual(self.answers(key), ["second"])
+
+    def test_own_projects_get_the_message_and_cto_gets_none(self):
+        self.bare_fixture()
+        for project in ("gyst", "samvision", "mfe"):
+            key = self.ask_fixture(project=project)
+            self.assertEqual(self.question_msg(project)["ref"], f"questions:{key}")
+        before = len(self.get("/api/chat/cto").json()["messages"])
+        self.daemon._questions_to_messages({"key": "CC-001", "project": "cto"})
+        self.assertEqual(len(self.get("/api/chat/cto").json()["messages"]), before)
 
     def test_ambiguous_approvals_are_seen_but_chat_and_replies_reach_the_lead(self):
         clock, headers = self.bare_fixture()

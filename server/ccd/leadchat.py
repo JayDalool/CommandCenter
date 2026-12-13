@@ -273,11 +273,36 @@ class LeadChat:
             log.warning("questions to Messages failed: %s", type(e).__name__)
 
     def _open_plain_questions(self, key):
+        """The ticket's open questions that are not task-checks; None when they cannot be read."""
         try:
             qs = self.task_work(key).get("questions") or []
         except Exception:  # noqa: BLE001
-            return []
+            return None
         return [q for q in qs if q.get("answer") is None and not q.get("purpose")]
+
+    def _still_matches(self, conv, rec):
+        """(say, questions): say is why this recorded message may not be answered now, else None. CC-092: the row
+        must still BE the ticket's open question set (same ids, same text digest), in this project, own and live;
+        a replaced, answered, newer-batch or unreadable set records nothing."""
+        key = rec["key"]
+        if registry.class_of(conv) != "own" or registry.paused(conv):
+            return "This project does not take answers from Messages; nothing recorded.", None
+        try:
+            mine = self.tasks.get(key)["project"] == conv
+        except Exception:  # noqa: BLE001
+            mine = False
+        if not mine:
+            return "That message is not for a ticket of this project; nothing recorded.", None
+        now = self._open_plain_questions(key)
+        if now is None:
+            return "Could not read that ticket's questions; nothing recorded.", None
+        by_id = {q["id"]: q for q in now}
+        qs = [by_id.get(i) for i in rec["qids"]]
+        if None in qs or self._qdigest(qs) != rec.get("digest"):
+            return "These questions changed since this message; nothing recorded.", None
+        if len(now) != len(qs):
+            return f"A newer question message for {key} is open; reply to that one. Nothing recorded.", None
+        return None, qs
 
     @staticmethod
     def _qdigest(qs):
@@ -324,13 +349,8 @@ class LeadChat:
         elif files:
             say = "An answer is text only; nothing recorded."
         else:
-            open_ = {q["id"]: q for q in self._open_plain_questions(key)}
-            qs = [open_.get(i) for i in rec["qids"]]
-            stale = (None in qs or registry.class_of(conv) != "own" or registry.paused(conv)
-                     or self._qdigest(qs) != rec.get("digest"))
-            if stale:
-                say = "These questions changed since this message; nothing recorded."
-            else:
+            say, qs = self._still_matches(conv, rec)
+            if not say:
                 answers, bad = notify_mod.parse_answers(qs, text)
                 if bad:
                     say = bad["say"]
