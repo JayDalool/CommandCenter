@@ -398,12 +398,17 @@ class AutoDeploy:
         not authorize a later, unrelated release."""
         if self.prev_at is None or not self.id_ok:
             return False
-        row = self.audit.db.execute(
-            "SELECT 1 FROM audit_events WHERE method='POST' AND path=? AND project=? AND actor='jay' AND verified=1 "
-            "AND status BETWEEN 200 AND 299 AND at > ? AND at < ? AND at >= ? AND at <= ? AND at >= ? AND at <= ? LIMIT 1",
-            (PRESS_PATH, PROJECT, self.prev_at, self.start_at, launched - PRESS_WINDOW_S, launched,
-             self.press_at - PRESS_TIE_BEFORE_S, self.press_at + PRESS_TIE_AFTER_S)).fetchone()
-        return row is not None
+        # Count every successful press from just before the stored one up to this start: exactly one must be there. A later
+        # successful press whose ID never got stored (its store failed, or ccd restarted) would otherwise leave this older
+        # ID looking like the only press; two presses in range means the newest one has no ID on record, so nothing counts.
+        rows = self.audit.db.execute(
+            "SELECT at FROM audit_events WHERE method='POST' AND path=? AND project=? AND actor='jay' AND verified=1 "
+            "AND status BETWEEN 200 AND 299 AND at >= ? AND at < ?",
+            (PRESS_PATH, PROJECT, self.press_at - PRESS_TIE_BEFORE_S, self.start_at)).fetchall()
+        if len(rows) != 1:
+            return False
+        at = rows[0][0]
+        return (self.prev_at < at <= self.press_at + PRESS_TIE_AFTER_S and launched - PRESS_WINDOW_S <= at <= launched)
 
     def prepare(self):
         """One decision per process. {done: True} when nothing is to be recorded (a note was posted if Jay should

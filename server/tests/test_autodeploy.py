@@ -1188,6 +1188,43 @@ class Flow(Base):
         newer = self.press_again(PRESS_AT + 100)
         self.assertEqual(self.run_release(launch=newer)["recorded"], self.keys[:2])
 
+    # -- CC-128 round 2: exactly one successful press near the stored one; a newer press whose ID never got stored cancels it
+    def press_row(self, at, status=200):
+        """An audit row of a press, with no ID stored for it (its store failed, or it was refused)."""
+        self.clock.t = at
+        self.audit.record(actor="jay", verified=True, via="developer", method="POST", path=autodeploy.PRESS_PATH,
+                          status=status, project="commandcenter")
+        self.clock.t = START_AT
+
+    def test_a_second_successful_press_two_minutes_later_cancels_the_first_ones_id(self):
+        self.press_row(PRESS_AT + 120)                                  # B went through but its ID was not stored
+        self.run_release()
+        self.assertNothing("press is not on record")
+
+    def test_a_later_press_whose_store_failed_cancels_the_first_ones_launch_even_after_31_minutes(self):
+        self.press_row(PRESS_AT + 1860)                                 # outside the 300 s tie, inside the launch window
+        late = PRESS_AT + 1900
+        self.context_file(now=late - 5)
+        self.ad.begin(TO, (FROM, PREV_AT), late)
+        self.append(self.line())
+        self.decide()
+        self.assertNothing("press is not on record")
+
+    def test_a_refused_press_in_between_changes_nothing(self):
+        self.press_row(PRESS_AT + 120, status=409)                      # refused: not a press, not counted
+        self.assertEqual(self.run_release()["recorded"], self.keys[:2])
+
+    def test_a_restart_between_delivery_and_storing_records_nothing(self):
+        # the coordinator got press B, ccd restarted before storing its ID: the stored ID is still A's. The restart
+        # is a startup of its own, so A's press is older than the previous start; refused for that reason, not the count.
+        self.press_row(PRESS_AT + 120)
+        self.context_file()
+        self.ad.begin("d" * 40, (FROM, PREV_AT), PRESS_AT + 130)        # the plain restart
+        self.ad.begin(TO, ("d" * 40, PRESS_AT + 130), START_AT)         # then the launch
+        self.append(self.line())
+        self.decide()
+        self.assertNothing()
+
     def journal_reset(self):
         open(self.journal, "wb").close()
         self.ad.cursor = self.ad._journal_stat()
