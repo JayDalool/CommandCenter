@@ -412,20 +412,52 @@ class MessageRequests(unittest.TestCase):
                 self.refused(403, self.daemon.task_create, self.request(msg["id"]), self.lead, self.tokens["gyst"])
         self.assertEqual(self.tasks.list(project="gyst"), [])
 
-    def test_a_long_message_is_not_filed_when_a_question_was_open_on_arrival(self):
+    def send_with(self, needs, text, project="gyst"):
         import asyncio
 
-        needs = {"needs": [{"project": "gyst", "kind": "questions", "ref": "GYST-1"}]}
-        with mock.patch.object(self.daemon, "state", return_value=needs):
-            held = asyncio.run(self.daemon.chat_send("gyst", {"text": self.source}, "jay", verified_jay=True))["message"]
-            other = asyncio.run(self.daemon.chat_send("commandcenter", {"text": self.source}, "jay",
-                                                       verified_jay=True))["message"]
+        with mock.patch.object(self.daemon, "state", return_value={"needs": needs}):
+            return asyncio.run(self.daemon.chat_send(project, {"text": text}, "jay", verified_jay=True))["message"]
+
+    def test_a_clear_request_files_once_while_a_gate_a_task_and_an_action_are_open(self):
+        needs = [{"project": "gyst", "kind": "gate", "ref": "GYST-7", "gate": "plan"},
+                 {"project": "gyst", "kind": "ticket", "ref": "GYST-8"},
+                 {"project": "gyst", "kind": "action", "ref": "pane-1"}]
+        msg = self.send_with(needs, self.source)
+        self.assertEqual(self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+        self.assertEqual(len(self.tasks.list(project="gyst")), 1)
+
+    def test_a_request_is_refused_while_a_question_is_open_in_its_project_only(self):
+        needs = [{"project": "gyst", "kind": "questions", "ref": "GYST-1"}]
+        held = self.send_with(needs, self.source)
+        other = self.send_with(needs, self.source, "commandcenter")
         self.refused(403, self.daemon.task_create, self.request(held["id"]), self.lead, self.tokens["gyst"])
-        # A question open in another project says nothing about this message.
         self.assertEqual(self.daemon.task_create(self.request(other["id"], "commandcenter"),
                                                  self.daemon.lead_actor("commandcenter"),
                                                  self.tokens["commandcenter"])["status"], "INBOX")
         self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_a_request_naming_an_open_items_key_or_pr_is_refused_in_any_case(self):
+        needs = [{"project": "gyst", "kind": "gate", "ref": "GYST-210", "pr": "#45"}]
+        for text in ("approve the plan for GYST-210", "please approve the plan for gyst-210 now",
+                     "merge pr #45 when it is ready"):
+            with self.subTest(text=text):
+                msg = self.send_with(needs, text)
+                self.refused(403, self.daemon.task_create, self.request(msg["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_a_request_naming_a_ticket_with_nothing_open_still_files(self):
+        needs = [{"project": "gyst", "kind": "gate", "ref": "GYST-210"}]
+        msg = self.send_with(needs, "add a hint like the one in GYST-21")
+        self.assertEqual(self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+
+    def test_an_unreadable_state_refuses(self):
+        import asyncio
+
+        with mock.patch.object(self.daemon, "state", side_effect=RuntimeError("down")):
+            msg = asyncio.run(self.daemon.chat_send("gyst", {"text": self.source}, "jay", verified_jay=True))["message"]
+        self.refused(403, self.daemon.task_create, self.request(msg["id"]), self.lead, self.tokens["gyst"])
 
     def test_a_four_word_request_with_nothing_open_still_files_once(self):
         import asyncio

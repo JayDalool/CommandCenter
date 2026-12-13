@@ -198,16 +198,25 @@ class LeadChat:
         return {"ok": True, "message": msg, "delivery": delivery}
 
     def _may_be_request(self, conv, text):
-        """CC-093: decided once, when the message arrives, and stored as the direct-jay ref. A message is not a
-        candidate for a backlog ticket while anything is open for Jay in that project (it may be his answer), nor when
-        it is under four words ("1", "approve it", "do it": answers, not requests). A word list would miss the next
-        phrasing; an open need or a length does not."""
-        if len(str(text or "").split()) < 4:
+        """CC-093: decided once, when the message arrives, and stored as the direct-jay ref. Refused when it is under
+        four words ("1", "approve it": answers, not requests); when the project has an open question for Jay; or
+        when it names the ticket key or PR of any open need in the project, in any letter case ("approve the plan
+        for GYST-210"). Other open gates, tasks and actions do not block a request. If the state cannot be read,
+        refuse."""
+        text = str(text or "")
+        if len(text.split()) < 4:
             return False
         try:
-            return not any(n.get("project") == conv for n in self.state().get("needs") or [])
+            needs = [n for n in self.state().get("needs") or [] if n.get("project") == conv]
         except Exception:  # noqa: BLE001
-            return False  # cannot tell what is open: treat it as an answer
+            return False
+        if any(n.get("kind") == "questions" for n in needs):
+            return False
+        for n in needs:
+            for ref in (n.get("ref"), n.get("pr")):
+                if ref and re.search(rf"(?<![A-Za-z0-9-]){re.escape(str(ref))}(?![A-Za-z0-9])", text, re.I):
+                    return False
+        return True
 
     async def deliver_to_lead(self, conversation, text, *, via="slack", ref=None, author="jay", verified_jay=False,
                               top_level=False):
