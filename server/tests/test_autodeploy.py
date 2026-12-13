@@ -771,6 +771,10 @@ class Flow(Base):
                 raise RuntimeError("no")
             return ""
         if args[0] == "rev-list":
+            # CC-128 M1: `from..<main at the press>` lists what that older main contained, when a test set it.
+            upto = args[1].split("..")[-1]
+            if upto in getattr(self, "covered_by", {}):
+                return "\n".join(self.covered_by[upto])
             return "\n".join(self.range)
         return self.origin
 
@@ -1239,14 +1243,14 @@ class Flow(Base):
 
     # -- CC-128 round 3 (P1): the ID is stored before the delivery; a failed store sends nothing, a failed delivery
     # gives the older press back
-    def real_daemon(self, send, lid="b" * 32):
+    def real_daemon(self, send, lid="b" * 32, on=False):
         from ccd import daemon
         s = mock.Mock()
         s._go_live_locks = {}
         s.cfg = {"projects": [{"key": "commandcenter"}]}
         s._go_live_blocked.return_value = None
         s.go_live_review.return_value = {"approves": []}
-        s._auto_deploy_on.return_value = False
+        s._auto_deploy_on.return_value = on
         s.night = None
         s._to_coordinator = send
         s._autodeploy.return_value = self.ad
@@ -1255,9 +1259,9 @@ class Flow(Base):
             setattr(s, n, getattr(daemon.Daemon, n).__get__(s))
         return s
 
-    def real_press(self, send, lid="b" * 32):
+    def real_press(self, send, lid="b" * 32, on=True):
         from ccd import daemon
-        s = self.real_daemon(send, lid)
+        s = self.real_daemon(send, lid, on)
         return lambda: asyncio.run(daemon.Daemon.act_go_live(s, "commandcenter", developer=True, keys=[]))
 
     # -- CC-128 fix 1: one press at a time; a second press while one is being delivered is refused at once
@@ -1393,9 +1397,13 @@ class Flow(Base):
 
     def test_a_press_delivered_whose_audit_row_failed_leaves_neither_the_older_nor_its_own_id_recording(self):
         # B was stored and delivered, its audit row never landed: A's ID is replaced and B's has no press behind it.
+        # B is stored 30 s after A (inside the 60 s look-back) and before the launch context, so only the count and
+        # the "own row" rule can refuse it, not the ID's own window (security read L5).
         async def send(*a):
             return "lead"
+        self.clock.t = PRESS_AT + 30
         self.real_press(send)()
+        self.clock.t = START_AT
         self.run_release(launch="b" * 32)
         self.assertNothing("press is not on record")
         self.run_release(launch=self.launch_id)
@@ -1413,6 +1421,87 @@ class Flow(Base):
                 self.real_press(send)()
         self.assertEqual(sent, [])
         self.assertEqual(self.run_release()["recorded"], self.keys[:2])    # A is the only press that happened
+
+
+    # -- CC-128 round 7 (security read f70b9a4)
+    def stored_main(self, main):
+        self.store.put(autodeploy.LAUNCH_KEY, dict(self.store.get(autodeploy.LAUNCH_KEY)[0], main=main))
+
+    def test_the_press_stores_the_main_ccd_knew_with_the_id_and_none_when_it_cannot_be_read(self):
+        self.assertEqual(self.store.get(autodeploy.LAUNCH_KEY)[0]["main"], TO)
+        self.origin = "e" * 40
+        self.ad.store_launch_id("c" * 32)
+        self.assertEqual(self.store.get(autodeploy.LAUNCH_KEY)[0]["main"], "e" * 40)
+        self.origin = "not a sha"
+        self.ad.store_launch_id("d" * 32)
+        self.assertIsNone(self.store.get(autodeploy.LAUNCH_KEY)[0]["main"])
+
+    def test_m1_a_ticket_merged_after_the_press_is_not_recorded_and_is_named_in_one_notice(self):
+        later = self.ticket(sha="d" * 40)                 # in the release range, merged after the press
+        old_main = "e" * 40
+        self.covered_by = {old_main: SHAS[:2]}            # the main at the press held only the first two
+        self.stored_main(old_main)
+        self.assertEqual(self.run_release()["recorded"], self.keys[:2])
+        self.assertIsNone((self.pl.work(later)["deploy"] or {}).get("result"))
+        self.assertEqual(sum("Merged after the press" in t for _c, t in self.chat.sent), 1)
+        self.assertIn(later, self.notes())
+
+    def test_m1_when_main_did_not_move_since_the_press_every_ticket_of_the_release_is_recorded(self):
+        later = self.ticket(sha="d" * 40)
+        self.assertEqual(self.run_release()["recorded"], self.keys[:2] + [later])
+
+    def test_m1_a_press_that_could_not_read_main_goes_out_but_records_nothing(self):
+        self.stored_main(None)
+        self.assertEqual(self.run_release()["recorded"], [])
+        self.assertEqual(set(self.deploys().values()), {None})
+        self.assertIn("did not record which main", self.notes())
+
+    def test_l1_a_later_press_without_its_own_audit_row_is_not_authorized_by_an_earlier_pressess_row(self):
+        self.clock.t = PRESS_AT + 30                      # B, 30 s after A, whose row (at PRESS_AT) is the only one
+        lid = self.ad.issue_launch_id()
+        self.ad.store_launch_id(lid)
+        self.clock.t = START_AT
+        self.run_release(launch=lid)
+        self.assertNothing("press is not on record")
+
+    def test_l3_with_the_policy_off_a_store_failure_still_sends_the_press_without_an_id(self):
+        sent = []
+
+        async def send(project, kind, text, data):
+            sent.append(text)
+            return "lead"
+        with mock.patch.object(self.store, "put", side_effect=OSError("disk")):
+            r = self.real_press(send, on=False)()
+        self.assertTrue(r["ok"])
+        self.assertEqual(len(sent), 1)
+        self.assertNotIn("LAUNCH ID", sent[0])
+        self.assertNotIn("b" * 32, sent[0])
+
+    def test_cancelling_a_press_while_it_is_being_sent_frees_the_lock_and_gives_the_older_id_back(self):
+        from ccd import daemon
+        before = self.store.get(autodeploy.LAUNCH_KEY)[0]
+        sent = []
+
+        async def go():
+            started = asyncio.Event()
+
+            async def send(project, kind, text, data):
+                sent.append(text)
+                if len(sent) == 1:
+                    started.set()
+                    await asyncio.sleep(60)            # held until it is cancelled
+                return "lead"
+            s = self.real_daemon(send)
+            first = asyncio.ensure_future(daemon.Daemon.act_go_live(s, "commandcenter", developer=True, keys=[]))
+            await asyncio.wait_for(started.wait(), 5)
+            first.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(first, 5)
+            return await asyncio.wait_for(daemon.Daemon.act_go_live(s, "commandcenter", developer=True, keys=[]), 5)
+        self.assertTrue(asyncio.run(go())["ok"])
+        self.assertEqual(len(sent), 2)
+        # the second press stored its own ID; the cancelled one restored the older record first (no id of the first)
+        self.assertNotEqual(self.store.get(autodeploy.LAUNCH_KEY)[0]["id"], before["id"])
 
     def journal_reset(self):
         open(self.journal, "wb").close()

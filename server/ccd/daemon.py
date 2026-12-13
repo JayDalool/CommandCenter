@@ -2111,13 +2111,17 @@ class Daemon(LeadChat, HqDaemon):
     def _keep_launch_id(self, project, launch_id):
         """Store the press's ID BEFORE the message goes out (CC-128 round 3, P1) and return the older press's record
         (kept in memory for _restore_launch_id). If it cannot be stored the press is refused here, so no press can be
-        delivered without its ID on record and an older press never looks like the only one."""
+        delivered without its ID on record and an older press never looks like the only one. Returns (the ID to
+        send, the older record). With the auto-deploy policy off (or unreadable) a store failure only drops the ID:
+        the press still goes out and records nothing, which the press count already guarantees."""
         if launch_id is None or project != autodeploy_mod.PROJECT:
-            return None
+            return None, None
         try:
             ad = self._autodeploy()
-            return ad.store_launch_id(launch_id) if ad is not None else None
+            return (launch_id, ad.store_launch_id(launch_id)) if ad is not None else (None, None)
         except Exception as e:  # noqa: BLE001
+            if not self._auto_deploy_on():
+                return None, None
             raise ActionError(503, "Go Live could not be recorded, nothing was sent") from e
 
     def _restore_launch_id(self, project, launch_id, prior):
@@ -4710,12 +4714,14 @@ class Daemon(LeadChat, HqDaemon):
         pending = [k for k in shown if k in open_now]
         skipped = [{"key": k, "reason": "its live-deploy gate is no longer open"} for k in shown if k not in open_now]
         launch_id = self._issue_launch_id(project)
-        text = self._go_live_text(project, pending, launch_id)
         self._broker("go_live.approve", project, ("Go Live: " + (", ".join(pending) or "none"))[:200])
         # The coordinator must be reachable before anything is approved: no approval without the message. Every
         # check that can refuse (409) runs before it; after it, a ticket that cannot be approved (its gate moved
         # since the page loaded) is reported in `errors` and never undoes the others.
-        prior = self._keep_launch_id(project, launch_id)     # before the message: a store failure sends nothing
+        # Before the message: with the policy on, a store failure sends nothing. With it off a press that records
+        # nothing is all the policy asks for, so the press goes out without an ID (CC-128 security read, L3).
+        launch_id, prior = self._keep_launch_id(project, launch_id)
+        text = self._go_live_text(project, pending, launch_id)
         try:
             name = await self._to_coordinator(project, "go-live", text, {"approved": pending})
         except BaseException:
