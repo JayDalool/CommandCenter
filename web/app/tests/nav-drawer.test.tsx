@@ -55,7 +55,7 @@ describe("Classic navigation drawer", () => {
     await show("#/needs");
     fireEvent.click(btn());
     await act(async () => { window.dispatchEvent(new Event("cc:new-task")); });
-    expect(screen.getByRole("dialog")).toBeTruthy();
+    expect(screen.getByRole("dialog", { name: /new task/i })).toBeTruthy();
     fireEvent.keyDown(window, { key: "Escape" });
     expect(shell().classList.contains("is-nav-open")).toBe(true);
   });

@@ -977,6 +977,11 @@ class TaskStore:
                                "WHERE kind = ? ORDER BY id DESC LIMIT ?", (kind, limit))
         return [{"id": r[0], "at": r[1], "actor": r[2], "via": r[3], "jayMessageId": r[4],
                  "kind": r[5], "body": json.loads(r[6])} for r in rows]
+    def budget_releases(self, week):
+        # CC-086: a new release replaces the prior release on its own line, even if another line was released after it.
+        return {(r["scope"], r["key"]): r for (body,) in self.db.execute(
+            "SELECT body FROM budget_changes WHERE kind='release' AND json_extract(body, '$.week')=? ORDER BY id",
+            (week,)) for r in (json.loads(body),)}
 
     def latest_budget_change(self, kind="settings"):
         return next(iter(self.list_budget_changes(kind, limit=1)), None)

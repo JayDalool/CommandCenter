@@ -56,12 +56,40 @@ test.describe("390px", () => {
     await open(page, "needs");
     await page.getByRole("button", { name: "Open navigation" }).click();
     await page.keyboard.press("Control+k");
-    await expect(page.getByRole("dialog")).toBeVisible();
+    const palette = page.getByRole("dialog", { name: "Command palette" });
+    await expect(palette).toBeVisible();
     await page.keyboard.press("Escape");
-    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(palette).toHaveCount(0);
     await expect(page.locator(".rail")).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(page.locator(".rail")).toBeHidden();
+  });
+
+  test("CC-137: modal navigation keeps focus and Escape leaves the ticket open", async ({ page }) => {
+    await open(page, "tasks/SV-056");
+    await page.getByRole("button", { name: "Open navigation" }).click();
+    const drawer = page.getByRole("dialog", { name: "Navigation", exact: true });
+    const close = drawer.getByRole("button", { name: "Close navigation" });
+    const commands = drawer.getByRole("button", { name: /Commands/ });
+    await expect(drawer).toHaveAttribute("aria-modal", "true");
+    await expect(drawer.getByRole("link", { name: /Dashboard/ })).toBeFocused();
+    await expect(page.locator(".shell > .main")).toHaveAttribute("inert", "");
+    await close.focus();
+    await page.keyboard.press("Shift+Tab");
+    await expect(commands).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(close).toBeFocused();
+    const escaped = await page.locator("#main").evaluate((main) => {
+      main.focus();
+      return document.activeElement === main;
+    });
+    expect(escaped).toBe(false);
+
+    await page.keyboard.press("Escape");
+    await expect(drawer).toHaveCount(0);
+    await expect(page).toHaveURL(/#\/tasks\/SV-056$/);
+    await expect(page.getByRole("button", { name: "Open navigation" })).toBeFocused();
+    await expect(page.locator(".shell > .main")).not.toHaveAttribute("inert", "");
   });
 
   test("c2: Needs You shows every item in full", async ({ page }) => {
@@ -112,4 +140,13 @@ test("c5: at 1280 the button is hidden and the rail stays", async ({ page }) => 
     await expect(page.getByRole("button", { name: "Open navigation" })).toBeHidden();
     await expect(page.locator(".rail")).toBeVisible();
   }
+});
+
+test("CC-137: desktop Escape still closes the ticket", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await open(page, "tasks/SV-056");
+  await expect(page.locator(".rail")).toBeVisible();
+  await expect(page.getByRole("dialog", { name: "Navigation", exact: true })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(page).toHaveURL(/#\/tasks$/);
 });

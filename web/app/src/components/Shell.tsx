@@ -56,7 +56,7 @@ export function useTick(ms = 1000) {
   useEffect(() => { const t = setInterval(() => set((n) => n + 1), ms); return () => clearInterval(t); }, [ms]);
 }
 
-function Rail() {
+function Rail({ closeDrawer }: { closeDrawer?: () => void }) {
   const route = useRoute();
   const collapsed = usePrefs((p) => p.railCollapsed);
   const counts = useSelector(app.store, (d) => ({
@@ -70,9 +70,12 @@ function Rail() {
     tasks: <span className="nav-n">{counts.tasks || ""}</span>,
     activity: counts.alerts ? <span className="nav-n is-warn" title="unacknowledged alerts">{counts.alerts}</span> : null,
   };
-  return <aside className="rail" id={RAIL_ID} aria-label="Navigation">
+  return <aside className="rail" id={RAIL_ID} aria-label="Navigation"
+    role={closeDrawer ? "dialog" : undefined} aria-modal={closeDrawer ? true : undefined}>
     <div className="brand"><span className="brand-mark" aria-hidden><i /><i /><i /><i /></span>
-      <span className="brand-name">Command Center</span></div>
+      <span className="brand-name">Command Center</span>
+      {closeDrawer && <button type="button" className="btn is-quiet is-sm nav-close" onClick={closeDrawer}
+        aria-label="Close navigation">×</button>}</div>
     <nav className="nav" aria-label="Screens">
       {NAV.map((s) => <a key={s.id} href={href(s.id)} aria-current={current === s.id ? "page" : undefined}
         aria-keyshortcuts={s.key} title={`${s.label} (${s.key})`}>
@@ -142,14 +145,14 @@ export function OfflineBanner() {
   </div>;
 }
 
-export function FreshnessBar({ always = false }: { always?: boolean }) {
+export function FreshnessBar({ always = false, inert = false }: { always?: boolean; inert?: boolean }) {
   useTick(1000);
   const st = useSelector(app.store, (d) => d.state);
   const conn = useSelector(app.store, (d) => d.conn, shallowEqual);
   const rows = useMemo(() => freshness(st, conn, nowS()), [st, conn, Math.floor(Date.now() / 1000)]);
   // Diagnostics stay out of the way until they matter: the line shows only while a source is stale or down.
   if (!always && rows.every((r) => r.state === "live" || r.state === "off")) return null;
-  return <footer className="statusline" aria-label="Source freshness">
+  return <footer className="statusline" aria-label="Source freshness" inert={inert}>
     {rows.map((r: FreshRow) => <span key={r.id} className={`sl-seg is-${r.state}`} title={r.detail}>
       <b>{r.label}</b><span className="sl-state">{r.state}</span>
       {r.ageS != null && <span>{dur(r.ageS)}</span>}</span>)}
@@ -227,13 +230,35 @@ export function AppShell({ children, flush = false, bare = false, chrome = "full
   }, [navOpen]);
   useEffect(() => {
     if (!navOpen) return;
-    const onEsc = (e: KeyboardEvent) => {
-      // Same rule as the shell keys above: the palette and every dialog own Escape while they are open (CC-135).
-      if (e.key !== "Escape" || document.querySelector("[role=dialog]")) return;
-      e.preventDefault(); setNavOpen(false);
+    // Match phone.css so a resize never leaves the desktop page inert.
+    const phone = window.matchMedia?.("(max-width: 760px)");
+    const onResize = () => { if (phone && !phone.matches) setNavOpen(false); };
+    const onDrawerKey = (e: KeyboardEvent) => {
+      const rail = document.getElementById(RAIL_ID);
+      if (!rail || document.querySelector(`[role=dialog]:not(#${RAIL_ID})`)) return;
+      // CC-137: handle Escape before the ticket's window listener sees the same key.
+      if (e.key === "Escape") {
+        e.stopImmediatePropagation();
+        e.preventDefault();
+        setNavOpen(false);
+      } else if (e.key === "Tab") {
+        const items = [...rail.querySelectorAll<HTMLElement>("a[href], button:not([disabled])")]
+          .filter((item) => item.getClientRects().length > 0 && item.tabIndex >= 0);
+        const first = items[0], last = items.at(-1);
+        const active = document.activeElement;
+        if (!rail.contains(active) || active === (e.shiftKey ? first : last)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first)?.focus();
+        }
+      }
     };
-    window.addEventListener("keydown", onEsc);
-    return () => window.removeEventListener("keydown", onEsc);
+    onResize();
+    phone?.addEventListener("change", onResize);
+    window.addEventListener("keydown", onDrawerKey, true);
+    return () => {
+      phone?.removeEventListener("change", onResize);
+      window.removeEventListener("keydown", onDrawerKey, true);
+    };
   }, [navOpen]);
   const railCollapsed = usePrefs((p) => p.railCollapsed);
   const wsFocus = usePrefs((p) => p.wsFocus);
@@ -246,30 +271,30 @@ export function AppShell({ children, flush = false, bare = false, chrome = "full
   const [Frame] = useState(() => hqFrameLoaded ?? HqFrameLazy);
   const banners = <><UpdatedBanner /><OfflineBanner /></>;
   const screen = <main id="main" className={`screen${flush ? " is-flush" : ""}`} tabIndex={-1}>{children}</main>;
-  const overlays = <>
-    {!bare && <FreshnessBar />}
+  const overlays = (drawerModal = false) => <>
+    {!bare && <FreshnessBar inert={drawerModal} />}
     <Toast />
     {palette && <CommandPalette onClose={() => setPalette(false)} onNewTask={() => { setPalette(false); setNewProject(undefined); setNewTask(true); }} />}
     {newTask && <NewTicket onClose={() => setNewTask(false)} defaults={newProject ? { project: newProject } : undefined} />}
     {unlock && <UnlockDialog onClose={() => setUnlock(false)} />}
   </>;
   const classic = <NavDrawerContext.Provider value={navCtx}><div className={`shell${noChrome ? " is-bare" : ""}${chrome === "dash" ? " is-dash" : ""}${railCollapsed ? " is-rail-mini" : ""}${navOpen ? " is-nav-open" : ""}`}>
-    <a className="sr" href="#main">Skip to content</a>
-    {!noChrome && <Rail />}
+    <a className="sr" href="#main" inert={navOpen}>Skip to content</a>
+    {!noChrome && <Rail closeDrawer={navOpen ? () => setNavOpen(false) : undefined} />}
     {!noChrome && <div className="nav-veil" onClick={() => setNavOpen(false)} aria-hidden />}
-    <div className="main">
+    <div className="main" inert={navOpen}>
       {!noChrome && chrome !== "dash" && <TopBar />}
       {banners}
       {screen}
     </div>
-    {overlays}
+    {overlays(navOpen)}
   </div></NavDrawerContext.Provider>;
   // The HQ preview puts its own frame around the same screen. Pop-outs have no frame in either mode. Workspace Focus
   // keeps the frame mounted with its chrome hidden, so the screen (and every live terminal in it) is not remounted.
   if (ui !== "hq" || bare) return classic;
   return <HqBoundary fallback={classic}>
     <Suspense fallback={null}><Frame dash={chrome === "dash"} focus={focus} banners={banners}
-      screen={<ScreenMark>{screen}</ScreenMark>} overlays={overlays} /></Suspense>
+      screen={<ScreenMark>{screen}</ScreenMark>} overlays={overlays()} /></Suspense>
   </HqBoundary>;
 }
 
