@@ -72,6 +72,13 @@ class Switch:
         return self.signer(f"auto-deploy-link|{int(row_id)}|{summary}")
 
     @staticmethod
+    def next_seq(summary):
+        """The number the row after `summary` must carry. The row format holds at most 9 digits, so past the limit it
+        wraps to 1: a planted seq=999999999 row must not make Jay's next press unreadable (CC-128 review)."""
+        n = Switch._seq_of(summary) + 1
+        return n if n <= 999_999_999 else 1
+
+    @staticmethod
     def _seq_of(summary):
         m = SWITCH_RE.fullmatch(summary or "")
         return int(m.group(2)) if m else 0
@@ -100,7 +107,7 @@ class Switch:
             if not m or actor != SWITCH_ACTOR or not verified or status != 200:
                 return off(f"audit row {rid} is not a switch row Jay made")
             state, seq, at, row_prev, sig = m.group(1) == "on", int(m.group(2)), int(m.group(3)), m.group(4), m.group(5)
-            want_seq, want_prev = (self._seq_of(before[4]) + 1, self._link(before[0], before[4])) if before else (1, GENESIS)
+            want_seq, want_prev = (self.next_seq(before[4]), self._link(before[0], before[4])) if before else (1, GENESIS)
             if seq != want_seq or not hmac.compare_digest(row_prev, want_prev):
                 return off(f"audit row {rid} is out of order")
             if abs(float(row_at) - at) > 5:
@@ -136,7 +143,7 @@ class Switch:
             return cur
         newest = self.audit.db.execute("SELECT id, summary FROM audit_events WHERE method=? ORDER BY id DESC LIMIT 1",
                                        (METHOD,)).fetchone()
-        seq, prev = (self._seq_of(newest[1]) + 1, self._link(newest[0], newest[1])) if newest else (1, GENESIS)
+        seq, prev = (self.next_seq(newest[1]), self._link(newest[0], newest[1])) if newest else (1, GENESIS)
         at = int(self.audit.clock())
         sig = self.signer(self.message(seq, on, SWITCH_ACTOR, at, prev))
         try:

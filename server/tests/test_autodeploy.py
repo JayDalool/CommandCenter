@@ -131,6 +131,15 @@ class SwitchTests(Base):
                         accepted += 1
         self.assertEqual(accepted, 0)
 
+    def test_a_planted_row_with_the_largest_number_does_not_make_one_press_fail(self):
+        # seq has at most 9 digits; the next number after 999999999 wraps to 1 so the first press is confirmed.
+        for want in (False, True):
+            self.setUp()
+            self._plant("auto-deploy on seq=999999999 at=10 prev=" + autodeploy.GENESIS + " sig=" + "f" * 64, actor="x")
+            self.assertEqual(self.switch.turn(want)["on"], want)
+            self.assertEqual(self.switch.read(full=True)["on"], want)
+            self.assertIsNone(self.switch.read(full=True)["invalid"])
+
     def test_off_over_a_stray_row_writes_a_signed_off_that_survives_the_stray_rows_removal(self):
         self.switch.turn(True)
         self._plant("stray", actor="x")                                     # a stray row over Jay's signed On
