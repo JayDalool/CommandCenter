@@ -1232,7 +1232,7 @@ class PinnedPr(Automation):
         self.step("role", {"role": "planner", "session": f"inv-{number}"}, "agent:planner")
         # CC-082: Command Center has approval tiers; with no tier an APPROVE is Tier 2 and waits for Jay, so these
         # lanes (which test PR pinning, not the plan gate) record a Tier 1 on a plan that names a plain, ordinary path.
-        tiered = project == "commandcenter"
+        tiered = bool(registry.pipeline_of(project).get("plan_tiers"))
         # CC-082: ccd reads the project's folders from its git checkout at review time. A test must not depend on this
         # machine's checkout (CI has none, so every Tier 1 was refused and the lane never reached Build), so say which
         # folders exist.

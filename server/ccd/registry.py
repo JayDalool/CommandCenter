@@ -72,7 +72,8 @@ PROJECTS = {
                       # CC-071: a CC ticket may be linked (by the lead or Jay) to a PR in these other repos.
                       "link_repos": ("JayDalool/jay-dev",),
                       # The only project that may auto-merge, and only its tests and docs (merge_policy.ALLOW).
-                      "pipeline": {"merge": "low-risk", "plan_tiers": True, "tier1_exts": TIER1_EXTS,
+                      # CC-156: plan_tiers is off by Owner decision. The intake small-ticket floor (pipeline._small_tier2_trigger) runs only while it is on.
+                      "pipeline": {"merge": "low-risk", "plan_tiers": False, "tier1_exts": TIER1_EXTS,
                           "tier1_folders": TIER1_FOLDERS["commandcenter"], "tier1_not": TIER1_NOT["commandcenter"],
                           "tier2_paths": (
                           # The D-007 rails, then agent permissions, CI and the agent instruction files (Jay, q218).
@@ -83,7 +84,8 @@ PROJECTS = {
                           "docs/adr/0010-recovery-delegation.md", "docs/decisions/D-058.md")}},
     "gyst":          {"name": "GYST / LifeOps",   "prefix": "GYST", "legacy": (),
                       "root": "/srv/server/repos/gyst-lifeops",     "github": "JayDalool/gyst-lifeops",
-                      "pipeline": {"merge": "owner", "plan_tiers": True, "tier1_exts": TIER1_EXTS,
+                      # CC-156: plan_tiers is off by Owner decision. The intake small-ticket floor (pipeline._small_tier2_trigger) runs only while it is on.
+                      "pipeline": {"merge": "owner", "plan_tiers": False, "tier1_exts": TIER1_EXTS,
                           "tier1_folders": TIER1_FOLDERS["gyst"], "tier1_not": TIER1_NOT["gyst"],
                           "tier2_paths": (
                           # Migrations, agent permissions and the D-005 data, auth and crypto paths (Jay, q218).
@@ -111,7 +113,8 @@ PROJECTS = {
 # open question for Jay, a plan waiting on his approval or a blocker only he can clear (Pipeline.held). Every
 # other ticket goes ahead. Lawyer tasks (needs:legal, type LEGAL) and sign-offs on finished work do not hold.
 # Implementation lanes and investigations: no limit per project (Jay, 2026-11-26: every task can run at once).
-# plan_tiers / tier1_exts / tier2_paths (CC-082, GYST and Command Center only, never in PIPELINE_DEFAULTS): the technical reviewer
+# plan_tiers / tier1_exts / tier2_paths (CC-082, GYST and Command Center only, never in PIPELINE_DEFAULTS). CC-156: plan_tiers is
+# off by Owner decision, so none of this applies until it is turned on again. While on, the technical reviewer
 # records Tier 1 or 2 at plan review. Tier 2 opens Jay's plan gate; Tier 1 goes straight to build. tier2_paths is the
 # floor: a ticket whose plan touches one of them can never be Tier 1. D-005 and D-007 stand; Jay's list is questions
 # 204 and 218. A project without plan_tiers is untouched (SamVision, MyFamilyExpenses, GauzeMate).
