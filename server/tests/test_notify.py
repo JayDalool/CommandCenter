@@ -1971,6 +1971,26 @@ class RequestCandidates(unittest.TestCase):
     def test_an_oversized_whole_number_ts_is_delivered_but_not_a_candidate(self):
         self.assertFalse(self.send(ts=10 ** 400))
 
+    def test_a_replay_after_500_newer_events_and_a_restart_is_delivered_but_not_a_candidate(self):
+        n, d, _, _ = make(clock=lambda: self.NOW, settings={"slack": True}, conf={"channels": {"gyst": "gyst"}})
+        n._ids = {"gyst": "C_GYST"}
+
+        def ev(i):
+            return {"event": {"type": "message", "user": JAY, "text": f"Please add export button {i}",
+                              "channel": "C_GYST", "client_msg_id": f"m{i}", "ts": f"{self.NOW - 100 + i / 100:.6f}"}}
+        run(n.on_slack(ev(0)))
+        self.assertTrue(d.top_levels[-1])
+        for i in range(1, 502):                    # pushes m0 out of the 500 most recent seen events
+            run(n.on_slack(ev(i)))
+        n2 = notify.Notifier(d, {"ntfy_url": "https://ntfy.sh/topic-abcdef", "notify": {"slack": {
+            "jay_member_id": JAY, "channels": {"gyst": "gyst"}}}}, slack=FakeSlack(), clock=lambda: self.NOW,
+            ntfy=lambda *a, **k: None, env_path=os.path.join(tempfile.mkdtemp(), "none.env"))
+        n2._ids = {"gyst": "C_GYST"}
+        before = len(d.delivered)
+        run(n2.on_slack(ev(0)))                    # Slack redelivers the oldest message inside the hour
+        self.assertEqual(len(d.delivered), before + 1)
+        self.assertFalse(d.top_levels[-1])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -113,6 +113,9 @@ _TOP_LEVEL = contextvars.ContextVar("cc_slack_top_level", default=False)
 # new chat id and could file a second ticket. Only a message that is fresh when it arrives may be a request.
 REQUEST_MAX_AGE_S = 3600
 REQUEST_MAX_FUTURE_S = 60
+# CC-093: channel:ts of every request candidate, pruned by age (not count): 500 newer messages inside the hour push an
+# event out of seen_events, and its replay would still look fresh and could become a second ticket.
+CANDIDATES_KEY = "notify:candidates"
 
 
 def _has_quote_block(blocks):
@@ -1604,7 +1607,17 @@ class Notifier:
         except (TypeError, ValueError, OverflowError):   # OverflowError: a whole-number ts too big for a float
             age = None   # no readable ts: cannot show it is fresh, so it is not a request
         fresh = age is not None and -REQUEST_MAX_FUTURE_S <= age <= REQUEST_MAX_AGE_S
-        token = _TOP_LEVEL.set(bool(fresh and not quotes_others(ev) and (not thread or thread == ev.get("ts"))))
+        candidate = bool(fresh and not quotes_others(ev) and (not thread or thread == ev.get("ts")))
+        if candidate:
+            cand_key, now = f"{cid}:{ev.get('ts')}", self.clock()
+            cands = {k: t for k, t in (self.store.get(CANDIDATES_KEY, {})[0] or {}).items()
+                     if now - t <= REQUEST_MAX_AGE_S + REQUEST_MAX_FUTURE_S}
+            if cand_key in cands:
+                candidate = False          # the same message again: it already had its chance to be a request
+            else:
+                cands[cand_key] = now
+            self.store.put(CANDIDATES_KEY, cands)    # written before the delivery, so a crash cannot allow a replay
+        token = _TOP_LEVEL.set(candidate)
         try:
             result = await self.handle_reply(cid, item, text)
         finally:
