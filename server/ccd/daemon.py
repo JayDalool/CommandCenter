@@ -2094,15 +2094,19 @@ class Daemon(LeadChat, HqDaemon):
         return text
 
     def _issue_launch_id(self, project):
-        """A new launch ID for this Go Live press (CC-128), or None: no ID only costs the automatic records. Not stored
+        """A new launch ID for this Go Live press (CC-128), or None when ccd has no auto-deploy; a failure to make
+        one raises 503. Not stored
         yet: _keep_launch_id does that once the coordinator has the text (review P1)."""
         if project != autodeploy_mod.PROJECT:
             return None
         try:
             ad = self._autodeploy()
             return ad.issue_launch_id() if ad is not None else None
-        except Exception:  # noqa: BLE001
-            return None
+        except Exception as e:  # noqa: BLE001
+            # A press that goes out without its ID would record nothing, and an older press's ID would look like the
+            # only one (CC-128): a storage failure, refused before anything is sent. No auto-deploy object at all
+            # (ad is None) is not a failure and still goes out as before.
+            raise ActionError(503, "Go Live could not be recorded, nothing was sent") from e
 
     def _keep_launch_id(self, project, launch_id):
         """Store the press's ID BEFORE the message goes out (CC-128 round 3, P1) and return the older press's record

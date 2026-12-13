@@ -653,14 +653,18 @@ class GoLiveLaunchIdTextTests(unittest.TestCase):
         self.assertEqual(self.text("commandcenter", None), want)
         self.assertNotIn("LAUNCH ID", self.text("gyst", self.LID))
 
-    def test_the_press_issues_an_id_only_for_commandcenter_and_never_fails_the_press(self):
+    def test_the_press_issues_an_id_only_for_commandcenter_and_a_failure_to_make_one_refuses_it(self):
         from ccd import daemon
         stub = mock.Mock()
         stub._autodeploy.return_value.issue_launch_id.return_value = self.LID
         self.assertEqual(daemon.Daemon._issue_launch_id(stub, "commandcenter"), self.LID)
         self.assertIsNone(daemon.Daemon._issue_launch_id(stub, "gyst"))
-        stub._autodeploy.side_effect = RuntimeError("no store")
+        stub._autodeploy.return_value = None                 # no auto-deploy object: the press goes out as before
         self.assertIsNone(daemon.Daemon._issue_launch_id(stub, "commandcenter"))
+        stub._autodeploy.side_effect = RuntimeError("no store")
+        with self.assertRaises(daemon.ActionError) as cm:    # CC-128: a failure to make the ID refuses the press
+            daemon.Daemon._issue_launch_id(stub, "commandcenter")
+        self.assertEqual(cm.exception.status, 503)
 
 
 class GoLivePressStoresIdTests(unittest.IsolatedAsyncioTestCase):
@@ -1318,6 +1322,24 @@ class Flow(Base):
         async def go():
             return [await daemon.Daemon.act_go_live(s, "commandcenter", developer=True, keys=[]) for _ in range(3)]
         self.assertTrue(all(r["ok"] for r in asyncio.run(go())))
+
+    # -- CC-128 fix 2: an ID that cannot be made is a storage failure, not a press without an ID
+    def test_a_press_whose_id_cannot_be_made_is_refused_and_delivers_nothing(self):
+        from ccd import daemon
+        sent = []
+
+        async def send(*a):
+            sent.append(a)
+            return "lead"
+        s = self.real_daemon(send)
+
+        def boom():
+            raise OSError("no entropy")
+        self.ad.issue_launch_id = boom
+        with self.assertRaises(daemon.ActionError) as cm:
+            asyncio.run(daemon.Daemon.act_go_live(s, "commandcenter", developer=True, keys=[]))
+        self.assertEqual(cm.exception.status, 503)
+        self.assertEqual(sent, [])
 
     def test_a_press_whose_id_cannot_be_stored_sends_nothing_and_leaves_the_older_press_valid(self):
         from ccd import daemon
