@@ -524,7 +524,9 @@ class SlackWeb:
         r = self.call("chat.postMessage", body)
         ts = r.get("ts")
         if not (type(ts) is str and TS_RE.fullmatch(ts)):
-            raise SlackError("chat.postMessage: unexpected answer")
+            # Slack said ok, so the message is posted; only its id is unusable. Not a definite failure: a retry
+            # would post a second copy (CC-088).
+            raise SlackError("chat.postMessage: unexpected answer", uncertain=True)
         return r
 
     def upload(self, channel, thread_ts, name, data):
