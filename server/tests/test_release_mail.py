@@ -1368,6 +1368,41 @@ class CodexRound1(PullBase):
         self.tick(MORNING + 60)
         self.assertEqual(len(self.corrections()), 2)
 
+    def send_with_urgent_landing(self, deploy):
+        """A pull's correction email is being sent (MORNING + 20); during that send an urgent approval lands."""
+        post = self.listed()
+        self.assertEqual(self.say(self.g12, thread=post["ts"])["did"], "pulled")
+        real = releasemail.deliver
+        made = []
+
+        def deliver_and_approve(conf, msg):
+            if not made:
+                made.append(self.ticket_n("gyst", 20, "Hotfix login", merge_at=at(18, 6),
+                                          deploy=dict(deploy, env="live", requestedAt=at(18, 6), urgent=True,
+                                                      approvedAt=MORNING + 21)))
+            return real(conf, msg)
+        with mock.patch.object(releasemail, "deliver", deliver_and_approve):
+            self.tick(MORNING + 20)
+        self.assertEqual(len(self.corrections()), 1)
+        return made[0]
+
+    def urgent_added(self):
+        second = self.corrections()
+        self.assertEqual(len(second), 2)
+        body = second[1].get_payload(decode=True).decode()
+        return body.split("Added (urgent, outside the release window)", 1)[1].split("Scheduled", 1)[0]
+
+    def test_c3_an_urgent_approval_during_a_correction_send_is_listed_on_the_next_tick(self):
+        # The send's items were read before the approval existed, so only the next tick can list it (CC-088).
+        urgent = self.send_with_urgent_landing({})
+        self.tick(MORNING + 40)
+        self.assertIn(urgent, self.urgent_added())
+
+    def test_c3_an_urgent_deploy_that_finishes_during_a_correction_send_is_still_listed(self):
+        urgent = self.send_with_urgent_landing({"result": "pass", "deployedAt": MORNING + 25})
+        self.tick(MORNING + 40)
+        self.assertIn(urgent, self.urgent_added())
+
     def test_5_a_list_that_does_not_fit_one_message_says_use_hq_and_pulls_what_the_email_listed(self):
         keys = self.big(60)
         post = self.listed()
