@@ -816,6 +816,28 @@ def resolve_answer(q, a, which="This question", letters=False):
     return a.strip(), None
 
 
+def parse_answers(qs, text):
+    """Jay's reply text against the questions a message showed, in that order: (answers, None) or (None, {did, say}).
+    One function for Slack and for Messages (CC-092) so both accept exactly the same words."""
+    if len(qs) == 1:
+        parts = [text]
+    elif is_recommended(text):
+        parts = [text] * len(qs)       # "recommended" on a message of several: each one's recommended option
+    else:
+        found = dict(re.findall(r"(?m)^\s*(\d{1,2})[.):]\s*(.+?)\s*$", text))
+        parts = [found.get(str(i)) for i in range(1, len(qs) + 1)]
+        if not all(parts):
+            return None, {"did": "answer_incomplete",
+                          "say": f"There are {len(qs)} questions. Reply with numbered lines (1. …, 2. …), one per question."}
+    answers = []
+    for i, (q, a) in enumerate(zip(qs, parts), 1):
+        got, why = resolve_answer(q, a, f"Question {i}" if len(qs) > 1 else "This question", letters=len(qs) > 1)
+        if why:
+            return None, {"did": "answer_invalid", "say": why}
+        answers.append({"id": q["id"], "answer": got})
+    return answers, None
+
+
 def _cut(text, n):
     """Agent text on ONE line of the DM: line breaks collapsed, so it cannot pass a line of its own off as ccd's
     (a "Technical review" or "Reply approve" line); cut at n characters, marked with "…"."""
@@ -1826,23 +1848,9 @@ class Notifier:
             return {"did": "answer_stale",
                     "say": "These questions have changed since this message, so nothing was recorded. Answer the newer "
                            "message, or in CommandCenter." + (f" <{link}|Open it>" if link else "")}
-        qs = [open_[i] for i in qids]
-        if len(qs) == 1:
-            parts = [text]
-        elif is_recommended(text):
-            parts = [text] * len(qs)       # "recommended" on a message of several: each one's recommended option
-        else:
-            found = dict(re.findall(r"(?m)^\s*(\d{1,2})[.):]\s*(.+?)\s*$", text))
-            parts = [found.get(str(i)) for i in range(1, len(qs) + 1)]
-            if not all(parts):
-                return {"did": "answer_incomplete",
-                        "say": f"There are {len(qs)} questions. Reply with numbered lines (1. …, 2. …), one per question."}
-        answers = []
-        for i, (q, a) in enumerate(zip(qs, parts), 1):
-            got, why = resolve_answer(q, a, f"Question {i}" if len(qs) > 1 else "This question", letters=len(qs) > 1)
-            if why:
-                return {"did": "answer_invalid", "say": why}
-            answers.append({"id": q["id"], "answer": got})
+        answers, bad = parse_answers([open_[i] for i in qids], text)
+        if bad:
+            return bad
         return await self._record(key, answers)
 
     async def _record(self, key, answers):
