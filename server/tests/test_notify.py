@@ -1968,6 +1968,9 @@ class RequestCandidates(unittest.TestCase):
         self.assertFalse(self.send(text="Please add this:\n&gt; export the report as csv"))
         self.assertTrue(self.send(text="Please make 5 > 3 comparisons work in the report"))
 
+    def test_an_oversized_whole_number_ts_is_delivered_but_not_a_candidate(self):
+        self.assertFalse(self.send(ts=10 ** 400))
+
 
 if __name__ == "__main__":
     unittest.main()

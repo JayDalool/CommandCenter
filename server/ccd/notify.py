@@ -1601,7 +1601,7 @@ class Notifier:
         # many handler signatures between. Default False, so a path that never sets it is never a request.
         try:
             age = self.clock() - float(ev.get("ts"))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):   # OverflowError: a whole-number ts too big for a float
             age = None   # no readable ts: cannot show it is fresh, so it is not a request
         fresh = age is not None and -REQUEST_MAX_FUTURE_S <= age <= REQUEST_MAX_AGE_S
         token = _TOP_LEVEL.set(bool(fresh and not quotes_others(ev) and (not thread or thread == ev.get("ts"))))
