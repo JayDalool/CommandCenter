@@ -994,6 +994,283 @@ class ReviewedMerge(Base):
         self.assertNotIn(f"intake --parent {child}", msg)
 
 
+class AllowedBy(Base):
+    """CC-117: every recorded merge says who allowed it (`allowedBy`) and the head that merged. A merge nobody
+    allowed, or one whose head GitHub did not give, is flagged once per (ticket, PR, head). Record only: no gate,
+    status or merge decision changes."""
+    A = "JayDalool/SamVisionAI#1"
+    B = "JayDalool/SamVisionAI#2"
+    SHA = "f" * 40
+
+    def prb(self, head):
+        return dict(self.pr(head), ref=self.B)
+
+    def ready(self, confirm=True, head=HEAD, pr=None):
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k, head)
+        self.pl.review(k, "APPROVE", head, "agent:reviewer", session="cr-1", pr=pr or self.pr(head))
+        if confirm:
+            self.pl.confirm(k, "merge", "jay")
+        return k
+
+    def kinds(self, k, kind):
+        return [json.loads(d or "{}") for (d,) in self.pl.db.execute(
+            "SELECT data FROM ticket_events WHERE ticket_id=? AND kind=? ORDER BY id", (self.ts._id_of(k), kind))]
+
+    def flags(self, k):
+        return self.kinds(k, "pipeline.unreviewed_merge")
+
+    def flag_text(self, k):
+        return [e["trigger"] for e in self.ts.get(k)["timeline"] if e["kind"] == "pipeline.unreviewed_merge"]
+
+    def move(self, k):
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="PR merged")
+
+    def merge(self, k, ref=None, head=HEAD):
+        self.move(k)
+        return self.pl.merged(k, ref or self.A, self.SHA, head=head)
+
+    def row(self, k):
+        return self.pl._row(self.ts._id_of(k))["merge"]
+
+    def pinned(self, k, ref, head, sha=None):
+        with mock.patch.object(self.pl, "_pin_of", return_value=ref), \
+                mock.patch.object(self.pl, "pins", return_value={ref.lower(): k}):
+            return self.pl.pin_merged(k, ref, head, sha or self.SHA)
+
+    def assertRecorded(self, k, allowed, head=HEAD):
+        row, ev = self.row(k), self.kinds(k, "pipeline.merged")[-1]
+        self.assertEqual((row["head"], row["allowedBy"]), (head, allowed))
+        self.assertEqual((ev["head"], ev["allowedBy"]), (head, allowed))
+
+    # T1
+    def test_t1_jay_ok_for_this_pr_and_head_is_jay_ui_and_not_flagged(self):
+        k = self.ready()
+        (c,) = [e for e in self.kinds(k, "pipeline.gate_confirmed") if e["gate"] == "merge"]
+        self.assertEqual((c["pr"], c["head"]), (self.A, HEAD))
+        self.merge(k)
+        self.assertRecorded(k, "jay:ui")
+        self.assertEqual(self.flags(k), [])
+
+    def test_t1_a_slack_confirm_is_jay_slack(self):
+        k = self.ready(confirm=False)
+        self.pl.confirm(k, "merge", "jay", via="slack")
+        self.merge(k)
+        self.assertRecorded(k, "jay:slack")
+        self.assertEqual(self.flags(k), [])
+
+    # T2
+    def test_t2_ccd_low_risk_merge_is_not_flagged_and_another_pr_or_head_is_nobody(self):
+        k = self.ready(confirm=False)
+        self.pl.auto_merged(k, HEAD, self.A, "green")
+        self.merge(k)
+        self.assertRecorded(k, "ccd:low-risk")
+        self.assertEqual(self.flags(k), [])
+        for pr_ref, auto_head in ((self.B, HEAD), (self.A, HEAD2)):
+            with self.subTest(pr=pr_ref, head=auto_head):
+                k2 = self.ready(confirm=False)
+                self.pl.auto_merged(k2, auto_head, pr_ref, "green")
+                self.merge(k2)
+                self.assertRecorded(k2, "nobody")
+                self.assertEqual(len(self.flags(k2)), 1)
+
+    # T4
+    def test_t4_a_review_switched_to_another_pr_at_one_head_is_nobody(self):
+        k = self.ready()
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-2", pr=self.prb(HEAD))
+        self.merge(k, self.B)
+        self.assertRecorded(k, "nobody")
+        self.assertEqual(len(self.flags(k)), 1)
+
+    # T5
+    def test_t5_a_confirm_without_a_pr_head_stamp_is_nobody_never_jay(self):
+        # A confirm written before CC-117: merge:<head> is live and the event carries only gate and via. (The audit
+        # trail is append-only, so the old shape is built, not edited.)
+        k = self.ready(confirm=False)
+        tid = self.ts._id_of(k)
+        self.pl.db.execute("UPDATE ticket_work SET confirmed=? WHERE ticket_id=?", (json.dumps([f"merge:{HEAD}"]), tid))
+        self.pl.db.execute("INSERT INTO ticket_events (ticket_id, at, actor, kind, data) VALUES (?, 1.0, 'jay', "
+                           "'pipeline.gate_confirmed', ?)", (tid, json.dumps({"gate": "merge", "via": "ui"})))
+        self.merge(k)
+        self.assertRecorded(k, "nobody")
+        self.assertEqual(len(self.flags(k)), 1)
+        self.assertIn("with no recorded Jay OK for that PR at that head", json.dumps(self.ts.get(k)["timeline"]))
+
+    def test_t5_an_unstamped_confirm_plus_a_stamped_one_for_the_head_is_jay(self):
+        k = self.ready()
+        tid = self.ts._id_of(k)
+        self.pl.db.execute("INSERT INTO ticket_events (ticket_id, at, actor, kind, data) VALUES (?, 1.0, 'jay', "
+                           "'pipeline.gate_confirmed', ?)", (tid, json.dumps({"gate": "merge", "via": "ui"})))
+        self.merge(k)
+        self.assertRecorded(k, "jay:ui")
+        self.assertEqual(self.flags(k), [])
+
+    # T6
+    def test_t6_approved_without_jays_ok_is_nobody_flagged_once(self):
+        k = self.ready(confirm=False)
+        self.merge(k)
+        self.assertRecorded(k, "nobody")
+        (f,) = self.flags(k)
+        self.assertTrue(f["reviewed"])
+        self.pl.merged(k, self.A, self.SHA, head=HEAD)
+        self.assertEqual(len(self.flags(k)), 1)
+
+    # T7
+    def test_t7_jays_ok_for_another_head_is_nobody(self):
+        k = self.ready()
+        self.merge(k, head=HEAD2)
+        self.assertRecorded(k, "nobody", HEAD2)
+        self.assertEqual(len(self.flags(k)), 1)
+
+    # T8
+    def test_t8_no_usable_head_is_unknown_and_flagged(self):
+        for head in (None, "xyz"):
+            with self.subTest(head=head):
+                k = self.ready()
+                self.move(k)
+                self.pl.merged(k, self.A, self.SHA, head=head)
+                row = self.row(k)
+                self.assertEqual((row["head"], row["allowedBy"]), (None, "unknown"))
+                self.assertEqual(len(self.flags(k)), 1)
+                self.assertIn("no head from GitHub", json.dumps(self.ts.get(k)["timeline"]))
+        k = self.approved()
+        self.in_review(k)
+        self.move(k)
+        self.pl.merged(k, self.A, self.SHA)
+        (f,) = self.flag_text(k)
+        self.assertIn("without a recorded approval", f)
+        self.assertIn("no head from GitHub", f)
+        self.assertEqual(len(self.flags(k)), 1)
+
+    # T9
+    def test_t9_a_non_moving_pin_replay_flags_once(self):
+        k = self.approved()
+        self.pl.start(k, f"{k}-x", WT + k, "agent:coordinator")
+        self.pinned(k, self.A, HEAD)
+        self.pinned(k, self.A, HEAD)
+        self.assertEqual(len(self.flags(k)), 1)
+        self.assertEqual(self.status(k), "IN_PROGRESS")
+
+    # T10
+    def test_t10_a_different_case_merged_call_writes_no_second_merge(self):
+        k = self.ready(confirm=False)
+        self.move(k)
+        self.pl.merged(k, "Owner/Repo#5", self.SHA, head=HEAD)
+        n_flags = len(self.flags(k))
+        t, work, events = self.pl.merged(k, "owner/repo#5", self.SHA, head=HEAD.upper())
+        self.assertEqual((work, events), ([], []))
+        self.assertEqual(len(self.kinds(k, "pipeline.merged")), 1)
+        self.assertEqual(self.row(k)["pr"], "Owner/Repo#5")
+        self.assertEqual(len(self.flags(k)), n_flags)
+
+    def test_t10_a_pinned_ref_in_another_case_flags_once(self):
+        k = self.approved()
+        self.pl.start(k, f"{k}-x", WT + k, "agent:coordinator")
+        self.pinned(k, self.A, HEAD)
+        self.pinned(k, self.A.lower(), HEAD.upper())
+        self.assertEqual(len(self.flags(k)), 1)
+
+    # T11
+    def test_t11_another_head_gets_its_own_flag(self):
+        k = self.approved()
+        self.pl.start(k, f"{k}-x", WT + k, "agent:coordinator")
+        self.pinned(k, self.A, HEAD2)
+        self.pinned(k, self.A, HEAD)
+        self.assertEqual([f["head"] for f in self.flags(k)], [HEAD2, HEAD])
+
+    # T12
+    def test_t12_non_moving_then_moving_at_one_pair_keeps_the_first_flag(self):
+        k = self.approved()
+        self.in_review(k)
+        self.pinned(k, self.A, HEAD)                    # no review yet: not moving
+        self.assertEqual(len(self.flags(k)), 1)
+        first = self.flag_text(k)
+        self.passed(k)
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr=self.pr())
+        self.pinned(k, self.A, HEAD)                    # now moving, and nobody OK'd it
+        self.assertEqual(self.status(k), "VERIFYING")
+        self.assertEqual(self.flag_text(k), first)
+        self.assertRecorded(k, "nobody")
+
+    # T13
+    def test_t13_a_pinned_flag_then_an_ordinary_merge_of_the_same_pair_flags_once(self):
+        k = self.approved()
+        self.pl.start(k, f"{k}-x", WT + k, "agent:coordinator")
+        self.pinned(k, self.A, HEAD)
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="PR open")
+        self.move(k)
+        self.pl.merged(k, self.A.lower(), self.SHA, head=HEAD)
+        self.assertEqual(self.row(k)["pr"], self.A.lower())
+        self.assertEqual(len(self.flags(k)), 1)
+
+    # T14
+    def test_t14_a_pinned_moving_merge_with_jays_ok_is_jay_without_a_flag(self):
+        k = self.ready()
+        self.pinned(k, self.A, HEAD)
+        self.assertEqual(self.status(k), "VERIFYING")
+        self.assertRecorded(k, "jay:ui")
+        self.assertEqual(self.flags(k), [])
+
+    def test_t14_a_pinned_moving_merge_without_it_is_nobody_flagged_once_and_a_replay_adds_nothing(self):
+        k = self.ready(confirm=False)
+        self.pinned(k, self.A, HEAD)
+        self.assertEqual(self.status(k), "VERIFYING")
+        self.assertRecorded(k, "nobody")
+        (f,) = self.flags(k)
+        self.assertEqual((f["pr"], f["head"], f["allowedBy"], f["reviewed"]), (self.A, HEAD, "nobody", True))
+        self.assertIn(f"{self.A} merged at {HEAD[:7]} with no recorded Jay OK for that PR at that head",
+                      json.dumps(self.ts.get(k)["timeline"]))
+        self.pinned(k, self.A, HEAD)
+        self.assertEqual((len(self.flags(k)), len(self.kinds(k, "pipeline.merged"))), (1, 1))
+
+    # T16
+    def test_t16_an_evidence_note_cannot_stand_in_for_jays_ok(self):
+        k = self.ready(confirm=False)
+        self.pl.evidence(k, "note", "recovery-merge", "recovery merge by lead", "agent:coordinator")
+        self.merge(k)
+        self.assertRecorded(k, "nobody")
+        self.assertEqual(len(self.flags(k)), 1)
+
+    # T17
+    def test_t17_order_parity_and_no_other_change(self):
+        k = self.ready(confirm=False)
+        tid = self.ts._id_of(k)
+        last = self.pl.db.execute("SELECT MAX(id) FROM ticket_events WHERE ticket_id=?", (tid,)).fetchone()[0]
+        self.move(k)
+        self.pl.merged(k, self.A, self.SHA, head=HEAD)
+        after = [r[0] for r in self.pl.db.execute(
+            "SELECT kind FROM ticket_events WHERE ticket_id=? AND id>? AND kind LIKE 'pipeline.%'", (tid, last))]
+        self.assertEqual(after, ["pipeline.merged", "pipeline.unreviewed_merge"])
+        self.assertEqual(self.status(k), "VERIFYING")
+        self.assertIsNone(self.pl.work(k)["gate"])
+        self.assertFalse([e for e in self.ts.get(k)["timeline"] if e["kind"] == "security"])
+        self.assertRecorded(k, "nobody")
+
+    # T18
+    def test_t18_an_invalid_pinned_head_writes_nothing(self):
+        k = self.ready(confirm=False)
+        before = self.pl.db.execute("SELECT COUNT(*) FROM ticket_events").fetchone()[0]
+        for head in ("main", HEAD[:39], None):
+            self.pinned(k, self.A, head)
+        self.assertEqual(self.pl.db.execute("SELECT COUNT(*) FROM ticket_events").fetchone()[0], before)
+        self.assertEqual(self.status(k), "READY_TO_MERGE")
+
+    # T19
+    def test_t19_confirm_still_refuses_and_only_the_merge_gate_gets_the_stamp(self):
+        k = self.ready(confirm=False)
+        self.refused(403, self.pl.confirm, k, "merge", "agent:coordinator")
+        self.assertEqual(self.kinds(k, "pipeline.gate_confirmed"), [])
+        k2 = self.planned()
+        self.pl.plan_review(k2, "APPROVE", "agent:tech-reviewer", "ok", blast="x", tests=["unit"], session="tr-2")
+        for e in self.kinds(k2, "pipeline.gate_confirmed"):
+            self.assertNotIn("pr", e)
+            self.assertNotIn("head", e)
+        k3 = self.approved()
+        self.refused(409, self.pl.confirm, k3, "merge", "jay")      # no open merge gate: nothing is stamped
+        self.assertEqual(self.kinds(k3, "pipeline.gate_confirmed"), [])
+
+
 class Closing(Base):
     def verified(self, k):
         self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="PR merged")

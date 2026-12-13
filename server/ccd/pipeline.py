@@ -1573,25 +1573,77 @@ class Pipeline:
                              {"pr": pr_ref, "base": base, "target": target, "stage": stage})]
         return self._tx(key, "system:automation", fn)
 
-    def merged(self, key, pr_ref, sha=None):
-        """A linked PR merged (the GitHub poll moved the ticket to VERIFYING): record it, close the merge gate."""
+    def _merge_allowed_by(self, tid, w, pr_ref, head):
+        """CC-117: who allowed this merge, from records only Jay (`confirm`) or ccd (`auto_merged`) can write; an
+        evidence note, which any agent can write, is never read. `jay:<via>` needs Jay's live OK for this head (J1),
+        a recorded APPROVE of this PR at this head (J2) and Jay's stamped confirm naming this PR at this head (J3):
+        merge:<head> names a head only, so without J3 one PR's OK would pass for another PR at the same head.
+        A confirm written before CC-117 has no stamp and gives `nobody`: a false `jay:` is the harmful error."""
+        if not head:
+            return "unknown"
+        pr_l, head_l = str(pr_ref).lower(), head.lower()
+        rv = w["review"]
+        if _merge_ok(w["confirmed"], head) and rv["verdict"] == "APPROVE" \
+                and str(rv.get("pr") or "").lower() == pr_l and str(rv.get("head") or "").lower() == head_l:
+            for (d,) in self.db.execute("SELECT data FROM ticket_events WHERE ticket_id=? AND actor='jay' AND "
+                                        "kind='pipeline.gate_confirmed' ORDER BY id DESC", (tid,)):
+                x = json.loads(d or "{}")
+                if x.get("gate") == "merge" and "head" in x and str(x["head"]).lower() == head_l:
+                    if str(x.get("pr") or "").lower() == pr_l:
+                        return f"jay:{x.get('via') or 'ui'}"
+                    break
+        for (d,) in self.db.execute("SELECT data FROM ticket_events WHERE ticket_id=? AND "
+                                    "kind='pipeline.auto_merged'", (tid,)):
+            x = json.loads(d or "{}")
+            if str(x.get("pr") or "").lower() == pr_l and str(x.get("head") or "").lower() == head_l:
+                return "ccd:low-risk"
+        return "nobody"
+
+    def _merge_flagged(self, tid, pr, head):
+        """CC-117: this (PR, head) already has its unreviewed-merge warning, whatever the case of either and whichever
+        path (ordinary, pinned, non-moving) wrote it. One warning per merge, not per path."""
+        pr_l, head_l = str(pr).lower(), str(head or "").lower()
+        for (d,) in self.db.execute("SELECT data FROM ticket_events WHERE ticket_id=? AND "
+                                    "kind='pipeline.unreviewed_merge'", (tid,)):
+            x = json.loads(d or "{}")
+            if str(x.get("pr")).lower() == pr_l and str(x.get("head") or "").lower() == head_l:
+                return True
+        return False
+
+    def merged(self, key, pr_ref, sha=None, head=None):
+        """A linked PR merged (the GitHub poll moved the ticket to VERIFYING): record it, close the merge gate.
+        CC-117: `head` is the PR head GitHub reports (not the merge commit `sha`); the row and the event record it
+        with who allowed the merge, and a merge nobody allowed gets one warning."""
+        head = head.lower() if isinstance(head, str) and SHA_RE.match(head.lower()) else None
+
         def fn(tid, t, w, at):
             rv = w["review"]
             # CC-075: a reviewed delivery PR becomes the anchor; a stray unreviewed merge never replaces it.
             anchor = self._anchor(w)
             reviewed = rv["verdict"] == "APPROVE" and str(rv.get("pr") or "").lower() == str(pr_ref).lower()
+            allowed = self._merge_allowed_by(tid, w, pr_ref, head)
             merge = {"pr": pr_ref, "sha": sha, "at": at, "reviewed": reviewed,
-                     "reviewedPr": pr_ref if reviewed else anchor}
+                     "reviewedPr": pr_ref if reviewed else anchor, "head": head, "allowedBy": allowed}
             work = {"merge": merge}
             if w["gate"] == "merge":
                 work.update(gate=None, gate_reason=None)
-            events = [("pipeline.merged", f"{pr_ref} merged", {"pr": pr_ref, "sha": sha})]
+            events = [("pipeline.merged", f"{pr_ref} merged", {"pr": pr_ref, "sha": sha, "head": head, "allowedBy": allowed})]
+            missing = []
             if rv["verdict"] != "APPROVE":
-                events.append(("pipeline.unreviewed_merge", f"{pr_ref} merged without a recorded approval", {}))
+                missing.append("without a recorded approval")
+            if allowed == "nobody":
+                missing.append("with no recorded Jay OK for that PR at that head")
+            elif allowed == "unknown":
+                missing.append("with no head from GitHub, so Jay's OK could not be checked")
+            if missing and not self._merge_flagged(tid, pr_ref, head):
+                events.append(("pipeline.unreviewed_merge", f"{pr_ref} merged " + " and ".join(missing),
+                               {"pr": pr_ref, "head": head, "allowedBy": allowed, "reviewed": reviewed}))
             return {}, work, events
         t = self.ts.get(key)
         tid = self.ts._id_of(key)
-        if t["status"] != "VERIFYING" or ((self._row(tid) or {}).get("merge") or {}).get("pr") == pr_ref:
+        # CC-117: the same PR in another case is the same merge (the reviewed test above already lowers both).
+        if t["status"] != "VERIFYING" or str(((self._row(tid) or {}).get("merge") or {}).get("pr") or "").lower() \
+                == str(pr_ref).lower():
             return t, [], []
         return self._tx(key, "system:automation", fn)
 
@@ -1607,7 +1659,8 @@ class Pipeline:
         def fn(tid, t, w, at):
             pin = self._pin_of(tid)
             if not pin or pin.lower() != str(ref).lower() or self.pins().get(pin.lower()) != t["key"] \
-                    or t["status"] not in ("IN_PROGRESS", "IN_REVIEW", "READY_TO_MERGE") or (w["merge"] or {}).get("pr") == pin:
+                    or t["status"] not in ("IN_PROGRESS", "IN_REVIEW", "READY_TO_MERGE") \
+                    or str((w["merge"] or {}).get("pr") or "").lower() == pin.lower():
                 return {}, {}, []
             rv = w["review"]
             # CC-071: a PR first seen already merged while the ticket is still IN_PROGRESS must never advance it,
@@ -1616,8 +1669,8 @@ class Pipeline:
             # scope edit) was not covered by a check that counts, so only Jay moves it. The row is left exactly as it is.
             owed = self._owed(tid, t, head=head) if t["status"] != "IN_PROGRESS" else None
             if t["status"] == "IN_PROGRESS" or rv["verdict"] != "APPROVE" or str(rv.get("pr") or "").lower() != pin.lower() or rv["head"] != head or owed:
-                if any(json.loads(r[0] or "{}").get("pr") == pin for r in self.db.execute(
-                        "SELECT data FROM ticket_events WHERE ticket_id=? AND kind='pipeline.unreviewed_merge'", (tid,))):
+                # CC-117: once per (PR, head), any case: another head is its own merge, another case is the same one.
+                if self._merge_flagged(tid, pin, head):
                     return {}, {}, []
                 why = (f"while its user check was owed ({flow_mod.OWED.get(owed, owed)})" if owed
                        else "without an approval of that PR at that head")
@@ -1625,13 +1678,21 @@ class Pipeline:
                 who = "only Jay moves" if owed else "the lead moves"
                 return {}, {}, [("pipeline.unreviewed_merge",
                                  f"{pin} merged at {head[:7]} {why}; {who} {t['key']} by hand",
-                                 {"pr": pin, "head": head})]
+                                 {"pr": pin, "head": head, "allowedBy": self._merge_allowed_by(tid, w, pin, head),
+                                  "reviewed": str(rv.get("pr") or "").lower() == pin.lower() and rv["head"] == head
+                                  and rv["verdict"] == "APPROVE"})]
             # CC-075: this merge was approved at this head, so it becomes the anchor (a later reviewed fix replaces an older one).
+            allowed = self._merge_allowed_by(tid, w, pin, head)
             work = {"merge": {"pr": pin, "sha": sha, "at": at, "reviewed": True,
-                              "reviewedPr": pin}}
+                              "reviewedPr": pin, "head": head, "allowedBy": allowed}}
             if w["gate"] == "merge":
                 work.update(gate=None, gate_reason=None)
-            return {"status": "VERIFYING"}, work, [("pipeline.merged", f"{pin} merged", {"pr": pin, "sha": sha})]
+            events = [("pipeline.merged", f"{pin} merged", {"pr": pin, "sha": sha, "head": head, "allowedBy": allowed})]
+            if allowed == "nobody" and not self._merge_flagged(tid, pin, head):
+                events.append(("pipeline.unreviewed_merge",
+                               f"{pin} merged at {head[:7]} with no recorded Jay OK for that PR at that head",
+                               {"pr": pin, "head": head, "allowedBy": allowed, "reviewed": True}))
+            return {"status": "VERIFYING"}, work, events
         return self._tx(key, "system:automation", fn)
 
     def verify(self, key, result, evidence, actor, model=None, session=None):
@@ -1802,6 +1863,10 @@ class Pipeline:
                 status, more, ev = self._after_verify(t, dict(w, confirmed=confirmed))
                 work.update(more)
                 return status, work, events + ev
+            if gate == "merge":
+                # CC-117: merge:<head> names a head only. Naming the PR in this event is what lets a later merge
+                # prove Jay OK'd this PR at this head; nothing else reads it, and no check above changes.
+                events[0][2].update(pr=w["review"]["pr"], head=w["review"]["head"])
             return {}, work, events
         return self._tx(key, actor, fn)
 

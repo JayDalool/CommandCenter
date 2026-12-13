@@ -3488,7 +3488,8 @@ class Daemon(LeadChat, HqDaemon):
                             continue
                         self._auto(k, ("IN_REVIEW", "READY_TO_MERGE"), "VERIFYING", why)
                         if self.pipeline.participating(k):
-                            self._pipeline_result(*self.pipeline.merged(k, ref, ((m.get("mergeCommit") or {}).get("oid"))))
+                            self._pipeline_result(*self.pipeline.merged(
+                                k, ref, (m.get("mergeCommit") or {}).get("oid"), head=m.get("headRefOid")))
                 except Exception as e:  # noqa: BLE001
                     log.warning(json.dumps({"msg": "ticket automation skipped a merge", "error": repr(e)[:200]}))
         # Repositories only a pin points at (jay-dev): pinned refs only, never key-led, independent of any project's

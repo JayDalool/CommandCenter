@@ -833,7 +833,9 @@ class PipelineApi(Automation):
         self.assertEqual((w["gate"], w["planState"], w["status"]), ("plan", "proposed", "RESEARCHING"))
 
     def test_a_fix_pr_after_a_failed_verification_needs_review_and_merge_again(self):
-        merged_94 = self.MERGED_94
+        # CC-117: the merged nodes carry their head and Jay OKs each merge, as in the real flow (samvision is
+        # `merge: owner`), so the zero-flag assertion below keeps testing the same thing. MERGED_94 is shared, so copy it.
+        merged_94 = [dict(m, headRefOid="94" * 20) for m in self.MERGED_94]
         self.ticket("INBOX")
         self.step("plan", {"plan": {"summary": "the feature"}}, "agent:planner")
         self.step("start", {"branch": "SV-056-feature", "worktree": "/srv/server/worktrees/sv/SV-056"})
@@ -841,10 +843,13 @@ class PipelineApi(Automation):
         self.gh.data["samvision"]["prs"] = [dict(pr(94, "SV-056: the feature"), headRefName="SV-056-feature", headRefOid=head)]
         self.poll()
         self.step("review", {"verdict": "APPROVE", "head": head, "session": "review-1"}, "agent:reviewer")
+        self.daemon.pipeline.confirm("SV-056", "merge", "jay")
         self.gh.data["samvision"]["prs"] = []
         self.gh.data["samvision"]["merged"] = merged_94
         self.poll()
         self.assertEqual(self.tickets.get("SV-056")["status"], "VERIFYING")
+        w = self.get("/api/tasks/SV-056/work").json()                    # CC-117 T15: the poll passes the head through
+        self.assertEqual((w["merge"]["head"], w["merge"]["allowedBy"]), (head, "jay:ui"))
         self.assertEqual(self.step("verify", {"result": "fail", "evidence": "health 500"}, "agent:verifier").json()["status"],
                          "BLOCKED")
         r = self.step("rework", {"reason": "fix the 500"})
@@ -861,10 +866,11 @@ class PipelineApi(Automation):
         # #97 is approved at its head, then merged: VERIFYING once, the merge record is #97
         self.assertEqual(self.step("review", {"verdict": "APPROVE", "head": head97, "session": "review-2"},
                                    "agent:reviewer").json()["status"], "READY_TO_MERGE")
+        self.daemon.pipeline.confirm("SV-056", "merge", "jay")
         self.gh.data["samvision"]["prs"] = []
         self.gh.data["samvision"]["merged"] = [{"number": 97, "title": "SV-056: fix the 500", "url": "u",
                                                 "baseRefName": "main", "mergedAt": "2026-10-05T00:00:00Z",
-                                                "mergeCommit": {"oid": "e" * 40}}] + merged_94
+                                                "mergeCommit": {"oid": "e" * 40}, "headRefOid": head97}] + merged_94
         for _ in range(2):
             self.poll()
             w = self.get("/api/tasks/SV-056/work").json()
@@ -873,6 +879,36 @@ class PipelineApi(Automation):
         unreviewed = [e for e in self.get("/api/activity?limit=200").json()["events"] if e["kind"] == "task.pipeline"
                       and e["data"].get("kind") == "pipeline.unreviewed_merge"]
         self.assertEqual(unreviewed, [])
+
+    def test_t3_a_linked_pr_merged_at_a_head_jay_ok_d_for_another_pr_is_nobody(self):
+        """CC-117 T3: two linked PRs share one head. Jay OK'd #94 at that head; #95 merges at it. His OK names #94, so
+        the merge of #95 is `nobody` and flagged (an OK for one PR must not pass for another at the same head)."""
+        self.ticket("INBOX")
+        self.step("plan", {"plan": {"summary": "the feature"}}, "agent:planner")
+        self.step("start", {"branch": "SV-056-feature", "worktree": "/srv/server/worktrees/sv/SV-056"})
+        head = "94" * 20
+        a = dict(pr(94, "SV-056: the feature"), headRefName="SV-056-feature", headRefOid=head)
+        b = dict(pr(95, "SV-056: the feature, again"), headRefName="SV-056-feature-b", headRefOid=head)
+        self.gh.data["samvision"]["prs"] = [a]
+        self.poll()
+        r = self.step("review", {"verdict": "APPROVE", "head": head, "session": "review-1"}, "agent:reviewer")
+        self.assertEqual(r.json()["status"], "READY_TO_MERGE", r.text)
+        self.daemon.pipeline.confirm("SV-056", "merge", "jay")
+        self.gh.data["samvision"]["prs"] = [a, b]                      # #95 is opened at the same head and links by key
+        self.poll()
+        other = "JayDalool/SamVisionAI#95"
+        self.gh.data["samvision"]["prs"] = [a]
+        self.gh.data["samvision"]["merged"] = [{"number": 95, "title": "SV-056: merged", "url": "u",
+                                                "baseRefName": "main", "mergedAt": "2026-10-03T00:00:00Z",
+                                                "mergeCommit": {"oid": "f" * 40}, "headRefOid": head}]
+        self.poll()
+        w = self.get("/api/tasks/SV-056/work").json()
+        self.assertEqual((w["status"], w["merge"]["pr"]), ("VERIFYING", other))
+        self.assertEqual((w["merge"]["allowedBy"], w["merge"]["reviewed"], w["merge"]["head"]), ("nobody", False, head))
+        flagged = [e for e in self.get("/api/activity?limit=200").json()["events"] if e["kind"] == "task.pipeline"
+                   and e["data"].get("kind") == "pipeline.unreviewed_merge"]
+        self.assertEqual(len(flagged), 1, flagged)
+        self.assertEqual(flagged[0]["severity"], "action")
 
     def test_stack_and_unknown_target_cannot_advance_a_linked_ticket(self):
         self.ticket("INBOX")
