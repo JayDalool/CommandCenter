@@ -425,9 +425,11 @@ class ReleaseMail:
         return dict(self.n.d.pipeline.db.execute("SELECT key, title FROM tickets WHERE project=?", (p,)).fetchall())
 
     def _blocked(self, p, row, now):
-        """Whether a Slack list may not be posted now: the window ended, Go Live was sent, or quiet hours."""
+        """Whether a Slack list may not be posted now: the window ended, Go Live was sent or is being sent (the
+        going_live counter: a press that fails leaves the list eligible, one that succeeds ends it), or quiet hours."""
         from . import notify
-        return self._ended(row, now) or self._went_live(p, row) or notify.in_quiet(self.n.settings, now)
+        return (self._ended(row, now) or self._went_live(p, row) or bool(getattr(self.n.d, "going_live", 0))
+                or notify.in_quiet(self.n.settings, now))
 
     async def slack_list(self, p):
         """Post the newest delivered digest's Scheduled items to Jay's DM, once, as ONE message. Never in quiet hours

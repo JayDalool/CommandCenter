@@ -90,9 +90,9 @@ The mail path reads tickets and changes none: it cannot approve, request or reco
 
 **Pulls by Slack (CC-088).** After a digest is delivered, ccd DMs Jay one list per app (held until quiet hours end)
 of the Scheduled keys, with titles unless a client project, as one message: if the keys do not fit one Slack message it
-says "too many, use Command Center" and nothing can be pulled. Nothing in this path posts in quiet hours. Jay's reply in that thread with only ticket IDs from the
+says "too many, use Command Center" and lists none, and Jay can still pull any item the emailed digest listed. Nothing in this path posts in quiet hours. Jay's reply in that thread with only ticket IDs from the
 list pulls them. `Notifier.from_jay` is the only proof that a reply is his; a reply with attachments or files (a
-forward or a share) never pulls, and only keys the Slack list showed can be pulled. A Slack pull only writes the ledger:
+forward or a share) never pulls, and only keys the emailed digest listed can be pulled (a key in neither is refused). A Slack pull only writes the ledger:
 it records the key in the digest's ledger row (`pulls`, `ReleaseMail.pull`) and nothing else. It cannot approve, merge
 or deploy anything, and it changes no gate, ticket or deploy record. It is refused from the moment any Go Live is
 pressed. Go Live leaves a pulled key out of

@@ -1321,6 +1321,53 @@ class CodexRound1(PullBase):
         self.tick(MORNING)
         self.assertEqual(len([p for p in self.slack_posts if p["text"].startswith(f"*{GN} release")]), 1)
 
+    def test_c5_a_list_waits_while_a_go_live_press_is_being_sent_and_posts_after_a_failed_one(self):
+        # CC-088: checked before and again after the DM lookup, so a press that starts during the lookup also holds it.
+        self.tick(DUE)
+        listed = lambda: [p for p in self.slack_posts if p["text"].startswith(f"*{GN} release")]
+        self.d.going_live = 1
+        self.tick(MORNING)
+        self.assertEqual(listed(), [])
+        self.assertNotIn(self.gyst().get("slack", {}).get("state"), ("posting", "posted", "failed"))
+        self.d.going_live = 0                                       # the press failed: nothing was sent to production
+        self.tick(MORNING + 60)
+        self.assertEqual(len(listed()), 1)
+
+    def test_c5_a_go_live_press_that_starts_during_the_dm_lookup_holds_the_list(self):
+        self.tick(DUE)
+        listed = lambda: [p for p in self.slack_posts if p["text"].startswith(f"*{GN} release")]
+
+        def dm(user):
+            self.d.going_live = 1
+            return "DJAY"
+        self.n._slack.dm = dm
+        self.tick(MORNING)
+        self.assertEqual(listed(), [])
+        self.d.going_live = 0
+        self.tick(MORNING + 60)
+        self.assertEqual(len(listed()), 1)
+
+    def test_c3_a_pull_made_during_a_correction_send_is_sent_by_the_next_tick_alone(self):
+        # correct() reads its items before the SMTP await; a pull that lands meanwhile is not in that email, and the
+        # next tick sends it with no other change (the keys each entry covers are what is compared).
+        post = self.listed()
+        self.assertEqual(self.say(self.g12, thread=post["ts"])["did"], "pulled")
+        real = releasemail.deliver
+
+        def deliver_and_pull(conf, msg):
+            self.gyst()["pulls"][self.g13] = {"at": self.t[0], "by": "jay:slack"}
+            return real(conf, msg)
+        with mock.patch.object(releasemail, "deliver", deliver_and_pull):
+            self.tick(MORNING + 20)
+        self.assertEqual(len(self.corrections()), 1)
+        self.tick(MORNING + 40)
+        second = self.corrections()
+        self.assertEqual(len(second), 2)
+        self.assertIn(self.g13, second[1].get_payload(decode=True).decode().split("Added (urgent", 1)[0])
+        self.assertNotIn(self.g12, second[1].get_payload(decode=True).decode().split("Added (urgent", 1)[0])
+        self.tick(MORNING + 60)
+        self.assertEqual(len(self.corrections()), 2)
+
     def test_5_a_list_that_does_not_fit_one_message_says_use_hq_and_pulls_what_the_email_listed(self):
         keys = self.big(60)
         post = self.listed()
