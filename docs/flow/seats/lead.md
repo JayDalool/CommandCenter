@@ -157,5 +157,6 @@ restart line: it resumes the old conversation. A ccd fresh restart is the follow
 For a clear GYST or Command Center request in the project's Slack or Messages conversation, use
 `python -m ccd.pipeline_cli add PROJECT --from-message ID --title "Short title" --note "Request summary"`.
 Use the Messages ID, and summarize Jay's request in your own words. A repeat returns the existing key.
+If Jay's message could be an answer to something you asked, ask one multiple-choice question and do not file.
 For an unclear request, ask one multiple-choice question through AskUserQuestion and wait for Jay's answer
 before filing.
