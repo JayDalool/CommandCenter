@@ -1660,7 +1660,7 @@ class Pipeline:
             pin = self._pin_of(tid)
             if not pin or pin.lower() != str(ref).lower() or self.pins().get(pin.lower()) != t["key"] \
                     or t["status"] not in ("IN_PROGRESS", "IN_REVIEW", "READY_TO_MERGE") \
-                    or str((w["merge"] or {}).get("pr") or "").lower() == pin.lower():
+                    or (w["merge"] or {}).get("pr") == pin:
                 return {}, {}, []
             rv = w["review"]
             # CC-071: a PR first seen already merged while the ticket is still IN_PROGRESS must never advance it,

@@ -1060,6 +1060,19 @@ class AllowedBy(Base):
         self.assertRecorded(k, "jay:slack")
         self.assertEqual(self.flags(k), [])
 
+    # T-J1: only Jay's live OK is missing; the review (J2) and the stamped confirm (J3) both still match
+    def test_a_dropped_jay_ok_with_the_same_pr_re_approved_at_the_same_head_records_nobody(self):
+        k = self.ready()
+        self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", [{"summary": "fix", "category": "code"}],
+                       session="cr-2", pr=self.pr(HEAD))
+        self.assertNotIn(f"merge:{HEAD}", self.pl.work(k)["confirmed"])
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="rework")
+        self.passed(k, HEAD)
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-3", pr=self.pr(HEAD))
+        self.merge(k)
+        self.assertRecorded(k, "nobody")
+        self.assertEqual(len(self.flags(k)), 1)
+
     # T2
     def test_t2_ccd_low_risk_merge_is_not_flagged_and_another_pr_or_head_is_nobody(self):
         k = self.ready(confirm=False)
@@ -1168,7 +1181,8 @@ class AllowedBy(Base):
         k = self.approved()
         self.pl.start(k, f"{k}-x", WT + k, "agent:coordinator")
         self.pinned(k, self.A, HEAD)
-        self.pinned(k, self.A.lower(), HEAD.upper())
+        # The PR reference differs in case, the head does not (an upper-case head would fail SHA_RE before the dedup).
+        self.pinned(k, self.A.upper(), HEAD)
         self.assertEqual(len(self.flags(k)), 1)
 
     # T11
@@ -1261,14 +1275,25 @@ class AllowedBy(Base):
         k = self.ready(confirm=False)
         self.refused(403, self.pl.confirm, k, "merge", "agent:coordinator")
         self.assertEqual(self.kinds(k, "pipeline.gate_confirmed"), [])
-        k2 = self.planned()
-        self.pl.plan_review(k2, "APPROVE", "agent:tech-reviewer", "ok", blast="x", tests=["unit"], session="tr-2")
-        for e in self.kinds(k2, "pipeline.gate_confirmed"):
+        # A failure gate confirmed by Jay (a gate that really writes gate_confirmed) carries no pr or head.
+        k2 = self.approved()
+        self.pl.block(k2, "stuck", "agent:coordinator")
+        self.pl.confirm(k2, "failure", "jay")
+        stamped = self.kinds(k2, "pipeline.gate_confirmed")
+        self.assertEqual([e["gate"] for e in stamped], ["failure"])
+        for e in stamped:
             self.assertNotIn("pr", e)
             self.assertNotIn("head", e)
         k3 = self.approved()
         self.refused(409, self.pl.confirm, k3, "merge", "jay")      # no open merge gate: nothing is stamped
         self.assertEqual(self.kinds(k3, "pipeline.gate_confirmed"), [])
+        # The owed case: the merge gate is open but the user check no longer counts; refused, nothing written.
+        k4 = self.ready(confirm=False)
+        self.pl._flow_set(self.ts._id_of(k4), 1.0, criteria=[])
+        self.assertEqual(self.pl.work(k4)["gate"], "merge")
+        self.assertIn("cannot be approved for merge", self.refused(409, self.pl.confirm, k4, "merge", "jay"))
+        self.assertEqual(self.kinds(k4, "pipeline.gate_confirmed"), [])
+        self.assertNotIn(f"merge:{HEAD}", self.pl.work(k4)["confirmed"])
 
 
 class Closing(Base):
