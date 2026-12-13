@@ -912,6 +912,39 @@ class PipelineApi(Automation):
         self.assertEqual(len(flagged), 1, flagged)
         self.assertEqual(flagged[0]["severity"], "action")
 
+    def test_a_merge_node_whose_merge_commit_is_not_an_object_still_records_who_allowed_it(self):
+        """CC-117: a merged node whose mergeCommit is a string, not an object, must not raise after the ticket moved to
+        VERIFYING (that left the merge with no allowedBy record): the merge is recorded, with no commit id."""
+        self.ticket("INBOX")
+        self.step("plan", {"plan": {"summary": "the feature"}}, "agent:planner")
+        self.step("start", {"branch": "SV-056-feature", "worktree": "/srv/server/worktrees/sv/SV-056"})
+        head = "94" * 20
+        a = dict(pr(94, "SV-056: the feature"), headRefName="SV-056-feature", headRefOid=head)
+        b = dict(pr(95, "SV-056: the feature, again"), headRefName="SV-056-feature-b", headRefOid=head)
+        self.gh.data["samvision"]["prs"] = [a]
+        self.poll()
+        r = self.step("review", {"verdict": "APPROVE", "head": head, "session": "review-1"}, "agent:reviewer")
+        self.assertEqual(r.json()["status"], "READY_TO_MERGE", r.text)
+        self.daemon.pipeline.confirm("SV-056", "merge", "jay")
+        self.gh.data["samvision"]["prs"] = [a, b]                      # #95 is opened at the same head and links by key
+        self.poll()
+        other = "JayDalool/SamVisionAI#95"
+        self.gh.data["samvision"]["prs"] = [a]
+        self.gh.data["samvision"]["merged"] = [{"number": 95, "title": "SV-056: merged", "url": "u",
+                                                "baseRefName": "main", "mergedAt": "2026-10-03T00:00:00Z",
+                                                "mergeCommit": "not-an-object", "headRefOid": head}]
+        self.poll()
+        w = self.get("/api/tasks/SV-056/work").json()
+        self.assertEqual((w["status"], w["merge"]["pr"]), ("VERIFYING", other))
+        self.assertEqual((w["merge"]["allowedBy"], w["merge"]["reviewed"], w["merge"]["head"]), ("nobody", False, head))
+        self.assertIsNone(w["merge"]["sha"])
+        # #94 never merged, so there is no reviewed anchor; the unreviewed merge of #95 must not become one (CC-075).
+        self.assertIsNone(w["merge"]["reviewedPr"])
+        flagged = [e for e in self.get("/api/activity?limit=200").json()["events"] if e["kind"] == "task.pipeline"
+                   and e["data"].get("kind") == "pipeline.unreviewed_merge"]
+        self.assertEqual(len(flagged), 1, flagged)
+        self.assertEqual(flagged[0]["severity"], "action")
+
     def test_stack_and_unknown_target_cannot_advance_a_linked_ticket(self):
         self.ticket("INBOX")
         self.step("plan", {"plan": {"summary": "Feature"}}, "agent:planner")
