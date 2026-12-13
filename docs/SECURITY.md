@@ -828,7 +828,7 @@ that user that is set on forging**):
   makes a row count), read back with the audit chain checked. The signature guards against a writer that lacks the token file (a plain insert into the audit table, a stray row); a process running as the same user can read developer.token (the file is 0600 in a 0700 folder, owner jay), so it does not guard against that user. The state is read from the **newest** switch row only. It counts only if
   it is Jay's, its audit time matches its own `at=`, its number is exactly one more than the row immediately before it, its `prev=` equals
   the HMAC (developer.token) of that row's audit id and text, and its `sig` is the HMAC of its number, state, actor, time and `prev`,
-  made by `DeveloperGate.sign` inside ccd (the token is never read, printed or returned by the code that signs). A copy of an old row
+  made by `DeveloperGate.sign` inside ccd (the secret is held in memory and is never printed, logged or returned by the code that signs). A copy of an old row
   carries its old number and link, and a copy of a whole run of rows gets new audit ids, so neither can read as On. The row is
   committed by `Audit.record` before the 200 is sent; if it cannot be written the answer is a 500 and the state is unchanged. The
   generic audit row written after the response never counts. Anything else (a missing or wrong signature, a wrong number or link, a

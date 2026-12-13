@@ -84,8 +84,9 @@ class Switch:
         return int(m.group(2)) if m else 0
 
     def read(self, full=False):
-        """{on, auditId, invalid}. `full` walks the whole audit chain (startup, GET, PUT) so an edit to a row that was
-        valid before is caught; the per-ticket read inside a write transaction walks only what is new.
+        """{on, auditId, invalid}. `full` walks the whole audit chain (startup and PUT) so an edit to a row that was
+        valid before is caught; GET /api/release and the per-ticket read inside a write transaction walk only what is
+        new.
 
         The state comes only from the NEWEST switch row, and only if it is Jay's, signed with the current token, written
         when it says, numbered exactly one after the row immediately before it, and linked to that row's HMAC. A copy of

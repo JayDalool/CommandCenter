@@ -2017,7 +2017,8 @@ class Daemon(LeadChat, HqDaemon):
 
     def release_state(self, now=None):
         """GET /api/release: the window (with its next start), the merge cutoff, and live per project. CC-128:
-        commandcenter alone also carries `autoDeploy` (on, the enabling audit row, why it is off if its record is bad)."""
+        commandcenter alone also carries `autoDeploy` (on, the enabling audit row, why it is off if its record is bad).
+        That read walks only the audit rows that are new; PUT and startup walk the full chain."""
         out = self.releases.public([p["key"] for p in self._projects()], _now() if now is None else now)
         ad = self._autodeploy()
         if ad is not None and autodeploy_mod.PROJECT in out["projects"]:
