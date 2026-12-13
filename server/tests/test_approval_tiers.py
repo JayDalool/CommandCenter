@@ -609,6 +609,8 @@ class CliAndRegistry(unittest.TestCase):
             with self.assertRaises(TaskError) as e:
                 pl.plan_review(k, "APPROVE", "agent:tech-reviewer", "ok", session="tr-1", tier=1, tier_reason="a fix")
             self.assertEqual(e.exception.status, 400, project)
+            self.assertIn("project has no approval tiers; leave out --tier", e.exception.message, project)
+            ts.close()
 
     def test_tiers_off_drops_the_small_ticket_floor_at_intake(self):
         # CC-156: the intake rule that refused "small" for FEATURE/DESIGN tickets and the migration/auth/privacy labels
@@ -646,16 +648,31 @@ class CliAndRegistry(unittest.TestCase):
             self.assertEqual(profiles.load().profiles[project]["profile"]["enforced"]["plan_tiers"], "off", project)
 
     def test_shipped_values_standard_approve_needs_no_plan_gate(self):
-        # CC-156: with the shipped registry (tiers off) a standard APPROVE goes straight to build, no Jay plan gate.
+        # CC-156: with the shipped registry (tiers off) a standard APPROVE goes straight to build, no Jay plan gate,
+        # on both projects that had tiers; their policy files say the same.
+        for project in ("commandcenter", "gyst"):
+            self.assertIs(registry.pipeline_of(project)["plan_tiers"], False, project)
+            self.assertEqual(profiles.load().profiles[project]["profile"]["enforced"]["plan_tiers"], "off", project)
+            ts = TaskStore(":memory:", PROJECTS)
+            pl = Pipeline(ts)
+            k = ts.create(project, "Shipped", description="A change")[0]["key"]
+            pl.intake(k, "standard", ["It works"], "agent:coordinator", priority="MEDIUM")
+            pl.role(k, "planner", "agent:planner", session="inv-1")
+            pl.plan(k, dict(PLAN, affected=["server/tests/test_x.py"]), "agent:planner", session="inv-1")
+            pl.plan_review(k, "APPROVE", "agent:tech-reviewer", "ok", session="tr-1")
+            self.assertEqual((ts.get(k)["status"], pl.work(k)["gate"]), ("READY_TO_IMPLEMENT", None), project)
+            ts.close()
+
+    def test_a_migration_labelled_command_center_ticket_stays_risky_with_tiers_off(self):
+        # CC-156: the migration label is a plan-gate label (PLAN_GATE_LABELS), independent of plan_tiers, so asking
+        # for "small" is raised to risky and the ticket still goes to investigation and Jay's plan gate.
         ts = TaskStore(":memory:", PROJECTS)
         pl = Pipeline(ts)
-        k = ts.create("commandcenter", "Shipped", description="A change")[0]["key"]
-        pl.intake(k, "standard", ["It works"], "agent:coordinator", priority="MEDIUM")
-        pl.role(k, "planner", "agent:planner", session="inv-1")
-        pl.plan(k, dict(PLAN, affected=["server/tests/test_x.py"]), "agent:planner", session="inv-1")
-        pl.plan_review(k, "APPROVE", "agent:tech-reviewer", "ok", session="tr-1")
-        self.assertEqual((ts.get(k)["status"], pl.work(k)["gate"]), ("READY_TO_IMPLEMENT", None))
-
+        k = ts.create("commandcenter", "Shipped", description="A change", labels=["migration"])[0]["key"]
+        pl.intake(k, "small", ["It works"], "agent:coordinator", priority="MEDIUM")
+        self.assertEqual(ts.get(k)["status"], "RESEARCHING")
+        self.assertEqual(pl.work(k)["size"], "risky")
+        ts.close()
 
 if __name__ == "__main__":
     unittest.main()
