@@ -23,6 +23,7 @@ import datetime
 import hashlib
 import json
 import re
+import subprocess
 import time
 import unicodedata
 import zoneinfo
@@ -160,7 +161,141 @@ def policy(ticket, project_key=None):
         "merge": merge,
         "ui": "needs_ui_review" in flags or ticket.get("type") == "DESIGN" or "ui" in labels,
         "deploy": "needs_deploy" in flags,
+        # CC-082: the project has approval tiers (the technical reviewer records Tier 1 or 2). Read by plan_review
+        # and the Work panel; never changes a gate by itself.
+        "tiers": bool(registry.pipeline_of(project_key or ticket.get("project")).get("plan_tiers")),
     }
+
+
+_TIER_TIERS = {"1": 1, "2": 2, "unsure": None}
+
+# CC-082 (Jay's answer 307): Tier 1 is only an explicit list of file types in existing folders, read on the plan exactly
+# as it was recorded. A folder part or a file name starts with a letter, digit or _ and holds only letters, digits and
+# . _ - @ +: no space, control character, backslash, comma, glob, brace or note, so nothing needs guessing or repairing.
+_PART_RE = r"[A-Za-z0-9_][A-Za-z0-9._@+-]*"
+TIER1_ENTRY_RE = re.compile(rf"^({_PART_RE}(?:/{_PART_RE})*)/({_PART_RE})$")
+# A folder that can hold migrations is never Tier 1, whatever else the plan says (GYST keeps them in migrations/).
+MIGRATION_DIRS = frozenset({"migrations", "migration", "migrate", "alembic"})
+# Agent instruction files steer agents wherever they sit, so they are Tier 2 at any depth and in any case. The tier2_paths
+# globs anchor AGENTS.md and CLAUDE.md at the root, so docs/AGENTS.md slipped through as Tier 1 (CC-082, Codex 4).
+INSTRUCTION_NAMES = frozenset({"agents.md", "claude.md", "skill.md", "gemini.md", "agent.md", "agents.override.md",
+                               "claude.local.md"})
+
+
+def _folders_in_tree(project, folders):
+    """The folders that exist in the project's checkout at origin's default branch (git objects, not the working tree,
+    which a branch can change). Anything unreadable gives an empty set, so the ticket is Tier 2."""
+    root = (registry.PROJECTS.get(project) or {}).get("root")
+    if not root or not folders:
+        return set()
+    try:
+        head = subprocess.run(["git", "-C", root, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"],
+                              capture_output=True, text=True, timeout=10)
+        ref = head.stdout.strip()
+        if head.returncode or not ref:
+            return set()
+        names = sorted(folders)
+        out = subprocess.run(["git", "-C", root, "cat-file", "--batch-check"], capture_output=True, text=True,
+                             timeout=10, input="".join(f"{ref}:{f}\n" for f in names))
+        lines = out.stdout.splitlines()
+        if out.returncode or len(lines) != len(names):
+            return set()
+        return {n for n, line in zip(names, lines) if line.split()[1:2] == ["tree"]}
+    except (OSError, subprocess.SubprocessError):
+        return set()
+
+
+def _not_plain_files(project, entries):
+    """The entries that exist at origin's default branch as anything but a regular file (a symlink, a submodule), or
+    None when the tree cannot be read. _folders_in_tree only proves the folders are trees; the last path part can still
+    be a symlink to a rail (docs/x.md -> ../AGENTS.md), so it is read here too (CC-082, Codex). A new file is not in the
+    tree yet and is fine."""
+    root = (registry.PROJECTS.get(project) or {}).get("root")
+    if not root:
+        return None
+    try:
+        head = subprocess.run(["git", "-C", root, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"],
+                              capture_output=True, text=True, timeout=10)
+        ref = head.stdout.strip()
+        if head.returncode or not ref:
+            return None
+        out = subprocess.run(["git", "-C", root, "ls-tree", "-z", ref, "--", *sorted(entries)],
+                             capture_output=True, text=True, timeout=10)
+        if out.returncode:
+            return None
+        bad = set()
+        for rec in out.stdout.split("\0"):
+            meta, _, path = rec.partition("\t")
+            if path and meta.split()[:1] not in (["100644"], ["100755"]):
+                bad.add(path)
+        return bad
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _under(folder, listed):
+    return any(folder == f or folder.startswith(f + "/") for f in listed)
+
+
+def tier1_refusal_paths(project, raw, exts, rails, allow, deny=()):
+    """Why the plan's recorded affected entries are not all Tier 1, else None. Tier 1 needs every entry to be a plain
+    <folder>/<name>.<ext> with an allowed ext, in a folder that exists in the project's checkout and is neither a
+    migrations folder nor a rail. Anything else (an odd entry, an unreadable tree) is Tier 2 (CC-082, answer 307)."""
+    from . import merge_policy      # here: merge_policy imports pipeline
+    if not isinstance(raw, list) or not raw:
+        return "the plan lists no affected files as recorded, so a Tier 2 path cannot be ruled out"
+    folders = set()
+    for e in raw:
+        shown = str(e)[:80]
+        m = TIER1_ENTRY_RE.fullmatch(e) if isinstance(e, str) else None
+        if not m or ".." in e:
+            return f"{shown!r} is not a plain <folder>/<name>.<ext> path"
+        folder, name = m.groups()
+        if "." not in name or name.rsplit(".", 1)[1] not in exts:
+            return f"{shown} is not a file type on the Tier 1 list"
+        if name.lower() in INSTRUCTION_NAMES:
+            return f"{shown} is an agent instruction file, Tier 2 in any folder"
+        if MIGRATION_DIRS & {part.lower() for part in folder.split("/")}:
+            return f"{shown} is in a migrations folder"
+        for pat in rails:
+            if re.match("^" + merge_policy._glob(pat.lower()) + "$", e.lower()):
+                return f"{shown} is Tier 2 ({pat})"
+        # Jay's answer 416: a folder is Tier 1 only when it is a listed folder or below one, whole path parts only
+        # (docs-x/ and tests2/ are not docs/ or tests/), and not at or below a folder named as an exception.
+        if not _under(folder, allow) or _under(folder, deny):
+            return f"{shown} is not in a folder on the project's Tier 1 list"
+        folders.add(folder)
+    missing = sorted(folders - _folders_in_tree(project, folders))
+    if missing:
+        return f"{missing[0]} is not a folder in the project's checkout at origin's default branch"
+    linked = _not_plain_files(project, raw)
+    if linked is None:
+        return "the project's checkout at origin's default branch could not be read"
+    if linked:
+        return f"{sorted(linked)[0]} is a symlink or other non-regular file in the project's checkout"
+    return None
+
+
+def _small_tier2_trigger(t):
+    # A label is the same label however it is spelled: customer_facing and customer-facing are one (CC-082, Codex 3).
+    labels = {str(x).lower().replace("_", "-") for x in t.get("labels") or []}
+    if t.get("type") in ("FEATURE", "DESIGN"):
+        return f"a {t['type'].lower()} ticket"
+    hit = sorted(labels & {"feature", "new-screen", "customer-facing", "customer", "migration", "auth", "privacy"})
+    return f"the {hit[0]} label" if hit else None
+
+
+def tier2_paths_of(project):
+    return tuple(registry.pipeline_of(project).get("tier2_paths") or ())
+
+
+def tier1_folders_of(project):
+    pol = registry.pipeline_of(project)
+    return tuple(pol.get("tier1_folders") or ()), tuple(pol.get("tier1_not") or ())
+
+
+def tier1_exts_of(project):
+    return tuple(registry.pipeline_of(project).get("tier1_exts") or ())
 
 
 CLOSED_STATUSES = ("DONE", "DENIED", "CANCELLED")
@@ -256,6 +391,9 @@ def clean_plan(raw):
             "requirements": _list(raw.get("requirements"), "requirements"),
             "approach": _text(raw.get("approach"), 4000, "approach"),
             "affected": _list(raw.get("affected"), "affected", 40, 300),
+            # The entries exactly as sent: cleaning above trims, drops blanks and stringifies, which would turn an odd
+            # entry into a plain one. Tier 1 reads only this copy (CC-082, Codex 3 finding 1).
+            "affectedRaw": raw.get("affected"),
             "risk": _text(raw.get("risk"), 1000, "risk"),
             "tests": _list(raw.get("tests"), "tests"),
             "questions": _list(raw.get("questions"), "questions"),
@@ -514,7 +652,8 @@ class Pipeline:
             except ValueError:
                 d = {}
             out.append({"verdict": d.get("verdict"), "by": actor, "session": d.get("session"), "at": at,
-                        "note": d.get("note"), "blast": d.get("blast"), "tests": d.get("tests")})
+                        "note": d.get("note"), "blast": d.get("blast"), "tests": d.get("tests"),
+                        "tier": d.get("tier"), "tierReason": d.get("tierReason")})
         return out
 
     def questions(self, tid):
@@ -1434,25 +1573,77 @@ class Pipeline:
                              {"pr": pr_ref, "base": base, "target": target, "stage": stage})]
         return self._tx(key, "system:automation", fn)
 
-    def merged(self, key, pr_ref, sha=None):
-        """A linked PR merged (the GitHub poll moved the ticket to VERIFYING): record it, close the merge gate."""
+    def _merge_allowed_by(self, tid, w, pr_ref, head):
+        """CC-117: who allowed this merge, from records only Jay (`confirm`) or ccd (`auto_merged`) can write; an
+        evidence note, which any agent can write, is never read. `jay:<via>` needs Jay's live OK for this head (J1),
+        a recorded APPROVE of this PR at this head (J2) and Jay's stamped confirm naming this PR at this head (J3):
+        merge:<head> names a head only, so without J3 one PR's OK would pass for another PR at the same head.
+        A confirm written before CC-117 has no stamp and gives `nobody`: a false `jay:` is the harmful error."""
+        if not head:
+            return "unknown"
+        pr_l, head_l = str(pr_ref).lower(), head.lower()
+        rv = w["review"]
+        if _merge_ok(w["confirmed"], head) and rv["verdict"] == "APPROVE" \
+                and str(rv.get("pr") or "").lower() == pr_l and str(rv.get("head") or "").lower() == head_l:
+            for (d,) in self.db.execute("SELECT data FROM ticket_events WHERE ticket_id=? AND actor='jay' AND "
+                                        "kind='pipeline.gate_confirmed' ORDER BY id DESC", (tid,)):
+                x = json.loads(d or "{}")
+                if x.get("gate") == "merge" and "head" in x and str(x["head"]).lower() == head_l:
+                    if str(x.get("pr") or "").lower() == pr_l:
+                        return f"jay:{x.get('via') or 'ui'}"
+                    break
+        for (d,) in self.db.execute("SELECT data FROM ticket_events WHERE ticket_id=? AND "
+                                    "kind='pipeline.auto_merged'", (tid,)):
+            x = json.loads(d or "{}")
+            if str(x.get("pr") or "").lower() == pr_l and str(x.get("head") or "").lower() == head_l:
+                return "ccd:low-risk"
+        return "nobody"
+
+    def _merge_flagged(self, tid, pr, head):
+        """CC-117: this (PR, head) already has its unreviewed-merge warning, whatever the case of either and whichever
+        path (ordinary, pinned, non-moving) wrote it. One warning per merge, not per path."""
+        pr_l, head_l = str(pr).lower(), str(head or "").lower()
+        for (d,) in self.db.execute("SELECT data FROM ticket_events WHERE ticket_id=? AND "
+                                    "kind='pipeline.unreviewed_merge'", (tid,)):
+            x = json.loads(d or "{}")
+            if str(x.get("pr")).lower() == pr_l and str(x.get("head") or "").lower() == head_l:
+                return True
+        return False
+
+    def merged(self, key, pr_ref, sha=None, head=None):
+        """A linked PR merged (the GitHub poll moved the ticket to VERIFYING): record it, close the merge gate.
+        CC-117: `head` is the PR head GitHub reports (not the merge commit `sha`); the row and the event record it
+        with who allowed the merge, and a merge nobody allowed gets one warning."""
+        head = head.lower() if isinstance(head, str) and SHA_RE.match(head.lower()) else None
+
         def fn(tid, t, w, at):
             rv = w["review"]
             # CC-075: a reviewed delivery PR becomes the anchor; a stray unreviewed merge never replaces it.
             anchor = self._anchor(w)
             reviewed = rv["verdict"] == "APPROVE" and str(rv.get("pr") or "").lower() == str(pr_ref).lower()
+            allowed = self._merge_allowed_by(tid, w, pr_ref, head)
             merge = {"pr": pr_ref, "sha": sha, "at": at, "reviewed": reviewed,
-                     "reviewedPr": pr_ref if reviewed else anchor}
+                     "reviewedPr": pr_ref if reviewed else anchor, "head": head, "allowedBy": allowed}
             work = {"merge": merge}
             if w["gate"] == "merge":
                 work.update(gate=None, gate_reason=None)
-            events = [("pipeline.merged", f"{pr_ref} merged", {"pr": pr_ref, "sha": sha})]
+            events = [("pipeline.merged", f"{pr_ref} merged", {"pr": pr_ref, "sha": sha, "head": head, "allowedBy": allowed})]
+            missing = []
             if rv["verdict"] != "APPROVE":
-                events.append(("pipeline.unreviewed_merge", f"{pr_ref} merged without a recorded approval", {}))
+                missing.append("without a recorded approval")
+            if allowed == "nobody":
+                missing.append("with no recorded Jay OK for that PR at that head")
+            elif allowed == "unknown":
+                missing.append("with no head from GitHub, so Jay's OK could not be checked")
+            if missing and not self._merge_flagged(tid, pr_ref, head):
+                events.append(("pipeline.unreviewed_merge", f"{pr_ref} merged " + " and ".join(missing),
+                               {"pr": pr_ref, "head": head, "allowedBy": allowed, "reviewed": reviewed}))
             return {}, work, events
         t = self.ts.get(key)
         tid = self.ts._id_of(key)
-        if t["status"] != "VERIFYING" or ((self._row(tid) or {}).get("merge") or {}).get("pr") == pr_ref:
+        # CC-117: the same PR in another case is the same merge (the reviewed test above already lowers both).
+        if t["status"] != "VERIFYING" or str(((self._row(tid) or {}).get("merge") or {}).get("pr") or "").lower() \
+                == str(pr_ref).lower():
             return t, [], []
         return self._tx(key, "system:automation", fn)
 
@@ -1468,7 +1659,8 @@ class Pipeline:
         def fn(tid, t, w, at):
             pin = self._pin_of(tid)
             if not pin or pin.lower() != str(ref).lower() or self.pins().get(pin.lower()) != t["key"] \
-                    or t["status"] not in ("IN_PROGRESS", "IN_REVIEW", "READY_TO_MERGE") or (w["merge"] or {}).get("pr") == pin:
+                    or t["status"] not in ("IN_PROGRESS", "IN_REVIEW", "READY_TO_MERGE") \
+                    or (w["merge"] or {}).get("pr") == pin:
                 return {}, {}, []
             rv = w["review"]
             # CC-071: a PR first seen already merged while the ticket is still IN_PROGRESS must never advance it,
@@ -1477,8 +1669,8 @@ class Pipeline:
             # scope edit) was not covered by a check that counts, so only Jay moves it. The row is left exactly as it is.
             owed = self._owed(tid, t, head=head) if t["status"] != "IN_PROGRESS" else None
             if t["status"] == "IN_PROGRESS" or rv["verdict"] != "APPROVE" or str(rv.get("pr") or "").lower() != pin.lower() or rv["head"] != head or owed:
-                if any(json.loads(r[0] or "{}").get("pr") == pin for r in self.db.execute(
-                        "SELECT data FROM ticket_events WHERE ticket_id=? AND kind='pipeline.unreviewed_merge'", (tid,))):
+                # CC-117: once per (PR, head), any case: another head is its own merge, another case is the same one.
+                if self._merge_flagged(tid, pin, head):
                     return {}, {}, []
                 why = (f"while its user check was owed ({flow_mod.OWED.get(owed, owed)})" if owed
                        else "without an approval of that PR at that head")
@@ -1486,13 +1678,21 @@ class Pipeline:
                 who = "only Jay moves" if owed else "the lead moves"
                 return {}, {}, [("pipeline.unreviewed_merge",
                                  f"{pin} merged at {head[:7]} {why}; {who} {t['key']} by hand",
-                                 {"pr": pin, "head": head})]
+                                 {"pr": pin, "head": head, "allowedBy": self._merge_allowed_by(tid, w, pin, head),
+                                  "reviewed": str(rv.get("pr") or "").lower() == pin.lower() and rv["head"] == head
+                                  and rv["verdict"] == "APPROVE"})]
             # CC-075: this merge was approved at this head, so it becomes the anchor (a later reviewed fix replaces an older one).
+            allowed = self._merge_allowed_by(tid, w, pin, head)
             work = {"merge": {"pr": pin, "sha": sha, "at": at, "reviewed": True,
-                              "reviewedPr": pin}}
+                              "reviewedPr": pin, "head": head, "allowedBy": allowed}}
             if w["gate"] == "merge":
                 work.update(gate=None, gate_reason=None)
-            return {"status": "VERIFYING"}, work, [("pipeline.merged", f"{pin} merged", {"pr": pin, "sha": sha})]
+            events = [("pipeline.merged", f"{pin} merged", {"pr": pin, "sha": sha, "head": head, "allowedBy": allowed})]
+            if allowed == "nobody" and not self._merge_flagged(tid, pin, head):
+                events.append(("pipeline.unreviewed_merge",
+                               f"{pin} merged at {head[:7]} with no recorded Jay OK for that PR at that head",
+                               {"pr": pin, "head": head, "allowedBy": allowed, "reviewed": True}))
+            return {"status": "VERIFYING"}, work, events
         return self._tx(key, "system:automation", fn)
 
     def verify(self, key, result, evidence, actor, model=None, session=None):
@@ -1663,6 +1863,10 @@ class Pipeline:
                 status, more, ev = self._after_verify(t, dict(w, confirmed=confirmed))
                 work.update(more)
                 return status, work, events + ev
+            if gate == "merge":
+                # CC-117: merge:<head> names a head only. Naming the PR in this event is what lets a later merge
+                # prove Jay OK'd this PR at this head; nothing else reads it, and no check above changes.
+                events[0][2].update(pr=w["review"]["pr"], head=w["review"]["head"])
             return {}, work, events
         return self._tx(key, actor, fn)
 
@@ -2172,6 +2376,13 @@ class Pipeline:
                 raise TaskError(409, f"{t['key']} has no description; write what is asked and why first")
             pol = policy(t)
             eff = "risky" if pol["plan"] == "owner" else size
+            if eff == "small" and pol["tiers"]:
+                # A small ticket skips technical review, so no tier is ever recorded and it would reach Build before
+                # Jay's plan gate. Refuse small for the Tier 2 triggers visible at intake (CC-082, Codex round 1).
+                trig = _small_tier2_trigger(t)
+                if trig:
+                    raise TaskError(409, f"{t['key']} cannot be small: {trig} is Tier 2 and needs technical review "
+                                         "and Jay's plan gate; size it standard or risky")
             prio = priority or (t["priority"] if t["priority"] in PRIORITY_SET else None)
             if prio is None:
                 raise TaskError(400, f"intake needs a priority: {', '.join(PRIORITY_SET)}")
@@ -2340,9 +2551,12 @@ class Pipeline:
                                  data)]
         return self._tx(key, actor, fn, defer_work_init=True)
 
-    def plan_review(self, key, verdict, actor, note, blast=None, tests=None, size=None, model=None, session=None):
+    def plan_review(self, key, verdict, actor, note, blast=None, tests=None, size=None, model=None, session=None,
+                    tier=None, tier_reason=None):
         """The technical reviewer reads the investigator's plan: APPROVE sends it to build (a risky ticket opens the
-        plan gate for Jay first); SEND_BACK returns it to investigation. Never the planner's own session."""
+        plan gate for Jay first); SEND_BACK returns it to investigation. Never the planner's own session.
+        CC-082: on a project with approval tiers APPROVE also records a tier. Tier 2 (or no tier) opens Jay's plan
+        gate; Tier 1 goes to build. A tier never lowers a size or closes a gate that size, labels or flags open."""
         if actor != "agent:tech-reviewer":
             raise TaskError(403, "a plan review is the technical reviewer's (--role tech-reviewer)")
         if verdict not in ("APPROVE", "SEND_BACK"):
@@ -2357,9 +2571,14 @@ class Pipeline:
         if not session:
             raise TaskError(400, "say which reviewer session reviews the plan (--session)")
         _meta(session, "session")
+        raw_tier = None if tier is None else str(tier).strip().lower()
+        if raw_tier is not None and raw_tier not in _TIER_TIERS:
+            raise TaskError(400, "tier must be 1, 2 or unsure")
+        tier_reason = _text(tier_reason, 300, "tierReason", multiline=False)
         # CC-066: the review text now goes into ticket_events, which is append-only, so a secret could never be
         # removed again (ticket_flow.plan_review is overwritten by the next review). Refuse before anything is written.
-        for field, val in (("session", session), ("note", note), ("blast", blast), *[("tests", x) for x in tests]):
+        for field, val in (("session", session), ("note", note), ("blast", blast), ("tierReason", tier_reason),
+                           *[("tests", x) for x in tests]):
             if val and redact(val)[1]:
                 raise TaskError(400, f"the {field} has text the secret filter would hide (a key, token, password or "
                                      "connection string): reword it, plan reviews are kept for good")
@@ -2375,6 +2594,23 @@ class Pipeline:
             planner = (w["roles"].get("planner") or {}).get("session")
             if planner and session == planner:
                 raise TaskError(409, "the investigator cannot review its own plan; a fresh session must")
+            if raw_tier is not None and not pol["tiers"]:
+                raise TaskError(400, f"{t['key']}'s project has no approval tiers; leave out --tier")
+            tier_no, tier_why = None, None
+            if pol["tiers"] and verdict == "APPROVE":
+                tier_no = _TIER_TIERS.get(raw_tier)
+                if tier_no == 1:
+                    if not tier_reason:
+                        raise TaskError(400, "a Tier 1 approval needs its reason (--tier-reason)")
+                    refusal = self._tier1_refusal(t, w)
+                    if refusal:
+                        raise TaskError(409, f"not Tier 1: {refusal}")
+                    tier_why = tier_reason
+                elif tier_no is None:       # no tier, or "unsure": unclear is Tier 2 (c4)
+                    tier_no = 2
+                    tier_why = "unclear: treated as Tier 2" + (f": {tier_reason}" if tier_reason else "")
+                else:
+                    tier_why = tier_reason or "Tier 2"
             order = {s: i for i, s in enumerate(flow_mod.SIZES)}
             cur = flow_mod.effective_size(f["size"], pol)
             new = cur
@@ -2384,9 +2620,13 @@ class Pipeline:
                 new = size
             review = {"verdict": verdict, "by": actor, "session": session, "at": at, "note": note, "blast": blast,
                       "tests": tests}
+            if tier_no:
+                review.update(tier=tier_no, tierReason=tier_why)
             # CC-066: every verdict's text also rides on its event, so work().planReviews keeps reviews that
             # ticket_flow.plan_review loses when a new plan clears it.
             kept = {"session": session, "note": note, "blast": blast, "tests": tests}
+            if tier_no:
+                kept.update(tier=tier_no, tierReason=tier_why)
             work = {"roles": self._role(w, "tech-reviewer", model, session, at)}
             cols = {"plan_review": review}
             if new != f["size"]:
@@ -2406,13 +2646,19 @@ class Pipeline:
                         ("pipeline.blocked", reason, {"stage": "PLAN"})]
                 return {}, work, [("pipeline.plan_reviewed", f"plan sent back (round {rounds['techReview']})",
                                    dict(kept, verdict=verdict, rounds=rounds["techReview"]))]
-            if new == "risky":
-                # The existing plan gate: Jay approves a risky plan after the technical review.
+            if new == "risky" or tier_no == 2:
+                # The existing plan gate: Jay approves a risky plan, or a Tier 2 plan (CC-082), after the technical
+                # review. Tier 2 changes no size and adds no stage: the same gate, nothing after it.
                 self._flow_set(tid, at, **cols)
-                reason = "technical review approved; risky: " + (", ".join(pol["planReasons"]) or "sized risky")
+                if new == "risky":
+                    reason = "technical review approved; risky: " + (", ".join(pol["planReasons"]) or "sized risky")
+                    if tier_no == 2:
+                        reason += f" · Tier 2: {tier_why}"
+                else:
+                    reason = f"Tier 2: {tier_why}"
                 work.update(gate="plan", gate_reason=reason[:300], plan_state="proposed",
                             confirmed=sorted(set(w["confirmed"]) | {"owner:plan"}))
-                return {}, work, [("pipeline.plan_reviewed", "plan approved; Jay approves risky plans",
+                return {}, work, [("pipeline.plan_reviewed", "plan approved; Jay approves risky and Tier 2 plans",
                                    dict(kept, verdict=verdict, gate=True)),
                                   ("pipeline.gate_opened", "plan gate: " + reason[:200], {"gate": "plan"})]
             cols["review_due"] = None
@@ -2421,6 +2667,25 @@ class Pipeline:
             return {"status": "READY_TO_IMPLEMENT"}, work, [("pipeline.plan_reviewed", "plan approved",
                                                              dict(kept, verdict=verdict, gate=False))]
         return self._tx(key, actor, fn)
+
+    @staticmethod
+    def _tier1_refusal(t, w):
+        """Why this ticket cannot be Tier 1 (CC-082), or None. The tech reviewer's judgement decides between Tier 1 and
+        2; this only refuses what a path, the ticket type or its history already rules out."""
+        plan = w.get("plan") or {}
+        raw = plan.get("affectedRaw")        # a plan recorded before this key existed has none: Tier 2
+        why = tier1_refusal_paths(t["project"], raw, tier1_exts_of(t["project"]), tier2_paths_of(t["project"]),
+                                   *tier1_folders_of(t["project"]))
+        if why:
+            return why
+        # The same floor that bars "small" at intake applies here: a reviewer may raise a tier, never lower it below
+        # what the ticket's type or labels already make Tier 2 (CC-082, question 250).
+        floor = _small_tier2_trigger(t)
+        if floor:
+            return f"{floor} is Tier 2"
+        if "owner:plan" in w["confirmed"]:      # same stickiness as plan(): a plan that needed Jay keeps needing him
+            return "this ticket's plan needed Jay before"
+        return None
 
     @staticmethod
     def _marks(raw):
