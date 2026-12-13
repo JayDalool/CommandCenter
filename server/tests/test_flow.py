@@ -639,6 +639,29 @@ class MessageRequests(unittest.TestCase):
         msg = self.send_with(needs, "please look at pull request 210 for me")
         self.refused(403, self.daemon.task_create, self.request(msg["id"]), self.lead, self.tokens["gyst"])
 
+    def test_no_error_body_event_or_ticket_field_carries_the_message_text(self):
+        import asyncio
+
+        private = "zebra-quartz-meridian"
+        text = f"Please add the {private} export for the reading list"
+        msg = self.daemon.chat.add("gyst", "jay", "jay", text, via="app", ref="direct-jay")
+        reply = self.daemon.chat.add("gyst", "jay", "jay", text, via="app", ref=None)
+        bodies = []
+        for fn, body, status in ((self.daemon.task_create, dict(self.request(msg["id"]), description=text), 400),
+                                 (self.daemon.task_create, self.request(reply["id"]), 403)):
+            with self.assertRaises(Exception) as caught:
+                fn(body, self.lead, self.tokens["gyst"])
+            self.assertEqual(caught.exception.status, status)
+            bodies.append(str(caught.exception.message))
+        ticket = self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])
+        with self.assertRaises(Exception) as dup:
+            self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(dup.exception.status, 409)
+        bodies.append(str(dup.exception.message))
+        events = json.dumps([e for e in self.store.since(0) if str(e.get("kind", "")).startswith("task.")], default=str)
+        everything = " ".join(bodies) + events + json.dumps(ticket, default=str)
+        self.assertNotIn(private, everything)
+
     def test_a_four_word_request_with_nothing_open_still_files_once(self):
         import asyncio
 
