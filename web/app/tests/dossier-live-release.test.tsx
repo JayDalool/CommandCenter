@@ -31,6 +31,22 @@ describe("DeploymentSection", () => {
     expect(ps[0].textContent).toContain("20261212T040000Z-f1a2b3c");
     expect(container.querySelector("li")!.textContent).toContain("20261211T031508Z-e0900b3");
   });
+  it("each receipt names its merge, and a newer merge without a receipt is not shown as shipped", () => {
+    const newest = "c".repeat(40);
+    const { container } = render(<DeploymentSection work={{ liveReleases: [R1], merge: { sha: newest } }} />);
+    expect(container.textContent).toContain("Latest merge ccccccc is not in a release yet");
+    expect(container.textContent).toContain("merge aaaaaaa");
+    const ps = container.querySelectorAll("p.dossier-p");
+    expect(ps[0].textContent).toContain("Latest merge ccccccc");     // above the older receipts
+    expect(ps[1].textContent).toContain("Shipped in build 20261211T031508Z-e0900b3");
+  });
+  it("no 'not in a release yet' line when the latest merge has a receipt or there is no merge", () => {
+    const a = render(<DeploymentSection work={{ liveReleases: [R1], merge: { sha: R1.sha } }} />);
+    expect(a.container.textContent).not.toContain("not in a release yet");
+    a.unmount();
+    const b = render(<DeploymentSection work={{ liveReleases: [R1], merge: null }} />);
+    expect(b.container.textContent).not.toContain("not in a release yet");
+  });
   it("neither deploy nor receipts shows nothing", () => {
     const { container } = render(<DeploymentSection work={{ deploy: null, liveReleases: [] }} />);
     expect(container.textContent).toBe("");

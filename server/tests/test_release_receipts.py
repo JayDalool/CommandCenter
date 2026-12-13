@@ -850,6 +850,27 @@ class Expect(Gate):
         self.expected(receipts=rows, deploySha=m4, predicted=[{"key": k5, "sha": m4}])
         self.assertEqual(self.dry(), 3)
 
+    def test_expect_deeply_nested_file_exits_2(self):
+        self.exp_path.write_text("[" * 200000)
+        self.assertEqual(self.dry(), 2)
+
+    def test_dry_run_output_never_lists_credits_while_expect_refuses(self):
+        """One verdict per dry run: a second git question that fails must not make the file say two things."""
+        self.append(self.L3)
+        self.expected()
+        real, seen = receipts.subprocess.run, set()
+
+        def flaky(cmd, *a, **kw):
+            if "merge-base" in cmd and self.m3 in cmd:
+                if tuple(cmd) in seen:
+                    return subprocess.CompletedProcess(cmd, 128, "", "fatal")
+                seen.add(tuple(cmd))
+            return real(cmd, *a, **kw)
+        with mock.patch.object(receipts.subprocess, "run", flaky):
+            code = self.dry()
+        body = json.loads((self.tmp / "dry0.json").read_text())
+        self.assertEqual((code == 0, bool(body["credits"])), (body["expect"]["exit"] == 0, body["expect"]["exit"] == 0))
+
     async def test_post_deploy_expect_after_pass_wrote_exits_0(self):
         self.append(self.L3)
         self.expected()
@@ -1062,6 +1083,69 @@ class PassGate(Gate):
         state["fail"] = False
         await self.run_pass()                       # nothing changed on disk: the failed pass must not have set the mark
         self.assertEqual(self.events(), 4)
+
+    async def test_pass_one_timeout_reading_a_merge_commit_is_retried_not_a_mismatch(self):
+        self.append(self.L3)
+        side = self.commit("side merge not in any build", parent=self.m1)
+        git(self.repo, "checkout", "-q", "--detach", self.d)
+        self.ticket(side)                           # not a line endpoint and not predicted: only the merge read sees it
+        self.expected()
+        real, state = receipts.subprocess.run, {"fail": True}
+
+        def once(cmd, *a, **kw):
+            if state["fail"] and "cat-file" in cmd and f"{side}^{{commit}}" in cmd:
+                raise subprocess.TimeoutExpired(cmd, 1)
+            return real(cmd, *a, **kw)
+        with mock.patch.object(receipts.subprocess, "run", once), self.logged():
+            await self.run_pass()
+        self.assertEqual(self.events(), 0)
+        state["fail"] = False
+        await self.run_pass()                       # nothing changed on disk: the unclear answer must not set the mark
+        self.assertEqual(self.events(), 4)
+
+    async def test_pass_unclear_git_exit_on_a_merge_commit_is_unknown_not_missing(self):
+        self.assertIsNone(self.git_has_with(128, "fatal: unable to read something"))
+        self.assertIs(self.git_has_with(128, "fatal: Not a valid object name x"), False)
+
+    def git_has_with(self, code, err):
+        real = receipts.subprocess.run
+
+        def fake(cmd, *a, **kw):
+            if "cat-file" in cmd:
+                return subprocess.CompletedProcess(cmd, code, "", err)
+            return real(cmd, *a, **kw)
+        with mock.patch.object(receipts.subprocess, "run", fake):
+            return receipts.Git(self.repo).has(self.m3)
+
+    def test_git_runs_with_the_c_locale(self):
+        seen = []
+        real = receipts.subprocess.run
+
+        def spy(cmd, *a, **kw):
+            seen.append(kw.get("env"))
+            return real(cmd, *a, **kw)
+        with mock.patch.object(receipts.subprocess, "run", spy):
+            receipts.Git(self.repo).has(self.m1)
+        self.assertEqual(seen[0]["LC_ALL"], "C")
+
+    async def test_pass_expected_file_deleted_after_a_partial_backfill_holds_the_rest(self):
+        self.append(self.L3)
+        self.expected()
+        self.daemon.pipeline.live_release(self.k1, self.m1, self.rows[0]["web"], AT, self.m1)
+        self.exp_path.unlink()
+        self.daemon = self.new_daemon()
+        with self.logged() as lg:
+            await self.run_pass()
+        self.assertEqual(self.events(), 1)
+        self.assertIn("expected-missing", "".join(lg.output))
+
+    async def test_pass_a_deeply_nested_expected_file_is_invalid_not_a_crash(self):
+        self.append(self.L3)
+        self.exp_path.write_text("[" * 200000)
+        with self.logged() as lg:
+            await self.run_pass()
+        self.assertEqual(self.events(), 0)
+        self.assertIn("expected-invalid", "".join(lg.output))
 
     async def test_pass_fresh_install_writes_without_expected_file(self):
         self.setUp_fresh = True

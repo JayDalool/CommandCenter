@@ -26,17 +26,22 @@ const utc = (at: string) => at.replace("T", " ").replace(/Z$/, " UTC");
 /** CC-140: the deploy request (waiting, approved, result) and, apart from it, the release receipts. A receipt-only
  *  ticket has no deploy, so nothing here says "waiting for you"; the headline is the newest release. */
 export function DeploymentSection({ work }: { work: { deploy?: { env: string; approvedAt: number | null; result: string | null; evidence?: string } | null;
-    liveReleases?: LiveRelease[] } | null }) {
+    liveReleases?: LiveRelease[]; merge?: { sha: string | null } | null } | null }) {
   const deploy = work?.deploy, rel = work?.liveReleases ?? [];
+  // A reopened ticket's newest merge may not have shipped: say so above the older receipts, never read it as shipped.
+  const latest = work?.merge?.sha;
+  const unshipped = !!latest && rel.length > 0 && !rel.some((r) => r.sha === latest);
+  const m7 = (sha: string) => ` · merge ${sha.slice(0, 7)}`;
   if (!deploy && !rel.length) return null;
   return <><h4>Deployment</h4>
     {deploy && <p className="dossier-p">{deploy.env} · {deploy.result ? deploy.result.toUpperCase() : deploy.approvedAt ? "approved" : "waiting for you"}
       {deploy.evidence ? ` — ${deploy.evidence}` : ""}</p>}
     {rel.length > 0 && <>
-      <p className="dossier-p">Shipped in build {rel[0].build}, released {utc(rel[0].releasedAt)}
+      {unshipped && <p className="dossier-p">Latest merge {latest!.slice(0, 7)} is not in a release yet</p>}
+      <p className="dossier-p">Shipped in build {rel[0].build}, released {utc(rel[0].releasedAt)}{m7(rel[0].sha)}
         {rel[0].liveNow === false ? " · Not in the live build now" : ""}</p>
       {rel.length > 1 && <ul className="dossier-ul">{rel.slice(1).map((r) => <li key={r.sha} className="mono-xs">
-        Shipped in build {r.build}, released {utc(r.releasedAt)}{r.liveNow === false ? " · Not in the live build now" : ""}</li>)}</ul>}
+        Shipped in build {r.build}, released {utc(r.releasedAt)}{m7(r.sha)}{r.liveNow === false ? " · Not in the live build now" : ""}</li>)}</ul>}
     </>}</>;
 }
 

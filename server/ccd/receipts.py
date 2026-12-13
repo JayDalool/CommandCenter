@@ -67,7 +67,9 @@ class Git:
     def _run(self, *args):
         """The finished process, or None when git could not answer (timeout, cannot start)."""
         try:
-            return subprocess.run(["git", "-C", self.repo, *args], capture_output=True, text=True, timeout=GIT_TIMEOUT)
+            # LC_ALL=C: the "no such file" and "missing object" answers are read from git's English message.
+            return subprocess.run(["git", "-C", self.repo, *args], capture_output=True, text=True, timeout=GIT_TIMEOUT,
+                                  env={**os.environ, "LC_ALL": "C"})
         except (subprocess.TimeoutExpired, OSError):
             return None
 
@@ -78,7 +80,14 @@ class Git:
                 self._has[sha] = False
             else:
                 p = self._run("cat-file", "-e", f"{sha}^{{commit}}")
-                self._has[sha] = None if p is None else p.returncode == 0
+                # Only success and git's clear "missing object" are answers; a timeout or any other failure is unknown.
+                if p is None:
+                    self._has[sha] = None
+                elif p.returncode == 0:
+                    self._has[sha] = True
+                else:
+                    err = p.stderr or ""
+                    self._has[sha] = False if p.returncode == 1 or "Not a valid object name" in err else None
         return self._has[sha]
 
     def ancestor(self, a, b):
@@ -169,6 +178,10 @@ def compute(log_path, repo, merges, have=()):
         res.judgment = judge(lines, git)
         _credit(res, git, lines, merges, have, res.judgment.judged)
         res.unreadable = len({(k, s) for k, s in merges if git.has(s) is not True})
+        if any(git.has(s) is None for _k, s in merges):
+            # An unclear git answer on a merge commit is not a mismatch: ask again, with nothing changed on disk.
+            res.retry = True
+            res.diag = res.diag or "a merge commit cannot be read yet; asking again later"
     except (OSError, RuntimeError) as e:
         # A log that cannot be read, or a git failure partway: what is settled stays, the rest is asked again.
         res.retry = True
@@ -307,7 +320,7 @@ def load_expected(path):
         return None, "expected-invalid"
     try:
         d = json.loads(raw) if len(raw) <= EXPECTED_MAX else None
-    except ValueError:
+    except (ValueError, RecursionError):     # deeply nested JSON is an invalid file, not a crash
         d = None
     top = {"version", "project", "deploySha", "lines", "diagnostics", "receipts", "predicted"}
     if not (isinstance(d, dict) and set(d) == top and type(d["version"]) is int and d["version"] == 1 and d["project"] == "commandcenter"
@@ -438,7 +451,7 @@ def _verdict(lines, j, rows, exp_path, repo, git, unreadable, retry):
     return classes, exp
 
 
-def gate(lines, rows, expected_path, repo, *, have=(), unreadable=0, retry=False, git=None, judgment=None):
+def gate(lines, rows, expected_path, repo, *, have=(), unreadable=0, retry=False, git=None, judgment=None, verdict=None):
     """(allowed_rows, classes): the only path from computed rows to writes.
 
     rows are the FULL computed set (every merge, nothing subtracted); the comparison with the expected file uses all of
@@ -455,16 +468,17 @@ def gate(lines, rows, expected_path, repo, *, have=(), unreadable=0, retry=False
         return todo, {}                         # fresh install, tests, no log: nothing predates this module
     held = [r for r in todo if j.m is None or r.line <= j.m]
     free = [r for r in todo if r not in held]
-    classes, _exp = _verdict(lines, j, rows, expected_path, repo, git, unreadable, retry)
+    classes, _exp = verdict or _verdict(lines, j, rows, expected_path, repo, git, unreadable, retry)
     if not classes:
         return todo, {}
     return free, (classes if held or "unreadable-input" in classes else {})
 
 
-def _expect_exit(lines, j, rows, exp_path, repo, git, unreadable, retry):
+def _expect_exit(lines, j, rows, exp_path, repo, git, unreadable, retry, verdict=None):
     """The dry run's verdict for --expect: (exit code, classes). 0 match; 3 mismatch; 2 unreadable or invalid input.
     The same verdict as the gate; the only exception is `n1-absent` (before the deploy, line N+1 does not exist)."""
-    classes, exp = _verdict(lines, j, rows, exp_path, repo, git, unreadable, retry)
+    classes, exp = verdict or _verdict(lines, j, rows, exp_path, repo, git, unreadable, retry)
+    classes = dict(classes)         # a shared verdict is not edited here
     if exp is None or classes.keys() & INVALID:
         return 2, classes
     classes.pop("n1-absent", None)
@@ -507,13 +521,16 @@ def main(argv=None):
         print("the release log does not exist", file=sys.stderr)     # unreadable input (2), not "all rows missing" (3)
         return 2
     res = compute(a.log, a.repo, merges, ())
+    j = res.judgment or judge(res.lines, res.git)
+    # One verdict per dry run: the credits and the --expect exit both come from it, so the evidence cannot disagree.
+    v = _verdict(res.lines, j, res.credits, expected_path(), a.repo, res.git, res.unreadable, res.retry)
     allowed, held = gate(res.lines, res.credits, expected_path(), a.repo, have=have, unreadable=res.unreadable,
-                         retry=res.retry, git=res.git, judgment=res.judgment)
+                         retry=res.retry, git=res.git, judgment=j, verdict=v)
     body = {"credits": [c.__dict__ for c in allowed], "diag": res.diag, "retry": res.retry, "held": held}
     code = 1 if res.retry or res.diag else 0
     if a.expect:
-        code, classes = _expect_exit(res.lines, res.judgment or judge(res.lines, res.git), res.credits, expected_path(), a.repo, res.git,
-                                     res.unreadable, res.retry)
+        code, classes = _expect_exit(res.lines, j, res.credits, expected_path(), a.repo, res.git, res.unreadable,
+                                     res.retry, verdict=v)
         body["expect"] = {"exit": code, "classes": classes}
     if a.out:
         with open(a.out, "x") as f:     # never overwrites: the evidence file of an earlier run stays as it was
