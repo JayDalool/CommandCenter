@@ -39,6 +39,7 @@ SWITCH_ACTOR = "jay"
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 WEB_RE = re.compile(r"[A-Za-z0-9._-]{1,120}")
 MAX_RANGE = 5000
+MAX_KNOWN = 5000                   # merged-not-deployed tickets a press can record (CC-128)
 MAX_JOURNAL_BYTES = 1_000_000
 MAX_LINE_BYTES = 4000
 PRESS_TIE_BEFORE_S, PRESS_TIE_AFTER_S = 60, 300   # the audit row of the press whose ID was stored: written just after it
@@ -205,7 +206,7 @@ class AutoDeploy:
         self.commit = self.prev_commit = self.prev_at = self.start_at = self.auth = self.cursor = self.ctx = None
         self.id_ok = False
         self.press_at = None             # when the press whose ID this launch carried stored it
-        self.press_main = None           # origin/main as ccd knew it at that press (CC-128: a press covers a run, not a version)
+        self.press_known = frozenset()   # (ticket key, merge sha) the board knew as merged at that press (a press covers a run, not a version)
         self.deadline = 0.0
         self.blockers = []
         self.done = True
@@ -274,7 +275,7 @@ class AutoDeploy:
         # prepare() matches against the verdict is the context this process started under, not whatever is on disk later.
         self.ctx = launch_context.read(self.context_path)
         # CC-128 review (P1): the launch ID is spent at startup whatever follows, so one press covers one launch only.
-        self.press_main = None
+        self.press_known = frozenset()
         self.press_at = self._take_launch_id(self.ctx)
         self.id_ok = self.press_at is not None
         self.deadline = self.mono() + release_check.GRACE_S + release_check.WINDOW_S + release_check.SLACK_S + self.margin
@@ -378,19 +379,32 @@ class AutoDeploy:
             prior = self.store.get(LAUNCH_KEY)[0]
         except Exception:  # noqa: BLE001 — an unreadable older record cannot be put back; it was no usable press anyway
             prior = None
-        # CC-128 (security read M1): what Jay's press covers is main as ccd knew it NOW. A release that carries more
-        # (main moved before the coordinator ran go-live) must not record the tickets merged after this press. An
-        # unreadable main stores None and the launch then records nothing: the safe side.
-        self.store.put(LAUNCH_KEY, {"id": lid, "at": int(self.clock()), "used": False, "main": self.origin_main()})
+        # CC-128 (security read M1): what Jay's press covers is what the board knew as merged NOW (ticket key and
+        # merge sha), read from tasks.db, not from git (a local ref can be old). A release that carries more must not
+        # record tickets merged after the press, or whose merge sha changed. A failure to read it raises: the press
+        # is then refused (policy on) or goes out without an ID (policy off).
+        known = self.known_merged()
+        self.store.put(LAUNCH_KEY, {"id": lid, "at": int(self.clock()), "used": False, "known": known})
         return prior if isinstance(prior, dict) else None
 
-    def origin_main(self):
-        """origin/main as this ccd knows it (a local read, no fetch), or None."""
-        try:
-            sha = self.git(["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"])
-        except Exception:  # noqa: BLE001
-            return None
-        return sha if SHA_RE.fullmatch(sha or "") else None
+    def known_merged(self):
+        """[key, merge sha] of every CommandCenter ticket with a merge record that has no deploy result yet. Merge
+        records are written only by ccd's GitHub poll (sha = GitHub's merge commit), never by an agent route."""
+        out = []
+        for key, merge, deploy in self.pipeline.db.execute(
+                "SELECT t.key, w.merge, w.deploy FROM tickets t JOIN ticket_work w ON w.ticket_id=t.id "
+                "WHERE t.project=? AND w.merge IS NOT NULL ORDER BY t.id", (PROJECT,)).fetchall():
+            try:
+                sha = (json.loads(merge) or {}).get("sha")
+                if deploy and (json.loads(deploy) or {}).get("result"):
+                    continue
+            except (ValueError, AttributeError):
+                continue
+            if isinstance(sha, str) and SHA_RE.fullmatch(sha):
+                out.append([key, sha])
+        if len(out) > MAX_KNOWN:
+            raise RuntimeError("too many merged tickets to record")
+        return out
 
     def abandon_launch_id(self, lid, prior):
         """The delivery of the press that stored `lid` failed: put the older press's record back, so that press stays
@@ -418,8 +432,10 @@ class AutoDeploy:
                     or not hmac.compare_digest(rec["id"].encode(), lid.encode())):
                 return None
             self.store.put(LAUNCH_KEY, dict(rec, used=True))
-            m = rec.get("main")
-            self.press_main = m if isinstance(m, str) and SHA_RE.fullmatch(m) else None
+            k = rec.get("known")
+            self.press_known = frozenset(
+                (e[0], e[1]) for e in (k if isinstance(k, list) else [])
+                if isinstance(e, list) and len(e) == 2 and isinstance(e[0], str) and isinstance(e[1], str))
             return rec["at"] if ctx["at"] - PRESS_WINDOW_S <= rec["at"] <= ctx["at"] else None
         except Exception:  # noqa: BLE001 — an unreadable record is no match
             return None
@@ -506,7 +522,7 @@ class AutoDeploy:
 
     # ---- step 2, in a thread: git and GitHub only; nothing here touches tasks.db ----
     def check_external(self, p):
-        f = {"ok": False, "why": "", "shas": [], "covered": [], "origin": None, "ci": None}
+        f = {"ok": False, "why": "", "shas": [], "origin": None, "ci": None}
         try:
             to, from_ = p["to"], p["from"]
             self.git(["merge-base", "--is-ancestor", from_, to])
@@ -515,7 +531,6 @@ class AutoDeploy:
                 f["why"] = "the release range is empty or too large"
                 return f
             f["shas"] = shas
-            f["covered"] = self._covered(from_, shas)
             if not self._web_is(p["web"]):
                 f["why"] = "the live UI release is not the verdict's"
                 return f
@@ -527,17 +542,6 @@ class AutoDeploy:
         except Exception:  # noqa: BLE001
             f["ok"], f["why"] = False, f["why"] or "git or the live link could not be read"
         return f
-
-    def _covered(self, from_, shas):
-        """The release's commits that the press covered: those reachable from the main ccd knew at the press. Unknown
-        or unreadable means none (nothing is recorded; an older known main only errs on the safe side)."""
-        if not self.press_main:
-            return []
-        try:
-            known = set(self.git(["rev-list", f"{from_}..{self.press_main}"]).split())
-        except Exception:  # noqa: BLE001
-            return []
-        return [x for x in shas if x in known]
 
     # ---- step 3, on the event loop, no await between recheck and writes ----
     def write_records(self, p, facts):
@@ -582,8 +586,9 @@ class AutoDeploy:
                    "ci": facts["ci"] and {"run": facts["ci"]["run"], "attempt": facts["ci"]["attempt"]},
                    "outsideWindow": bool(self.releases is not None and self.releases.hold(PROJECT, None, self.clock()))}
         recorded, skipped, stopped, errored, announce_failed = [], 0, False, None, 0
-        covered = self._candidates(set(facts["covered"]))
-        later = [k for k in self._candidates(release["shas"]) if k not in covered]
+        cands = self._candidates(release["shas"])
+        covered = [k for k, sha in cands if (k, sha) in self.press_known]
+        later = [k for k, _sha in cands if k not in covered]
         for key in covered:
             try:
                 t, changes, events = self.pipeline.auto_deployed(key, p["result"], release, audit=self._system_audit)
@@ -607,10 +612,8 @@ class AutoDeploy:
                 f"{len(recorded)} CommandCenter ticket(s){': ' + ', '.join(recorded[:30]) if recorded else ''}; "
                 f"{skipped} skipped as not eligible.")
         if later:
-            text += (" Merged after the press, needs your approval (nothing was recorded for them): "
-                     + ", ".join(later[:30]) + ".")
-        if not self.press_main:
-            text += " The press did not record which main it covered, so nothing was recorded automatically."
+            text += (" Not known as merged when you pressed Go Live, needs your approval (nothing was recorded for "
+                     "them): " + ", ".join(later[:30]) + ".")
         if stopped:
             text += " The policy was switched off part-way; the rest were not written."
         if errored:
@@ -631,14 +634,16 @@ class AutoDeploy:
         return {"done": True, "recorded": recorded}
 
     def _candidates(self, shas):
+        """[(key, merge sha)] of the CommandCenter tickets whose merge commit is in `shas`."""
         rows = self.pipeline.db.execute(
             "SELECT t.key, w.merge FROM tickets t JOIN ticket_work w ON w.ticket_id=t.id "
             "WHERE t.project=? AND w.merge IS NOT NULL ORDER BY t.id", (PROJECT,)).fetchall()
         out = []
         for key, merge in rows:
             try:
-                if (json.loads(merge) or {}).get("sha") in shas:
-                    out.append(key)
+                sha = (json.loads(merge) or {}).get("sha")
+                if sha in shas:
+                    out.append((key, sha))
             except (ValueError, AttributeError):
                 continue
         return out

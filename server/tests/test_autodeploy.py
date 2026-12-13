@@ -771,10 +771,8 @@ class Flow(Base):
                 raise RuntimeError("no")
             return ""
         if args[0] == "rev-list":
-            # CC-128 M1: `from..<main at the press>` lists what that older main contained, when a test set it.
-            upto = args[1].split("..")[-1]
-            if upto in getattr(self, "covered_by", {}):
-                return "\n".join(self.covered_by[upto])
+            if args[1].endswith(".." + "e" * 40):      # an old local origin/main: it holds none of the release
+                return ""
             return "\n".join(self.range)
         return self.origin
 
@@ -1424,37 +1422,68 @@ class Flow(Base):
 
 
     # -- CC-128 round 7 (security read f70b9a4)
-    def stored_main(self, main):
-        self.store.put(autodeploy.LAUNCH_KEY, dict(self.store.get(autodeploy.LAUNCH_KEY)[0], main=main))
+    def known(self, rows):
+        self.store.put(autodeploy.LAUNCH_KEY, dict(self.store.get(autodeploy.LAUNCH_KEY)[0], known=rows))
 
-    def test_the_press_stores_the_main_ccd_knew_with_the_id_and_none_when_it_cannot_be_read(self):
-        self.assertEqual(self.store.get(autodeploy.LAUNCH_KEY)[0]["main"], TO)
+    def notice_count(self):
+        return sum("Not known as merged when you pressed Go Live" in t for _c, t in self.chat.sent)
+
+    def test_the_press_stores_the_tickets_the_board_knew_as_merged_with_their_merge_sha(self):
+        rec = self.store.get(autodeploy.LAUNCH_KEY)[0]
+        self.assertEqual(sorted(rec["known"]), sorted([k, s] for k, s in zip(self.keys, [*SHAS[:2], "9" * 40])))
+        self.assertNotIn("main", rec)
+
+    def test_m1_an_old_local_origin_ref_at_the_press_changes_nothing_the_press_records_normally(self):
+        # Round 8: the local origin/main ref can be old (nobody fetched). The press no longer reads git at all.
         self.origin = "e" * 40
-        self.ad.store_launch_id("c" * 32)
-        self.assertEqual(self.store.get(autodeploy.LAUNCH_KEY)[0]["main"], "e" * 40)
-        self.origin = "not a sha"
-        self.ad.store_launch_id("d" * 32)
-        self.assertIsNone(self.store.get(autodeploy.LAUNCH_KEY)[0]["main"])
+        self.clock.t = PRESS_AT
+        self.ad.store_launch_id(self.launch_id)           # the press again, with an old local ref
+        self.clock.t = START_AT
+        self.origin = TO
+        self.assertEqual(self.run_release()["recorded"], self.keys[:2])
+        self.assertEqual(self.notice_count(), 0)
 
     def test_m1_a_ticket_merged_after_the_press_is_not_recorded_and_is_named_in_one_notice(self):
         later = self.ticket(sha="d" * 40)                 # in the release range, merged after the press
-        old_main = "e" * 40
-        self.covered_by = {old_main: SHAS[:2]}            # the main at the press held only the first two
-        self.stored_main(old_main)
         self.assertEqual(self.run_release()["recorded"], self.keys[:2])
         self.assertIsNone((self.pl.work(later)["deploy"] or {}).get("result"))
-        self.assertEqual(sum("Merged after the press" in t for _c, t in self.chat.sent), 1)
+        self.assertEqual(self.notice_count(), 1)
         self.assertIn(later, self.notes())
 
-    def test_m1_when_main_did_not_move_since_the_press_every_ticket_of_the_release_is_recorded(self):
-        later = self.ticket(sha="d" * 40)
-        self.assertEqual(self.run_release()["recorded"], self.keys[:2] + [later])
+    def test_m1_a_merge_sha_that_changed_after_the_press_is_not_recorded(self):
+        key = self.keys[1]
+        self.pl._tx(key, "system:automation", lambda tid, tk, w, at: (
+            {}, {"merge": dict(w["merge"], sha="d" * 40)}, []))   # the poll recorded a different merge commit
+        self.assertEqual(self.run_release()["recorded"], [self.keys[0]])
+        self.assertIsNone((self.pl.work(key)["deploy"] or {}).get("result"))
+        self.assertIn(key, self.notes())
+        self.assertEqual(self.notice_count(), 1)
 
-    def test_m1_a_press_that_could_not_read_main_goes_out_but_records_nothing(self):
-        self.stored_main(None)
+    def test_m1_an_empty_set_at_the_press_records_nothing_and_names_the_whole_release(self):
+        self.known([])
         self.assertEqual(self.run_release()["recorded"], [])
         self.assertEqual(set(self.deploys().values()), {None})
-        self.assertIn("did not record which main", self.notes())
+        for key in self.keys[:2]:
+            self.assertIn(key, self.notes())
+
+    def test_m1_when_nothing_changed_since_the_press_every_ticket_of_the_release_is_recorded(self):
+        self.assertEqual(self.run_release()["recorded"], self.keys[:2])
+
+    def test_m1_a_set_that_cannot_be_read_refuses_the_press_with_the_policy_on_and_sends_it_without_an_id_off(self):
+        from ccd import daemon
+        sent = []
+
+        async def send(project, kind, text, data):
+            sent.append(text)
+            return "lead"
+        with mock.patch.object(self.ad, "known_merged", side_effect=RuntimeError("db")):
+            with self.assertRaises(daemon.ActionError) as cm:
+                self.real_press(send, on=True)()
+            self.assertEqual(cm.exception.status, 503)
+            self.assertEqual(sent, [])
+            self.assertTrue(self.real_press(send, on=False)()["ok"])
+        self.assertEqual(len(sent), 1)
+        self.assertNotIn("LAUNCH ID", sent[0])
 
     def test_l1_a_later_press_without_its_own_audit_row_is_not_authorized_by_an_earlier_pressess_row(self):
         self.clock.t = PRESS_AT + 30                      # B, 30 s after A, whose row (at PRESS_AT) is the only one
