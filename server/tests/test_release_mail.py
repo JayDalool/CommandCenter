@@ -1116,6 +1116,20 @@ class Corrections(PullBase):
         self.tick(at(18, 9))
         self.assertEqual(len(self.corrections()), 1)
 
+    def test_c3_an_urgent_deploy_whose_ticket_was_closed_before_the_tick_still_gets_its_correction(self):
+        # The approval is owed its correction whatever the ticket did next, a closed ticket included
+        # (pipeline.release_items, CC-088 c3): a filter that drops closed tickets would send nothing.
+        self.listed()
+        urgent = self.ticket_n("gyst", 20, "Hotfix login", merge_at=at(18, 8), status="DONE",
+                               deploy={"env": "live", "requestedAt": at(18, 8), "approvedAt": at(18, 8, 5),
+                                       "urgent": True, "result": "pass", "deployedAt": at(18, 8, 5) + 10})
+        self.tick(at(18, 8, 5) + 20)
+        [c] = self.corrections()
+        added = c.get_payload(decode=True).decode().split("Added (urgent, outside the release window)", 1)[1]
+        self.assertIn(f"{urgent} Hotfix login", added.split("Scheduled", 1)[0])
+        self.tick(at(18, 9))
+        self.assertEqual(len(self.corrections()), 1)
+
     def test_c3_no_correction_without_an_outstanding_digest_or_with_release_email_off(self):
         self.ticket_n("gyst", 20, "Hotfix", deploy={"env": "live", "requestedAt": at(16), "approvedAt": at(16, 1),
                                                      "urgent": True})

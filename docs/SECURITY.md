@@ -94,8 +94,8 @@ says "too many, use Command Center" and lists none, and Jay can still pull any i
 list pulls them. `Notifier.from_jay` is the only proof that a reply is his; a reply with attachments or files (a
 forward or a share) never pulls, and only keys the emailed digest listed can be pulled (a key in neither is refused). A Slack pull only writes the ledger:
 it records the key in the digest's ledger row (`pulls`, `ReleaseMail.pull`) and nothing else. It cannot approve, merge
-or deploy anything, and it changes no gate, ticket or deploy record. It is refused from the moment any Go Live is
-pressed. Go Live leaves a pulled key out of
+or deploy anything, and it changes no gate, ticket or deploy record. It is refused while any Go Live is being
+sent, and once this app's Go Live was sent after the digest. Go Live leaves a pulled key out of
 what it approves, re-reads the pulls right before each approval, and shows it as a warning, because the code is on
 main and still ships until reverted; a pull never blocks Go Live. Any other text in that thread (approve, ok, deploy,
 merge, "add …") does nothing and gets a why: Slack never adds an item. A pull, or an urgent live deploy Jay approved
