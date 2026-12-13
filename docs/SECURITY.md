@@ -403,7 +403,7 @@ notes request, `/clear` must produce a new session id in that pane before the op
 has no submit-time condition so every guard fails closed on a fresh read (Claude's `Try "…"` text counts as a
 draft) and pause and night shift are re-read synchronously right before each send, and a lead ccd could not watch
 continuously (reconnect, snapshot-only) is never cleared on an old ready file. A lead that went busy after writing the file is not cleared. The
-actor is self-asserted, as for the night shift, so Developer Unlock is the real gate.
+actor is self-asserted, as for the night shift, so Developer Unlock is the real gate. A fresh session starts no new work, so a weekly budget hold does not block it (CC-086); anything the lead starts afterwards still goes through the budget gate.
 
 **What a Go Live approval is.** A live-deploy gate that Go Live confirms is a full approval in the pipeline:
 afterwards any agent may record `deployed --env live` for that ticket. That the deploy waits for Jay's

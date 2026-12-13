@@ -95,6 +95,16 @@ class FreshSession(cr.ControlRoomApi):
         self.assertTrue(all(p["target"] == PANE for p in self.prompts()))
         self.assertEqual(self.daemon._fresh, {})
 
+    def test_a_full_budget_hold_does_not_stop_press_one(self):
+        """CC-086: a fresh session starts no new work, so a 100% hold must not block the evidence request."""
+        self.daemon.budget_holds_on = True
+        line = {"holdLevel": 100, "spentUsd": 100, "project": "samvision"}
+        with mock.patch.object(self.daemon, "budget_lines", return_value=[line]), \
+                mock.patch.object(self.daemon, "budget_press", side_effect=AssertionError("budget_press called")):
+            r = self.press()
+        self.assertEqual((r.status_code, r.json()["step"]), (200, "notes"), r.text)
+        self.assertEqual(len(self.sent()), 1)
+
     def test_the_pane_text_is_fixed_whatever_the_request_or_the_ready_file_says(self):
         audit = []
         self.daemon._broker = lambda *a, **k: audit.append(repr((a, k)))
