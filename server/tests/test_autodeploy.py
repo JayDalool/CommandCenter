@@ -7,6 +7,7 @@ import hmac
 import itertools
 import json
 import os
+import shutil
 import re
 import sqlite3
 import tempfile
@@ -629,9 +630,10 @@ class Flow(Base):
         d = self.tmp.name
         self.journal, self.context = os.path.join(d, "releases.jsonl"), os.path.join(d, "launch-context.json")
         self.web_dir = os.path.join(d, "web")
-        os.makedirs(os.path.join(self.web_dir, WEB))
+        # The layout scripts/deploy-web.sh makes: web/releases/<name>, and web/current -> releases/<name>.
+        os.makedirs(os.path.join(self.web_dir, "releases", WEB))
         self.link = os.path.join(self.web_dir, "current")
-        os.symlink(WEB, self.link)
+        os.symlink("releases/" + WEB, self.link)
         self.store = Store(os.path.join(d, "ccd.db"))
         self.chat, self.events = FakeChat(), []
         self.origin, self.range, self.ancestor = TO, list(SHAS), True
@@ -947,6 +949,31 @@ class Flow(Base):
             self.append(self.line())
             self.decide()
             self.assertNothing("live UI release")
+
+    def test_the_layout_deploy_web_makes_is_accepted_and_the_old_one_beside_the_link_is_not(self):
+        # CC-128 (P1): deploy-web.sh points web/current at releases/<name>; a check that wants web/<name> refused every
+        # real release. The old layout (the release directly beside the link) is not a release directory.
+        self.assertTrue(self.ad._web_is(WEB))
+        shutil.rmtree(os.path.join(self.web_dir, "releases"))
+        os.makedirs(os.path.join(self.web_dir, WEB))
+        os.unlink(self.link)
+        os.symlink(WEB, self.link)
+        self.assertFalse(self.ad._web_is(WEB))
+
+    def test_a_link_into_releases_must_end_at_the_verdicts_own_directory_inside_releases(self):
+        other = "20261201-aaaaaaaaaaaa"
+        os.makedirs(os.path.join(self.web_dir, "releases", other))
+        os.unlink(self.link)
+        os.symlink("releases/" + other, self.link)
+        self.assertFalse(self.ad._web_is(WEB))                              # live is another release
+        # a release name that is itself a link out of releases resolves outside it
+        outside = os.path.join(self.tmp.name, "outside")
+        os.makedirs(outside)
+        shutil.rmtree(os.path.join(self.web_dir, "releases", WEB))
+        os.symlink(outside, os.path.join(self.web_dir, "releases", WEB))
+        os.unlink(self.link)
+        os.symlink("releases/" + WEB, self.link)
+        self.assertFalse(self.ad._web_is(WEB))
 
     def test_a_stored_run_record_with_a_path_or_secret_as_its_commit_never_reaches_messages(self):
         # CC-128 review (P2): only a 40-hex commit is shown; anything else reads as unknown.

@@ -409,12 +409,15 @@ class AutoDeploy:
             return self._stop("the step failed while it checked the release")
 
     def _web_is(self, web):
-        """CC-128 review (P2): the live link resolves to the release directory `web` beside it, which exists. The file
-        name alone passed an absolute link elsewhere, or a dangling one, that merely ended in the expected name."""
-        if web in (".", ".."):
+        """CC-128 review (P1/P2): the live link resolves to the release directory `web` inside the `releases` folder
+        beside it, which exists. scripts/deploy-web.sh makes web/current -> releases/<name>; a check for web/<name>
+        refused every real release. A link or a release name that resolves outside `releases` is refused."""
+        if not isinstance(web, str) or web in (".", "..") or not WEB_RE.fullmatch(web):
             return False
-        want = os.path.realpath(os.path.join(os.path.dirname(self.web_link), web))
-        return os.path.isdir(want) and os.path.realpath(self.web_link) == want
+        releases = os.path.realpath(os.path.join(os.path.dirname(self.web_link), "releases"))
+        want = os.path.realpath(os.path.join(releases, web))
+        return (os.path.isdir(want) and os.path.dirname(want) == releases
+                and os.path.realpath(self.web_link) == want)
 
     # ---- step 2, in a thread: git and GitHub only; nothing here touches tasks.db ----
     def check_external(self, p):
