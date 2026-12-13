@@ -186,8 +186,10 @@ class LeadChat:
                               "files": len(msg["files"])})
             return {"ok": True, "message": msg}
         self._jay_rate(conv)
-        ref = chat_mod.REQUEST_SOURCE_REF if verified_jay else None
-        msg = self._chat_add(conv, "jay", "jay", body.get("text") or "", via="app", ref=ref, reply_to=reply_to,
+        text = body.get("text") or ""
+        ref = chat_mod.REQUEST_SOURCE_REF if (
+            verified_jay and reply_to is None and self._may_be_request(conv, text)) else None
+        msg = self._chat_add(conv, "jay", "jay", text, via="app", ref=ref, reply_to=reply_to,
                              file_ids=files)
         delivery = await self._chat_deliver(conv)
         self._event("chat", "chat.sent", f"Jay messaged {self.chat_lead(conv)['name']} ({delivery})",
@@ -195,7 +197,20 @@ class LeadChat:
                                                         "delivery": delivery, "files": len(msg["files"])})
         return {"ok": True, "message": msg, "delivery": delivery}
 
-    async def deliver_to_lead(self, conversation, text, *, via="slack", ref=None, author="jay", verified_jay=False):
+    def _may_be_request(self, conv, text):
+        """CC-093: decided once, when the message arrives, and stored as the direct-jay ref. A message is not a
+        candidate for a backlog ticket while anything is open for Jay in that project (it may be his answer), nor when
+        it is under four words ("1", "approve it", "do it": answers, not requests). A word list would miss the next
+        phrasing; an open need or a length does not."""
+        if len(str(text or "").split()) < 4:
+            return False
+        try:
+            return not any(n.get("project") == conv for n in self.state().get("needs") or [])
+        except Exception:  # noqa: BLE001
+            return False  # cannot tell what is open: treat it as an answer
+
+    async def deliver_to_lead(self, conversation, text, *, via="slack", ref=None, author="jay", verified_jay=False,
+                              top_level=False):
         """Jay's words for a lead from somewhere other than HQ (Slack). Stored and delivered like an HQ message;
         never starts a lead (that needs Jay's press and budget check in HQ). Returns {ok, message, delivery}."""
         from .daemon import ActionError
@@ -206,7 +221,9 @@ class LeadChat:
             raise ActionError(400, "via must be slack or app")
         self._jay_rate(conversation)
         # Preserve any ticket reference, while keeping ccd relays out of the direct-request filing path.
-        if verified_jay and via == "slack":
+        # CC-093: a Slack message is a candidate only when it is top-level (thread_ts absent or its own ts); a thread
+        # reply answers something and is stored without the mark, so no unmatched thread can slip through as a request.
+        if verified_jay and via == "slack" and top_level and self._may_be_request(conversation, text):
             ref = f"{chat_mod.REQUEST_SOURCE_REF}:{ref}" if ref else chat_mod.REQUEST_SOURCE_REF
         msg = self._chat_add(conversation, "jay", "jay", text, via=via, ref=ref)
         delivery = await self._chat_deliver(conversation)

@@ -51,6 +51,7 @@ with the bot or a channel the bot is in, are read; everything else is ignored. A
 
 A message outside a thread goes to the lead of that channel's project; in #cto or the DM, to the CTO.
 """
+import contextvars
 import asyncio
 import collections
 import datetime
@@ -107,6 +108,7 @@ SLACK_GATES = LOW_RISK_GATES | PLAN_GATES | SHIP_GATES
 # fix) and "replan: …" is Re-plan, the same three steps as the ticket's blocked card. None merges or deploys.
 UNBLOCK_PROJECTS = frozenset({"commandcenter", "gyst"})
 REPLY_SCOPES = ("answers", "answers_low_risk", "all")
+_TOP_LEVEL = contextvars.ContextVar("cc_slack_top_level", default=False)
 APPROVE_RE = re.compile(r"^\s*(approve|approved|yes|y|ok|okay|go|go ahead|lgtm|:\+1:|👍|✅)\s*[.!]*\s*$", re.I)
 # Only these words merge or deploy: an "ok" or 👍 on a merge DM or a deploy plan does neither (handle_reply).
 MERGE_RE = re.compile(r"^\s*(merge|merge it|merge now)\s*[.!]*\s*$", re.I)
@@ -1574,7 +1576,13 @@ class Notifier:
         item = self.threads.get(f"{cid}:{thread}") if thread else None
         if item is None and thread:
             item = self._ticket_item(cid, thread)
-        result = await self.handle_reply(cid, item, text)
+        # CC-093: top-level means no thread, or the thread's own parent; carried to to_lead without changing the
+        # many handler signatures between. Default False, so a path that never sets it is never a request.
+        token = _TOP_LEVEL.set(not thread or thread == ev.get("ts"))
+        try:
+            result = await self.handle_reply(cid, item, text)
+        finally:
+            _TOP_LEVEL.reset(token)
         self.d._event("notify", "notify.slack_reply", f"Slack reply: {result['did']}",
                       project=result.get("project"), ref=(item or {}).get("ref"),
                       data={"kind": result["did"], "count": len(text)})
@@ -2069,7 +2077,8 @@ class Notifier:
             return {"did": "lead_unavailable", "project": conversation,
                     "say": "Messages to leads arrive with the chat update. Open CommandCenter for now."}
         try:
-            r = await deliver(conversation, text, via="slack", ref=ref, author="jay", verified_jay=True)
+            r = await deliver(conversation, text, via="slack", ref=ref, author="jay", verified_jay=True,
+                              top_level=_TOP_LEVEL.get())
         except Exception as e:  # noqa: BLE001
             return {"did": "lead_failed", "project": conversation,
                     "say": f"Could not pass that on: {esc(error_line(e))}"}

@@ -112,7 +112,8 @@ class MessageRequests(unittest.TestCase):
         import asyncio
 
         if via == "slack":
-            result = asyncio.run(self.daemon.deliver_to_lead(project, self.source, verified_jay=True))
+            result = asyncio.run(self.daemon.deliver_to_lead(project, self.source, verified_jay=True,
+                                                                  top_level=True))
         else:
             result = asyncio.run(self.daemon.chat_send(project, {"text": self.source}, "jay", verified_jay=True))
         return result["message"]
@@ -338,6 +339,111 @@ class MessageRequests(unittest.TestCase):
         self.assertEqual(msg["via"], "slack")
         ticket = self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])
         self.assertEqual(ticket["status"], "INBOX")
+
+    def slack_notifier(self):
+        from ccd.notify import Notifier
+
+        cfg = {"notify": {"slack": {"jay_member_id": "U_JAY", "channels": {"gyst": "gyst"}}}}
+        notifier = Notifier(self.daemon, cfg)
+        notifier.settings["slack"] = True
+        notifier._ids = {"gyst": "C_GYST"}
+        notifier._dm = "D_JAY"
+        notifier._reply = mock.AsyncMock()
+        return notifier
+
+    def slack_message(self, notifier, text=None, channel="C_GYST", **extra):
+        import asyncio
+
+        event = {"type": "message", "channel": channel, "user": "U_JAY", "text": text or self.source, **extra}
+        return asyncio.run(notifier.on_slack({"event": event}))
+
+    def file_from(self, routed):
+        return self.daemon.task_create(self.request(routed["message_id"]), self.lead, self.tokens["gyst"])
+
+    def test_slack_reply_inside_a_thread_never_files_even_when_the_thread_is_unmatched(self):
+        # CC-093 review: the thread was not matched, so the reply was stored as a top-level direct request.
+        notifier = self.slack_notifier()
+        top = self.slack_message(notifier, ts="1.0")
+        reply = self.slack_message(notifier, ts="2.0", thread_ts="1.0")
+        self.assertEqual(self.daemon.chat.get(reply["message_id"])["via"], "slack")
+        self.refused(403, self.daemon.task_create, self.request(reply["message_id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+        self.assertEqual(self.file_from(top)["status"], "INBOX")
+        self.assertEqual(len(self.tasks.list(project="gyst")), 1)
+
+    def test_slack_thread_parent_is_top_level_but_a_broadcast_reply_is_dropped_or_refused(self):
+        notifier = self.slack_notifier()
+        parent = self.slack_message(notifier, ts="5.0", thread_ts="5.0")
+        self.assertEqual(self.file_from(parent)["status"], "INBOX")
+        # A thread reply also shown in the channel carries thread_ts of its parent, and Slack's thread_broadcast subtype.
+        self.assertIsNone(self.slack_message(notifier, ts="6.0", thread_ts="5.0", subtype="thread_broadcast"))
+        broadcast = self.slack_message(notifier, ts="7.0", thread_ts="5.0", client_msg_id="x")
+        self.refused(403, self.daemon.task_create, self.request(broadcast["message_id"]), self.lead,
+                     self.tokens["gyst"])
+        self.assertEqual(len(self.tasks.list(project="gyst")), 1)
+
+    def test_slack_dm_never_files_a_project_ticket(self):
+        notifier = self.slack_notifier()
+        routed = self.slack_message(notifier, channel="D_JAY", ts="1.0")
+        self.refused(403, self.daemon.task_create, self.request(routed["message_id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_messages_top_level_files_one_ticket_and_a_reply_or_an_unstored_value_does_not(self):
+        import asyncio
+
+        top = self.source_message()
+        lead_row = self.daemon.chat.add("gyst", "lead", self.lead, "Question for Jay", via="cli")
+        reply = asyncio.run(self.daemon.chat_send("gyst", {"text": self.source, "replyTo": lead_row["id"]}, "jay",
+                                                  verified_jay=True))["message"]
+        # An older row, stored before this value existed, has no ref at all.
+        old = self.daemon.chat.add("gyst", "jay", "jay", self.source, via="slack")
+        self.refused(403, self.daemon.task_create, self.request(reply["id"]), self.lead, self.tokens["gyst"])
+        self.refused(403, self.daemon.task_create, self.request(old["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(self.daemon.task_create(self.request(top["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+        self.assertEqual(len(self.tasks.list(project="gyst")), 1)
+
+    def test_a_short_answer_never_files_with_or_without_an_open_question(self):
+        import asyncio
+
+        for text in ("1", "approve it", "do it", "sounds good", "go ahead", "yes please"):
+            with self.subTest(text=text):
+                msg = asyncio.run(self.daemon.chat_send("gyst", {"text": text}, "jay", verified_jay=True))["message"]
+                self.refused(403, self.daemon.task_create, self.request(msg["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_a_long_message_is_not_filed_when_a_question_was_open_on_arrival(self):
+        import asyncio
+
+        needs = {"needs": [{"project": "gyst", "kind": "questions", "ref": "GYST-1"}]}
+        with mock.patch.object(self.daemon, "state", return_value=needs):
+            held = asyncio.run(self.daemon.chat_send("gyst", {"text": self.source}, "jay", verified_jay=True))["message"]
+            other = asyncio.run(self.daemon.chat_send("commandcenter", {"text": self.source}, "jay",
+                                                       verified_jay=True))["message"]
+        self.refused(403, self.daemon.task_create, self.request(held["id"]), self.lead, self.tokens["gyst"])
+        # A question open in another project says nothing about this message.
+        self.assertEqual(self.daemon.task_create(self.request(other["id"], "commandcenter"),
+                                                 self.daemon.lead_actor("commandcenter"),
+                                                 self.tokens["commandcenter"])["status"], "INBOX")
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_a_four_word_request_with_nothing_open_still_files_once(self):
+        import asyncio
+
+        msg = asyncio.run(self.daemon.chat_send("gyst", {"text": "add a dark mode"}, "jay", verified_jay=True))["message"]
+        self.assertEqual(self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+        self.assertEqual(len(self.tasks.list(project="gyst")), 1)
+
+    def test_copy_check_ignores_case_and_extra_spaces(self):
+        message = self.source_message()
+        for body in ({"description": self.source.upper()},
+                     {"title": "  ".join(self.source.split()).replace(" ", "   ")},
+                     {"description": "See: " + self.source.lower()}):
+            with self.subTest(body=body):
+                self.refused(400, self.daemon.task_create, dict(self.request(message["id"]), **body), self.lead,
+                             self.tokens["gyst"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
 
     def test_cli_builds_a_project_lead_request_without_accessing_ccd(self):
         self.assertEqual(pipeline_cli.build(["add", "gyst", "--from-message", "42", "--title", "A request",

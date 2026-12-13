@@ -1750,8 +1750,10 @@ class Daemon(LeadChat, HqDaemon):
         # something already filed or asked, and a bare approve is an answer; none of them is a new request.
         if ref != direct or message.get("replyTo") is not None:
             raise ActionError(403, "The source was not a verified direct message from Jay.")
-        if re.fullmatch(r"\s*(approve|approved|yes|y|ok|okay|go|go ahead|lgtm|:\+1:|👍|✅)\s*[.!]*\s*", message["text"], re.I):
-            raise ActionError(403, "The source is an answer, not a request.")
+        # Under four words is an answer ("1", "approve it"), whatever it says; the open-question rule is applied
+        # when the message arrives and stored in its ref (Daemon._may_be_request), so an old row cannot bypass it here.
+        if len(message["text"].split()) < 4:
+            raise ActionError(403, "The source is an answer, not a request. Ask Jay one multiple-choice question.")
         source_text = message["text"].strip()
         if not source_text:
             raise ActionError(403, "The source message contains no request text.")
@@ -1759,7 +1761,8 @@ class Daemon(LeadChat, HqDaemon):
         if not isinstance(title, str) or not isinstance(description, str):
             raise ActionError(400, "Supply a title and a text description for the request.")
         # The ticket carries the lead's summary and a reference, never a verbatim copy of the source.
-        if source_text in title or source_text in description:
+        squash = lambda t: " ".join(t.split()).casefold()  # noqa: E731
+        if squash(source_text) in squash(title) or squash(source_text) in squash(description):
             raise ActionError(400, "Summarize the request without copying the source message.")
         ticket = self._wrap(tasks.create_requested, project, title, description, actor, project, raw)
         self._task_event("task.created", ticket, "created from a message",
