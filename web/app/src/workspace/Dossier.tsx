@@ -8,7 +8,7 @@ import { href } from "../lib/router";
 import type { LiveRelease, TaskRecord, TicketDetail } from "../api/types";
 import { initials, pjVar, stageOf, STAGE, type Focus } from "../lib/control";
 import { dossier, walk, STATUS_WORD } from "../tickets/dossier";
-import { useWork } from "../tickets/useWork";
+import { useWork, useWorkRefreshOnFocus } from "../tickets/useWork";
 import { QuestionsForm, AnsweredList } from "../tickets/Questions";
 import { GateCard } from "../tickets/GateCard";
 import { AttachmentsPanel } from "../components/Attachments";
@@ -61,6 +61,7 @@ export function Dossier({ ticketKey, focus, onOpenRoom, onCollapse }: {
   const row = useSelector(app.store, (d) => d.tickets.find((t) => t.key === ticketKey) ?? null);
   const st = useSelector(app.store, (d) => d.state);
   const [work, setWork] = useWork(ticketKey);
+  useWorkRefreshOnFocus(ticketKey);
   const [tab, setTab] = useState<Tab>(focus === "questions" ? "questions" : focus === "history" ? "history" : "overview");
   const [record, setRecord] = useState<TaskRecord | null>(null);
   const [err, setErr] = useState<string | null>(null);
