@@ -589,7 +589,7 @@ Jay talks to the CTO and each project lead in HQ's Messages (docs/API.md, Messag
   for that, and nothing else. Markdown is shown as plain text, never rendered as HTML.
 - **Starting a lead** (C7) is the one place ccd starts a Claude. Only Jay, only from Messages, only while
   `chat_start_leads` is true, never for a paused project, and never when an unidentified Claude already sits in the
-  lead's folder. A budget at its hold refuses the start until Jay confirms it; the confirmation is recorded. It runs
+  lead's folder. An enabled weekly hold asks Jay to confirm the start and records his confirmation. It runs
   herdr's own CLI: `workspace create --no-focus` (a new workspace at the lead's folder) and `agent start <name>
   --kind claude` in its root pane. It splits, moves, closes and stops nothing; a failed start leaves the workspace
   for Jay to see.
@@ -600,13 +600,19 @@ Jay talks to the CTO and each project lead in HQ's Messages (docs/API.md, Messag
   estimate of the usage ccd can see on this server, labelled "Estimate" and "Not your bill" in the API, the page and every
   alert. No card data, no payment action, nothing bought or cancelled. Amounts are exact decimals in US dollars (cents,
   half up); a share is a whole percent.
-- **No budget by default.** With no saved row there is no weekly line and no alert. A level (50, 80, 95, 100) holds and
-  stops nothing in this release; the holds are a later part behind their own switch.
+- **No budget by default.** With no saved row there is no weekly line, alert or hold. Weekly holds start at 80%
+  when the startup flag `budget_holds` is on. The flag defaults to off.
 - **Who sets it.** `POST /api/budgets/week` is Jay with Developer Unlock; an agent actor is refused. Every save is one
   row of the append-only `budget_changes` table (tasks.db v15: actor, route, time, body; triggers refuse update and delete;
   rollback runbook `docs/runbooks/tasks-db-v15-rollback.md`). `ccd.db` events keep only 30 days and a body hash, so the table
   is the durable record of who set the budget. `X-CCD-Actor` is self-asserted until Phase 2, like every Jay-only route; the
   Developer Unlock secret is the real gate.
+- **Weekly holds (CC-086).** The gate only checks recorded agent starts, dispatch and edits that could bypass a
+  hold. Model checks apply to `role --model`. Panes launched outside the pipeline remain outside this gate, and
+  a hold never interrupts a running pane. Security and live incident tickets stay eligible at every level.
+  The actor header is self-declared until Phase 2. A confirmed Jay press under a hold records
+  `budget.over_budget_press`. A release requires Jay and Developer Unlock, is appended to the existing
+  `budget_changes` table and applies to one named line for one week.
 - **Alerts** are Messages rows written by ccd (author `ccd`, shown as CommandCenter), one per line and level per week
   (a change of amount, tokens or share never re-arms a level; changing the reset day starts a new week, so a level may
   post again then; changing the reset hour on the reset day, between the old and the new hour, may post a level once
@@ -774,3 +780,26 @@ What it does **not** hold, said plainly:
 - **Who can write a pass.** Every seat runs as the same operating-system user; any process running as that user can
   write a stored pass without a `scope` key straight into tasks.db, and it counts as a pass written before CC-116. The
   API never writes one without it.
+
+## User-check proof files (CC-104)
+
+A user check passes only with proof files ccd opened itself, tied to the reviewed head, and an observation per criterion
+kept apart from them. The reader (`ccd/evidence.py`) works under a private evidence root (`evidence_root`, default
+`<data dir>/evidence`, mode 0700, ccd's own user), which only ccd's real startup and the isolated dev startup create;
+the CLI copies a reviewer's files in but never creates it. Per file: descriptor-relative, no-follow traversal, regular,
+own-uid, single-link, at most 10 files, 8 MB each and 40 MB together, stat compared before and after the read, bytes
+hashed as read, JPEG, blank and unsupported data refused. PNGs are checked for framing, CRCs, dimensions (1280 or 375
+CSS pixels at device scale 1 to 3), at most 4096 chunks and a capped inflation (64 MiB a file, 128 MiB a check); only one
+file's bytes are in memory at a time. The files are opened before the database transaction; stage, PR, full head, scope
+and cross-ticket reuse are rechecked inside it. Eligibility afterwards reads the stored record only.
+
+What it does **not** give, said plainly:
+
+- **Authorship.** Every seat runs as the same operating-system user. The proof is bytes ccd read and bound to a head,
+  not who wrote them and not a guarantee that a screenshot tells the truth.
+- **SamVision's own merge gate** does not consult ccd. A different ticket with no user check for the same PR remains
+  CC-112's scope.
+- **Privacy.** Proof is private to ccd's user and holds made-up data only (SamVision: text views, never an image or a
+  property record). Jay removes a ticket's proof folder after the ticket is Done; ccd never deletes it.
+- **Upgrade.** Passes recorded before CC-104 have no proof and are held at the guards ("proof owed"); nothing is
+  demoted or rewritten at the upgrade and no poll moves a row (answer 291).
