@@ -213,7 +213,7 @@ class ClaudeAttachPty(unittest.TestCase):
         asyncio.run(run())
 
 class ClaudeWriterSlot(ClaudeAttachPty):
-    def _writer_slot_once(self):
+    def test_an_unwatched_claude_attach_releases_herdrs_writer_slot(self):
         # CI runs unittest without -v; this line proves in its log that the test ran, not skipped.
         print("claude-pty writer-slot ran", file=sys.stderr, flush=True)
         async def run():
@@ -248,9 +248,3 @@ class ClaudeWriterSlot(ClaudeAttachPty):
                 while s.closing and not s.ended and time.monotonic() < deadline:
                     await asyncio.sleep(0.05)
         asyncio.run(run())
-
-    # PROOF-ONLY (CC-131): repeats the unchanged test above 50 times; removed in the next commit.
-    def test_proof_writer_slot_x50(self):
-        for i in range(1, 51):
-            self._writer_slot_once()
-            print(f"writer-slot run {i}/50 ok", file=sys.stderr, flush=True)
