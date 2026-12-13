@@ -303,6 +303,120 @@ class C2Stays(Env):
         off = Daemon(cfg(release_repo=str(self.repo), release_receipts=False), self.store, None, tasks=self.tasks, policy={})
         self.assertFalse(off.cfg.get("release_receipts", True))
 
+    async def test_an_unreadable_first_from_stops_everything_instead_of_moving_to_a_later_baseline(self):
+        c0 = self.commit("c0")
+        m1 = self.commit("m1")
+        k = self.ticket(m1)
+        self.append(self.line("a" * 40, c0, result="failed"), self.line(c0, m1))   # line 1 names a commit this clone lacks
+        res = receipts.compute(self.log, self.repo, [(k, m1)])
+        self.assertEqual((res.credits, res.retry), ([], True))
+        self.assertIn("line 1", res.diag)
+
+    async def test_a_log_that_stats_but_cannot_be_read_retries_and_the_mark_does_not_advance(self):
+        c0 = self.commit("c0")
+        m1 = self.commit("m1")
+        k = self.ticket(m1)
+        self.log.mkdir()                    # stat works, open() raises IsADirectoryError
+        await self.run_pass()
+        self.assertIsNone(self.daemon._receipt_mark)
+        self.assertEqual(self.receipts_of(k), [])
+        self.log.rmdir()
+        self.append(self.line(c0, m1))
+        await self.run_pass()
+        self.assertEqual(len(self.receipts_of(k)), 1)
+
+    async def test_the_dry_run_exits_non_zero_for_a_missing_baseline_or_an_unreadable_log_and_never_overwrites(self):
+        import sqlite3
+        c0 = self.commit("c0")
+        m1 = self.commit("m1")
+        self.ticket(m1)
+        db = self.tmp / "t.db"
+        disk = sqlite3.connect(db)
+        self.tasks.db.backup(disk)
+        disk.close()
+
+        def dry(out):
+            return receipts.main(["--db", str(db), "--log", str(self.log), "--repo", str(self.repo), "--out", str(out)])
+        self.assertEqual(dry(self.tmp / "o1.json"), 1)              # no log at all: no baseline
+        self.log.mkdir()
+        self.assertEqual(dry(self.tmp / "o2.json"), 1)              # unreadable log
+        self.log.rmdir()
+        self.append(self.line(c0, m1))
+        out = self.tmp / "o3.json"
+        self.assertEqual(dry(out), 0)
+        first = out.read_bytes()
+        self.assertEqual(dry(out), 2)                               # --out exists: refused, left as it was
+        self.assertEqual(out.read_bytes(), first)
+
+    async def test_web_dir_follows_ccd_web_dir_and_a_failed_refresh_makes_live_state_unknown(self):
+        c0 = self.commit("c0")
+        m1 = self.commit("m1")
+        k = self.ticket(m1)
+        web = self.tmp / "otherweb"
+        (web / "releases" / f"20261211T031500Z-{m1[:7]}").mkdir(parents=True)
+        (web / "current").symlink_to(web / "releases" / f"20261211T031500Z-{m1[:7]}")
+        self.append(self.line(c0, m1))
+        with mock.patch.dict(os.environ, {"CCD_WEB_DIR": str(web)}):
+            await self.run_pass()
+            self.assertIs(self.receipts_of(k)[0]["liveNow"], True)
+            self.append(self.line(m1, m1))                         # the log changed, so the pass runs again
+            with mock.patch.object(receipts, "compute", side_effect=RuntimeError("git down")):
+                with self.assertLogs("ccd", "WARNING"):
+                    await self.daemon.git_receipts_safe()
+        w = self.daemon.task_work(k)
+        self.assertIsNone(w["liveBuild"])
+        self.assertIsNone(w["liveReleases"][0]["liveNow"])
+
+    async def test_the_pass_yields_to_the_loop_between_receipts(self):
+        c0 = self.commit("c0")
+        m1, m2, m3 = self.commit("m1"), self.commit("m2"), self.commit("m3")
+        for m in (m1, m2, m3):
+            self.ticket(m)
+        self.append(self.line(c0, m3))
+        from ccd import daemon as daemon_mod
+        calls = []
+        real = asyncio.sleep
+
+        async def spy(d, *a, **kw):
+            calls.append(d)
+            return await real(d, *a, **kw)
+        with mock.patch.object(daemon_mod.asyncio, "sleep", spy):
+            await self.run_pass()
+        self.assertGreaterEqual(calls.count(0), 3)
+
+    async def test_ordinary_and_pinned_merges_recorded_by_the_real_merge_paths_get_receipts(self):
+        c0 = self.commit("c0")
+        m1, m2 = self.commit("m1"), self.commit("m2")
+        p = self.daemon.pipeline
+        ka = self.tasks.create("commandcenter", "ordinary")[0]["key"]
+        self.tasks.update(ka, {"status": "VERIFYING"}, "system:automation", trigger="PR merged")
+        p.merged(ka, "x/y#1", m1, head="1" * 40)
+        kb = self.tasks.create("commandcenter", "pinned", description="A synthetic ticket: what and why.")[0]["key"]
+        p.intake(kb, "small", ["It works"], "agent:coordinator", priority="MEDIUM")
+        p.start(kb, f"{kb}-x", "/tmp/wt/" + kb, "agent:coordinator")
+        self.tasks.update(kb, {"status": "IN_REVIEW"}, "system:automation", trigger="PR #2 is open")
+        head = "2" * 40
+        pin = "x/y#2"
+        pr = {"ref": pin, "head": head, "ciGreen": True, "draft": False,
+              "files": [{"path": "server/tests/test_x.py", "changeType": "MODIFIED"}], "filesComplete": True}
+        p.review(kb, "APPROVE", head, "agent:reviewer", session="cr-1", pr=pr)
+        with mock.patch.object(p, "_pin_of", return_value=pin), mock.patch.object(p, "pins", return_value={pin: kb}):
+            p.pin_merged(kb, pin, head, m2)
+        self.assertEqual(self.tasks.get(kb)["status"], "VERIFYING")
+        self.append(self.line(c0, m2))
+        await self.run_pass()
+        self.assertEqual([r["sha"] for r in self.receipts_of(ka)], [m1])
+        self.assertEqual([r["sha"] for r in self.receipts_of(kb)], [m2])
+
+    async def test_a_divergent_release_credits_its_own_candidate_ticket_nothing(self):
+        c0 = self.commit("c0")
+        m1 = self.commit("m1")
+        side = self.commit("side", parent=c0)           # not a descendant of m1
+        ks = self.ticket(side)
+        self.append(self.line(c0, m1), self.line(m1, side))
+        await self.run_pass()
+        self.assertEqual(self.receipts_of(ks), [])
+
     async def test_a_receipt_writes_no_decision_or_ledger_row(self):
         c0 = self.commit("c0")
         m1 = self.commit("m1")

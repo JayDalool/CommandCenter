@@ -845,13 +845,17 @@ class Daemon(LeadChat, HqDaemon):
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
+            # A refresh that failed leaves the live state unknown, never the value from before the failure.
+            self._live = {"build": None, "contains": {}}
             log.warning(json.dumps({"msg": "release receipts failed", "error": type(e).__name__}))
 
     def _receipt_paths(self):
         deploy = Path(os.environ.get("CCD_DEPLOY_DIR") or Path.home() / "command-center" / "deploys" / "commandcenter")
         share = Path(os.environ.get("CCD_SHARE_DIR", Path.home() / ".local" / "share" / "command-center"))
+        # The web folder the way go-live.sh and deploy-web.sh name it (CCD_WEB_DIR), else under the share folder.
+        web = Path(os.environ["CCD_WEB_DIR"]) if os.environ.get("CCD_WEB_DIR") else share / "web"
         repo = self.cfg.get("release_repo") or registry.root_of("commandcenter")
-        return deploy / "releases.jsonl", repo, share / "web" / "current"
+        return deploy / "releases.jsonl", repo, web / "current"
 
     async def release_receipts_once(self):
         """CC-140: credit each Command Center ticket's merge to the first healthy Go Live build that contained it.
@@ -876,6 +880,7 @@ class Daemon(LeadChat, HqDaemon):
             self._receipt_diag = res.diag
             for c in res.credits:
                 self._pipeline_result(*self.pipeline.live_release(c.key, c.sha, c.build, c.at, c.to))
+                await asyncio.sleep(0)      # a backfill of many receipts must not stop ccd answering requests
             if not res.retry:
                 self._receipt_mark = mark
         await self._refresh_live(current, repo)
@@ -883,12 +888,11 @@ class Daemon(LeadChat, HqDaemon):
     async def _refresh_live(self, current, repo):
         """What web/current serves now, cached for task_work: a runbook rollback writes no log line, so this is
         read on every pass, after the receipts, so a receipt written in this pass is already judged."""
-        from . import qc as qc_mod
-        _stamp, short = qc_mod.live_release(current)
         try:
-            name = Path(os.readlink(current)).name
+            name = Path(os.readlink(current)).name      # read once: the name and its commit come from the same link
         except OSError:
             name = None
+        short = receipts_mod.build_short(name)
         shas = self.pipeline.receipt_shas()
         contains = await asyncio.to_thread(receipts_mod.live_state, name, short, repo, shas)
         self._live = {"build": name, "contains": contains}

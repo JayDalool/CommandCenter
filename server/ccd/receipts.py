@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sqlite3
 import subprocess
@@ -102,8 +103,8 @@ def read_lines(path):
     try:
         with open(path, "rb") as f:
             data = f.read()
-    except OSError:
-        return []
+    except FileNotFoundError:
+        return []           # no log yet; any other OSError (stat works, read does not) reaches the caller: retry
     data = data[: data.rfind(b"\n") + 1]
     out = []
     for raw in data.split(b"\n")[:-1]:
@@ -140,22 +141,36 @@ def compute(log_path, repo, merges, have=()):
     """The receipts owed now. merges: [(ticket key, merge sha)]; have: {(key, sha)} already written."""
     res = Result()
     git = Git(repo)
-    lines = read_lines(log_path)
+    try:
+        lines = read_lines(log_path)
+        _credit(res, git, lines, merges, have)
+    except (OSError, RuntimeError) as e:
+        # A log that cannot be read, or a git failure partway: what is settled stays, the rest is asked again.
+        res.retry = True
+        res.diag = res.diag or f"release receipts pass failed ({type(e).__name__}); asking again later"
+    return res
+
+
+def _credit(res, git, lines, merges, have):
     base = None
-    for line in lines:
+    for n, line in enumerate(lines, 1):
         frm = line.get("from") if line else None
         if isinstance(frm, str) and HEX40.match(frm):
-            if git.has(frm):
-                base = frm
-                break
-            res.retry = True
+            # The FIRST line's from is the origin. If git cannot read it yet, do not move on to a later baseline:
+            # that would pick a different, later origin and drop merges the first one would have credited.
+            if git.has(frm) is not True:
+                res.retry = True
+                res.diag = f"release log line {n}: the baseline commit cannot be read yet"
+                return
+            base = frm
+            break
     if base is None:
         res.diag = "no readable baseline in the release log"
-        return res
+        return
     pre = git.contained(base)
     todo = [(k, s) for k, s in merges if (k, s) not in have and s not in pre]
     if not todo:
-        return res
+        return
     for n, line in enumerate(lines, 1):
         ok = accept(line, git)
         if ok is None:
@@ -163,7 +178,7 @@ def compute(log_path, repo, merges, have=()):
             # contains a later build, and receipts are append-only, so stop here and ask again on a later pass.
             res.retry = True
             res.diag = f"release log line {n} cannot be judged yet; crediting stopped before it"
-            break
+            return
         if not ok:
             continue
         inside = git.contained(line["to"])
@@ -172,8 +187,7 @@ def compute(log_path, repo, merges, have=()):
                 res.credits.append(Credit(k, s, line["web"], line["at"], line["to"]))
                 todo.remove((k, s))
         if not todo:
-            break
-    return res
+            return
 
 
 def merge_candidates(db):
@@ -204,6 +218,16 @@ def existing(db):
     return out
 
 
+def build_short(name):
+    """The short commit in a web build name (`<stamp>-<sha>[-dirty]`), or None when the name carries none."""
+    if not name:
+        return None
+    if name.endswith("-dirty"):
+        name = name[: -len("-dirty")]
+    stamp, _, sha = name.rpartition("-")
+    return sha if stamp and re.match(r"^[0-9a-f]{7,40}$", sha or "") else None
+
+
 def live_state(build_name, build_prefix, repo, shas):
     """({sha: bool}, ok) for what web/current serves now. build_prefix is the short commit in the build name, or None
     when the link names no commit: then nothing is known and every answer is None (never a guess)."""
@@ -225,15 +249,18 @@ def main(argv=None):
     p.add_argument("--repo", required=True)
     p.add_argument("--out", required=True)
     a = p.parse_args(argv)
+    if os.path.lexists(a.out):
+        print(f"refusing to overwrite {a.out}", file=sys.stderr)
+        return 2
     db = sqlite3.connect(f"file:{a.db}?mode=ro", uri=True)
     try:
         res = compute(a.log, a.repo, merge_candidates(db), existing(db))
     finally:
         db.close()
     body = {"credits": [c.__dict__ for c in res.credits], "diag": res.diag, "retry": res.retry}
-    with open(a.out, "w") as f:
+    with open(a.out, "x") as f:         # never overwrites: the evidence file of an earlier run stays as it was
         json.dump(body, f, indent=1)
-    # Non-zero when the pass would stop early or credit nothing for want of a baseline: a dry run before Go Live must not read as clean.
+    # Non-zero for an unreadable log, a missing baseline, a retry or any diag: a dry run before Go Live must not read as clean.
     return 1 if res.retry or res.diag else 0
 
 
