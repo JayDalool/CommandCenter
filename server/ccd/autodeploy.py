@@ -455,6 +455,10 @@ class AutoDeploy:
         if not isinstance(web, str) or web in (".", "..") or not WEB_RE.fullmatch(web):
             return False
         releases = os.path.realpath(os.path.join(os.path.dirname(self.web_link), "releases"))
+        # CC-128 review (P2): releases/A -> releases/B would make "A" resolve to B, which can be the live one; the
+        # release folder itself must be a real directory.
+        if os.path.islink(os.path.join(os.path.dirname(self.web_link), "releases", web)):
+            return False
         want = os.path.realpath(os.path.join(releases, web))
         return (os.path.isdir(want) and os.path.dirname(want) == releases
                 and os.path.realpath(self.web_link) == want)

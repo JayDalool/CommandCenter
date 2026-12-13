@@ -1076,6 +1076,15 @@ class Flow(Base):
         os.symlink("releases/" + WEB, self.link)
         self.assertFalse(self.ad._web_is(WEB))
 
+    def test_a_release_folder_that_is_itself_a_link_to_the_live_release_is_refused(self):
+        # CC-128 review (P2): releases/A -> releases/B with web/current -> releases/B: "A" resolves to B, which is live,
+        # but A is not the live release. The release folder must be a real directory.
+        other = "20261201-aaaaaaaaaaaa"
+        os.makedirs(os.path.join(self.web_dir, "releases", other))
+        os.symlink(WEB, os.path.join(self.web_dir, "releases", other + "x"))
+        self.assertTrue(self.ad._web_is(WEB))
+        self.assertFalse(self.ad._web_is(other + "x"))
+
     # -- CC-128 review (P1): an exact one-time launch ID ties a release to one Go Live press
     def press_again(self, at):
         """A later accepted press: its audit row and a new ID (which replaces the older press's)."""
