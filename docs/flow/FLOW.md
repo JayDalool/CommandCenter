@@ -77,7 +77,8 @@ and the whole change is at most 3 files plus their tests. Otherwise the bundle i
 ## Approval tiers (GYST and Command Center)
 
 On GYST and Command Center the technical reviewer records a tier with its reason on every APPROVE (`--tier 1|2|unsure
---tier-reason "…"`; D-010). The tier decides only whether Jay approves the plan first.
+--tier-reason "…"`; D-010), but only while `plan_tiers` is on. CC-156: it is off now (Jay, "tiers off for now"); with it off,
+only a risky plan opens Jay's plan gate and ccd rejects `--tier` with a 400. The tier decides only whether Jay approves the plan first.
 
 - **Tier 2** opens Jay's plan gate and nothing else: a new screen or feature, a database migration, anything customers
   see, the D-007 rails (`autonomy.py`, `broker.py`, `security.py`, `profiles.py`, `merge_policy.py`, `policy/**`, agent

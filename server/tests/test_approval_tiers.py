@@ -42,6 +42,12 @@ class Base(unittest.TestCase):
         plain = mock.patch.object(pipeline, "_not_plain_files", lambda project, entries: set())
         plain.start()
         self.addCleanup(plain.stop)
+        # CC-156: the shipped registry has plan_tiers off, but these classes test the tier machinery, so they turn it
+        # on for themselves. Only CliAndRegistry reads the shipped values.
+        for key in ("commandcenter", "gyst"):
+            on = mock.patch.dict(registry.PROJECTS[key]["pipeline"], {"plan_tiers": True})
+            on.start()
+            self.addCleanup(on.stop)
         self.ts = TaskStore(":memory:", PROJECTS)
         self.pl = Pipeline(self.ts)
         # CC-104 c1: a user-check pass opens real proof files from the evidence folder, so the route needs one.
@@ -461,10 +467,6 @@ class InstructionFileRoute(Base):
                 self.review(k, 1, "a doc fix")
                 self.assertEqual((self.status(k), self.pl.work(k)["gate"]), ("READY_TO_IMPLEMENT", None))
 
-    def test_profile_and_registry_tier_rules_agree(self):
-        for project in self.FOLDER:
-            self.assertEqual(profiles.drift(project, profiles.load().profiles[project]["profile"]), [], project)
-
 
 class RuleFilesUnderDocsRoute(Base):
     """Jay's "082 docs yes" (2026-12-12): the rule and authority files under docs/ need his plan approval even though
@@ -595,6 +597,32 @@ class CliAndRegistry(unittest.TestCase):
                                                    "--tier-reason", "a fix"])
         self.assertEqual((body["tier"], body["tierReason"], actor), ("1", "a fix", "agent:tech-reviewer"))
 
+    def test_tier_is_a_400_on_command_center_and_gyst_while_tiers_are_off(self):
+        # CC-156: unpatched, so this is the shipped state; ccd rejects --tier on the two projects that had tiers.
+        for project in ("commandcenter", "gyst"):
+            ts = TaskStore(":memory:", PROJECTS)
+            pl = Pipeline(ts)
+            k = ts.create(project, "Shipped", description="A change")[0]["key"]
+            pl.intake(k, "standard", ["It works"], "agent:coordinator", priority="MEDIUM")
+            pl.role(k, "planner", "agent:planner", session="inv-1")
+            pl.plan(k, dict(PLAN, affected=["server/tests/test_x.py"]), "agent:planner", session="inv-1")
+            with self.assertRaises(TaskError) as e:
+                pl.plan_review(k, "APPROVE", "agent:tech-reviewer", "ok", session="tr-1", tier=1, tier_reason="a fix")
+            self.assertEqual(e.exception.status, 400, project)
+
+    def test_tiers_off_drops_the_small_ticket_floor_at_intake(self):
+        # CC-156: the intake rule that refused "small" for FEATURE/DESIGN tickets and the migration/auth/privacy labels
+        # (pipeline.py, CC-082) only runs while plan_tiers is on. With tiers off such a ticket can be sized small and
+        # skips technical review and the plan gate. Jay's "tiers off for now" accepts this; the test pins it so turning
+        # tiers back on is a visible change.
+        for project in ("commandcenter", "gyst"):
+            for fields in ({"type": "FEATURE"}, {"type": "DESIGN"}, {"labels": ["auth"]}, {"labels": ["privacy"]}):   # migration stays gated by PLAN_GATE_LABELS
+                ts = TaskStore(":memory:", PROJECTS)
+                pl = Pipeline(ts)
+                k = ts.create(project, "Shipped", description="A change", **fields)[0]["key"]
+                pl.intake(k, "small", ["It works"], "agent:coordinator", priority="MEDIUM")
+                self.assertEqual(ts.get(k)["status"], "READY_TO_IMPLEMENT", (project, fields))
+
     def test_only_gyst_and_command_center_have_tiers(self):                                # c1
         for key in ("samvision", "mfe", "gauzemate"):
             self.assertNotIn("plan_tiers", registry.pipeline_of(key))
@@ -609,7 +637,24 @@ class CliAndRegistry(unittest.TestCase):
         g = registry.pipeline_of("gyst")
         for p in ("**/migrations/**", ".claude/**", "**/models/**", "**/schema*", "**/auth/**", "**/crypto/**"):
             self.assertIn(p, g["tier2_paths"])
-        self.assertTrue(cc["plan_tiers"] and g["plan_tiers"])
+        self.assertEqual((cc["plan_tiers"], g["plan_tiers"]), (False, False))     # CC-156: Jay "tiers off for now"
+
+    def test_profile_and_registry_tier_rules_agree(self):
+        # CC-156: unpatched, so this compares the shipped policy files with the shipped registry (both off).
+        for project in ("commandcenter", "gyst"):
+            self.assertEqual(profiles.drift(project, profiles.load().profiles[project]["profile"]), [], project)
+            self.assertEqual(profiles.load().profiles[project]["profile"]["enforced"]["plan_tiers"], "off", project)
+
+    def test_shipped_values_standard_approve_needs_no_plan_gate(self):
+        # CC-156: with the shipped registry (tiers off) a standard APPROVE goes straight to build, no Jay plan gate.
+        ts = TaskStore(":memory:", PROJECTS)
+        pl = Pipeline(ts)
+        k = ts.create("commandcenter", "Shipped", description="A change")[0]["key"]
+        pl.intake(k, "standard", ["It works"], "agent:coordinator", priority="MEDIUM")
+        pl.role(k, "planner", "agent:planner", session="inv-1")
+        pl.plan(k, dict(PLAN, affected=["server/tests/test_x.py"]), "agent:planner", session="inv-1")
+        pl.plan_review(k, "APPROVE", "agent:tech-reviewer", "ok", session="tr-1")
+        self.assertEqual((ts.get(k)["status"], pl.work(k)["gate"]), ("READY_TO_IMPLEMENT", None))
 
 
 if __name__ == "__main__":

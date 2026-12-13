@@ -72,7 +72,7 @@ PROJECTS = {
                       # CC-071: a CC ticket may be linked (by the lead or Jay) to a PR in these other repos.
                       "link_repos": ("JayDalool/jay-dev",),
                       # The only project that may auto-merge, and only its tests and docs (merge_policy.ALLOW).
-                      "pipeline": {"merge": "low-risk", "plan_tiers": True, "tier1_exts": TIER1_EXTS,
+                      "pipeline": {"merge": "low-risk", "plan_tiers": False, "tier1_exts": TIER1_EXTS,
                           "tier1_folders": TIER1_FOLDERS["commandcenter"], "tier1_not": TIER1_NOT["commandcenter"],
                           "tier2_paths": (
                           # The D-007 rails, then agent permissions, CI and the agent instruction files (Jay, q218).
@@ -83,7 +83,7 @@ PROJECTS = {
                           "docs/adr/0010-recovery-delegation.md", "docs/decisions/D-058.md")}},
     "gyst":          {"name": "GYST / LifeOps",   "prefix": "GYST", "legacy": (),
                       "root": "/srv/server/repos/gyst-lifeops",     "github": "JayDalool/gyst-lifeops",
-                      "pipeline": {"merge": "owner", "plan_tiers": True, "tier1_exts": TIER1_EXTS,
+                      "pipeline": {"merge": "owner", "plan_tiers": False, "tier1_exts": TIER1_EXTS,
                           "tier1_folders": TIER1_FOLDERS["gyst"], "tier1_not": TIER1_NOT["gyst"],
                           "tier2_paths": (
                           # Migrations, agent permissions and the D-005 data, auth and crypto paths (Jay, q218).
