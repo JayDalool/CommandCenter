@@ -1645,6 +1645,133 @@ class Flow(Base):
         self.assertEqual(s2.going_live, 0)
         self.assertEqual(self.store.get(autodeploy.LAUNCH_KEY)[0], before)
 
+    # -- CC-088 x CC-128 (Codex p3, P1): a ticket Jay pulled in Slack gets no automatic deploy record
+    def open_gate(self, key):
+        self.pl._tx(key, "system:automation", lambda tid, tk, w, at: ({}, {"gate": "deploy"}, []))
+
+    def pulled_run(self, press_pulls, run_pulls, **ctx):
+        """The press sees `press_pulls`; the release then runs while pulled() answers `run_pulls` (a set, or a list of
+        sets taken one per call, or an exception)."""
+        from ccd import releasemail
+        with mock.patch.object(releasemail, "pulled", return_value=set(press_pulls)):
+            self.clock.t = PRESS_AT
+            self.ad.store_launch_id(self.launch_id)           # the press, with the pulls it saw
+            self.clock.t = START_AT
+        if isinstance(run_pulls, Exception):
+            patch = mock.patch.object(releasemail, "pulled", side_effect=run_pulls)
+        elif isinstance(run_pulls, list):
+            patch = mock.patch.object(releasemail, "pulled", side_effect=[set(x) for x in run_pulls] + [set(run_pulls[-1])] * 9)
+        else:
+            patch = mock.patch.object(releasemail, "pulled", return_value=set(run_pulls))
+        with patch:
+            return self.run_release(**ctx)
+
+    def assert_withheld(self, key, r):
+        self.assertIsNone((self.pl.work(key)["deploy"] or {}).get("result"))
+        self.assertEqual(self.pl.work(key)["gate"], "deploy")             # the gate stays open
+        self.assertIn("Withheld by you in Slack, not recorded", self.notes())
+        self.assertIn(key, self.notes().split("Withheld by you in Slack")[1])
+
+    def test_pulled_the_press_stores_the_pulls_it_saw_next_to_the_launch_id(self):
+        from ccd import releasemail
+        with mock.patch.object(releasemail, "pulled", return_value={"CC-2", "CC-1"}):
+            self.ad.store_launch_id("c" * 32)
+        self.assertEqual(self.store.get(autodeploy.LAUNCH_KEY)[0]["pulled"], ["CC-1", "CC-2"])
+
+    def test_pulled_before_the_press_the_ticket_is_not_recorded_and_its_gate_stays_open(self):
+        self.open_gate(self.keys[0])
+        r = self.pulled_run({self.keys[0]}, {self.keys[0]})
+        self.assertEqual(r["recorded"], [self.keys[1]])
+        self.assert_withheld(self.keys[0], r)
+
+    def test_pulled_before_the_press_and_hidden_by_a_newer_digest_it_is_still_not_recorded(self):
+        self.open_gate(self.keys[0])
+        r = self.pulled_run({self.keys[0]}, set())            # the newest digest no longer lists the pull
+        self.assertEqual(r["recorded"], [self.keys[1]])
+        self.assert_withheld(self.keys[0], r)
+
+    def test_pulled_after_the_press_the_ticket_is_not_recorded_and_its_gate_stays_open(self):
+        self.open_gate(self.keys[0])
+        r = self.pulled_run(set(), {self.keys[0]})
+        self.assertEqual(r["recorded"], [self.keys[1]])
+        self.assert_withheld(self.keys[0], r)
+
+    def test_pulled_while_the_records_are_written_the_ticket_is_read_again_right_before_it(self):
+        self.open_gate(self.keys[1])
+        # reads: before the loop (none), before the first ticket (none), before the second (pulled)
+        r = self.pulled_run(set(), [set(), set(), {self.keys[1]}])
+        self.assertEqual(r["recorded"], [self.keys[0]])
+        self.assert_withheld(self.keys[1], r)
+
+    def test_pulled_a_failed_release_leaves_the_pulled_ticket_unrecorded_too(self):
+        self.open_gate(self.keys[0])
+        from ccd import releasemail
+        with mock.patch.object(releasemail, "pulled", return_value={self.keys[0]}):
+            self.clock.t = PRESS_AT
+            self.ad.store_launch_id(self.launch_id)
+            self.clock.t = START_AT
+            self.context_file()
+            self.start()
+            self.append(self.line(result="failed"))
+            r = self.decide()
+        self.assertEqual(r["recorded"], [self.keys[1]])
+        self.assert_withheld(self.keys[0], r)
+
+    def test_pulled_unreadable_pulls_record_nothing_and_say_so(self):
+        self.open_gate(self.keys[0])
+        r = self.pulled_run(set(), RuntimeError("store"))
+        self.assertEqual(r["recorded"], [])
+        self.assertEqual(set(self.deploys().values()), {None})
+        self.assertEqual(self.pl.work(self.keys[0])["gate"], "deploy")
+        self.assertIn("The Slack pulls could not be read, so nothing was recorded automatically", self.notes())
+
+    def test_pulled_a_press_record_without_the_pull_list_records_nothing_and_says_so(self):
+        rec = dict(self.store.get(autodeploy.LAUNCH_KEY)[0])
+        del rec["pulled"]
+        self.store.put(autodeploy.LAUNCH_KEY, rec)            # a record written before the field existed
+        r = self.run_release()
+        self.assertEqual(r["recorded"], [])
+        self.assertEqual(set(self.deploys().values()), {None})
+        self.assertIn("The press record has no list of Slack pulls, so nothing was recorded automatically", self.notes())
+
+    def test_pulled_nobody_pulled_everything_is_recorded_as_before(self):
+        self.open_gate(self.keys[0])
+        r = self.pulled_run(set(), set())
+        self.assertEqual(r["recorded"], self.keys[:2])
+        self.assertNotIn("Withheld by you", self.notes())
+        self.assertNotEqual(self.pl.work(self.keys[0])["gate"], "deploy")   # the pass cleared the gate, as before
+
+    def test_pulled_a_press_whose_pulls_cannot_be_read_is_refused_with_the_policy_on(self):
+        from ccd import daemon, releasemail
+        sent = []
+
+        async def send(*a):
+            sent.append(a)
+            return "lead"
+        before = self.store.get(autodeploy.LAUNCH_KEY)[0]
+        # the daemon's own pull check reads fine; the read the press stores with its ID fails
+        with mock.patch.object(releasemail, "pulled", side_effect=[set(), RuntimeError("store")]):
+            with self.assertRaises(daemon.ActionError) as cm:
+                self.real_press(send, on=True)()
+        self.assertEqual(cm.exception.status, 503)
+        self.assertEqual(sent, [])
+        self.assertEqual(self.store.get(autodeploy.LAUNCH_KEY)[0], before)
+
+    def test_merge_a_text_that_cannot_be_built_restores_the_older_record_and_the_counter_and_sends_nothing(self):
+        sent = []
+
+        async def send(*a):
+            sent.append(a)
+            return "lead"
+        s, seen, pulls = self.merged_press(send)
+        s._go_live_text = mock.Mock(side_effect=RuntimeError("template"))
+        before = self.store.get(autodeploy.LAUNCH_KEY)[0]
+        with pulls, self.assertRaises(RuntimeError):
+            self.run_press(s)
+        self.assertEqual(sent, [])
+        self.assertEqual(s.going_live, 0)
+        self.assertEqual(self.store.get(autodeploy.LAUNCH_KEY)[0], before)
+
     def test_cancelling_a_press_while_it_is_being_sent_frees_the_lock_and_gives_the_older_id_back(self):
         from ccd import daemon
         before = self.store.get(autodeploy.LAUNCH_KEY)[0]

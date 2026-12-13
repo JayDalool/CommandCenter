@@ -4747,8 +4747,9 @@ class Daemon(LeadChat, HqDaemon):
             # point as before. With the policy on a store failure sends nothing (503; the finally below gives the
             # counter back); only a CONFIRMED off sends the press without an ID (security read L3, Codex p3).
             launch_id, prior = self._keep_launch_id(project, launch_id)
-            text = self._go_live_text(project, pending, launch_id)
             try:
+                # Inside the restore: a text that cannot be built must not leave this ID replacing the older press's.
+                text = self._go_live_text(project, pending, launch_id)
                 name = await self._to_coordinator(project, "go-live", text, {"approved": pending})
             except BaseException:
                 self._restore_launch_id(project, launch_id, prior)   # a press that failed left the earlier ID valid

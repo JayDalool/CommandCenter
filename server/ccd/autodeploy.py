@@ -23,7 +23,7 @@ import subprocess
 import calendar
 import time
 
-from . import ci_gate, launch_context, release_check
+from . import ci_gate, launch_context, release_check, releasemail
 from .tasks import TaskError
 
 PROJECT = "commandcenter"
@@ -206,6 +206,7 @@ class AutoDeploy:
         self.commit = self.prev_commit = self.prev_at = self.start_at = self.auth = self.cursor = self.ctx = None
         self.id_ok = False
         self.press_at = None             # when the press whose ID this launch carried stored it
+        self.press_pulled = None         # tickets Jay had pulled in Slack at that press; None = the record has no list
         self.press_known = frozenset()   # (ticket key, merge sha) the board knew as merged at that press (a press covers a run, not a version)
         self.deadline = 0.0
         self.blockers = []
@@ -276,6 +277,7 @@ class AutoDeploy:
         self.ctx = launch_context.read(self.context_path)
         # CC-128 review (P1): the launch ID is spent at startup whatever follows, so one press covers one launch only.
         self.press_known = frozenset()
+        self.press_pulled = None
         self.press_at = self._take_launch_id(self.ctx)
         self.id_ok = self.press_at is not None
         self.deadline = self.mono() + release_check.GRACE_S + release_check.WINDOW_S + release_check.SLACK_S + self.margin
@@ -384,7 +386,11 @@ class AutoDeploy:
         # record tickets merged after the press, or whose merge sha changed. A failure to read it raises: the press
         # is then refused (policy on) or goes out without an ID (policy off).
         known = self.known_merged()
-        self.store.put(LAUNCH_KEY, {"id": lid, "at": int(self.clock()), "used": False, "known": known})
+        # A ticket Jay pulled in Slack is not approved by the press and must not get an automatic deploy record. The
+        # pull list only knows the newest digest, so a later digest would hide this pull: keep it with the press.
+        pulled = sorted(releasemail.pulled(self.store, PROJECT))
+        self.store.put(LAUNCH_KEY, {"id": lid, "at": int(self.clock()), "used": False, "known": known,
+                                    "pulled": pulled})
         return prior if isinstance(prior, dict) else None
 
     def known_merged(self):
@@ -436,6 +442,10 @@ class AutoDeploy:
             self.press_known = frozenset(
                 (e[0], e[1]) for e in (k if isinstance(k, list) else [])
                 if isinstance(e, list) and len(e) == 2 and isinstance(e[0], str) and isinstance(e[1], str))
+            pl = rec.get("pulled")
+            # An older record without the list (written before this field) is NOT "none pulled": None makes the
+            # run record nothing and say why.
+            self.press_pulled = (frozenset(x for x in pl if isinstance(x, str)) if isinstance(pl, list) else None)
             return rec["at"] if ctx["at"] - PRESS_WINDOW_S <= rec["at"] <= ctx["at"] else None
         except Exception:  # noqa: BLE001 — an unreadable record is no match
             return None
@@ -587,9 +597,29 @@ class AutoDeploy:
                    "outsideWindow": bool(self.releases is not None and self.releases.hold(PROJECT, None, self.clock()))}
         recorded, skipped, stopped, errored, announce_failed = [], 0, False, None, 0
         cands = self._candidates(release["shas"])
-        covered = [k for k, sha in cands if (k, sha) in self.press_known]
-        later = [k for k, _sha in cands if k not in covered]
+        known_c = [k for k, sha in cands if (k, sha) in self.press_known]
+        later = [k for k, _sha in cands if k not in known_c]
+        covered, withheld, pulls_note = list(known_c), [], None
+        try:
+            now_pulled = releasemail.pulled(self.store, PROJECT)
+        except Exception:  # noqa: BLE001
+            now_pulled = None
+        if self.press_pulled is None:
+            covered, pulls_note = [], "The press record has no list of Slack pulls"
+        elif now_pulled is None:
+            covered, pulls_note = [], "The Slack pulls could not be read"
+        else:
+            withheld = [k for k in covered if k in self.press_pulled or k in now_pulled]
+            covered = [k for k in covered if k not in withheld]
         for key in covered:
+            try:
+                # Read again right before each ticket: a pull made while the records are written still holds.
+                if key in releasemail.pulled(self.store, PROJECT):
+                    withheld.append(key)
+                    continue
+            except Exception:  # noqa: BLE001
+                pulls_note = "The Slack pulls could not be read part-way"
+                break
             try:
                 t, changes, events = self.pipeline.auto_deployed(key, p["result"], release, audit=self._system_audit)
             except TaskError:
@@ -611,6 +641,12 @@ class AutoDeploy:
         text = (f"Automatic deploy records for release {to[:12]} (web {p['web']}): {p['result']} recorded on "
                 f"{len(recorded)} CommandCenter ticket(s){': ' + ', '.join(recorded[:30]) if recorded else ''}; "
                 f"{skipped} skipped as not eligible.")
+        if withheld:
+            text += ("\nWithheld by you in Slack, not recorded (their live-deploy gate stays open): "
+                     + ", ".join(withheld[:30]) + ".")
+        if pulls_note:
+            text += (f" {pulls_note}, so nothing was recorded automatically"
+                     + ("" if not recorded else " for the rest") + ": " + ", ".join(known_c[:30]) + ".")
         if later:
             text += (" Not recorded automatically, needs your approval (merged after you pressed Go Live, or an earlier "
                      "deploy result is on the ticket): " + ", ".join(later[:30]) + ".")
