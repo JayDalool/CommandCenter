@@ -657,5 +657,19 @@ class DryRun(Env):
                          [(k, r["sha"], r["build"], r["releasedAt"])])
 
 
+class DevCcd(unittest.TestCase):
+    def test_the_dev_ccd_config_has_release_receipts_off(self):
+        """CC-140: the preview daemon must never open the real releases.jsonl or write receipts into its fixture DB."""
+        import ast
+        src = (Path(__file__).resolve().parents[2] / "scripts" / "dev-ccd.py").read_text()
+        kws = {}
+        for n in ast.walk(ast.parse(src)):
+            if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "update"
+                    and isinstance(n.func.value, ast.Name) and n.func.value.id == "cfg"):
+                kws.update({k.arg: k.value.value for k in n.keywords if isinstance(k.value, ast.Constant)})
+        self.assertIs(kws.get("release_receipts"), False)
+        self.assertIs(kws.get("worktree_cleanup"), False)
+
+
 if __name__ == "__main__":
     unittest.main()
