@@ -296,6 +296,6 @@ digest. Ledger fields on the digest's row:
 
 A message from anyone else in a release list's thread is dropped: nothing changes and nobody is told. Nothing is posted
 in quiet hours: a list is posted when they end, and your own reply sent during them still pulls but gets no answer in
-the thread. A list that does not fit one Slack message says "too many" and lists none (use Command Center); no key can be
-pulled then. A pull is refused while any Go Live is being sent. A list post whose outcome is unknown is never
+the thread. A list that does not fit one Slack message says "too many" and lists none (use Command Center); you can still
+pull any item the emailed digest listed by replying with its ticket ID, and a key that was not in the digest is refused. A pull is refused while any Go Live is being sent. A list post whose outcome is unknown is never
 re-posted: its alert says "may not have been posted".

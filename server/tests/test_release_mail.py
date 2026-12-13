@@ -1284,19 +1284,26 @@ class CodexRound1(PullBase):
         keys = [self.ticket_n("gyst", 100 + i, f"Item {i:02d} " + "x" * 90, merge_at=at(17, 9)) for i in range(count)]
         return keys
 
-    def test_5_a_list_that_does_not_fit_one_message_says_use_hq_and_lists_nothing_to_pull(self):
+    def test_5_a_list_that_does_not_fit_one_message_says_use_hq_and_pulls_what_the_email_listed(self):
         keys = self.big(60)
         post = self.listed()
         self.assertEqual([p for p in self.slack_posts if p["thread"]], [])         # one message, no continuation
         self.assertIn("too many items to list here (62)", post["text"])
         self.assertIn("Command Center (HQ)", post["text"])
+        self.assertIn("in the emailed digest", post["text"])
         self.assertNotIn(self.g12, post["text"])
         self.assertLess(len(post["text"]), releasemail.SLACK_CHUNK)
         self.assertEqual(self.gyst()["slack"]["shown"], [])
+        # Changed with the rule (CC-088): what may be pulled is what the emailed digest listed, not what one Slack
+        # message could show, so a long list no longer locks Jay out of pulling an item he read in the email.
         r = self.say(keys[-1], thread=post["ts"])
+        self.assertEqual(r["did"], "pulled")
+        self.assertEqual(list(self.gyst()["pulls"]), [keys[-1]])
+        # A key that was in neither the email nor the list is still refused.
+        r = self.say("GYST-9999", thread=post["ts"])
+        self.assertEqual(r["did"], "pull_refused")
         self.assertIn("not in this release's list", r["say"])
-        self.assertEqual(self.say(self.g12, thread=post["ts"])["did"], "pull_refused")
-        self.assertNotIn("pulls", self.gyst())
+        self.assertEqual(list(self.gyst()["pulls"]), [keys[-1]])
 
     def test_5_the_size_boundary_one_message_fits_and_one_character_more_is_too_many(self):
         post = self.listed()

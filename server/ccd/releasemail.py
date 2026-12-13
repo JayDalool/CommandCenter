@@ -302,7 +302,8 @@ class ReleaseMail:
                      "press it.")
         if n.settings["slack"]:
             lines.append("To pull an item from this release, reply with its ticket ID in the Slack message for this "
-                         "release (in your DM after quiet hours).")
+                         "release (in your DM after quiet hours). Any item this email lists can be pulled, even when "
+                         "that message is too long to list them.")
         link = n.link()
         if link:
             lines.append(f"Command Center: {link}")
@@ -429,7 +430,8 @@ class ReleaseMail:
         state is written before the post; a definite failure is retried once after RETRY_AFTER, an uncertain one
         never (Slack may have taken it: a second list would be a second thread to pull from). If the items do not
         fit one message (SLACK_CHUNK characters) the message says so and lists none, so nothing is cut off silently
-        and no key can be pulled that Jay was not shown (Jay's shrink answer, question 252: no multi-part lists)."""
+        (Jay's shrink answer, question 252: no multi-part lists). Jay may still pull any item the emailed digest
+        listed: what can be pulled is the digest's list, not what one Slack message could show (CC-088)."""
         from . import notify    # in_quiet lives there; imported late because notify imports this module
         n = self.n
         rows = self.ledger(p)
@@ -456,8 +458,8 @@ class ReleaseMail:
             text += "\nNothing is scheduled."
         elif len(text) > SLACK_CHUNK:
             text, shown = (f"*{n.name(p)} release {self._local(row['window'])}*: too many items to list here "
-                           f"({len(keys)}). Use Command Center (HQ) to see them. Nothing can be pulled by Slack "
-                           "for this release."), []
+                           f"({len(keys)}). Use Command Center (HQ) to see them. To pull one, reply in this thread "
+                           "with the ticket ID of any item in the emailed digest."), []
         s = {"state": "posting", "attempts": s.get("attempts", 0) + 1, "at": now, "channel": None, "ts": None,
              "uncertain": False, "shown": []}
         row["slack"] = s
@@ -526,9 +528,9 @@ class ReleaseMail:
             # A pull while any Go Live message is on its way would make that message call a pulled item approved
             # (Codex round 1): from the press on, a pull is too late, as after it (tech review A3).
             return no("Go Live is being sent or was already sent for this release.")
-        # Only what Jay could see in Slack: a key a long list could not show is not pullable (Codex round 1).
-        shown = set((row.get("slack") or {}).get("shown") or [])
-        listed = {k for k in (row.get("listed") or {}).get("scheduled") or [] if k in shown}
+        # What the emailed digest listed is what may be pulled, also when the Slack message was too long to list it
+        # (CC-088): the email is the list Jay read, so a key in neither is still refused.
+        listed = set((row.get("listed") or {}).get("scheduled") or [])
         # Keys are stored zero-padded (GYST-012); "GYST-12" as Jay may type it is the same ticket.
         by_num = {_num(k): k for k in listed}
         keys = list(dict.fromkeys(by_num.get(_num(k), k) for k in keys))
