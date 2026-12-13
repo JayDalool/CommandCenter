@@ -113,6 +113,23 @@ _TOP_LEVEL = contextvars.ContextVar("cc_slack_top_level", default=False)
 # new chat id and could file a second ticket. Only a message that is fresh when it arrives may be a request.
 REQUEST_MAX_AGE_S = 3600
 REQUEST_MAX_FUTURE_S = 60
+
+
+def _has_quote_block(blocks):
+    if isinstance(blocks, dict):
+        blocks = [blocks]
+    for b in blocks if isinstance(blocks, list) else []:
+        if isinstance(b, dict) and (b.get("type") == "rich_text_quote" or _has_quote_block(b.get("elements"))):
+            return True
+    return False
+
+
+def quotes_others(ev):
+    """CC-093: Jay's message quotes or forwards someone else's words (attachments, files, a quote block, or a line
+    starting with > or &gt;), so it is not his own request. It is still delivered to the lead as a message."""
+    if ev.get("attachments") or ev.get("files") or _has_quote_block(ev.get("blocks")):
+        return True
+    return any(line.lstrip().startswith((">", "&gt;")) for line in str(ev.get("text") or "").splitlines())
 APPROVE_RE = re.compile(r"^\s*(approve|approved|yes|y|ok|okay|go|go ahead|lgtm|:\+1:|👍|✅)\s*[.!]*\s*$", re.I)
 # Only these words merge or deploy: an "ok" or 👍 on a merge DM or a deploy plan does neither (handle_reply).
 MERGE_RE = re.compile(r"^\s*(merge|merge it|merge now)\s*[.!]*\s*$", re.I)
@@ -1587,7 +1604,7 @@ class Notifier:
         except (TypeError, ValueError):
             age = None   # no readable ts: cannot show it is fresh, so it is not a request
         fresh = age is not None and -REQUEST_MAX_FUTURE_S <= age <= REQUEST_MAX_AGE_S
-        token = _TOP_LEVEL.set(bool(fresh and (not thread or thread == ev.get("ts"))))
+        token = _TOP_LEVEL.set(bool(fresh and not quotes_others(ev) and (not thread or thread == ev.get("ts"))))
         try:
             result = await self.handle_reply(cid, item, text)
         finally:

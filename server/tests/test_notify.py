@@ -1955,6 +1955,19 @@ class RequestCandidates(unittest.TestCase):
     def test_a_message_without_a_readable_ts_is_not_a_candidate(self):
         self.assertFalse(self.send(ts="soon"))
 
+    def test_a_message_with_attachments_or_files_is_not_a_candidate(self):
+        self.assertFalse(self.send(attachments=[{"text": "someone else's words"}]))
+        self.assertFalse(self.send(files=[{"id": "F1"}]))
+
+    def test_a_quote_block_is_not_a_candidate(self):
+        blocks = [{"type": "rich_text", "elements": [{"type": "rich_text_quote", "elements": []}]}]
+        self.assertFalse(self.send(blocks=blocks))
+
+    def test_a_line_starting_with_a_quote_marker_is_not_a_candidate(self):
+        self.assertFalse(self.send(text="Please add this:\n> export the report as csv"))
+        self.assertFalse(self.send(text="Please add this:\n&gt; export the report as csv"))
+        self.assertTrue(self.send(text="Please make 5 > 3 comparisons work in the report"))
+
 
 if __name__ == "__main__":
     unittest.main()
