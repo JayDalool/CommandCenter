@@ -371,6 +371,63 @@ class C3Rollbacks(Env):
         await self.run_pass()               # the mark did not advance: this pass still works
         self.assertEqual(len(self.receipts_of(k)), 1)
 
+    async def test_an_unreadable_healthy_line_stops_crediting_until_it_is_readable_then_the_first_line_wins(self):
+        c0 = self.commit("c0")
+        m1 = self.commit("m1")
+        c3 = self.commit("c3")
+        k = self.ticket(m1)
+        l2_to = "a" * 40                       # a healthy line whose commit this clone does not have yet
+        self.append(self.line(c0, c0), self.line(c0, l2_to), self.line(c0, c3))
+        with self.assertLogs("ccd", "WARNING") as lg:
+            await self.run_pass()
+            await self.run_pass()              # retried, but the same note is not logged again
+        self.assertEqual(self.receipts_of(k), [])
+        self.assertEqual(len([m for m in lg.output if "line 2" in m]), 1)
+        # the commit arrives: rewrite line 2 to name a real commit that contains m1
+        self.log.write_text(self.line(c0, c0) + self.line(c0, c3) + self.line(c0, c3))
+        await self.run_pass()
+        self.assertEqual(self.receipts_of(k)[0]["build"], f"20261211T031505Z-{c3[:7]}")
+
+    async def test_merge_base_exit_128_gives_no_credit_and_asks_again(self):
+        c0 = self.commit("c0")
+        m1 = self.commit("m1")
+        k = self.ticket(m1)
+        self.append(self.line(c0, m1))
+        real = receipts.subprocess.run
+
+        def broken(cmd, *a, **kw):
+            if "merge-base" in cmd:
+                return subprocess.CompletedProcess(cmd, 128, "", "fatal")
+            return real(cmd, *a, **kw)
+        with mock.patch.object(receipts.subprocess, "run", broken):
+            res = receipts.compute(self.log, self.repo, [(k, m1)])
+        self.assertEqual((res.credits, res.retry), ([], True))
+        self.assertIn("line 1", res.diag)
+
+    async def test_a_git_timeout_is_not_a_missing_commit_and_the_dry_run_exits_non_zero_on_retry(self):
+        c0 = self.commit("c0")
+        m1 = self.commit("m1")
+        k = self.ticket(m1)
+        self.append(self.line(c0, m1))
+        real = receipts.subprocess.run
+
+        def slow(cmd, *a, **kw):
+            if "cat-file" in cmd and f"{m1}^{{commit}}" in cmd:
+                raise subprocess.TimeoutExpired(cmd, 1)
+            return real(cmd, *a, **kw)
+        with mock.patch.object(receipts.subprocess, "run", slow):
+            self.assertIsNone(receipts.Git(self.repo).has(m1))
+            res = receipts.compute(self.log, self.repo, [(k, m1)])
+        self.assertEqual((res.credits, res.retry), ([], True))
+        import sqlite3
+        db = self.tmp / "t.db"
+        disk = sqlite3.connect(db)
+        self.tasks.db.backup(disk)
+        disk.close()
+        with mock.patch.object(receipts.subprocess, "run", slow):
+            self.assertEqual(receipts.main(["--db", str(db), "--log", str(self.log), "--repo", str(self.repo),
+                                            "--out", str(self.tmp / "o.json")]), 1)
+
 
 class LiveNow(Env):
     def serve(self, name):

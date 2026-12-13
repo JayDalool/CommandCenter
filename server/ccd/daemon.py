@@ -427,6 +427,7 @@ class Daemon(LeadChat, HqDaemon):
         self._closing = set()
         self._dirty = asyncio.Event()
         self._git_now = asyncio.Event()
+        self._receipt_diag = ""
         self._receipt_mark = None            # CC-140: in memory only, so every restart re-runs the pass once
         self._live = {"build": None, "contains": {}}
         self._last_action = {}
@@ -870,8 +871,9 @@ class Daemon(LeadChat, HqDaemon):
         mark = (stamp, merge_id)
         if mark != self._receipt_mark:
             res = await asyncio.to_thread(receipts_mod.compute, log_path, repo, merges, have)
-            if res.diag:
+            if res.diag and res.diag != self._receipt_diag:     # a retrying pass runs every git_seconds: log it once
                 log.warning(json.dumps({"msg": "release receipts", "note": res.diag}))
+            self._receipt_diag = res.diag
             for c in res.credits:
                 self._pipeline_result(*self.pipeline.live_release(c.key, c.sha, c.build, c.at, c.to))
             if not res.retry:

@@ -55,28 +55,43 @@ class Git:
         self._has, self._set = {}, {}
 
     def _run(self, *args):
-        return subprocess.run(["git", "-C", self.repo, *args], capture_output=True, text=True, timeout=GIT_TIMEOUT)
+        """The finished process, or None when git could not answer (timeout, cannot start)."""
+        try:
+            return subprocess.run(["git", "-C", self.repo, *args], capture_output=True, text=True, timeout=GIT_TIMEOUT)
+        except (subprocess.TimeoutExpired, OSError):
+            return None
 
     def has(self, sha):
+        """True/False, or None when git could not answer: a timeout is not "commit missing" (CC-140 CTO finding)."""
         if sha not in self._has:
-            self._has[sha] = HEX40.match(sha or "") is not None and \
-                self._run("cat-file", "-e", f"{sha}^{{commit}}").returncode == 0
+            if HEX40.match(sha or "") is None:
+                self._has[sha] = False
+            else:
+                p = self._run("cat-file", "-e", f"{sha}^{{commit}}")
+                self._has[sha] = None if p is None else p.returncode == 0
         return self._has[sha]
 
     def ancestor(self, a, b):
-        return a == b or self._run("merge-base", "--is-ancestor", a, b).returncode == 0
+        """True/False, or None (unknown) for any exit other than 0 or 1: merge-base exits 128 on a broken repo, which
+        is not the answer "no"."""
+        if a == b:
+            return True
+        p = self._run("merge-base", "--is-ancestor", a, b)
+        return None if p is None or p.returncode not in (0, 1) else p.returncode == 0
 
     def contained(self, sha):
         """The set of every commit reachable from sha."""
         if sha not in self._set:
             p = self._run("rev-list", sha)
-            if p.returncode != 0:
+            if p is None or p.returncode != 0:
                 raise RuntimeError("rev-list failed")
             self._set[sha] = set(p.stdout.split())
         return self._set[sha]
 
     def resolve(self, prefix):
         p = self._run("rev-parse", "--verify", "--quiet", f"{prefix}^{{commit}}")
+        if p is None:
+            return None
         out = p.stdout.strip()
         return out if p.returncode == 0 and HEX40.match(out) else None
 
@@ -116,9 +131,9 @@ def accept(line, git):
     m = WEB.match(web) if isinstance(web, str) else None
     if not m or not to.startswith(m.group(1)) or not (isinstance(at, str) and UTC.match(at)):
         return False
-    if not (git.has(frm) and git.has(to)):
+    if not (git.has(frm) is True and git.has(to) is True):
         return None
-    return git.ancestor(frm, to)
+    return git.ancestor(frm, to)       # True, False, or None when git could not answer
 
 
 def compute(log_path, repo, merges, have=()):
@@ -141,10 +156,14 @@ def compute(log_path, repo, merges, have=()):
     todo = [(k, s) for k, s in merges if (k, s) not in have and s not in pre]
     if not todo:
         return res
-    for line in lines:
+    for n, line in enumerate(lines, 1):
         ok = accept(line, git)
         if ok is None:
+            # A healthy line that cannot be judged yet: crediting a LATER line would give a merge that line 'n'
+            # contains a later build, and receipts are append-only, so stop here and ask again on a later pass.
             res.retry = True
+            res.diag = f"release log line {n} cannot be judged yet; crediting stopped before it"
+            break
         if not ok:
             continue
         inside = git.contained(line["to"])
@@ -214,7 +233,8 @@ def main(argv=None):
     body = {"credits": [c.__dict__ for c in res.credits], "diag": res.diag, "retry": res.retry}
     with open(a.out, "w") as f:
         json.dump(body, f, indent=1)
-    return 0
+    # Non-zero when the pass would stop early or credit nothing for want of a baseline: a dry run before Go Live must not read as clean.
+    return 1 if res.retry or res.diag else 0
 
 
 if __name__ == "__main__":
