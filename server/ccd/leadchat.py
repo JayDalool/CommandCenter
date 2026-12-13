@@ -224,7 +224,9 @@ class LeadChat:
                 # Only a ticket key or a PR number is a name; refs like "actions" or "CI" are board labels, and
                 # comparing them would refuse "add a filter to the actions page".
                 if self._KEY_REF.fullmatch(ref):
-                    if re.search(rf"(?<![A-Za-z0-9-]){re.escape(ref)}(?![A-Za-z0-9])", text, re.I):
+                    # Leading zeros are optional ("GYST-1" names GYST-001), so the padded form cannot be dodged.
+                    prefix, number = ref.rsplit("-", 1)
+                    if re.search(rf"(?<![A-Za-z0-9-]){re.escape(prefix)}-0*{int(number)}(?![A-Za-z0-9])", text, re.I):
                         return False
                     numbers = self._linked_pr_numbers(ref)
                 elif re.fullmatch(r"#\d{1,9}", ref):

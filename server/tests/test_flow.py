@@ -471,6 +471,20 @@ class MessageRequests(unittest.TestCase):
                 self.refused(403, self.daemon.task_create, self.request(msg["id"]), self.lead, self.tokens["gyst"])
         self.assertEqual(len(self.tasks.list(project="gyst")), 1)    # only the board's own ticket
 
+    def test_a_key_without_its_leading_zeros_names_the_same_open_item(self):
+        # A padded key (GYST-001) is written GYST-1 in speech; the review found that form filing a new ticket.
+        key, needs = self.board("gyst")
+        prefix, number = key.rsplit("-", 1)
+        for text in (f"please approve the plan for {prefix.lower()}-{int(number)} now",
+                     f"please approve the plan for {prefix}-000{int(number)} now"):
+            with self.subTest(text=text):
+                msg = self.send_with([dict(n, ref=f"{prefix}-{int(number):03d}") if n["ref"] == key else n
+                                      for n in needs], text)
+                self.refused(403, self.daemon.task_create, self.request(msg["id"]), self.lead, self.tokens["gyst"])
+        near = self.send_with(needs, f"please approve the plan for {prefix}-{int(number) + 10} now")
+        self.assertEqual(self.daemon.task_create(self.request(near["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+
     def test_the_actions_board_label_is_not_a_name_so_an_actions_page_request_files(self):
         _, needs = self.board("gyst")
         msg = self.send_with(needs, "add a filter to the actions page")
