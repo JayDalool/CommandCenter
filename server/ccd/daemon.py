@@ -412,6 +412,7 @@ class Daemon(LeadChat, HqDaemon):
         # CC-128: Jay's standing auto-deploy policy (ccd/autodeploy.py). Built on first use because the developer
         # gate that signs its enable row is attached after construction (__main__.build). Off until Jay turns it on.
         self._autodeploy_obj = None
+        self._go_live_locks = {}        # project -> asyncio.Lock: one Go Live delivery at a time
         self.autodeploy_paths = {}      # tests and rehearsals: journal, context, web link, repo
         # Only the real ccd (__main__.build) reads the release journal, the launch context and git at startup; the
         # test suite and previews never touch live deploy data (CC-128).
@@ -4686,6 +4687,17 @@ class Daemon(LeadChat, HqDaemon):
                 isinstance(k, str) and re.fullmatch(r"[A-Za-z]{1,8}-\d{1,6}", k) for k in keys):
             raise ActionError(400, "keys must be the list of ticket keys the confirm box showed")
         shown = [k.upper() for k in dict.fromkeys(keys)]
+        # CC-128: the 30-minute guard only counts once a press is delivered (went_live), so two overlapping presses
+        # could both pass it and the second replace the first's launch ID. One press per project at a time; a second
+        # one is refused at once (never queued: a hung delivery must not hold later presses). No await sits between
+        # locked() and the acquire, so two presses cannot both get in.
+        lock = self._go_live_locks.setdefault(project, asyncio.Lock())
+        if lock.locked():
+            raise ActionError(409, "Go Live is already being sent")
+        async with lock:
+            return await self._go_live_locked(project, actor, shown)
+
+    async def _go_live_locked(self, project, actor, shown):
         blocked = self._go_live_blocked(project)
         if blocked:
             raise ActionError(409, blocked)

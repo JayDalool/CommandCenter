@@ -682,6 +682,8 @@ class GoLivePressStoresIdTests(unittest.IsolatedAsyncioTestCase):
         s._keep_launch_id = lambda project, lid: daemon.Daemon._keep_launch_id(s, project, lid)
         s._restore_launch_id = lambda *a: daemon.Daemon._restore_launch_id(s, *a)
         s._go_live_text = lambda *a, **k: daemon.Daemon._go_live_text(s, *a, **k)
+        s._go_live_locks = {}
+        s._go_live_locked = lambda *a: daemon.Daemon._go_live_locked(s, *a)
         return s
 
     async def test_a_failed_second_press_stores_nothing_and_the_first_ids_stays(self):
@@ -1233,9 +1235,10 @@ class Flow(Base):
 
     # -- CC-128 round 3 (P1): the ID is stored before the delivery; a failed store sends nothing, a failed delivery
     # gives the older press back
-    def real_press(self, send, lid="b" * 32):
+    def real_daemon(self, send, lid="b" * 32):
         from ccd import daemon
         s = mock.Mock()
+        s._go_live_locks = {}
         s.cfg = {"projects": [{"key": "commandcenter"}]}
         s._go_live_blocked.return_value = None
         s.go_live_review.return_value = {"approves": []}
@@ -1244,9 +1247,77 @@ class Flow(Base):
         s._to_coordinator = send
         s._autodeploy.return_value = self.ad
         self.ad.issue_launch_id = lambda: lid
-        for n in ("_issue_launch_id", "_keep_launch_id", "_restore_launch_id", "_go_live_text"):
+        for n in ("_issue_launch_id", "_keep_launch_id", "_restore_launch_id", "_go_live_text", "_go_live_locked"):
             setattr(s, n, getattr(daemon.Daemon, n).__get__(s))
+        return s
+
+    def real_press(self, send, lid="b" * 32):
+        from ccd import daemon
+        s = self.real_daemon(send, lid)
         return lambda: asyncio.run(daemon.Daemon.act_go_live(s, "commandcenter", developer=True, keys=[]))
+
+    # -- CC-128 fix 1: one press at a time; a second press while one is being delivered is refused at once
+    def test_two_overlapping_presses_the_second_is_refused_and_the_first_keeps_its_id_and_launch(self):
+        from ccd import daemon
+        sent = []
+        ids = iter(["a" * 32, "b" * 32])
+
+        async def go():
+            started, release = asyncio.Event(), asyncio.Event()
+
+            async def send(*a):
+                sent.append(a)
+                started.set()
+                await asyncio.wait_for(release.wait(), 5)     # the first delivery is held open
+                return "lead"
+            s = self.real_daemon(send)
+            self.ad.issue_launch_id = lambda: next(ids)
+            first = asyncio.ensure_future(daemon.Daemon.act_go_live(s, "commandcenter", developer=True, keys=[]))
+            await asyncio.wait_for(started.wait(), 5)     # a harness error must fail the test, never hang the suite lock
+            with self.assertRaises(daemon.ActionError) as cm:
+                await asyncio.wait_for(daemon.Daemon.act_go_live(s, "commandcenter", developer=True, keys=[]), 5)
+            release.set()
+            return cm.exception, await asyncio.wait_for(first, 5)
+        self.clock.t = PRESS_AT
+        err, ok = asyncio.run(go())
+        self.assertEqual(err.status, 409)
+        self.assertIn("Go Live is already being sent", str(err))
+        self.assertTrue(ok["ok"])
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(self.store.get(autodeploy.LAUNCH_KEY)[0]["id"], "a" * 32)
+        self.clock.t = START_AT                  # setUp's audit row (at PRESS_AT) is the one the API layer wrote for A
+        self.assertEqual(self.run_release(launch="a" * 32)["recorded"], self.keys[:2])
+
+    def test_a_failed_first_delivery_frees_the_next_press(self):
+        from ccd import daemon
+        results = [daemon.ActionError(502, "unreachable"), "lead"]
+        sent = []
+
+        async def send(*a):
+            sent.append(a)
+            r = results.pop(0)
+            if isinstance(r, Exception):
+                raise r
+            return r
+        s = self.real_daemon(send)
+
+        async def go():
+            with self.assertRaises(daemon.ActionError):
+                await daemon.Daemon.act_go_live(s, "commandcenter", developer=True, keys=[])
+            return await daemon.Daemon.act_go_live(s, "commandcenter", developer=True, keys=[])
+        self.assertTrue(asyncio.run(go())["ok"])
+        self.assertEqual(len(sent), 2)
+
+    def test_a_finished_press_frees_the_next_one(self):
+        from ccd import daemon
+
+        async def send(*a):
+            return "lead"
+        s = self.real_daemon(send)
+
+        async def go():
+            return [await daemon.Daemon.act_go_live(s, "commandcenter", developer=True, keys=[]) for _ in range(3)]
+        self.assertTrue(all(r["ok"] for r in asyncio.run(go())))
 
     def test_a_press_whose_id_cannot_be_stored_sends_nothing_and_leaves_the_older_press_valid(self):
         from ccd import daemon
