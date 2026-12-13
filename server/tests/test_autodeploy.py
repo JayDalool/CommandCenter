@@ -2,6 +2,7 @@
 
 Fake clocks, git, journal, context and GitHub throughout: no real repository, token, network or release data.
 Fixture tokens only (the signer is an HMAC under a made-up secret)."""
+import asyncio
 import hashlib
 import hmac
 import itertools
@@ -679,6 +680,7 @@ class GoLivePressStoresIdTests(unittest.IsolatedAsyncioTestCase):
         s._autodeploy.return_value = s.ad
         s._issue_launch_id = lambda project: daemon.Daemon._issue_launch_id(s, project)
         s._keep_launch_id = lambda project, lid: daemon.Daemon._keep_launch_id(s, project, lid)
+        s._restore_launch_id = lambda *a: daemon.Daemon._restore_launch_id(s, *a)
         s._go_live_text = lambda *a, **k: daemon.Daemon._go_live_text(s, *a, **k)
         return s
 
@@ -695,10 +697,12 @@ class GoLivePressStoresIdTests(unittest.IsolatedAsyncioTestCase):
         await daemon.Daemon.act_go_live(s, "commandcenter", developer=True, keys=[])
         with self.assertRaises(daemon.ActionError):
             await daemon.Daemon.act_go_live(s, "commandcenter", developer=True, keys=[])
-        s.ad.store_launch_id.assert_called_once_with("a" * 32)       # B's ID was made, never stored
+        # CC-128 round 3: B's ID is stored before the message and the older press's record is put back on failure.
+        self.assertEqual([c.args for c in s.ad.store_launch_id.call_args_list], [("a" * 32,), ("b" * 32,)])
+        s.ad.abandon_launch_id.assert_called_once_with("b" * 32, s.ad.store_launch_id.return_value)
 
     # -- the same press, no ID stored before the message
-    async def test_the_id_is_in_the_text_but_not_stored_when_the_message_fails(self):
+    async def test_the_id_is_in_the_text_and_given_back_when_the_message_fails(self):
         from ccd import daemon
         seen = []
 
@@ -709,7 +713,7 @@ class GoLivePressStoresIdTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(daemon.ActionError):
             await daemon.Daemon.act_go_live(s, "commandcenter", developer=True, keys=[])
         self.assertIn("a" * 32, seen[0])
-        s.ad.store_launch_id.assert_not_called()
+        s.ad.abandon_launch_id.assert_called_once_with("a" * 32, s.ad.store_launch_id.return_value)
 
 
 class FakeChat:
@@ -1224,6 +1228,86 @@ class Flow(Base):
         self.append(self.line())
         self.decide()
         self.assertNothing()
+
+    # -- CC-128 round 3 (P1): the ID is stored before the delivery; a failed store sends nothing, a failed delivery
+    # gives the older press back
+    def real_press(self, send, lid="b" * 32):
+        from ccd import daemon
+        s = mock.Mock()
+        s.cfg = {"projects": [{"key": "commandcenter"}]}
+        s._go_live_blocked.return_value = None
+        s.go_live_review.return_value = {"approves": []}
+        s._auto_deploy_on.return_value = False
+        s.night = None
+        s._to_coordinator = send
+        s._autodeploy.return_value = self.ad
+        self.ad.issue_launch_id = lambda: lid
+        for n in ("_issue_launch_id", "_keep_launch_id", "_restore_launch_id", "_go_live_text"):
+            setattr(s, n, getattr(daemon.Daemon, n).__get__(s))
+        return lambda: asyncio.run(daemon.Daemon.act_go_live(s, "commandcenter", developer=True, keys=[]))
+
+    def test_a_press_whose_id_cannot_be_stored_sends_nothing_and_leaves_the_older_press_valid(self):
+        from ccd import daemon
+        sent = []
+
+        async def send(*a):
+            sent.append(a)
+            return "lead"
+        before = self.store.get(autodeploy.LAUNCH_KEY)[0]
+        with mock.patch.object(self.store, "put", side_effect=OSError("disk")):
+            with self.assertRaises(daemon.ActionError) as cm:
+                self.real_press(send)()
+        self.assertEqual(cm.exception.status, 503)
+        self.assertIn("Go Live could not be recorded, nothing was sent", str(cm.exception))
+        self.assertEqual(sent, [])
+        self.assertEqual(self.store.get(autodeploy.LAUNCH_KEY)[0], before)
+        self.assertEqual(self.run_release()["recorded"], self.keys[:2])      # A's launch still counts
+
+    def test_a_press_whose_delivery_fails_gives_the_older_press_its_id_back(self):
+        from ccd import daemon
+        seen = []
+
+        async def send(project, kind, text, data):
+            seen.append(self.store.get(autodeploy.LAUNCH_KEY)[0]["id"])      # B is on record while it is delivered
+            raise daemon.ActionError(502, "unreachable")
+        before = self.store.get(autodeploy.LAUNCH_KEY)[0]
+        with self.assertRaises(daemon.ActionError):
+            self.real_press(send)()
+        self.assertEqual(seen, ["b" * 32])
+        self.assertEqual(self.store.get(autodeploy.LAUNCH_KEY)[0], before)
+        self.assertEqual(self.run_release()["recorded"], self.keys[:2])
+
+    def test_a_failed_delivery_does_not_overwrite_a_newer_press_or_revive_a_spent_id(self):
+        prior = self.ad.store_launch_id("b" * 32)
+        newer = self.press_again(PRESS_AT + 50)                          # a newer press stored its own ID meanwhile
+        self.ad.abandon_launch_id("b" * 32, prior)
+        self.assertEqual(self.store.get(autodeploy.LAUNCH_KEY)[0]["id"], newer)
+        self.ad.store_launch_id("c" * 32)
+        self.ad.abandon_launch_id("c" * 32, dict(prior, used=True))      # the older ID is already spent
+        rec = self.store.get(autodeploy.LAUNCH_KEY)[0]
+        self.assertTrue(rec["used"])
+        self.assertNotEqual(rec["id"], self.launch_id)
+
+    def test_a_press_delivered_whose_audit_row_failed_leaves_the_older_launch_recording_nothing(self):
+        # B was stored and delivered; its audit row never landed. A's ID is replaced, so A's launch cannot match.
+        async def send(*a):
+            return "lead"
+        self.real_press(send)()
+        self.run_release(launch=self.launch_id)
+        self.assertNothing("press is not on record")
+
+    def test_a_press_whose_store_and_audit_both_fail_delivers_nothing_and_a_launch_records_only_the_older_press(self):
+        from ccd import daemon
+        sent = []
+
+        async def send(*a):
+            sent.append(a)
+            return "lead"
+        with mock.patch.object(self.store, "put", side_effect=OSError("disk")):
+            with self.assertRaises(daemon.ActionError):
+                self.real_press(send)()
+        self.assertEqual(sent, [])
+        self.assertEqual(self.run_release()["recorded"], self.keys[:2])    # A is the only press that happened
 
     def journal_reset(self):
         open(self.journal, "wb").close()

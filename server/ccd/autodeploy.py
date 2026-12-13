@@ -368,9 +368,28 @@ class AutoDeploy:
         return secrets.token_hex(16)
 
     def store_launch_id(self, lid):
-        """Keep `lid` as the ID of the newest press that went through; it replaces the older press's ID. Its time ties
-        the ID to that press's audit row (_press)."""
+        """Keep `lid` as the ID of the newest press; it replaces the older press's ID. Its time ties the ID to that
+        press's audit row (_press). Returns the record it replaced (None if there was none), which the press keeps in
+        memory so a failed delivery can put it back (abandon_launch_id). Raises when the store fails: the press is
+        then refused before anything is delivered (CC-128 round 3, P1)."""
+        try:
+            prior = self.store.get(LAUNCH_KEY)[0]
+        except Exception:  # noqa: BLE001 — an unreadable older record cannot be put back; it was no usable press anyway
+            prior = None
         self.store.put(LAUNCH_KEY, {"id": lid, "at": int(self.clock()), "used": False})
+        return prior if isinstance(prior, dict) else None
+
+    def abandon_launch_id(self, lid, prior):
+        """The delivery of the press that stored `lid` failed: put the older press's record back, so that press stays
+        valid. Not when another press stored its own ID in the meantime (the newer one stays), and not when the older
+        ID was already used (a spent ID must not come back to life)."""
+        cur = self.store.get(LAUNCH_KEY)[0]
+        if not isinstance(cur, dict) or cur.get("id") != lid:
+            return
+        if isinstance(prior, dict) and prior.get("used") is False:
+            self.store.put(LAUNCH_KEY, prior)
+        else:
+            self.store.put(LAUNCH_KEY, dict(cur, used=True))       # nothing to restore: the undelivered ID matches nothing
 
     def _take_launch_id(self, ctx):
         """The time the press stored its ID, only for an exact, unused match of the launch context's ID with the

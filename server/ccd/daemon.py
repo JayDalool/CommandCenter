@@ -2104,14 +2104,27 @@ class Daemon(LeadChat, HqDaemon):
             return None
 
     def _keep_launch_id(self, project, launch_id):
-        """Store the ID of a press whose message went through; a press that failed never replaced an earlier one."""
+        """Store the press's ID BEFORE the message goes out (CC-128 round 3, P1) and return the older press's record
+        (kept in memory for _restore_launch_id). If it cannot be stored the press is refused here, so no press can be
+        delivered without its ID on record and an older press never looks like the only one."""
+        if launch_id is None or project != autodeploy_mod.PROJECT:
+            return None
+        try:
+            ad = self._autodeploy()
+            return ad.store_launch_id(launch_id) if ad is not None else None
+        except Exception as e:  # noqa: BLE001
+            raise ActionError(503, "Go Live could not be recorded, nothing was sent") from e
+
+    def _restore_launch_id(self, project, launch_id, prior):
+        """The delivery failed after the ID was stored: give the older press its record back. A ccd restart in
+        between loses `prior` and records nothing automatically (the safe side)."""
         if launch_id is None or project != autodeploy_mod.PROJECT:
             return
         try:
             ad = self._autodeploy()
             if ad is not None:
-                ad.store_launch_id(launch_id)
-        except Exception:  # noqa: BLE001 — an unstored ID only costs the automatic records
+                ad.abandon_launch_id(launch_id, prior)
+        except Exception:  # noqa: BLE001 — the older press then records nothing; Jay records by hand
             pass
 
     def _auto_deploy_on(self):
@@ -4686,8 +4699,12 @@ class Daemon(LeadChat, HqDaemon):
         # The coordinator must be reachable before anything is approved: no approval without the message. Every
         # check that can refuse (409) runs before it; after it, a ticket that cannot be approved (its gate moved
         # since the page loaded) is reported in `errors` and never undoes the others.
-        name = await self._to_coordinator(project, "go-live", text, {"approved": pending})
-        self._keep_launch_id(project, launch_id)    # only now: a press that failed above left the earlier ID valid
+        prior = self._keep_launch_id(project, launch_id)     # before the message: a store failure sends nothing
+        try:
+            name = await self._to_coordinator(project, "go-live", text, {"approved": pending})
+        except BaseException:
+            self._restore_launch_id(project, launch_id, prior)   # a press that failed left the earlier ID valid
+            raise
         approved, errors = [], []
         for key in pending:
             try:
