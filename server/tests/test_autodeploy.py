@@ -625,6 +625,37 @@ class GoLiveTextTests(unittest.TestCase):
         self.assertNotIn("AUTOMATIC RECORDS", self.text("gyst", True))
 
 
+class GoLiveLaunchIdTextTests(unittest.TestCase):
+    LID = "0123456789abcdef" * 2
+
+    def text(self, project, launch):
+        from ccd import daemon
+        stub = mock.Mock()
+        stub._auto_deploy_on.return_value = False
+        return daemon.Daemon._go_live_text(stub, project, ["CC-1"], launch)
+
+    def test_the_id_is_in_the_go_live_command_and_jay_still_confirms_the_deploy_in_the_pane(self):
+        t = self.text("commandcenter", self.LID)
+        self.assertIn(f"scripts/go-live.sh --launch-id {self.LID}", t)
+        self.assertIn("Jay will confirm the deploy himself in this pane", t)      # the template sentence, unchanged
+        self.assertIn("not a permission to deploy: Jay still confirms the deploy in this pane", t)
+
+    def test_no_id_or_another_project_leaves_the_text_as_it_was(self):
+        from ccd import daemon
+        want = daemon.GO_LIVE_TEMPLATE.format(project="commandcenter", approved="CC-1")
+        self.assertEqual(self.text("commandcenter", None), want)
+        self.assertNotIn("LAUNCH ID", self.text("gyst", self.LID))
+
+    def test_the_press_issues_an_id_only_for_commandcenter_and_never_fails_the_press(self):
+        from ccd import daemon
+        stub = mock.Mock()
+        stub._autodeploy.return_value.issue_launch_id.return_value = self.LID
+        self.assertEqual(daemon.Daemon._issue_launch_id(stub, "commandcenter"), self.LID)
+        self.assertIsNone(daemon.Daemon._issue_launch_id(stub, "gyst"))
+        stub._autodeploy.side_effect = RuntimeError("no store")
+        self.assertIsNone(daemon.Daemon._issue_launch_id(stub, "commandcenter"))
+
+
 class FakeChat:
     def __init__(self):
         self.sent = []
@@ -663,6 +694,9 @@ class Flow(Base):
                              journal_path=self.journal, context_path=self.context, web_link=self.link,
                              ci=lambda sha: self.ci_result, clock=self.clock, mono=lambda: self.mono_t)
         self.keys = [self.ticket(sha=s) for s in SHAS[:2]] + [self.ticket(sha="9" * 40)]
+        self.clock.t = PRESS_AT                      # the press hands out its launch ID when it is accepted
+        self.launch_id = self.ad.issue_launch_id()
+        self.clock.t = START_AT
 
     def git(self, args):
         if args[0] == "merge-base":
@@ -680,8 +714,11 @@ class Flow(Base):
         with open(self.journal, "ab") as f:
             f.write(text.encode())
 
-    def context_file(self, branch="main", **kw):
-        ctx = launch_context.build(branch, kw.get("to", TO), kw.get("from_", FROM), kw.get("web", WEB), now=START_AT - 5)
+    def context_file(self, branch="main", launch="default", now=START_AT - 5, **kw):
+        # launch: the press's ID by default, None for a go-live run without one, or any other value to try.
+        launch = self.launch_id if launch == "default" else launch
+        ctx = launch_context.build(branch, kw.get("to", TO), kw.get("from_", FROM), kw.get("web", WEB), now=now,
+                                   launch=launch)
         launch_context.write(self.context, ctx)
 
     def start(self, journal_before=None, prev=(FROM, PREV_AT)):
@@ -935,14 +972,15 @@ class Flow(Base):
     def test_a_press_made_long_before_the_launch_or_after_it_does_not_authorize_it(self):
         # CC-128 review (P1): an abandoned press stays inside (previous start, this start); it must be near the launch.
         self.start_at_late = PRESS_AT + 4000
-        ctx = launch_context.build("main", TO, FROM, WEB, now=self.start_at_late - 5)
+        ctx = launch_context.build("main", TO, FROM, WEB, now=self.start_at_late - 5, launch=self.launch_id)
         launch_context.write(self.context, ctx)
         self.ad.begin(TO, (FROM, PREV_AT), self.start_at_late)             # the press is over an hour before the launch
         self.append(self.line())
         self.decide()
         self.assertNothing("press is not on record")
         self.setUp()
-        launch_context.write(self.context, launch_context.build("main", TO, FROM, WEB, now=PRESS_AT - 100))
+        launch_context.write(self.context, launch_context.build("main", TO, FROM, WEB, now=PRESS_AT - 100,
+                                                                launch=self.launch_id))
         self.ad.begin(TO, (FROM, PREV_AT), START_AT)                       # the press came after the launch began
         self.append(self.line())
         self.decide()
@@ -986,6 +1024,99 @@ class Flow(Base):
         os.unlink(self.link)
         os.symlink("releases/" + WEB, self.link)
         self.assertFalse(self.ad._web_is(WEB))
+
+    # -- CC-128 review (P1): an exact one-time launch ID ties a release to one Go Live press
+    def press_again(self, at):
+        """A later accepted press: its audit row and a new ID (which replaces the older press's)."""
+        self.clock.t = at
+        self.audit.record(actor="jay", verified=True, via="developer", method="POST", path=autodeploy.PRESS_PATH,
+                          status=200, project="commandcenter")
+        lid = self.ad.issue_launch_id()
+        self.clock.t = START_AT
+        return lid
+
+    def run_release(self, **ctx):
+        self.context_file(**ctx)
+        self.start()
+        self.append(self.line())
+        return self.decide()
+
+    def test_a_launch_with_the_presss_exact_id_is_recorded_and_the_id_is_random_hex(self):
+        self.assertRegex(self.launch_id, r"^[0-9a-f]{32}$")
+        self.assertEqual(self.run_release()["recorded"], self.keys[:2])
+
+    def test_a_launch_without_an_id_records_nothing(self):
+        self.run_release(launch=None)
+        self.assertNothing("press is not on record")
+
+    def test_a_launch_with_the_wrong_id_records_nothing_and_does_not_spend_the_right_one(self):
+        self.run_release(launch="0" * 32)
+        self.assertNothing("press is not on record")
+        self.assertFalse(self.store.get(autodeploy.LAUNCH_KEY)[0]["used"])
+
+    def test_an_id_older_than_an_hour_records_nothing_even_with_a_fresh_audited_press(self):
+        # the audit row alone would pass here: a second press near the launch, but the ID is the first press's
+        self.audit.record(actor="jay", verified=True, via="developer", method="POST", path=autodeploy.PRESS_PATH,
+                          status=200, project="commandcenter")      # at START_AT: just before the launch
+        late = START_AT + autodeploy.PRESS_WINDOW_S + 100
+        self.clock.t = late - 10
+        self.audit.record(actor="jay", verified=True, via="developer", method="POST", path=autodeploy.PRESS_PATH,
+                          status=200, project="commandcenter")
+        self.context_file(now=late - 5)
+        self.ad.begin(TO, (FROM, PREV_AT), late)
+        self.append(self.line())
+        self.decide()
+        self.assertNothing("press is not on record")
+
+    def test_an_id_that_was_already_used_records_nothing_for_a_second_launch(self):
+        self.context_file()
+        self.start()
+        self.ad.begin(TO, (FROM, PREV_AT), START_AT)                  # the same ID again: spent by the first start
+        self.append(self.line())
+        self.decide()
+        self.assertNothing("press is not on record")
+
+    def test_a_second_launch_within_the_hour_with_the_first_presss_id_is_not_authorized(self):
+        # 12:00 press, 12:10 launch (recorded), 12:30 another launch carrying the same press's ID
+        self.assertEqual(self.run_release()["recorded"], self.keys[:2])
+        later = START_AT + 1200
+        # an unrelated, audited press just before this launch: the audit row alone would pass, only the ID can refuse
+        self.clock.t = START_AT + 100
+        self.audit.record(actor="jay", verified=True, via="developer", method="POST", path=autodeploy.PRESS_PATH,
+                          status=200, project="commandcenter")
+        self.clock.t = later
+        k2 = self.ticket(sha="e" * 40)
+        self.journal_reset()
+        self.context_file(to="f" * 40, from_=TO, web=WEB, now=later - 5)
+        self.ad.begin("f" * 40, (TO, START_AT), later)
+        self.append(self.line(to="f" * 40, from_=TO))
+        self.ad.commit = "f" * 40
+        self.range = ["e" * 40]
+        self.origin = "f" * 40
+        self.decide()
+        self.assertIsNone((self.pl.work(k2)["deploy"] or {}).get("result"))
+        self.assertIn("press is not on record", self.notes())
+
+    def test_a_newer_press_replaces_the_older_ones_id(self):
+        newer = self.press_again(PRESS_AT + 100)
+        self.assertNotEqual(newer, self.launch_id)
+        self.run_release(launch=self.launch_id)                         # the older press's ID no longer matches
+        self.assertNothing("press is not on record")
+        self.setUp()
+        newer = self.press_again(PRESS_AT + 100)
+        self.assertEqual(self.run_release(launch=newer)["recorded"], self.keys[:2])
+
+    def journal_reset(self):
+        open(self.journal, "wb").close()
+        self.ad.cursor = self.ad._journal_stat()
+
+    def test_a_stored_id_that_is_not_the_expected_record_never_matches(self):
+        for junk in ("text", {"id": self.launch_id, "at": "x", "used": False}, {"id": self.launch_id, "at": 1500},
+                     {"id": 5, "at": 1500, "used": False}, None):
+            self.setUp()
+            self.store.put(autodeploy.LAUNCH_KEY, junk)
+            self.run_release()
+            self.assertNothing("press is not on record")
 
     def test_a_stored_run_record_with_a_path_or_secret_as_its_commit_never_reaches_messages(self):
         # CC-128 review (P2): only a 40-hex commit is shown; anything else reads as unknown.
@@ -1172,6 +1303,28 @@ class GithubCiTests(unittest.TestCase):
 
 
 class LaunchContextTests(unittest.TestCase):
+    def test_the_optional_launch_id_is_strictly_checked_written_and_read_back(self):
+        lid = "0123456789abcdef" * 2
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "ctx.json")
+            args = ["--file", p, "--branch", "main", "--to", TO, "--from", FROM, "--web", WEB]
+            self.assertEqual(launch_context.main(args + ["--launch", lid]), 0)
+            self.assertEqual(launch_context.read(p)["launch"], lid)
+            for bad in ("", "g" * 32, lid.upper(), lid[:-1], lid + "0", "-" + lid[1:], lid + "\n"):
+                self.assertEqual(launch_context.main(args + ["--launch", bad]), 1, bad)
+            self.assertEqual(launch_context.read(p)["launch"], lid)            # refusals wrote nothing
+            self.assertEqual(launch_context.main(args), 0)
+            self.assertNotIn("launch", launch_context.read(p))                  # without it, as today
+
+    def test_a_context_file_with_a_malformed_launch_id_reads_as_no_context(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "ctx.json")
+            ctx = launch_context.build("main", TO, FROM, WEB, now=1)
+            for bad in ("zz", 5, ["a" * 32], ""):
+                with open(p, "w") as f:
+                    json.dump(dict(ctx, launch=bad), f)
+                self.assertIsNone(launch_context.read(p), repr(bad))
+
     def test_a_fifo_or_link_at_the_context_path_reads_as_no_context_and_never_blocks_startup(self):
         # Codex review of c615b11, P1: the startup snapshot must not wait on a FIFO left at the context path.
         with tempfile.TemporaryDirectory() as d:

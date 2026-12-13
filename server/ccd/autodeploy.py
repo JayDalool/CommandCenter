@@ -17,6 +17,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import stat
 import subprocess
 import calendar
@@ -44,6 +45,7 @@ PRESS_WINDOW_S = 3600              # CC-128 review: a press authorizes only a la
 CONTEXT_SLACK_S = 900              # go-live writes the context just before the restart; older is not this release
 MARGIN_S = 60
 RUN_KEY = "autodeploy:run"
+LAUNCH_KEY = "autodeploy:launch"   # the one-time launch ID of the newest accepted Go Live press (CC-128)
 CONVERSATION = "commandcenter"
 
 
@@ -200,6 +202,7 @@ class AutoDeploy:
         self.journal_path, self.context_path, self.web_link = str(journal_path), str(context_path), str(web_link)
         self.ci, self.clock, self.mono, self.margin = ci, clock, mono, margin
         self.commit = self.prev_commit = self.prev_at = self.start_at = self.auth = self.cursor = self.ctx = None
+        self.id_ok = False
         self.deadline = 0.0
         self.blockers = []
         self.done = True
@@ -267,6 +270,8 @@ class AutoDeploy:
         # Snapshot with the journal cursor (F1-F3, Codex review P3): the file is replaced by the next Go Live, so what
         # prepare() matches against the verdict is the context this process started under, not whatever is on disk later.
         self.ctx = launch_context.read(self.context_path)
+        # CC-128 review (P1): the launch ID is spent at startup whatever follows, so one press covers one launch only.
+        self.id_ok = self._take_launch_id(self.ctx)
         self.deadline = self.mono() + release_check.GRACE_S + release_check.WINDOW_S + release_check.SLACK_S + self.margin
         self.done = True
         if self.auth["invalid"]:
@@ -353,11 +358,38 @@ class AutoDeploy:
                 problems.append("an invalid journal line")
         return lines, problems
 
+    def issue_launch_id(self):
+        """One random one-time launch ID for an accepted Go Live press, stored with that press (CC-128 review, P1).
+        A newer press replaces the older one's ID, so only the newest press can be matched. The ID names no secret and
+        grants no permission: Jay still confirms the deploy in the coordinator's pane."""
+        lid = secrets.token_hex(16)
+        self.store.put(LAUNCH_KEY, {"id": lid, "at": int(self.clock()), "used": False})
+        return lid
+
+    def _take_launch_id(self, ctx):
+        """True only for an exact, unused match of the launch context's ID with the stored press, made within
+        PRESS_WINDOW_S before the launch; the ID is marked used either way it matches, so a second launch with it
+        fails. No ID in the context (go-live run without it) records nothing."""
+        lid = ctx.get("launch") if ctx else None
+        if not lid:
+            return False
+        try:
+            rec = self.store.get(LAUNCH_KEY)[0]
+            if (not isinstance(rec, dict) or rec.get("used") is not False or not isinstance(rec.get("id"), str)
+                    or not isinstance(rec.get("at"), int) or isinstance(rec.get("at"), bool)
+                    or not hmac.compare_digest(rec["id"].encode(), lid.encode())):
+                return False
+            self.store.put(LAUNCH_KEY, dict(rec, used=True))
+            return ctx["at"] - PRESS_WINDOW_S <= rec["at"] <= ctx["at"]
+        except Exception:  # noqa: BLE001 — an unreadable record is no match
+            return False
+
     def _press(self, launched):
         """Jay's audited Go Live press for this project, after the previous startup and before this one, and made for
-        THIS launch (CC-128 review, P1): within PRESS_WINDOW_S before the launch context was written and not after it.
-        An abandoned earlier press must not authorize a later, unrelated release."""
-        if self.prev_at is None:
+        THIS launch (CC-128 review, P1): within PRESS_WINDOW_S before the launch context was written and not after it,
+        and the launch carried the one-time ID of that press (id_ok, spent in begin). An abandoned earlier press must
+        not authorize a later, unrelated release."""
+        if self.prev_at is None or not self.id_ok:
             return False
         row = self.audit.db.execute(
             "SELECT 1 FROM audit_events WHERE method='POST' AND path=? AND project=? AND actor='jay' AND verified=1 "

@@ -271,6 +271,18 @@ class GoLiveTest(GoLiveBase):
         self.assertEqual(r.returncode, 2)
         self.assert_untouched(before)
 
+    def test_cc128_a_launch_id_must_be_exactly_32_lowercase_hex_or_nothing_changes(self):
+        before = self.head()
+        for bad in ("", "abc", "G" * 32, "A" * 32, "a" * 31, "a" * 33, "-" + "a" * 31, "a" * 32 + "\n", "a b"):
+            r = self.run_script("--dry-run", "--launch-id", bad)
+            self.assertEqual(r.returncode, 2, (bad, r.stdout, r.stderr))
+            self.assertIn("usage:", r.stderr)
+        r = self.run_script("--dry-run", "--launch-id")
+        self.assertEqual(r.returncode, 2)
+        self.assert_untouched(before)
+        r = self.run_script("--dry-run", "--launch-id", "0123456789abcdef" * 2)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def test_c_other_branch_needs_i_know(self):
         before = self.head()
         self.push_feature("risky change")
@@ -527,6 +539,19 @@ sys.exit(int(os.environ.get("STUB_EXIT", "0")))
         self.assertEqual((ctx["v"], ctx["branch"], ctx["to"], ctx["from"]), (1, "main", new, live))
         self.assertEqual(ctx["web"], f"20261101T000000Z-{new[:7]}")
         self.assertEqual(self.context_path().stat().st_mode & 0o777, 0o600)
+
+    def test_cc128_the_launch_id_reaches_the_launch_context_and_without_it_the_file_has_none(self):
+        self.ship_launch_context()
+        self.release(self.head())
+        lid = "0123456789abcdef" * 2
+        new = self.push_main("a new reviewed change")
+        r = self.run_script("--launch-id", lid)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(json.loads(self.context_path().read_text())["launch"], lid)
+        new = self.push_main("another reviewed change")
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("launch", json.loads(self.context_path().read_text()))
 
     def test_cc128_a_launch_context_that_cannot_be_written_never_stops_the_release(self):
         # The checkout carries no launch_context.py here: the release still goes, says so, and leaves no stale file.
