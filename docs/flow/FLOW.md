@@ -77,7 +77,8 @@ and the whole change is at most 3 files plus their tests. Otherwise the bundle i
 ## Approval tiers (GYST and Command Center)
 
 On GYST and Command Center the technical reviewer records a tier with its reason on every APPROVE (`--tier 1|2|unsure
---tier-reason "…"`; D-010). The tier decides only whether Jay approves the plan first.
+--tier-reason "…"`; D-010), but only while `plan_tiers` is on. CC-156: it is off now (Jay, "tiers off for now"); with it off,
+only a risky plan opens Jay's plan gate and ccd rejects `--tier` with a 400. The tier decides only whether Jay approves the plan first.
 
 - **Tier 2** opens Jay's plan gate and nothing else: a new screen or feature, a database migration, anything customers
   see, the D-007 rails (`autonomy.py`, `broker.py`, `security.py`, `profiles.py`, `merge_policy.py`, `policy/**`, agent
@@ -98,7 +99,7 @@ On GYST and Command Center the technical reviewer records a tier with its reason
   make it Tier 2 (the same floor that bars `small`: a reviewer can raise a tier, never lower it below), and when the plan
   needed Jay before (a re-plan stays Tier 2).
 - **Tier 1** is a fix, polish, tests or a small change in such files. It goes straight to Build. Jay still merges those PRs.
-- **Small tickets are Tier 1.** They skip technical review, so no tier is recorded; the Work panel shows "Tier: 1 · small ticket".
+- **Small tickets are Tier 1** while `plan_tiers` is on (off since CC-156: no tier, no Tier row). They skip technical review, so no tier is recorded; the Work panel shows "Tier: 1 · small ticket".
   A small ticket must exclude every Tier 2 trigger (the bundle rule already keeps protected paths out).
 - **Unclear is Tier 2.** An APPROVE without a tier, or with `unsure`, is recorded as Tier 2.
 - A tier never lowers a size and never closes a gate that size, labels, flags or type open; Tier 2 changes no size and adds
