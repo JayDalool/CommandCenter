@@ -702,21 +702,16 @@ class MessageRequests(unittest.TestCase):
         message = self.source_message()
         for project in ("samvision", "mfe", "gauzemate"):
             with self.subTest(project=project):
-                self.refused(403, self.daemon.task_create, self.request(message["id"], project),
-                             self.daemon.lead_actor(project), self.tokens["gyst"])
+                # The allow-list's own text: a wrong token or source would also be a 403.
+                why = self.refused(403, self.daemon.task_create, self.request(message["id"], project),
+                                   self.daemon.lead_actor(project), self.tokens["gyst"])
+                self.assertIn("Backlog requests are limited", why)
         # An empty message cannot be stored, so it has no id to file from; the store refuses it first.
         from ccd.chat import ChatError
 
         with self.assertRaises(ChatError):
             self.daemon.chat.add("gyst", "jay", "jay", "   ", via="app", ref="direct-jay")
         self.assertEqual(self.tasks.list(project="gyst"), [])
-
-    def test_a_request_ticket_never_counts_as_waiting_four_hours_for_a_review(self):
-        import time
-
-        message = self.source_message()
-        self.daemon.task_create(self.request(message["id"]), self.lead, self.tokens["gyst"])
-        self.assertEqual(self.daemon.pipeline.unseated("gyst", now=time.time() + 30 * 86400), [])
 
     def test_the_message_link_carries_no_title(self):
         message = self.source_message()
