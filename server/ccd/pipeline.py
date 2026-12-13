@@ -2297,6 +2297,10 @@ class Pipeline:
             if cur.get("env") == "live" and cur.get("requestedAt") and not cur.get("result") and env != "live":
                 raise TaskError(409, "a live deployment is waiting for Jay; it cannot be replaced by a "
                                      f"{env} request")
+            if cur.get("env") == "live" and cur.get("result") == "fail" and env != "live":
+                # CC-128 review (P1): a failed live release is replaced only by a live record; a preview or dev pass
+                # must not let the ticket close without a successful live redeploy.
+                raise TaskError(409, "the live deployment failed; only a new live request can replace it")
             d = {"env": env, "what": what, "verification": verification, "requestedAt": at, "requestedBy": actor,
                  "approvedAt": None, "result": None}
             held = self._held(t, w, at) if env == "live" else None

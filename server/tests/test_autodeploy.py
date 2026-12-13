@@ -456,6 +456,21 @@ class AutoDeployedTests(Base):
         self.assertEqual(w["deploy"]["evidence"], "second release healthy")
         self.assertNotIn("auto", w["deploy"])                                  # not the failed release's record
 
+    def test_a_preview_record_cannot_replace_a_failed_live_one_and_close_the_ticket(self):
+        # CC-128 review: only a live record closes the deploy; a preview or dev pass over a failed live release must
+        # not let the ticket close without a successful live redeploy.
+        k = self.ticket(sha=TO)
+        self.pl.auto_deployed(k, "fail", self.release(self.on), audit=self.audit_fn())
+        self.pl._tx(k, "jay", lambda tid, tk, w, at: ({"status": "VERIFYING"}, {"gate": None, "gate_reason": None,
+                                                                                 "blocked": None}, []))
+        self.pl.verify(k, "pass", "checked it", "agent:verifier")
+        for env in ("preview", "dev"):
+            with self.assertRaises(TaskError):
+                self.pl.deploy_request(k, env, "try elsewhere", "checked", "agent:coordinator")
+        w = self.pl.work(k)
+        self.assertEqual((w["deploy"]["env"], w["deploy"]["result"]), ("live", "fail"))
+        self.assertNotEqual(self.ts.get(k)["status"], "DONE")
+
     def test_a_manual_record_over_an_automatic_one_drops_the_policy_provenance(self):
         k = self.ticket(sha=TO)
         self.pl._tx(k, "system:automation", lambda tid, tk, w, at: (
@@ -902,6 +917,50 @@ class Flow(Base):
         self.append(self.line())
         self.decide()
         self.assertNothing()
+
+    def test_a_press_made_long_before_the_launch_or_after_it_does_not_authorize_it(self):
+        # CC-128 review (P1): an abandoned press stays inside (previous start, this start); it must be near the launch.
+        self.start_at_late = PRESS_AT + 4000
+        ctx = launch_context.build("main", TO, FROM, WEB, now=self.start_at_late - 5)
+        launch_context.write(self.context, ctx)
+        self.ad.begin(TO, (FROM, PREV_AT), self.start_at_late)             # the press is over an hour before the launch
+        self.append(self.line())
+        self.decide()
+        self.assertNothing("press is not on record")
+        self.setUp()
+        launch_context.write(self.context, launch_context.build("main", TO, FROM, WEB, now=PRESS_AT - 100))
+        self.ad.begin(TO, (FROM, PREV_AT), START_AT)                       # the press came after the launch began
+        self.append(self.line())
+        self.decide()
+        self.assertNothing("press is not on record")
+
+    def test_the_live_link_must_resolve_to_the_verdicts_release_directory_not_just_its_name(self):
+        # CC-128 review (P2): an absolute link elsewhere, or a dangling one, with the right file name is not it.
+        elsewhere = os.path.join(self.tmp.name, "other", WEB)
+        os.makedirs(elsewhere)
+        for target in (elsewhere, "gone/" + WEB):
+            self.setUp()
+            os.unlink(self.link)
+            os.symlink(target, self.link)
+            self.context_file()
+            self.start()
+            self.append(self.line())
+            self.decide()
+            self.assertNothing("live UI release")
+
+    def test_a_stored_run_record_with_a_path_or_secret_as_its_commit_never_reaches_messages(self):
+        # CC-128 review (P2): only a 40-hex commit is shown; anything else reads as unknown.
+        bad = "/home/x/.secret-token-abcdef0123456789"
+        self.store.put(autodeploy.RUN_KEY, {"state": "waiting", "commit": bad, "enable": 1})
+        self.context_file()
+        self.start()
+        self.assertNotIn("secret", self.notes())
+        self.assertNotIn("/home", self.notes())
+        self.assertIn("release unknown", self.notes())
+        self.ad.commit = bad
+        self.assertEqual(self.ad._rel(), "unknown")
+        self.ad._run("waiting")
+        self.assertIsNone(self.store.get(autodeploy.RUN_KEY)[0]["commit"])
 
     def test_wrong_from_wrong_running_commit_bad_web_bad_range_and_bad_ancestry_record_nothing(self):
         cases = [(lambda: self.append(self.line(from_="c" * 40)), None),

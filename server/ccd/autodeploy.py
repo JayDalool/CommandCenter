@@ -40,6 +40,7 @@ WEB_RE = re.compile(r"[A-Za-z0-9._-]{1,120}")
 MAX_RANGE = 5000
 MAX_JOURNAL_BYTES = 1_000_000
 MAX_LINE_BYTES = 4000
+PRESS_WINDOW_S = 3600              # CC-128 review: a press authorizes only a launch within this long after it
 CONTEXT_SLACK_S = 900              # go-live writes the context just before the restart; older is not this release
 MARGIN_S = 60
 RUN_KEY = "autodeploy:run"
@@ -226,12 +227,18 @@ class AutoDeploy:
                          "Record its tickets by hand with `deployed`.")
         return {"done": True}
 
+    @staticmethod
+    def _sha(v):
+        """CC-128 review (P2): only a full 40-hex commit is stored or shown; anything else (a path, part of a secret)
+        reads as None, so it can never reach Messages."""
+        return v if isinstance(v, str) and SHA_RE.fullmatch(v) else None
+
     def _rel(self):
-        return (self.commit or "unknown")[:12]
+        return (self._sha(self.commit) or "unknown")[:12]
 
     def _run(self, state, **more):
         try:
-            self.store.put(RUN_KEY, {"state": state, "commit": self.commit, "enable": (self.auth or {}).get("auditId"),
+            self.store.put(RUN_KEY, {"state": state, "commit": self._sha(self.commit), "enable": (self.auth or {}).get("auditId"),
                                      **more})
             return True
         except Exception:  # noqa: BLE001
@@ -251,7 +258,7 @@ class AutoDeploy:
                 self.blockers.append("interrupted")
                 self.store.put(RUN_KEY, dict(old, state="interrupted"))
                 self._notice(f"Automatic deploy records: ccd restarted while its step for release "
-                             f"{str(old.get('commit') or 'unknown')[:12]} was {old['state']}. Nothing was replayed; "
+                             f"{(self._sha(old.get('commit')) or 'unknown')[:12]} was {old['state']}. Nothing was replayed; "
                              "record that release's tickets by hand with `deployed`.")
         except Exception:  # noqa: BLE001
             pass
@@ -346,14 +353,16 @@ class AutoDeploy:
                 problems.append("an invalid journal line")
         return lines, problems
 
-    def _press(self):
-        """Jay's audited Go Live press for this project, after the previous startup and before this one."""
+    def _press(self, launched):
+        """Jay's audited Go Live press for this project, after the previous startup and before this one, and made for
+        THIS launch (CC-128 review, P1): within PRESS_WINDOW_S before the launch context was written and not after it.
+        An abandoned earlier press must not authorize a later, unrelated release."""
         if self.prev_at is None:
             return False
         row = self.audit.db.execute(
             "SELECT 1 FROM audit_events WHERE method='POST' AND path=? AND project=? AND actor='jay' AND verified=1 "
-            "AND status BETWEEN 200 AND 299 AND at > ? AND at < ? LIMIT 1",
-            (PRESS_PATH, PROJECT, self.prev_at, self.start_at)).fetchone()
+            "AND status BETWEEN 200 AND 299 AND at > ? AND at < ? AND at >= ? AND at <= ? LIMIT 1",
+            (PRESS_PATH, PROJECT, self.prev_at, self.start_at, launched - PRESS_WINDOW_S, launched)).fetchone()
         return row is not None
 
     def prepare(self):
@@ -387,7 +396,7 @@ class AutoDeploy:
             if (ctx is None or ctx["branch"] != "main" or ctx["to"] != to or ctx["from"] != from_ or ctx["web"] != web
                     or not (self.start_at - CONTEXT_SLACK_S <= ctx["at"] <= self.start_at + 5)):
                 return self._stop("it was not launched by a main Go Live (no matching launch context)")
-            if not self._press():
+            if not self._press(ctx["at"]):
                 return self._stop("Jay's Go Live press is not on record for this release")
             at = next((l["at"] for l in lines if isinstance(l.get("at"), str)), None)
             try:
@@ -398,6 +407,14 @@ class AutoDeploy:
                     "releasedAt": released, "problems": bool(problems), "lines": lines}
         except Exception:  # noqa: BLE001
             return self._stop("the step failed while it checked the release")
+
+    def _web_is(self, web):
+        """CC-128 review (P2): the live link resolves to the release directory `web` beside it, which exists. The file
+        name alone passed an absolute link elsewhere, or a dangling one, that merely ended in the expected name."""
+        if web in (".", ".."):
+            return False
+        want = os.path.realpath(os.path.join(os.path.dirname(self.web_link), web))
+        return os.path.isdir(want) and os.path.realpath(self.web_link) == want
 
     # ---- step 2, in a thread: git and GitHub only; nothing here touches tasks.db ----
     def check_external(self, p):
@@ -410,7 +427,7 @@ class AutoDeploy:
                 f["why"] = "the release range is empty or too large"
                 return f
             f["shas"] = shas
-            if os.path.basename(os.readlink(self.web_link)) != p["web"]:
+            if not self._web_is(p["web"]):
                 f["why"] = "the live UI release is not the verdict's"
                 return f
             f["origin"] = self.git(["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"])
@@ -454,7 +471,7 @@ class AutoDeploy:
             if lines != p["lines"]:
                 # The exact lines prepare used, count included: a second identical healthy line is ambiguous evidence.
                 return self._stop("the journal changed during the checks")
-            if os.path.basename(os.readlink(self.web_link)) != p["web"]:
+            if not self._web_is(p["web"]):
                 return self._stop("the live UI release changed during the checks")
         except Exception:  # noqa: BLE001
             return self._stop("the final recheck could not be read")
