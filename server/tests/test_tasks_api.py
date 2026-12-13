@@ -1617,6 +1617,18 @@ class PinnedPr(Automation):
         self.assertEqual(len(self.events("pipeline.merged")), 1)
         self.assertEqual(self.status(), "IN_REVIEW")
 
+    def test_a_pinned_merge_whose_merge_commit_is_not_an_object_is_still_recorded(self):
+        """CC-117: the own-repo pinned place of the poll read mergeCommit with .get; a non-object raised and the merge
+        was never recorded."""
+        self.started(87)
+        self.sv_open((249, self.NATIVE, self.H1, "SV-118 x"))
+        self.user_pass(self.H1)
+        self.assertEqual(self.approve(self.H1).json()["status"], "READY_TO_MERGE")
+        self.sv_merged(249, head=self.H1, mergeCommit="not-an-object")
+        self.assertEqual(self.status(), "VERIFYING")
+        w = self.work()
+        self.assertEqual((w["merge"]["pr"], w["merge"]["sha"], w["merge"]["head"]), (self.SV, None, self.H1))
+
     def test_a_pinned_ticket_takes_no_stacked_link_and_its_pin_is_not_held_to_the_delivery_branch(self):
         # CC-076 meets CC-071: a key-led PR merged into a feature branch is related work for an unpinned ticket
         # only; a pinned ticket ignores it. The pin itself is ruled by pin_merged alone (approval at the head).
@@ -1770,6 +1782,20 @@ class PinnedPr(Automation):
         self.assertEqual(self.work()["merge"]["pr"], self.JD)
         kinds = [e["data"].get("kind") for e in self.get("/api/activity?limit=200").json()["events"] if e["kind"] == "task.pipeline"]
         self.assertIn("pipeline.merged", kinds)                                  # announced like any merge
+
+    def test_a_jay_dev_pinned_merge_whose_merge_commit_is_not_an_object_is_still_recorded(self):
+        """CC-117: the jay-dev (pin-only repository) place of the poll had the same direct mergeCommit read."""
+        self.lane(7, "commandcenter")
+        self.assertEqual(self.pin(self.JD).status_code, 200)
+        self.step("start", {"branch": "fix-thing", "worktree": "/srv/server/worktrees/x/CC-007"})
+        self.jd(opened=[(10, "fix-thing", self.H1)])
+        self.assertEqual(self.user_pass(self.H1).status_code, 200)
+        self.assertEqual(self.approve(self.H1).json()["status"], "READY_TO_MERGE")
+        self.jd(merged=[{"number": 10, "title": "jay-dev change", "url": "u", "mergedAt": "x", "headRefOid": self.H1,
+                         "mergeCommit": "not-an-object"}])
+        self.assertEqual(self.status(), "VERIFYING")
+        w = self.work()
+        self.assertEqual((w["merge"]["pr"], w["merge"]["sha"], w["merge"]["head"]), (self.JD, None, self.H1))
 
     def test_an_approved_own_repo_pin_is_merge_ready_with_its_full_ref(self):
         self.cc_polled()
