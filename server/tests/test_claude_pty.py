@@ -25,8 +25,20 @@ import unittest
 from ccd import pty as pty_mod
 from ccd import registry
 
-ROOTS = {k: os.path.realpath(p["root"]) for k, p in registry.PROJECTS.items()}
-HAVE_ROOTS = all(os.path.isdir(r) for r in ROOTS.values())
+SERVER_DIR = os.path.realpath(os.path.join(os.path.dirname(__file__), ".."))
+# Filled per test by setUp: a temporary folder for every registered project (CC-131). GitHub's runner
+# has none of the real checkouts, so the test used to be skipped there and CI never ran it.
+ROOTS = {}
+
+# Loaded in the helper child through PYTHONPATH: it swaps the registry roots for the temporary ones
+# before scripts/cc-terminal imports ccd.registry, without touching any production file.
+SITECUSTOMIZE = textwrap.dedent('''\
+    import json, os, sys
+    sys.path.insert(0, os.environ["CC_TEST_SERVER_DIR"])
+    from ccd import registry
+    for k, r in json.loads(os.environ["CC_TEST_ROOTS"]).items():
+        registry.PROJECTS[k]["root"] = r
+''')
 
 FAKE_HERDR = textwrap.dedent('''\
     #!/usr/bin/env python3
@@ -49,12 +61,22 @@ def agent(pane, title, root, session):
             "agent_session": {"value": session}}
 
 
-@unittest.skipUnless(HAVE_ROOTS, "needs the registered checkouts (jay-server)")
 class ClaudeAttachPty(unittest.TestCase):
     def setUp(self):
         from ccd import coordid
         coordid.BINDINGS.unlink(missing_ok=True)     # the test state dir, never the live one
         self.tmp = tempfile.mkdtemp(prefix="claudepty-")
+        ROOTS.clear()
+        self._orig_roots = {}
+        for k, p in registry.PROJECTS.items():
+            self._orig_roots[k] = p["root"]
+            ROOTS[k] = os.path.join(os.path.realpath(self.tmp), "roots", k)
+            os.makedirs(ROOTS[k])
+            p["root"] = ROOTS[k]
+        self.shim = os.path.join(self.tmp, "shim")
+        os.makedirs(self.shim)
+        with open(os.path.join(self.shim, "sitecustomize.py"), "w") as f:
+            f.write(SITECUSTOMIZE)
         self.bin = os.path.join(self.tmp, "bin")
         os.makedirs(self.bin)
         with open(os.path.join(self.bin, "herdr"), "w") as f:
@@ -66,6 +88,8 @@ class ClaudeAttachPty(unittest.TestCase):
                        agent("wE:p4", "gauzemate", ROOTS["gauzemate"], "sess-gz")]
 
     def tearDown(self):
+        for k, r in self._orig_roots.items():
+            registry.PROJECTS[k]["root"] = r
         self.coordinator.kill()
         self.coordinator.wait()
         shutil.rmtree(self.tmp)
@@ -76,7 +100,9 @@ class ClaudeAttachPty(unittest.TestCase):
         m = pty_mod.PtyManager(env=env, shell="/bin/sh")
         # FAKE_AGENTS must reach the helper: _child_env keeps only a fixed list, so extend it here.
         orig = m._child_env
-        m._child_env = lambda cwd: {**orig(cwd), "FAKE_AGENTS": env["FAKE_AGENTS"]}
+        m._child_env = lambda cwd: {**orig(cwd), "FAKE_AGENTS": env["FAKE_AGENTS"],
+                                    "PYTHONPATH": self.shim, "CC_TEST_SERVER_DIR": SERVER_DIR,
+                                    "CC_TEST_ROOTS": json.dumps(ROOTS)}
         return m
 
     async def read_until(self, client, needle, seconds=6):
@@ -186,9 +212,10 @@ class ClaudeAttachPty(unittest.TestCase):
             self.assertNotIn("claude:SV", m.sessions)   # ended by itself: a later Open starts fresh
         asyncio.run(run())
 
-@unittest.skipUnless(HAVE_ROOTS, "needs the registered checkouts (jay-server)")
 class ClaudeWriterSlot(ClaudeAttachPty):
     def test_an_unwatched_claude_attach_releases_herdrs_writer_slot(self):
+        # CI runs unittest without -v; this line proves in its log that the test ran, not skipped.
+        print("claude-pty writer-slot ran", file=sys.stderr, flush=True)
         async def run():
             m = self.manager()
             m.claude_grace = 0.5
