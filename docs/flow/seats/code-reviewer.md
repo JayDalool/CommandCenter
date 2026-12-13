@@ -34,7 +34,7 @@ or `scope out` (a later ticket).
 3. Blast radius: nothing outside the plan's `affected` list changed without reason.
 4. Why-comments where the code is not obvious; no dead code; no secrets or customer data.
 5. Protected paths (see the repository's `AGENTS.md`): flag any change for Jay.
-6. Tiers (GYST and Command Center): apply the complete Tier 2 rule ([FLOW.md](../FLOW.md#approval-tiers-gyst-and-command-center))
+6. Tiers (GYST and Command Center), while `plan_tiers` is on (off since CC-156; with it off skip this step, and any `--tier` gets a 400): apply the complete Tier 2 rule ([FLOW.md](../FLOW.md#approval-tiers-gyst-and-command-center))
    to the actual diff, not only to the plan's `affected` list. A small or Tier 1 PR that touches any of these is
    `REQUEST_CHANGES`, and the lead re-plans it as Tier 2 for Jay's plan gate: a `tier2_paths` entry (`ccd/registry.py`),
    on both sides of a rename or a symlink target; an agent instruction file in any folder (`AGENTS.md`, `CLAUDE.md`,

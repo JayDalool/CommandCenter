@@ -32,7 +32,7 @@ class RepoPolicy(unittest.TestCase):
     def test_approval_tiers_match_the_registry_and_only_gyst_and_command_center_have_them(self):   # CC-082 c1
         for key in ("gyst", "commandcenter"):
             enf = self.policy.profiles[key]["profile"]["enforced"]
-            self.assertEqual(enf["plan_tiers"], "on", key)
+            self.assertEqual(enf["plan_tiers"], "off", key)
             self.assertEqual(enf["tier2_paths"], list(registry.pipeline_of(key)["tier2_paths"]), key)
             for f in ("tier1_exts", "tier1_folders", "tier1_not"):
                 self.assertEqual(enf[f], list(registry.pipeline_of(key)[f]), (key, f))
