@@ -472,6 +472,18 @@ class AutoDeployedTests(Base):
         self.assertEqual((w["deploy"]["env"], w["deploy"]["result"]), ("live", "fail"))
         self.assertNotEqual(self.ts.get(k)["status"], "DONE")
 
+    def test_another_project_with_a_failed_live_deploy_can_still_ask_for_a_preview(self):
+        # CC-128 (P2): the refusal covers an automatic live failure in CommandCenter only; a GYST ticket whose own live
+        # deploy failed keeps its preview request, and so does a CommandCenter one that failed by hand.
+        for project, auto in (("gyst", None), ("gyst", {"policy": "p"}), ("commandcenter", None)):
+            k = self.ticket(project=project, sha=TO)
+            deploy = {"env": "live", "requestedAt": 1.0, "approvedAt": 1.0, "result": "fail", "evidence": "it broke"}
+            if auto:
+                deploy["auto"] = auto
+            self.pl._tx(k, "system:automation", lambda tid, tk, w, at, d=deploy: ({}, {"deploy": d}, []))
+            self.pl.deploy_request(k, "preview", "try it on preview", "checked", "agent:coordinator")
+            self.assertEqual(self.pl.work(k)["deploy"]["env"], "preview")
+
     def test_a_manual_record_over_an_automatic_one_drops_the_policy_provenance(self):
         k = self.ticket(sha=TO)
         self.pl._tx(k, "system:automation", lambda tid, tk, w, at: (
