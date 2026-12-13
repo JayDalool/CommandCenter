@@ -28,7 +28,8 @@ const utc = (at: string) => at.replace("T", " ").replace(/Z$/, " UTC");
 export function DeploymentSection({ work }: { work: { deploy?: { env: string; approvedAt: number | null; result: string | null; evidence?: string } | null;
     liveReleases?: LiveRelease[]; merge?: { sha: string | null } | null } | null }) {
   const deploy = work?.deploy, rel = work?.liveReleases ?? [];
-  // A reopened ticket's newest merge may not have shipped: say so above the older receipts, never read it as shipped.
+  // A reopened ticket's newest merge may have no release record yet (not shipped, or a held or delayed record): say
+  // only that there is no record, above the older receipts, never read it as shipped.
   const latest = work?.merge?.sha;
   const unshipped = !!latest && rel.length > 0 && !rel.some((r) => r.sha === latest);
   const m7 = (sha: string) => ` · merge ${sha.slice(0, 7)}`;
@@ -37,7 +38,7 @@ export function DeploymentSection({ work }: { work: { deploy?: { env: string; ap
     {deploy && <p className="dossier-p">{deploy.env} · {deploy.result ? deploy.result.toUpperCase() : deploy.approvedAt ? "approved" : "waiting for you"}
       {deploy.evidence ? ` — ${deploy.evidence}` : ""}</p>}
     {rel.length > 0 && <>
-      {unshipped && <p className="dossier-p">Latest merge {latest!.slice(0, 7)} is not in a release yet</p>}
+      {unshipped && <p className="dossier-p">No release record for the latest merge {latest!.slice(0, 7)} yet</p>}
       <p className="dossier-p">Shipped in build {rel[0].build}, released {utc(rel[0].releasedAt)}{m7(rel[0].sha)}
         {rel[0].liveNow === false ? " · Not in the live build now" : ""}</p>
       {rel.length > 1 && <ul className="dossier-ul">{rel.slice(1).map((r) => <li key={r.sha} className="mono-xs">

@@ -34,10 +34,10 @@ describe("DeploymentSection", () => {
   it("each receipt names its merge, and a newer merge without a receipt is not shown as shipped", () => {
     const newest = "c".repeat(40);
     const { container } = render(<DeploymentSection work={{ liveReleases: [R1], merge: { sha: newest } }} />);
-    expect(container.textContent).toContain("Latest merge ccccccc is not in a release yet");
+    expect(container.textContent).toContain("No release record for the latest merge ccccccc yet");
     expect(container.textContent).toContain("merge aaaaaaa");
     const ps = container.querySelectorAll("p.dossier-p");
-    expect(ps[0].textContent).toContain("Latest merge ccccccc");     // above the older receipts
+    expect(ps[0].textContent).toContain("No release record for the latest merge ccccccc yet");     // above the older receipts
     expect(ps[1].textContent).toContain("Shipped in build 20261211T031508Z-e0900b3");
   });
   it("no 'not in a release yet' line when the latest merge has a receipt or there is no merge", () => {
