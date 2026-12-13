@@ -720,6 +720,34 @@ class MessageRequests(unittest.TestCase):
         self.assertEqual([(p, k, bool(t)) for p, k, t in rows], [("messages", "request", False)])
         self.assertFalse(self.tasks.get(ticket["key"])["links"][0]["title"])
 
+    def test_a_request_tickets_first_plan_waits_behind_another_tickets_unseated_review(self):
+        # CC-093 c1: another ticket's review has waited over four hours with nobody on it, so new work (the request
+        # ticket's first plan) is refused until that review has someone; the request ticket gets no shortcut.
+        pl = self.daemon.pipeline
+        other, _ = self.tasks.create("gyst", "Already in review", description="Comps table is empty for sold homes")
+        pl.intake(other["key"], "standard", ["It works", "It is tested"], "agent:coordinator", priority="MEDIUM")
+        pl.role(other["key"], "planner", "agent:planner", session="inv-1")
+        pl.plan(other["key"], PLAN, "agent:planner", session="inv-1")      # now waiting for technical review
+        def filed():
+            message = self.source_message()
+            return self.daemon.task_create(self.request(message["id"]), self.lead, self.tokens["gyst"])["key"]
+
+        young, old = filed(), filed()
+        # Younger than four hours: the same first-plan call is accepted, so the refusal below comes from the rule.
+        with mock.patch.object(pipeline, "_now", return_value=pipeline._now() + 3 * 3600):
+            pl.plan(young, PLAN, "agent:planner")
+        with mock.patch.object(pipeline, "_now", return_value=pipeline._now() + 5 * 3600):
+            before = list(self.tasks.db.iterdump())
+            with self.assertRaises(TaskError) as caught:
+                pl.plan(old, PLAN, "agent:planner")
+            self.assertEqual(caught.exception.status, 409)
+            why = str(caught.exception.message)
+            self.assertIn(other["key"], why)
+            self.assertIn("more than 4 hours", why)
+            self.assertEqual(list(self.tasks.db.iterdump()), before)       # nothing written
+            pl.role(other["key"], "tech-reviewer", "agent:tech-reviewer", session="tr-1")   # now someone holds it
+            pl.plan(old, PLAN, "agent:planner")
+
     def test_a_four_word_request_with_nothing_open_still_files_once(self):
         import asyncio
 
