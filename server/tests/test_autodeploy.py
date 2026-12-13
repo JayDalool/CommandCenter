@@ -1218,16 +1218,18 @@ class Flow(Base):
         self.press_row(PRESS_AT + 120, status=409)                      # refused: not a press, not counted
         self.assertEqual(self.run_release()["recorded"], self.keys[:2])
 
-    def test_a_restart_between_delivery_and_storing_records_nothing(self):
-        # the coordinator got press B, ccd restarted before storing its ID: the stored ID is still A's. The restart
-        # is a startup of its own, so A's press is older than the previous start; refused for that reason, not the count.
-        self.press_row(PRESS_AT + 120)
+    def test_a_restart_without_a_launch_context_then_a_launch_with_the_unused_id_is_refused_by_the_press_check(self):
+        # CC-128 round 3 (P2): a restart that carries no launch context spends no ID, so A's ID is still unused at the
+        # launch and the ID check passes. What refuses it is _press: A's press is older than the previous start.
+        self.ad.begin(FROM, (FROM, PREV_AT), PRESS_AT + 130)            # the plain restart, no context file
+        self.assertIs(self.store.get(autodeploy.LAUNCH_KEY)[0]["used"], False)
         self.context_file()
-        self.ad.begin("d" * 40, (FROM, PREV_AT), PRESS_AT + 130)        # the plain restart
-        self.ad.begin(TO, ("d" * 40, PRESS_AT + 130), START_AT)         # then the launch
+        self.ad.begin(TO, (FROM, PRESS_AT + 130), START_AT)             # then the launch
+        self.assertTrue(self.ad.id_ok)                                  # the ID matched: not the ID check
+        self.assertFalse(self.ad._press(START_AT - 5))                  # the press check says no
         self.append(self.line())
         self.decide()
-        self.assertNothing()
+        self.assertNothing("press is not on record")
 
     # -- CC-128 round 3 (P1): the ID is stored before the delivery; a failed store sends nothing, a failed delivery
     # gives the older press back
