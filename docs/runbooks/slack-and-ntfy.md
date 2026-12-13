@@ -290,7 +290,7 @@ digest. Ledger fields on the digest's row:
 
 | field | meaning |
 |---|---|
-| `slack` | the list's post: `state` `posting` (written before the post), `posted` (with `channel` and `ts`), or `failed` (retried once after 300 s; `uncertain`, never re-posted, when ccd stopped during the post or Slack's answer cannot be trusted: a 200 whose `ok` is not exactly `false`, a missing or malformed `ts` on `ok`, or an empty or non-object body. Only an explicit `ok:false` is a definite refusal, with or without an error code). A final failure raises `mail:<project>:<window>:slack` ("pulls by Slack unavailable") |
+| `slack` | the list's post: `state` `posting` (written before the post), `posted` (with `channel` and `ts`), or `failed` (retried once after 300 s; `uncertain`, never re-posted, when ccd stopped during the post or Slack's answer cannot be trusted: a 200 whose `ok` is not exactly `false`, a missing or malformed `ts` on `ok`, or an empty or non-object body. Definite, so retried once: an explicit `ok:false` (with or without an error code), an HTTP 4xx, and a 429 that stays after its retry. Uncertain, so never re-posted: a timeout or connection error, an HTTP 5xx, and the answers above). A final failure raises `mail:<project>:<window>:slack` ("pulls by Slack unavailable") |
 | `pulls` | `{KEY: {at, by: "jay:slack"}}` |
 | `corrections` | `[{n, keys, urgent, state, uncertain, attempts, at, sentAt, messageId, error}]`, with the digest's states and retry rules; a failure raises `mail:<project>:<window>:c<n>` |
 
