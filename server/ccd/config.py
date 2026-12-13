@@ -61,6 +61,9 @@ DEFAULTS = {
     # Remove a DONE ticket's clean, fully pushed worktree after ccd's git poll (ccd/worktree_cleanup.py).
     # false = never remove anything.
     "worktree_cleanup": True,
+    # CC-140: credit each merged ticket to the first healthy Go Live build (ccd/receipts.py). Tests turn it off
+    # (helpers.cfg) so no test opens the live releases.jsonl.
+    "release_receipts": True,
     # ccd may merge low-risk reviewed PRs itself (CC-025). Off until Jay sets it true; read at start.
     # A project must also say pipeline merge "low-risk" in ccd/registry.py.
     "auto_merge": False,

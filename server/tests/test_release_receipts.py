@@ -47,7 +47,7 @@ class Env(unittest.IsolatedAsyncioTestCase):
         self.n = 0
 
     def new_daemon(self):
-        d = Daemon(cfg(release_repo=str(self.repo)), self.store, None, tasks=self.tasks, policy={})
+        d = Daemon(cfg(release_repo=str(self.repo), release_receipts=True), self.store, None, tasks=self.tasks, policy={})
         d._event = mock.Mock()
         return d
 
