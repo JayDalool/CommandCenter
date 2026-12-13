@@ -1102,6 +1102,20 @@ class Corrections(PullBase):
         self.tick(at(18, 9))
         self.assertEqual(len(self.corrections()), 1)
 
+    def test_c3_an_urgent_deploy_that_finishes_seconds_after_its_approval_still_gets_its_correction(self):
+        # Codex pB on CC-088: approved 08:05, deployed ten seconds later, and no tick ever sent the correction,
+        # because a finished deployment was dropped before urgent additions were collected.
+        self.listed()
+        urgent = self.ticket_n("gyst", 20, "Hotfix login", merge_at=at(18, 8),
+                               deploy={"env": "live", "requestedAt": at(18, 8), "approvedAt": at(18, 8, 5),
+                                       "urgent": True, "result": "pass", "deployedAt": at(18, 8, 5) + 10})
+        self.tick(at(18, 8, 5) + 20)
+        [c] = self.corrections()
+        added = c.get_payload(decode=True).decode().split("Added (urgent, outside the release window)", 1)[1]
+        self.assertIn(f"{urgent} Hotfix login", added.split("Scheduled", 1)[0])
+        self.tick(at(18, 9))
+        self.assertEqual(len(self.corrections()), 1)
+
     def test_c3_no_correction_without_an_outstanding_digest_or_with_release_email_off(self):
         self.ticket_n("gyst", 20, "Hotfix", deploy={"env": "live", "requestedAt": at(16), "approvedAt": at(16, 1),
                                                      "urgent": True})
@@ -1283,6 +1297,29 @@ class CodexRound1(PullBase):
     def big(self, count):
         keys = [self.ticket_n("gyst", 100 + i, f"Item {i:02d} " + "x" * 90, merge_at=at(17, 9)) for i in range(count)]
         return keys
+
+    def test_c5_a_list_whose_dm_lookup_ends_inside_quiet_hours_is_held_not_posted(self):
+        # Codex pB on CC-088: the quiet-hours check ran before the DM lookup, so a list started at 23:29:59 was posted
+        # at 23:30:01. The check is made again right before the post, and the list stays eligible for the next tick.
+        self.n.update_settings({"quietStart": "23:30"})
+        slack = self.n._slack
+
+        def slow_dm(user):
+            self.t[0] += 2
+            return "DJAY"
+        slack.dm = slow_dm
+        self.tick(DUE)                                              # digest at 22:00, list not yet due to be held
+        self.n._dm = None
+        for p in self.slack_posts[:]:
+            self.slack_posts.remove(p)
+        self.gyst().pop("slack", None)
+        self.n.mail._save("gyst")
+        self.tick(at(17, 23, 29) + 59)
+        self.assertTrue(notify.in_quiet(self.n.settings, self.t[0]))
+        self.assertEqual([p for p in self.slack_posts if p["text"].startswith(f"*{GN} release")], [])
+        self.assertNotIn(self.gyst().get("slack", {}).get("state"), ("posting", "posted", "failed"))
+        self.tick(MORNING)
+        self.assertEqual(len([p for p in self.slack_posts if p["text"].startswith(f"*{GN} release")]), 1)
 
     def test_5_a_list_that_does_not_fit_one_message_says_use_hq_and_pulls_what_the_email_listed(self):
         keys = self.big(60)

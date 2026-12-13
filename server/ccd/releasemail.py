@@ -424,6 +424,11 @@ class ReleaseMail:
     def _titles(self, p):
         return dict(self.n.d.pipeline.db.execute("SELECT key, title FROM tickets WHERE project=?", (p,)).fetchall())
 
+    def _blocked(self, p, row, now):
+        """Whether a Slack list may not be posted now: the window ended, Go Live was sent, or quiet hours."""
+        from . import notify
+        return self._ended(row, now) or self._went_live(p, row) or notify.in_quiet(self.n.settings, now)
+
     async def slack_list(self, p):
         """Post the newest delivered digest's Scheduled items to Jay's DM, once, as ONE message. Never in quiet hours
         (nothing posts then; the next tick posts it once they end), after the window ends, or after Go Live. Its
@@ -444,7 +449,7 @@ class ReleaseMail:
             return
         if s.get("state") == "failed" and (s.get("uncertain") or s["attempts"] >= 2 or now < s["at"] + RETRY_AFTER):
             return
-        if self._ended(row, now) or self._went_live(p, row) or notify.in_quiet(n.settings, now):
+        if self._blocked(p, row, now):
             return
         keys = (row.get("listed") or {}).get("scheduled") or []
         titles = self._titles(p)
@@ -460,16 +465,30 @@ class ReleaseMail:
             text, shown = (f"*{n.name(p)} release {self._local(row['window'])}*: too many items to list here "
                            f"({len(keys)}). Use Command Center (HQ) to see them. To pull one, reply in this thread "
                            "with the ticket ID of any item in the emailed digest."), []
-        s = {"state": "posting", "attempts": s.get("attempts", 0) + 1, "at": now, "channel": None, "ts": None,
-             "uncertain": False, "shown": []}
-        row["slack"] = s
-        self._save(p)
+        attempts = s.get("attempts", 0) + 1
         cid = None
         try:
             cid = await n.dm_id()       # sends no message, so its failure is a definite one
+        except notify.SlackError as e:
+            row["slack"] = {"state": "failed", "attempts": attempts, "at": now, "channel": None, "ts": None,
+                            "uncertain": False, "shown": []}
+            self._save(p)
+            n._fail("slack dm", e)
+            return
+        # The lookup is an await: quiet hours, the window's end and Go Live are read again here, right before the
+        # state is written and the post made, so a list started at 21:59:59 is not posted at 22:00:01. Nothing is
+        # recorded when it is held, so the next tick posts it (CC-088, Codex pB).
+        now = n.clock()
+        if self._blocked(p, row, now):
+            return
+        s = {"state": "posting", "attempts": attempts, "at": now, "channel": None, "ts": None,
+             "uncertain": False, "shown": []}
+        row["slack"] = s
+        self._save(p)
+        try:
             ts = await n.post_or_raise("dm", text, item={"type": "release", "project": p, "window": row["window"]})
         except notify.SlackError as e:
-            s.update(state="failed", uncertain=cid is not None and e.uncertain)
+            s.update(state="failed", uncertain=e.uncertain)
             self._save(p)
             n._fail("slack dm", e)
             return

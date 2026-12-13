@@ -1681,8 +1681,9 @@ class Pipeline:
         deploy that passed after `since`, closed tickets included. held: a live deploy waiting for a later window.
         Urgent deploys have no window and are not listed. Changes nothing.
         CC-088, for a correction email: keys in `pulled` (Jay pulled them by Slack reply) move from scheduled to held,
-        marked "pulled"; with `urgent_after`, "urgent" lists the open live deploys Jay approved as urgent after that
-        time and not yet done. With neither, the output is exactly the digest's."""
+        marked "pulled"; with `urgent_after`, "urgent" lists the live deploys Jay approved as urgent after that
+        time, whatever they did next (a deploy that passed seconds later, or a closed ticket, is still an urgent
+        approval the correction email owes: CC-088 c3). With neither, the output is exactly the digest's."""
         out = {"scheduled": [], "verified": [], "held": []}
         if urgent_after is not None:
             out["urgent"] = []
@@ -1694,6 +1695,9 @@ class Pipeline:
             d = json.loads(deploy) if deploy else {}
             row = {"key": key, "title": title}
             live = d.get("env") == "live"
+            # Tracked on its own, before the deployment's result or the ticket's status can drop it (CC-088 c3).
+            if urgent_after is not None and d.get("urgent") and live and (d.get("approvedAt") or 0) > urgent_after:
+                out["urgent"].append(dict(row))
             if live and d.get("result") == "pass":
                 if (d.get("deployedAt") or 0) > since:
                     out["verified"].append(row)
@@ -1701,9 +1705,6 @@ class Pipeline:
             if status in CLOSED:
                 continue
             if d.get("urgent"):
-                if urgent_after is not None and live and not d.get("result") \
-                        and (d.get("approvedAt") or 0) > urgent_after:
-                    out["urgent"].append(row)
                 continue
             this = out["scheduled"]
             if key in pulled:
