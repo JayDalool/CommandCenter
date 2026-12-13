@@ -67,7 +67,7 @@ for (const ui of ["classic", "hq"] as const) {
             expect(box.y + box.height).toBeLessThanOrEqual(height);
             await expect(dialog.locator(".panel-title")).toBeInViewport();
             await expect(dialog.getByRole("button", { name: "Close" })).toBeInViewport();
-            // The footer must be flex:none, not squeezed out below the scrolling body.
+            // The footer must stay in view below the scrolling body. This checks that outcome, not flex:none itself.
             if (d.foot) await expect(dialog.locator(".dialog-foot")).toBeInViewport({ ratio: 1 });
           });
         }
