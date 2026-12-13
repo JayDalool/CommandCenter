@@ -734,21 +734,21 @@ class PulledStrictTests(unittest.TestCase):
         return releasemail.pulled(store, "commandcenter")
 
     def test_malformed_records_raise(self):
-        for pulls in ("CC-1", ["CC-1"], [None], {"not a key": {}}, {"CC-1": {}, 5: {}}, 5):
+        for pulls in ("CC-1", ["CC-1"], [None], None, {"not a key": {}}, {"CC-1": {}, 5: {}}, 5):
             with self.assertRaises(ValueError, msg=repr(pulls)):
                 self.read([{"pulls": pulls}])
-        for row in ({"pulls": {}}, "text", [["x"]], [None]):
-            if row == {"pulls": {}}:
-                continue
-            with self.assertRaises(ValueError, msg=repr(row)):
-                self.read(row)
+        for ledger in ({}, False, 0, "", None, "text", [["x"]], [None], {"pulls": {}}):
+            with self.assertRaises(ValueError, msg=repr(ledger)):
+                self.read(ledger)
 
-    def test_a_real_record_a_missing_field_and_no_digest_are_read_as_before(self):
+    def test_a_real_record_a_missing_field_an_empty_ledger_and_no_key_at_all_are_none_pulled_or_the_keys(self):
+        from ccd import releasemail
         self.assertEqual(self.read([{"pulls": {"CC-1": {"at": 1, "by": "jay:slack"}, "cc-22": {}}}]), {"CC-1", "cc-22"})
-        self.assertEqual(self.read([{"sentAt": 1}]), set())
+        self.assertEqual(self.read([{"sentAt": 1}]), set())          # a digest without pulls
         self.assertEqual(self.read([{"pulls": {}}]), set())
         self.assertEqual(self.read([]), set())
-        self.assertEqual(self.read(None), set())
+        with tempfile.TemporaryDirectory() as d:                      # a store that never had a digest for the app
+            self.assertEqual(releasemail.pulled(Store(os.path.join(d, "x.db")), "commandcenter"), set())
 
 
 class FakeChat:
