@@ -3460,7 +3460,7 @@ class Daemon(LeadChat, HqDaemon):
                         if fresh:
                             self._base_alert(pins[ref.lower()], ref, m.get("baseRefName"), "after_merge")  # CC-110
                             self._pipeline_result(*self.pipeline.pin_merged(
-                                pins[ref.lower()], ref, m.get("headRefOid"), (m.get("mergeCommit") or {}).get("oid")))
+                                pins[ref.lower()], ref, m.get("headRefOid"), self._commit_oid(m)))
                         continue
                     base = m.get("baseRefName")
                     if base != target:
@@ -3488,9 +3488,12 @@ class Daemon(LeadChat, HqDaemon):
                         if self.tasks.moved_by(k, "VERIFYING", why) or (
                                 self.pipeline.participating(k) and self.pipeline.merged_pr(k) == ref):
                             continue
+                        # CC-117: read the commit id before the move: a mergeCommit that is not an object raised after
+                        # the ticket was in VERIFYING, leaving that merge with no allowedBy record.
+                        sha = self._commit_oid(m)
                         self._auto(k, ("IN_REVIEW", "READY_TO_MERGE"), "VERIFYING", why)
                         if self.pipeline.participating(k):
-                            self._pipeline_result(*self.pipeline.merged(k, ref, ((m.get("mergeCommit") or {}).get("oid"))))
+                            self._pipeline_result(*self.pipeline.merged(k, ref, sha, head=m.get("headRefOid")))
                 except Exception as e:  # noqa: BLE001
                     log.warning(json.dumps({"msg": "ticket automation skipped a merge", "error": repr(e)[:200]}))
         # Repositories only a pin points at (jay-dev): pinned refs only, never key-led, independent of any project's
@@ -3515,9 +3518,15 @@ class Daemon(LeadChat, HqDaemon):
                     if ref.lower() in pins:
                         self._base_alert(pins[ref.lower()], ref, m.get("baseRefName"), "after_merge")  # CC-110
                         self._pipeline_result(*self.pipeline.pin_merged(
-                            pins[ref.lower()], ref, m.get("headRefOid"), (m.get("mergeCommit") or {}).get("oid")))
+                            pins[ref.lower()], ref, m.get("headRefOid"), self._commit_oid(m)))
                 except Exception as e:  # noqa: BLE001
                     log.warning(json.dumps({"msg": "ticket automation skipped a pinned merge", "error": repr(e)[:200]}))
+
+    @staticmethod
+    def _commit_oid(m):
+        """CC-117: the merge commit id of a polled merged node; anything that is not an object counts as no id."""
+        c = m.get("mergeCommit")
+        return c.get("oid") if isinstance(c, dict) else None
 
     def _base_alert(self, owner, pr_ref, base, stage):
         """CC-110: a delivery PR (approved or pinned) whose base is not the project branch. Called only from the GitHub
