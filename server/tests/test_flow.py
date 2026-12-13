@@ -186,6 +186,20 @@ class MessageRequests(unittest.TestCase):
         self.assertEqual(list(self.tasks.db.iterdump()), before)
         self.assertFalse(any(e["kind"] == "task.created" for e in self.store.since(0)))
 
+    def test_thread_replies_reply_to_rows_and_bare_approves_never_file(self):
+        import asyncio
+
+        lead_row = self.daemon.chat.add("gyst", "lead", self.lead, "Question for Jay", via="cli")
+        thread = asyncio.run(self.daemon.deliver_to_lead("gyst", self.source, ref="GYST-9", verified_jay=True))["message"]
+        reply = asyncio.run(self.daemon.chat_send("gyst", {"text": self.source, "replyTo": lead_row["id"]}, "jay",
+                                                  verified_jay=True))["message"]
+        approve = asyncio.run(self.daemon.chat_send("gyst", {"text": "approve"}, "jay", verified_jay=True))["message"]
+        before = list(self.tasks.db.iterdump())
+        for message in (thread, reply, approve):
+            self.refused(403, self.daemon.task_create, self.request(message["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(list(self.tasks.db.iterdump()), before)
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
     def test_supplied_token_must_prove_the_matching_scoped_lead(self):
         message = self.source_message()
         body = self.request(message["id"])

@@ -1746,8 +1746,12 @@ class Daemon(LeadChat, HqDaemon):
             raise ActionError(403, "The source message must come from Slack or Messages.")
         ref = message.get("ref") or ""
         direct = chat_mod.REQUEST_SOURCE_REF
-        if ref != direct and not (message["via"] == "slack" and ref.startswith(direct + ":")):
+        # Plan requirement 4 (CC-093): a thread reply ("direct-jay:<ticket>") or a Messages reply (replyTo) answers
+        # something already filed or asked, and a bare approve is an answer; none of them is a new request.
+        if ref != direct or message.get("replyTo") is not None:
             raise ActionError(403, "The source was not a verified direct message from Jay.")
+        if re.fullmatch(r"\s*(approve|approved|yes|y|ok|okay|go|go ahead|lgtm|:\+1:|👍|✅)\s*[.!]*\s*", message["text"], re.I):
+            raise ActionError(403, "The source is an answer, not a request.")
         source_text = message["text"].strip()
         if not source_text:
             raise ActionError(403, "The source message contains no request text.")
