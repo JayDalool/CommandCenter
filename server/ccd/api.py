@@ -179,8 +179,11 @@
                                      and asks its idle coordinator to PREPARE the deploy by the repo's runbook
                                      (steps, checks, rollback plan) and wait: Jay confirms the deploy himself in
                                      the coordinator's pane. ccd runs no deploy. 409 while the night shift runs, within
-                                     30 min of a Go Live, or while the last one is unfinished. A ticket that cannot
-                                     be approved comes back in `errors`; the others still go through.
+                                     30 min of a Go Live, while the last one is unfinished, or `Go Live is already
+                                     being sent` (one press per project at a time). 503 when the launch ID
+                                     (CommandCenter's auto-deploy records) cannot be made, or cannot be stored with
+                                     the policy on: nothing is sent. A ticket that cannot be approved comes back
+                                     in `errors`; the others still go through.
     POST  /api/tasks/{key}/answers   Jay AND Developer Unlock. answer Claude's questions; the last answer
                                      resumes the SAME task Claude session (never starts one)
     GET   /api/tasks/{key}/record    the ticket's task.md / workflow.md (Command Center storage, never a repo)
