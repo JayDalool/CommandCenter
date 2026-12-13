@@ -687,6 +687,8 @@ class GoLivePressStoresIdTests(unittest.IsolatedAsyncioTestCase):
         s._restore_launch_id = lambda *a: daemon.Daemon._restore_launch_id(s, *a)
         s._go_live_text = lambda *a, **k: daemon.Daemon._go_live_text(s, *a, **k)
         s._go_live_locks = {}
+        s.going_live = 0
+        s.store.get.return_value = ([], 0)
         s._go_live_locked = lambda *a: daemon.Daemon._go_live_locked(s, *a)
         return s
 
@@ -1245,6 +1247,8 @@ class Flow(Base):
         from ccd import daemon
         s = mock.Mock()
         s._go_live_locks = {}
+        s.going_live = 0                            # CC-088: presses being sent (no Slack pull meanwhile)
+        s.store.get.return_value = ([], 0)          # no release-mail pulls
         s.cfg = {"projects": [{"key": "commandcenter"}]}
         s._go_live_blocked.return_value = None
         s.go_live_review.return_value = {"approves": []}
@@ -1553,6 +1557,93 @@ class Flow(Base):
             self.assertTrue(self.real_press(send, on=False)()["ok"])
         self.assertEqual(len(sent), 1)
         self.assertNotIn("LAUNCH ID", sent[0])
+
+    # -- CC-088 x CC-128 merge: the order of the pull checks, the going_live counter and the launch ID
+    def merged_press(self, send, pulled=None, **kw):
+        from ccd import daemon
+        s = self.real_daemon(send, **kw)
+        seen = {"counter": [], "stores": 0}
+        real_known = self.ad.known_merged
+
+        def known():
+            seen["counter"].append(s.going_live)    # read while the press holds the CC-088 counter
+            seen["stores"] += 1
+            return real_known()
+        self.ad.known_merged = known
+        pull_patch = mock.patch.object(daemon.releasemail, "pulled", **(
+            {"side_effect": pulled} if callable(pulled) else {"return_value": set(pulled or ())}))
+        return s, seen, pull_patch
+
+    def run_press(self, s, keys=()):
+        from ccd import daemon
+        return asyncio.run(daemon.Daemon.act_go_live(s, "commandcenter", developer=True, keys=list(keys)))
+
+    def test_merge_a_pull_check_that_stops_the_press_stores_no_id_and_replaces_no_older_one(self):
+        async def send(*a):
+            return "lead"
+
+        def boom(store, project):
+            raise RuntimeError("pull read failed")
+        s, seen, pulls = self.merged_press(send, pulled=boom)
+        before = self.store.get(autodeploy.LAUNCH_KEY)[0]
+        with pulls, self.assertRaises(RuntimeError):
+            self.run_press(s)
+        self.assertEqual(seen["stores"], 0)
+        self.assertEqual(self.store.get(autodeploy.LAUNCH_KEY)[0], before)
+        self.assertEqual(s.going_live, 0)
+
+    def test_merge_a_refused_broker_check_stores_no_id_and_leaves_the_counter_clean(self):
+        from ccd import daemon
+
+        async def send(*a):
+            return "lead"
+        s, seen, pulls = self.merged_press(send)
+        s._broker.side_effect = daemon.ActionError(403, "refused")
+        before = self.store.get(autodeploy.LAUNCH_KEY)[0]
+        with pulls, self.assertRaises(daemon.ActionError):
+            self.run_press(s)
+        self.assertEqual(seen["stores"], 0)
+        self.assertEqual(self.store.get(autodeploy.LAUNCH_KEY)[0], before)
+        self.assertEqual(s.going_live, 0)
+
+    def test_merge_the_set_is_stored_while_the_pull_hold_is_on_and_a_pulled_ticket_is_skipped_not_approved(self):
+        from ccd import releasemail
+        stored_at_send = []
+
+        async def send(*a):
+            stored_at_send.append((self.store.get(autodeploy.LAUNCH_KEY)[0]["id"], s.going_live))
+            return "lead"
+        s, seen, pulls = self.merged_press(send, pulled={"CC-9"})
+        with pulls:
+            r = self.run_press(s, ["CC-9"])
+        self.assertEqual(seen["counter"], [1])               # taken with the hold on, as the message goes out
+        self.assertEqual(stored_at_send, [("b" * 32, 1)])    # on record before the message, hold still on
+        self.assertEqual(r["skipped"], [{"key": "CC-9", "reason": releasemail.PULL_REASON}])
+        self.assertEqual(r["approved"], [])
+        self.assertEqual(s.going_live, 0)
+
+    def test_merge_a_503_from_the_launch_id_leaves_the_counter_clean_and_a_failed_delivery_restores_the_older_record(self):
+        from ccd import daemon
+        sent = []
+
+        async def send(*a):
+            sent.append(a)
+            raise daemon.ActionError(502, "unreachable")
+        before = self.store.get(autodeploy.LAUNCH_KEY)[0]
+        s, seen, pulls = self.merged_press(send)
+        with pulls, mock.patch.object(self.store, "put", side_effect=OSError("disk")):
+            with self.assertRaises(daemon.ActionError) as cm:
+                self.run_press(s)
+        self.assertEqual(cm.exception.status, 503)           # the store failed inside the hold ...
+        self.assertEqual(seen["counter"], [1])
+        self.assertEqual(s.going_live, 0)                    # ... and the counter went back
+        self.assertEqual(sent, [])
+        s2, seen2, pulls2 = self.merged_press(send)
+        with pulls2, self.assertRaises(daemon.ActionError):
+            self.run_press(s2)                               # delivery fails: the older record is restored
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(s2.going_live, 0)
+        self.assertEqual(self.store.get(autodeploy.LAUNCH_KEY)[0], before)
 
     def test_cancelling_a_press_while_it_is_being_sent_frees_the_lock_and_gives_the_older_id_back(self):
         from ccd import daemon

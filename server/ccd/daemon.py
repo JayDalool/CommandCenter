@@ -28,6 +28,7 @@ from . import chat as chat_mod
 from . import flow as flow_mod
 from . import chat as chat_mod
 from . import release as release_mod
+from . import releasemail
 from . import pipeline as pipeline_mod
 from . import workers as workers_mod
 from . import inbox as inbox_mod
@@ -447,6 +448,7 @@ class Daemon(LeadChat, HqDaemon):
         self.ptys = None          # pty.PtyManager, set by __main__
         self.records_dir = None   # where task records are written; None = off (tests, previews)
         self.night = None         # nightshift.NightShift (reports + supervisor state); set by __main__
+        self.going_live = 0       # Go Live presses being sent right now, any app (CC-088: no Slack pull meanwhile)
         self.uitests = None       # uitests.UiTests (UI test runs and Jay's decisions); set by __main__
         self.notifier = None      # notify.Notifier (Slack and ntfy; off until Jay switches it on); set by __main__
         self._activity = {}       # project → when one of its tickets last changed (night-shift progress)
@@ -4726,46 +4728,68 @@ class Daemon(LeadChat, HqDaemon):
         # Approve only what Jay saw AND is still open: a gate that opened after the page loaded stays open for him.
         open_now = [a["key"] for a in self.go_live_review(project)["approves"]]
         pending = [k for k in shown if k in open_now]
-        skipped = [{"key": k, "reason": "its live-deploy gate is no longer open"} for k in shown if k not in open_now]
+        pulled = releasemail.pulled(self.store, project)
+        skipped = [{"key": k, "reason": releasemail.PULL_REASON if k in pulled
+                    else "its live-deploy gate is no longer open"} for k in shown if k not in open_now]
+        # CC-128 x CC-088 order: the pull checks above run first, so a press they stop stores no launch ID and
+        # replaces no older one. The ID is only made here; it is stored right before the message, below.
         launch_id = self._issue_launch_id(project)
         self._broker("go_live.approve", project, ("Go Live: " + (", ".join(pending) or "none"))[:200])
         # The coordinator must be reachable before anything is approved: no approval without the message. Every
         # check that can refuse (409) runs before it; after it, a ticket that cannot be approved (its gate moved
         # since the page loaded) is reported in `errors` and never undoes the others.
-        # Before the message: with the policy on, a store failure sends nothing. With it off a press that records
-        # nothing is all the policy asks for, so the press goes out without an ID (CC-128 security read, L3).
-        launch_id, prior = self._keep_launch_id(project, launch_id)
-        text = self._go_live_text(project, pending, launch_id)
+        # CC-088: no Slack pull from here until went_live (ReleaseMail.pull refuses it while any press runs: a counter,
+        # so an overlapping press cannot clear another's hold), so the message's list of
+        # approved tickets stays true (Codex round 1). Nothing awaits between the check above and this line.
+        self.going_live += 1
         try:
-            name = await self._to_coordinator(project, "go-live", text, {"approved": pending})
-        except BaseException:
-            self._restore_launch_id(project, launch_id, prior)   # a press that failed left the earlier ID valid
-            raise
-        approved, errors = [], []
-        for key in pending:
+            # CC-128: before the message, with the hold on, so the stored set of merged tickets is taken at the same
+            # point as before. With the policy on a store failure sends nothing (503; the finally below gives the
+            # counter back); only a CONFIRMED off sends the press without an ID (security read L3, Codex p3).
+            launch_id, prior = self._keep_launch_id(project, launch_id)
+            text = self._go_live_text(project, pending, launch_id)
             try:
-                self._pipeline_result(*self._wrap(self.pipeline.confirm, key, "deploy", actor, "go-live"), actor=actor)
-                approved.append(key)
-            except Exception as e:  # noqa: BLE001 — one ticket must not stop the others
-                errors.append({"key": key, "error": str(e)[:160]})
-        if self.night is not None:
-            self.night.went_live(project, approved)
+                name = await self._to_coordinator(project, "go-live", text, {"approved": pending})
+            except BaseException:
+                self._restore_launch_id(project, launch_id, prior)   # a press that failed left the earlier ID valid
+                raise
+            approved, errors = [], []
+            for key in pending:
+                # Defense in depth (tech review A4): pulls are read again right before each approval.
+                if key in releasemail.pulled(self.store, project):
+                    skipped.append({"key": key, "reason": releasemail.PULL_REASON})
+                    continue
+                try:
+                    self._pipeline_result(*self._wrap(self.pipeline.confirm, key, "deploy", actor, "go-live"),
+                                          actor=actor)
+                    approved.append(key)
+                except Exception as e:  # noqa: BLE001 — one ticket must not stop the others
+                    errors.append({"key": key, "error": str(e)[:160]})
+            if self.night is not None:
+                self.night.went_live(project, approved)
+        finally:
+            self.going_live -= 1
         return {"ok": True, "project": project, "coordinator": name, "approved": approved, "skipped": skipped,
                 "errors": errors}
 
     def go_live_review(self, project):
         """What Go Live would approve in `project` (tickets whose live-deploy gate is open), and what Jay should
         look at first: tickets merged into main (VERIFYING) that are not verified, or still wait for a UI review.
-        Go Live prepares the deploy of main as it is, so those ride along."""
+        Go Live prepares the deploy of main as it is, so those ride along. An item Jay pulled from the release by
+        Slack (CC-088) is never approved: it is a warning, because its code still ships until reverted."""
         out = {"approves": [], "warnings": []}
         if self.tasks is None or self.pipeline is None:
             return out
         open_ = sorted((t for t in self.tasks.list(project=project) if t["status"] not in tasks_mod.CLOSED),
                        key=lambda t: t["number"])
         marks = self.pipeline.compact(t["id"] for t in open_)
+        pulled = releasemail.pulled(self.store, project)
         for t in open_:
             m = marks.get(t["id"]) or {}
             row = {"key": t["key"], "title": CONTROL_RE.sub(" ", str(t["title"])).strip()[:100]}
+            if t["key"] in pulled:
+                out["warnings"].append(dict(row, reason=releasemail.PULL_REASON))
+                continue
             if m.get("gate") == "deploy":
                 out["approves"].append(row)
             if t["status"] == "VERIFYING":
