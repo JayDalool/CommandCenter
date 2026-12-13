@@ -99,7 +99,7 @@ only a risky plan opens Jay's plan gate and ccd rejects `--tier` with a 400. The
   make it Tier 2 (the same floor that bars `small`: a reviewer can raise a tier, never lower it below), and when the plan
   needed Jay before (a re-plan stays Tier 2).
 - **Tier 1** is a fix, polish, tests or a small change in such files. It goes straight to Build. Jay still merges those PRs.
-- **Small tickets are Tier 1.** They skip technical review, so no tier is recorded; the Work panel shows "Tier: 1 · small ticket".
+- **Small tickets are Tier 1** while `plan_tiers` is on (off since CC-156: no tier, no Tier row). They skip technical review, so no tier is recorded; the Work panel shows "Tier: 1 · small ticket".
   A small ticket must exclude every Tier 2 trigger (the bundle rule already keeps protected paths out).
 - **Unclear is Tier 2.** An APPROVE without a tier, or with `unsure`, is recorded as Tier 2.
 - A tier never lowers a size and never closes a gate that size, labels, flags or type open; Tier 2 changes no size and adds
