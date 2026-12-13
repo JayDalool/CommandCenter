@@ -955,6 +955,24 @@ class Pull(PullBase):
         self.assertEqual(self.n.to_lead.await_args.args[0], "cto")
         self.assertNotIn("pulls", self.gyst())
 
+    def test_c2_a_fresh_top_level_message_is_a_request_candidate_and_never_a_pull(self):
+        # CC-093 with CC-088: a top-level message from Jay reaches the lead flagged as a request candidate, and the
+        # release-thread pull path is never taken for it (no thread, so nothing is withheld).
+        from ccd import notify as notify_mod
+        self.listed()
+        seen = []
+
+        async def to_lead(*a, **k):
+            seen.append(notify_mod._TOP_LEVEL.get())
+            return {"did": "to_lead", "project": "cto"}
+        self.n.to_lead = to_lead
+        before = self.work_dump()
+        r = self.say(self.g12, ts=f"{self.n.clock():.6f}")
+        self.assertEqual(r["did"], "to_lead")
+        self.assertEqual(seen, [True])
+        self.assertNotIn("pulls", self.gyst())
+        self.assertEqual(self.work_dump(), before)
+
     def test_c2_after_the_window_ends_nothing_is_pulled(self):
         post = self.listed()
         self.t[0] = WED + release.WINDOW_HOURS * 3600

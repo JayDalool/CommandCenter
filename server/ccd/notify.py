@@ -53,6 +53,7 @@ with the bot or a channel the bot is in, are read; everything else is ignored. A
 
 A message outside a thread goes to the lead of that channel's project; in #cto or the DM, to the CTO.
 """
+import contextvars
 import asyncio
 import collections
 import datetime
@@ -109,6 +110,31 @@ SLACK_GATES = LOW_RISK_GATES | PLAN_GATES | SHIP_GATES
 # fix) and "replan: …" is Re-plan, the same three steps as the ticket's blocked card. None merges or deploys.
 UNBLOCK_PROJECTS = frozenset({"commandcenter", "gyst"})
 REPLY_SCOPES = ("answers", "answers_low_risk", "all")
+_TOP_LEVEL = contextvars.ContextVar("cc_slack_top_level", default=False)
+# CC-093: seen_events keeps only the last SEEN_EVENTS_MAX events, so Slack delivering an older message again gets a
+# new chat id and could file a second ticket. Only a message that is fresh when it arrives may be a request.
+REQUEST_MAX_AGE_S = 3600
+REQUEST_MAX_FUTURE_S = 60
+# CC-093: channel:ts of every request candidate, pruned by age (not count): 500 newer messages inside the hour push an
+# event out of seen_events, and its replay would still look fresh and could become a second ticket.
+CANDIDATES_KEY = "notify:candidates"
+
+
+def _has_quote_block(blocks):
+    if isinstance(blocks, dict):
+        blocks = [blocks]
+    for b in blocks if isinstance(blocks, list) else []:
+        if isinstance(b, dict) and (b.get("type") == "rich_text_quote" or _has_quote_block(b.get("elements"))):
+            return True
+    return False
+
+
+def quotes_others(ev):
+    """CC-093: Jay's message quotes or forwards someone else's words (attachments, files, a quote block, or a line
+    starting with > or &gt;), so it is not his own request. It is still delivered to the lead as a message."""
+    if ev.get("attachments") or ev.get("files") or _has_quote_block(ev.get("blocks")):
+        return True
+    return any(line.lstrip().startswith((">", "&gt;")) for line in str(ev.get("text") or "").splitlines())
 APPROVE_RE = re.compile(r"^\s*(approve|approved|yes|y|ok|okay|go|go ahead|lgtm|:\+1:|👍|✅)\s*[.!]*\s*$", re.I)
 # Only these words merge or deploy: an "ok" or 👍 on a merge DM or a deploy plan does neither (handle_reply).
 MERGE_RE = re.compile(r"^\s*(merge|merge it|merge now)\s*[.!]*\s*$", re.I)
@@ -1591,7 +1617,28 @@ class Notifier:
         item = self.threads.get(f"{cid}:{thread}") if thread else None
         if item is None and thread:
             item = self._ticket_item(cid, thread) or self.mail.find_thread(cid, thread)
-        result = await self.handle_reply(cid, item, text, ev)
+        # CC-093: top-level means no thread, or the thread's own parent; carried to to_lead without changing the
+        # many handler signatures between. Default False, so a path that never sets it is never a request.
+        try:
+            age = self.clock() - float(ev.get("ts"))
+        except (TypeError, ValueError, OverflowError):   # OverflowError: a whole-number ts too big for a float
+            age = None   # no readable ts: cannot show it is fresh, so it is not a request
+        fresh = age is not None and -REQUEST_MAX_FUTURE_S <= age <= REQUEST_MAX_AGE_S
+        candidate = bool(fresh and not quotes_others(ev) and (not thread or thread == ev.get("ts")))
+        if candidate:
+            cand_key, now = f"{cid}:{ev.get('ts')}", self.clock()
+            cands = {k: t for k, t in (self.store.get(CANDIDATES_KEY, {})[0] or {}).items()
+                     if now - t <= REQUEST_MAX_AGE_S + REQUEST_MAX_FUTURE_S}
+            if cand_key in cands:
+                candidate = False          # the same message again: it already had its chance to be a request
+            else:
+                cands[cand_key] = now
+            self.store.put(CANDIDATES_KEY, cands)    # written before the delivery, so a crash cannot allow a replay
+        token = _TOP_LEVEL.set(candidate)
+        try:
+            result = await self.handle_reply(cid, item, text, ev)
+        finally:
+            _TOP_LEVEL.reset(token)
         self.d._event("notify", "notify.slack_reply", f"Slack reply: {result['did']}",
                       project=result.get("project"), ref=(item or {}).get("ref"),
                       data={"kind": result["did"], "count": len(text)})
@@ -2091,7 +2138,8 @@ class Notifier:
             return {"did": "lead_unavailable", "project": conversation,
                     "say": "Messages to leads arrive with the chat update. Open CommandCenter for now."}
         try:
-            r = await deliver(conversation, text, via="slack", ref=ref, author="jay")
+            r = await deliver(conversation, text, via="slack", ref=ref, author="jay", verified_jay=True,
+                              top_level=_TOP_LEVEL.get())
         except Exception as e:  # noqa: BLE001
             return {"did": "lead_failed", "project": conversation,
                     "say": f"Could not pass that on: {esc(error_line(e))}"}
