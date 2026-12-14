@@ -88,6 +88,21 @@ events, logs, alerts or `GET /api/notify`; a failure records only the step, the 
 The mail path reads tickets and changes none: it cannot approve, request or record a deploy. The ledger
 (`ccd.db` kv `release_mail:<project>`) keeps window, state, attempts, message id and the ticket keys each digest listed.
 
+**Pulls by Slack (CC-088).** After a digest is delivered, ccd DMs Jay one list per app (held until quiet hours end)
+of the Scheduled keys, with titles unless a client project, as one message: if the keys do not fit one Slack message it
+says "too many, use Command Center" and lists none, and Jay can still pull any item the emailed digest listed. Nothing in this path posts in quiet hours. Jay's reply in that thread with only ticket IDs from the
+list pulls them. `Notifier.from_jay` is the only proof that a reply is his; a reply with attachments or files (a
+forward or a share) never pulls, and only keys the emailed digest listed can be pulled (a key in neither is refused). A Slack pull only writes the ledger:
+it records the key in the digest's ledger row (`pulls`, `ReleaseMail.pull`) and nothing else. It cannot approve, merge
+or deploy anything, and it changes no gate, ticket or deploy record. It is refused while any Go Live is being
+sent, and once this app's Go Live was sent after the digest. Go Live leaves a pulled key out of
+what it approves, re-reads the pulls right before each approval, and shows it as a warning, because the code is on
+main and still ships until reverted; a pull never blocks Go Live. Any other text in that thread (approve, ok, deploy,
+merge, "add …") does nothing and gets a why: Slack never adds an item. A pull, or an urgent live deploy Jay approved
+after the digest, sends one correction email by the digest's never-twice rules. A message that is not Jay's, in that
+thread or anywhere, is dropped without a trace: no DM, no event, nothing stored. Jay's own reply that cannot pull
+gets a why in the thread, except in quiet hours, when it gets none.
+
 Never: the GitHub token, Claude credentials, the ntfy URL or any other config
 value outside `PUBLIC_PROJECT_FIELDS`, `.env` contents, transcripts, and
 **terminal titles** (Claude titles its terminal after the conversation, which
@@ -414,6 +429,8 @@ button (and WorkPanel's) is the same: a real live-deploy approval, marked `appro
 text, and the message typed into the task session (`daemon.GATE_DEPLOY_TEMPLATE`) asks Claude to PREPARE the deploy and
 wait for Jay to confirm in the pane. That wait rests on the message text only; `deployed` checks just `approvedAt`.
 
+*The Go Live record covers what the board knows.* (a) A merge that lands between opening the confirm box and pressing is covered, because the release must carry it; it went through the normal rules before the press. (b) The set is capped at 5000 entries; turning the policy off clears the way for Go Live. (c) If the press's ID cannot be stored, the press is refused unless the switch reads as confirmed off (read, off, nothing invalid); an unreadable or invalid switch is treated as On for this. (d) A ticket Jay pulled in Slack is kept out of the automatic record: the press stores the pulls it saw, the record checks the pulls again at the end and before each ticket, and a pull list that cannot be read, or an older press record without one, records nothing for that run. If the pulls become unreadable part-way through the records, what was already recorded stays and the rest is not recorded; the notice lists only those. A process of that user can change or forge the switch's records; the owner accepted that risk.
+
 **Roots.** The explorer, editor and uploads reach only a registered project's
 `root` in `ccd/registry.py`. The browser sends a project key and a relative
 path, never a root. Every path is refused if it holds NUL, control characters,
@@ -602,6 +619,15 @@ Jay talks to the CTO and each project lead in HQ's Messages (docs/API.md, Messag
   characters). Downloads are `application/octet-stream` + `attachment` + `Content-Security-Policy: sandbox`. HQ shows
   an image by fetching its bytes and making a `blob:` of the stored image type; the UI's CSP gains `img-src blob:`
   for that, and nothing else. Markdown is shown as plain text, never rendered as HTML.
+- **Answering a ticket's questions from Messages (CC-092).** ccd posts the open questions of a ticket in Jay's own
+  projects as one lead-side `ccd` row (ref `questions:KEY`) and records that row's id in ccd.db kv `chat:questions`,
+  which no route writes. A reply counts as Jay's answer only when it replies to such a row (row and record agree on
+  key, conversation and a digest of the question text), carries Developer Unlock for Jay, the project is still
+  own and not paused, and every recorded question is still open. It is recorded as `jay:messages` through
+  `task_answers`, which refuses task-check questions and ignores `scopeChange` for Messages. A bound reply is never an
+  approval: the bare-approve matcher is not called, and the question message says an answer approves no plan, merge or
+  deploy. ccd's replies relay nothing to Slack and never quote Jay's words. Residual: a process running as `jay` can
+  mint an unlock session or write chat.db and ccd.db directly.
 - **Starting a lead** (C7) is the one place ccd starts a Claude. Only Jay, only from Messages, only while
   `chat_start_leads` is true, never for a paused project, and never when an unidentified Claude already sits in the
   lead's folder. An enabled weekly hold asks Jay to confirm the start and records his confirmation. It runs
@@ -796,6 +822,42 @@ What it does **not** hold, said plainly:
   write a stored pass without a `scope` key straight into tasks.db, and it counts as a pass written before CC-116. The
   API never writes one without it.
 
+### Bare approvals (CC-083)
+
+A top-level Slack approval uses the existing Slack member and team checks for Jay. A Messages approval uses
+the existing Developer Unlock session and a Jay-side message. ccd records that proof at send time. A bare approval
+never closes a decision by itself: it only asks which ticket. "approve KEY" closes the named gate when it is still the decision Jay was shown (same gate, plan digest, since and text) and was shown before the reply. A newer question, deploy plan or unknown kind on another item does not block it. A newer lead, CTO or agent message in the same conversation, a pending relay or a failed read refuses it and lists the choices. 
+A newer lead or agent message, a pending relay or a failed read refuses a keyed approve; a bare approve only lists the decisions. `approve KEY` names its decision. A plan approval is tied to the digest of the shown plan. Merge, deploy, client projects,
+and SamVision or MFE plans are excluded from bare approvals. SamVision and MFE plan approvals use CommandCenter.
+
+Developer Unlock and these databases share the daemon's Unix-user trust boundary. A process running as Jay can
+mint a Developer Unlock session or write the chat database and notification state directly, as it can write the
+tasks database. The stored proof records what ccd verified through its normal ingress.
+
+### Backlog requests from Messages (CC-093)
+
+A GYST or Command Center lead can file a backlog ticket from a same-project message attributed to Jay and received via
+Slack or Messages. ccd checks the source row and project eligibility before writing the ticket and its provenance
+together. The link and creation event carry the conversation and message ID. The lead supplies a summary and ccd
+does not copy the source text. The ordinary links route cannot create or remove this provenance.
+
+Filing requires a current agent token for the asserted lead scoped to that project. Slack verifies Jay's sender ID.
+For direct Messages sends, ccd marks provenance only while Jay has a valid Developer Unlock session. Generated
+relays and older or unverified rows cannot be used as request sources. Filing a request does not approve
+implementation or any ticket gate.
+
+When a message can become a ticket: ccd decides this once, when the message arrives, and stores the result in the
+message's ref. The message must be top-level (not a Slack thread reply and not a Messages reply), have four or more
+words, not read as a pick or an approve (the same parsers that read Jay's answers), not follow a lead message that
+asked a question, not arrive while the project has an open question for Jay, and not name the key or PR of an open item
+in that project. If ccd cannot read the board state it refuses. Rows stored before this rule have no such mark and
+never qualify. Accepted leftover: "sounds good, go ahead" after a lead message with no question still files as a
+request. The lead decides whether to file it, every gate still applies, and the result is only a backlog ticket. The check cannot recognise three kinds of answer: (a) an answer written as a sentence ("yes go ahead please"); (b) a lead's question without "?", or with a status line after it; (c) an answer spread over two messages. What protects against them: only the project's lead can file, the lead must name the message and write the summary itself, and the result is a backlog ticket with every gate in place.
+
+Known limit: a plain-text quotation that Jay typed himself (text in ordinary quotation marks, with no quote block) is not
+detected, and the lead still judges it. Section blocks come from apps and are already refused by `bot_id`. A ticket only
+lands in the inbox and approves nothing.
+
 ## User-check proof files (CC-104)
 
 A user check passes only with proof files ccd opened itself, tied to the reviewed head, and an observation per criterion
@@ -818,3 +880,79 @@ What it does **not** give, said plainly:
   property record). Jay removes a ticket's proof folder after the ticket is Done; ccd never deletes it.
 - **Upgrade.** Passes recorded before CC-104 have no proof and are held at the guards ("proof owed"); nothing is
   demoted or rewritten at the upgrade and no poll moves a row (answer 291).
+
+## Auto-deploy policy (CC-128, Jay's Dec 6 and Dec 7 decisions; off by default)
+
+What it is: one standing, revocable switch, **CommandCenter only**, that only Jay can set (Developer Unlock). With it on,
+after a Go Live Jay pressed, ccd turns the release check's single verdict into a `deployed` pass or fail record on each
+CommandCenter ticket the release carried, as `system:auto-deploy`, so the verifier seat verifies without a per-ticket
+approval. **ccd deploys, rolls back, merges and restarts nothing**; the PUT route only flips a signed record
+(`PUT /api/release/projects/{project}/policy`, one route in the exact route-table test). GYST and every other project
+have no switch, no automatic write and no new behaviour. tasks.db has no new table or column.
+
+**This is not `policy/projects/commandcenter.toml`'s `deploy = auto` with `auto_rollback`.** That profile line (evaluated
+in shadow, `auto_rollback = false`, not enforced) describes a future policy that needs a working rollback. CC-128's policy
+is narrower: bookkeeping and a handoff to the verifier for a deploy Jay started. `policy/**` is unchanged and
+`auto_rollback` stays false. A policy pass also replaces, for CommandCenter tickets only, the per-ticket "Jay approved
+this live deploy" requirement that `deployed()` still asks of a person (`Pipeline._after_verify`; it counts only while
+the switch is on under the same enable that recorded it). The internal write skips the broker's `deploy.record` shadow
+record.
+
+Checks, and how strong each is (the trust model is the same Unix user: every agent, go-live and ccd run as one
+user, so these are checks against mistakes, stale files, wrong branches and a casual forger, **not against a process of
+that user that is set on forging**):
+
+- **The press, its launch ID and a failed live release (CC-128 review).** Each accepted Go Live press for CommandCenter gets a random one-time launch ID (32 hex), stored with that press; a newer press replaces the older one's ID. The Go Live message gives it to the coordinator as `scripts/go-live.sh --launch-id <ID>`, go-live.sh checks its format and writes it into the launch context, and at startup ccd records a press only on an exact, unused match made within the hour (3600 s) before the launch and not after it, then marks the ID used. A press abandoned earlier, a wrong, missing, expired or reused ID, or a second launch carrying an earlier press's ID records nothing. The ID is not a secret and not a permission to deploy: the message still says Jay confirms the deploy in the pane. A preview or dev deploy request is refused (409) only over an automatic live failure in CommandCenter, so such a ticket cannot close on a preview pass; other projects and failures recorded by hand keep their old rules.
+- **The switch (F2, F4).** Its authority is only the signed audit rows `method=SWITCH` (a method ccd's routes never use; the signature is what
+  makes a row count), read back with the audit chain checked. The signature guards against a writer that lacks the token file (a plain insert into the audit table, a stray row); the token file is readable only by its owner (0600 in a 0700 folder). The state is read from the **newest** switch row only. It counts only if
+  it is Jay's, its audit time matches its own `at=`, its number is exactly one more than the row immediately before it, its `prev=` equals
+  the HMAC (developer.token) of that row's audit id and text, and its `sig` is the HMAC of its number, state, actor, time and `prev`,
+  made by `DeveloperGate.sign` inside ccd (the secret is held in memory and is never printed, logged or returned by the code that signs). A copy of an old row
+  carries its old number and link, and a copy of a whole run of rows gets new audit ids, so neither can read as On. The row is
+  committed by `Audit.record` before the 200 is sent; if it cannot be written the answer is a 500 and the state is unchanged. The
+  generic audit row written after the response never counts. Anything else (a missing or wrong signature, a wrong number or link, a
+  duplicate, a broken audit chain, rows from before this format, no gate to check against) reads as **off** and alerts Jay once per
+  start. Jay's On or Off over such a record writes a new signed row linked to whatever row is newest, so an Off sticks even if the stray row is later removed or the old token comes back (a read error, or a broken audit chain, writes nothing: both say so); that needs Developer Unlock and the current
+  developer.token. **Trust boundary:** the one Unix user that runs ccd, go-live and the agents; the switch is a check against mistakes and stray rows, not against a process of that user. A process of that user can change or forge the switch's records; the owner accepted that risk. Off is also the default and the state after any doubt.
+- **Which release (F1, F3).** ccd records its running commit in its own `daemon.started` event and compares the verdict's
+  `from` with the previous startup's commit. The verdict must be a complete JSON line appended to the release journal
+  after ccd started (file identity and byte offset taken at start; truncation, replacement, a partial or foreign line,
+  more than one release, or more than one healthy line give no pass and alert Jay). The release must also have a launch
+  context file written by go-live.sh right before the restart (`launch_context.py`: branch `main`, the same `to` and
+  `from`, from just before this start) **and** Jay's audited Go Live press for CommandCenter after the previous startup
+  and before this one, matched by the press's one-time launch ID carried in that context. A `--branch X --i-know` release, a legacy go-live that left no context and a hand restart are
+  ineligible: the miss alerts Jay and tickets are recorded by hand. A journal line alone proves nothing. Strength: the
+  context is a file the same user can write; the press is an audit row the same user could insert; together they stop
+  every ordinary mistake, not a deliberate forger.
+- **Independent identity.** ccd checks `to` is the commit it runs, `from` is an ancestor, the range is non-empty and at
+  most 5000 commits, the live UI link names the verdict's web release, and for a pass `origin/main` is `to` and main's CI
+  is a green backend and web pair on that exact sha (the same rules as the go-live gate, read again by ccd). It reads
+  refs, the link and the switch again after the slow checks and before writing.
+- **Main moved during the wait (Jay's Q1 A).** A written failure is recorded as `fail` when the launch context, the
+  startup target, the previous startup and the live web all still match, and Jay is told main moved; a pass is refused.
+  If any of those is unproven, ccd only alerts.
+- **Writes (F5).** For each ticket one transaction reads the switch, rechecks eligibility (CommandCenter ticket, merge
+  commit in the range, no existing deploy result, VERIFYING or closed), writes the deploy record and evidence, and
+  writes the `system:auto-deploy` audit row, so a failure writes none of them. A closed ticket keeps its status and gates.
+  An existing result is never overwritten and a replay is a no-op. Off between two tickets stops the second; turning it
+  off and on again is a new enable and never backfills an earlier verdict.
+- **Turned on late.** The policy reads the switch when ccd starts. Switched on after that start, it does nothing for the
+  release already running (no backfill); switched off during the wait, the step records nothing and says nothing (Jay
+  did it). Either way the lead records tickets by hand.
+- **Crash and restart (F1).** A run record (`autodeploy:run` in ccd.db's kv) says waiting, recording or finished. A ccd
+  that starts and finds a run left waiting or recording alerts Jay in Messages and never replays it; a decision that
+  crashes alerts instead of recording.
+- **A failed release is never closed over (CC-128 review).** An automatic fail leaves `deploy.result = fail`; `verify pass`
+  and the closing note keep the ticket open while it stands. It recovers through Jay clearing the failure gate and a
+  fresh live deploy request, his approval and a manual `deployed pass`, which replaces the record and drops the automatic
+  provenance; the automatic path never overwrites an existing result. The automatic live record is built clean: it never
+  inherits an approval from an earlier preview or dev request, names no approver (only the policy id and the enable audit
+  row), and keeps only a live request's own approval. The final recheck rereads the journal and must find exactly the lines the decision used, count included; for a pass any journal problem stops it, and for a failure a problem stops it only if the decision had not already seen one.
+  Go Live's message tells the coordinator not to record by hand while the policy is on, and a write error part-way is
+  reported with what was and was not recorded.
+- **What the records hold.** Ticket keys, commit ids, web release names, CI run and attempt numbers, the policy id and
+  Jay's enable audit row id. No journal text, no reason, no path.
+- **Turning it off.** `PUT .../policy {"on": false}` (Settings, Live projects and release day) stops later
+  writes at once (it is read inside each ticket's transaction). Nothing already
+  recorded is rolled back; correct a wrong record by hand through the usual ticket steps. A record that is not valid
+  stays off until Jay has looked at it (docs/runbooks/auto-deploy-policy.md).

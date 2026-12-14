@@ -333,8 +333,10 @@ export class Api {
     return this.req<{ conversation: string; messages: ChatMessage[]; lead: ChatLead }>("GET",
       `/api/chat/${encodeURIComponent(conv)}${before ? `?before=${before}` : ""}`);
   }
-  chatSend(conv: string, text: string, files: string[] = []) {
-    return this.req<ChatSendResult>("POST", `/api/chat/${encodeURIComponent(conv)}/messages`, { text, files });
+  /** `replyTo`: the id of ccd's question message when Jay answers a ticket's questions (CC-092); the server decides
+   *  whether it binds, so the button only offers the reply. */
+  chatSend(conv: string, text: string, files: string[] = [], replyTo?: number) {
+    return this.req<ChatSendResult>("POST", `/api/chat/${encodeURIComponent(conv)}/messages`, replyTo ? { text, files, replyTo } : { text, files });
   }
   chatSeen(conv: string, upTo?: number) {
     return this.req<{ ok: true; seen: number }>("POST", `/api/chat/${encodeURIComponent(conv)}/seen`, upTo ? { upTo } : {});
@@ -418,6 +420,8 @@ export class Api {
   release() { return this.req<ReleaseState>("GET", "/api/release"); }
   /** Jay with Developer Unlock. ccd answers with the whole state, as GET does. */
   setLive(project: string, live: boolean) { return this.req<ReleaseState>("PUT", `/api/release/projects/${encodeURIComponent(project)}`, { live }); }
+  /** CC-128. Jay with Developer Unlock; commandcenter only. ccd answers only after its own signed audit row is saved. */
+  setAutoDeploy(project: string, on: boolean) { return this.req<ReleaseState>("PUT", `/api/release/projects/${encodeURIComponent(project)}/policy`, { on }); }
   /** Jay with Developer Unlock. `weekday` 0 = Sunday … 6 = Saturday, `time` "HH:MM" (24-hour, Winnipeg time). */
   setReleaseWindow(weekday: number, time: string) { return this.req<ReleaseState>("PUT", "/api/release/window", { weekday, time }); }
 

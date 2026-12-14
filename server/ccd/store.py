@@ -47,13 +47,15 @@ CREATE TABLE IF NOT EXISTS alerts (
 EVENT_DATA_KEYS = ("from", "to", "status", "number", "ci", "stage", "kind", "reason",
                    "error", "count", "connected", "pane_id", "agent", "name", "cwd_project",
                    # Messages (ccd/leadchat.py): which conversation and message, never its text
-                   "conversation", "messageId", "delivery", "via", "author", "files", "overBudget",
+                   "conversation", "messageId", "fromMessage", "delivery", "via", "author", "files", "overBudget",
                    # Milestones (ccd/hq.py): which milestone, its track and state, never its title or note
                    "id", "track", "state",
                    # Pipeline steps: who recorded one (jay, agent:<role>), so Slack posts it under that seat
                    "actor",
                    # Work mode (ccd/workmode.py): the switch, a rest's end, the ticket keys a reminder named
-                   "on", "until", "tickets")
+                   "on", "until", "tickets",
+                   # CC-128: the commit a ccd process started from (the next startup's "previous release")
+                   "commit")
 
 
 class Store:
