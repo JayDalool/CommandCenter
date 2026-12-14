@@ -678,8 +678,8 @@ class BareApprovals(ReplyBase):
         self.n.lead_posts["cto"] = self.n.clock() + 1
         self.assertEqual(self.reply("approve")["did"], "bare_approval_choice")
         del self.n.lead_posts["cto"]
-        self.assertEqual(self.reply("approve", client_msg_id="fresh")["did"], "approved_plan")
-        self.assertIsNone(self.reply("approve", client_msg_id="fresh"))
+        self.assertEqual(self.reply("approve CC-83", client_msg_id="fresh")["did"], "approved_plan")
+        self.assertIsNone(self.reply("approve CC-83", client_msg_id="fresh"))
         self.d.needs_list.clear()
         self.assertEqual(self.reply("approve")["did"], "bare_approval_choice")
         self.assertEqual(self.d.confirmed, [("CC-83", "plan")])
@@ -755,7 +755,7 @@ class BareApprovals(ReplyBase):
             self.slack.post = real
 
     def approve_now(self):
-        return self.n.on_slack({"event": {"type": "message", "user": JAY, "text": "approve", "channel": "CCC",
+        return self.n.on_slack({"event": {"type": "message", "user": JAY, "text": "approve CC-83", "channel": "CCC",
                                           "ts": "99.7"}})
 
     def test_a_pending_acknowledgement_blocks_a_bare_approval(self):
@@ -800,7 +800,7 @@ class BareApprovals(ReplyBase):
         self.assertEqual(again.lead_posts["commandcenter"], at(12) + 20)
         self.assertEqual(again.store.get("notify:lead_pending", [])[0], [])
         again.slack = lambda: self.slack
-        result = run(again.on_slack({"event": {"type": "message", "user": JAY, "text": "approve", "channel": "CCC",
+        result = run(again.on_slack({"event": {"type": "message", "user": JAY, "text": "approve CC-83", "channel": "CCC",
                                                "ts": "99.8"}}))
         self.assertEqual(result["did"], "bare_approval_choice")
         self.assertEqual(self.d.confirmed, [])
@@ -814,7 +814,7 @@ class BareApprovals(ReplyBase):
         self.clock_at(at(12) + 20)
         self.d.needs_list = []
         self.send(self.plan("CC-85"))
-        self.assertEqual(self.reply("approve", channel="CCC")["did"], "approved_plan")
+        self.assertEqual(self.reply("approve CC-85", channel="CCC")["did"], "approved_plan")
         self.assertEqual(self.d.confirmed, [("CC-85", "plan")])
 
     def test_ccd_replies_never_block_a_bare_approval(self):
@@ -933,7 +933,9 @@ class BareApprovals(ReplyBase):
         self.clock_at(at(12))
         self.send(self.plan())
         self.clock_at(at(12) + 5)
-        self.assertEqual(self.reply("approve")["did"], "approved_plan")
+        self.assertEqual(self.reply("approve")["did"], "bare_approval_choice")   # Jay: a bare approve only asks
+        self.assertEqual(self.d.confirmed, [])
+        self.assertEqual(self.reply("approve CC-83")["did"], "approved_plan")
         self.assertEqual(self.d.confirmed, [("CC-83", "plan")])
 
     def test_an_agent_reply_is_pending_while_it_posts_and_stamped_after(self):

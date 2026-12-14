@@ -253,7 +253,7 @@ message id and delivery, never message text. "That conversation's lead" is the a
 CC-083 adds `proven` to stored chat messages. A Jay-side send stores `proven: 1` when the
 `X-CCD-Developer` session passes Developer Unlock. Agent sends and older rows store zero. A proven, top-level
 `approve` or `approved` with an optional ticket key and no files gets `delivery: "handled"` and a CommandCenter
-reply in the conversation. The original is stored as seen. An unlocked send with no ticket key can close a gate only when it is the one open decision of any kind in scope
+reply in the conversation. The original is stored as seen. A bare send with no ticket key never closes a decision: it only asks which ticket. "approve KEY" closes the named decision only when it was shown and is the newest
 (gates, open questions, deploy plans) and was shown. Anything else open or newer in scope (a lead, CTO or agent post,
 a pending relay, an unknown kind, a failed read) requires an explicit selection. `approve KEY` names its decision. Without Unlock,
 the message goes to the lead and CommandCenter explains how to unlock. Merge, deploy, client-project gates, and

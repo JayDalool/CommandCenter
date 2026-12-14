@@ -2134,8 +2134,9 @@ class Notifier:
         relevant = [(n, item) for n, item in candidates if not key or n["ref"] == key]
         # CC-083 allow rule: a bare word closes a decision only when it is the one open decision in scope. A named
         # "approve KEY" is Jay's own choice of decision and keeps the shown-and-newest checks only.
-        alone = bool(key) or (decisions is not None and len(decisions) == 1 and decisions[0][0] in self.BARE_OPEN_KINDS
-                              and relevant and decisions[0][1] == relevant[0][0]["ref"])
+        # Jay's decision (2026-12-13): a bare "approve" without a ticket key never closes anything; it only asks which
+        # ticket. "approve KEY" is the only way to record from Slack, and it keeps the shown-and-newest checks.
+        alone = bool(key)
 
         def label(n):
             ref, gate = n["ref"], n["gate"]
