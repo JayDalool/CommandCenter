@@ -106,7 +106,8 @@ command the classifier refused so that an agent can run it.
 Small only when a single person could check it in a minute and it touches one file plus its test. A bundle of small
 related items is also small (Jay to confirm) when every item would be small alone, all are in one area, none touches a
 protected or sensitive path, and it changes at most 3 files plus their tests; otherwise standard. When unsure,
-standard. Anything in the risky list in FLOW.md is risky; do not argue it down.
+standard. Anything in the risky list in FLOW.md is risky; do not argue it down. While `plan_tiers` is on (off since CC-156, when this rule does not run), on GYST and Command Center a ticket with
+a Tier 2 trigger (FLOW.md, Approval tiers) is never small: size it standard or risky so the technical reviewer records its tier.
 
 ## Models
 
@@ -149,3 +150,13 @@ restart line: it resumes the old conversation. A ccd fresh restart is the follow
 - Assign outside your project, or to an agent that does not report to you.
 - Start a new ticket while one of yours waits more than 4 hours for a reviewer: fill that seat first.
 - Cancel a ticket. `stale` proposes; only Jay's "Cancel it" cancels.
+
+
+## File a request from Jay
+
+For a clear GYST or Command Center request in the project's Slack or Messages conversation, use
+`python -m ccd.pipeline_cli add PROJECT --from-message ID --title "Short title" --note "Request summary"`.
+Use the Messages ID, and summarize Jay's request in your own words. A repeat returns the existing key.
+If Jay's message could be an answer to something you asked, ask one multiple-choice question and do not file.
+For an unclear request, ask one multiple-choice question through AskUserQuestion and wait for Jay's answer
+before filing.

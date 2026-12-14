@@ -168,7 +168,7 @@ class LeadChat:
         q.append(now)
         recent[conv] = q
 
-    async def chat_send(self, conv, body, actor):
+    async def chat_send(self, conv, body, actor, *, verified_jay=False):
         """POST /api/chat/{conv}/messages. Jay: store and deliver. An agent: the lead's reply (cc-reply)."""
         from .daemon import ActionError
         self._need_chat(conv)
@@ -186,7 +186,10 @@ class LeadChat:
                               "files": len(msg["files"])})
             return {"ok": True, "message": msg}
         self._jay_rate(conv)
-        msg = self._chat_add(conv, "jay", "jay", body.get("text") or "", via="app", reply_to=reply_to,
+        text = body.get("text") or ""
+        ref = chat_mod.REQUEST_SOURCE_REF if (
+            verified_jay and reply_to is None and self._may_be_request(conv, text)) else None
+        msg = self._chat_add(conv, "jay", "jay", text, via="app", ref=ref, reply_to=reply_to,
                              file_ids=files)
         delivery = await self._chat_deliver(conv)
         self._event("chat", "chat.sent", f"Jay messaged {self.chat_lead(conv)['name']} ({delivery})",
@@ -194,7 +197,60 @@ class LeadChat:
                                                         "delivery": delivery, "files": len(msg["files"])})
         return {"ok": True, "message": msg, "delivery": delivery}
 
-    async def deliver_to_lead(self, conversation, text, *, via="slack", ref=None, author="jay"):
+    def _may_be_request(self, conv, text):
+        """CC-093: decided once, when the message arrives, and stored as the direct-jay ref. Refused when it is
+        under four words or read as a pick or an approve by notify's parsers; when the project has an open
+        question for Jay or the lead's last message asked one; or when it names the ticket key or PR of any open
+        need in the project, in any letter case ("approve the plan for GYST-210"). Other open gates, tasks and
+        actions do not block a request. If the state cannot be read, refuse."""
+        from .notify import APPROVE_RE, looks_like_pick, named_answers
+
+        text = str(text or "")
+        # The parsers that decide what an answer is elsewhere, not a second list: "1, 2 and 3" is a pick however
+        # many words it has.
+        if len(text.split()) < 4 or APPROVE_RE.match(text) or looks_like_pick(text) or named_answers(text):
+            return False
+        try:
+            # A question the lead typed in Messages is a chat row, not an open need: when the last message in the
+            # conversation is the lead's and asks something, Jay's next message may be the answer.
+            last = self.chat.history(conv, limit=1) if getattr(self, "chat", None) is not None else []
+            if last and last[-1]["side"] == "lead" and "?" in (last[-1]["text"] or ""):
+                return False
+            needs = [n for n in self.state().get("needs") or [] if n.get("project") == conv]
+            if any(n.get("kind") == "questions" for n in needs):
+                return False
+            for n in needs:
+                ref = str(n.get("ref") or "")
+                # Only a ticket key or a PR number is a name; refs like "actions" or "CI" are board labels, and
+                # comparing them would refuse "add a filter to the actions page".
+                if self._KEY_REF.fullmatch(ref):
+                    # Leading zeros are optional ("GYST-1" names GYST-001), so the padded form cannot be dodged.
+                    prefix, number = ref.rsplit("-", 1)
+                    if re.search(rf"(?<![A-Za-z0-9-]){re.escape(prefix)}-0*{int(number)}(?![A-Za-z0-9])", text, re.I):
+                        return False
+                    numbers = self._linked_pr_numbers(ref)
+                elif re.fullmatch(r"#\d{1,9}", ref):
+                    numbers = [int(ref[1:])]
+                else:
+                    continue
+                # Needs carry no PR field: a ticket's PR comes from its link. "#210", "PR 210" and the PR URL, as
+                # whole numbers, so "#21" does not name PR 210.
+                if any(re.search(rf"(?:#|\b(?:pr|pull\s+request)[\s:#-]*|/pull/){num}(?!\d)", text, re.I) for num in numbers):
+                    return False
+        except Exception:  # noqa: BLE001
+            return False  # cannot tell what is open: treat it as an answer
+        return True
+
+    _KEY_REF = re.compile(r"[A-Z][A-Z0-9-]{0,20}-\d{1,6}")
+
+    def _linked_pr_numbers(self, key):
+        """PR numbers linked to a ticket; none when it has no PR or is not a task-store ticket."""
+        if self.tasks is None or not self.tasks.exists(key):
+            return []
+        return [l["number"] for l in self.tasks.get(key)["links"] if l["kind"] == "pr" and l.get("number")]
+
+    async def deliver_to_lead(self, conversation, text, *, via="slack", ref=None, author="jay", verified_jay=False,
+                              top_level=False):
         """Jay's words for a lead from somewhere other than HQ (Slack). Stored and delivered like an HQ message;
         never starts a lead (that needs Jay's press and budget check in HQ). Returns {ok, message, delivery}."""
         from .daemon import ActionError
@@ -204,6 +260,11 @@ class LeadChat:
         if via not in ("slack", "app"):
             raise ActionError(400, "via must be slack or app")
         self._jay_rate(conversation)
+        # Preserve any ticket reference, while keeping ccd relays out of the direct-request filing path.
+        # CC-093: a Slack message is a candidate only when it is top-level (thread_ts absent or its own ts); a thread
+        # reply answers something and is stored without the mark, so no unmatched thread can slip through as a request.
+        if verified_jay and via == "slack" and top_level and self._may_be_request(conversation, text):
+            ref = f"{chat_mod.REQUEST_SOURCE_REF}:{ref}" if ref else chat_mod.REQUEST_SOURCE_REF
         msg = self._chat_add(conversation, "jay", "jay", text, via=via, ref=ref)
         delivery = await self._chat_deliver(conversation)
         self._event("chat", "chat.sent", f"Jay messaged {self.chat_lead(conversation)['name']} from {via} ({delivery})",
