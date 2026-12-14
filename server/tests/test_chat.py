@@ -282,7 +282,10 @@ class ChatApi(ApiBase):
         history = self.get(f"/api/chat/{conv}").json()["messages"]
         self.assertIn("unlock CommandCenter", history[-1]["text"])
         self.get(f"/api/chat/{conv}/inbox", headers=lead)
-        result = self.send(conv, "approve", headers=headers).json()
+        # CC-083 key only (Jay, 2026-12-13): a bare "approve" from Messages only asks which ticket; nothing closes.
+        bare = self.send(conv, "approve", headers=headers).json()
+        self.assertEqual((bare["delivery"], self.daemon.task_work(key)["gate"]), ("handled", "plan"))
+        result = self.send(conv, f"approve {key}", headers=headers).json()
         msg = result["message"]
         self.assertEqual((msg["proven"], msg["seenAt"], result["delivery"]), (1, msg["at"], "handled"))
         self.assertIsNone(self.daemon.task_work(key)["gate"])
@@ -540,19 +543,20 @@ class ChatApi(ApiBase):
         conv = "commandcenter"
         notifier = self.daemon.notifier
         clock[0] -= 1
-        self.send(conv, "approve", headers=headers)
+        self.send(conv, f"approve {key}", headers=headers)
         self.assertEqual(self.daemon.task_work(key)["gate"], "plan")
         clock[0] += 2
         self.daemon.chat.add(conv, "lead", "agent:lead-commandcenter", "Please approve this other idea")
         clock[0] += 1
-        self.send(conv, "approve", headers=headers)
-        event = {"type": "message", "user": "U1", "text": "approve", "ts": "99.0", "channel": "CCC"}
+        self.send(conv, f"approve {key}", headers=headers)
+        event = {"type": "message", "user": "U1", "text": f"approve {key}", "ts": "99.0", "channel": "CCC"}
         self.assertEqual(asyncio.run(notifier.on_slack({"event": event}))["did"], "bare_approval_choice")
         self.assertEqual(self.daemon.task_work(key)["gate"], "plan")
         item = next(n for n in notifier.needs() if n["ref"] == key)
         asyncio.run(notifier.send_need(item))
         clock[0] += 1
-        self.send(conv, "approve", headers=headers)
+        # CC-083 key only: the closing approval names the ticket; a bare approve only asks which one.
+        self.send(conv, f"approve {key}", headers=headers)
         self.assertIsNone(self.daemon.task_work(key)["gate"])
 
     def test_a_forged_post_never_becomes_the_quiet_lists_stamp(self):

@@ -32,7 +32,7 @@ The delivery flow (docs/flow/FLOW.md). Each line runs as the seat named in brack
     python -m ccd.pipeline_cli criteria    SV-056 --criterion "…" [--criterion …] [--requirement …] [--size risky]  [lead]
     python -m ccd.pipeline_cli criteria    SV-056 --priority URGENT --due 2026-11-18     (any stage while open)  [lead]
     python -m ccd.pipeline_cli plan-review SV-056 APPROVE|SEND_BACK --session <fresh> --note "…" [--blast "…" …] \
-                                           [--test "…"] [--size risky]                                       [tech-reviewer]
+                                           [--test "…"] [--size risky] [--tier 1|2|unsure --tier-reason "…"] [tech-reviewer]
     python -m ccd.pipeline_cli user-check  SV-056 pass|fail --head <sha> --session <fresh> --note "…" \
                                            --criterion "c1=pass:what you did and saw" [--criterion c2=fail …] \
                                            --proof desktop=a-1280.png --proof phone=a-375.png [--proof out.txt]
@@ -54,6 +54,7 @@ that is not KEY-<slug> needs the pin. The actor is self-asserted.
 Intake needs a priority (URGENT, HIGH, MEDIUM or LOW) unless the ticket already has one; without --due the ticket is
 due 2, 5 or 10 days from today for small, standard or risky.
     python -m ccd.pipeline_cli add      samvision --role coordinator --title "…" --note "plans/x.md:12" [--label night-finding]
+    python -m ccd.pipeline_cli add      gyst --from-message 42 --title "…" --note "Summarized request"
 
 The task check: `stale` asks Jay "Cancel it / Keep it" (only his answer cancels anything); `add` puts a
 missing task in the project's Inbox.
@@ -217,6 +218,7 @@ def build(argv):
     for f in ("why", "action", "impact", "technical"):
         p.add_argument(f"--{f}")
     p.add_argument("--title")
+    p.add_argument("--from-message", type=int, metavar="ID", help="add: file a Jay Slack or Messages request")
     p.add_argument("--label", choices=("task-check", "night-finding", "ui-finding"), default="task-check")
     p.add_argument("--scope", choices=("in", "out"), default="in")
     p.add_argument("--source", choices=("review", "owner", "verifier"), default="review")
@@ -231,6 +233,8 @@ def build(argv):
     p.add_argument("--requirement", action="append")
     p.add_argument("--parent")
     p.add_argument("--blast", action="append")
+    p.add_argument("--tier", choices=("1", "2", "unsure"), help="plan-review on GYST and Command Center: the approval tier")
+    p.add_argument("--tier-reason", help="plan-review: why this tier (required for Tier 1)")
     p.add_argument("--test", action="append")
     a = p.parse_args(argv)
     if a.decision is not None and a.op not in ("plan-review", "user-check"):
@@ -238,7 +242,10 @@ def build(argv):
     if not a.role:
         a.role = DEFAULT_ROLE.get(a.op)
     key = urllib.parse.quote(a.key, safe="")
-    if a.op not in ("work", "tasks") and not a.role:
+    from_message = a.from_message is not None
+    if from_message and a.op != "add":
+        p.error("--from-message is only for add")
+    if a.op not in ("work", "tasks") and not a.role and not from_message:
         p.error("--role is required: every write is recorded as agent:<role>")
     meta = {k: v for k, v in (("model", a.model), ("session", a.session)) if v}
     body = {
@@ -275,7 +282,8 @@ def build(argv):
         "plan-review": lambda: {"verdict": a.decision or a.verdict, "note": a.note,
                                 # CC-055: --blast repeats; the ticket keeps one text, so a single value is unchanged.
                                 "blast": "; ".join(a.blast) if a.blast else None,
-                                "tests": a.test or [], **({"size": a.size} if a.size else {}), **meta},
+                                "tests": a.test or [], **({"size": a.size} if a.size else {}),
+                                **{k: v for k, v in (("tier", a.tier), ("tierReason", a.tier_reason)) if v}, **meta},
         "user-check": lambda: {"result": a.decision or a.result, "head": a.head, "note": a.note,
                                "criteria": a.criterion or [], **meta,
                                **({"proof": _proofs(p, a)} if a.proof else {})},
@@ -288,6 +296,12 @@ def build(argv):
     if a.op == "add":
         if not a.title:
             p.error("--title is required")
+        if from_message:
+            project = a.key.lower()
+            if a.from_message <= 0:
+                p.error("--from-message must be a positive message ID")
+            return "POST", "/api/tasks", {"project": project, "title": a.title, "description": a.note or "",
+                                          "fromMessage": a.from_message}, f"agent:lead-{project}"
         by = {"night-finding": "the night shift", "ui-finding": "a UI test run"}.get(a.label, "the task check")
         desc = f"Added by {by}. Evidence / source: {a.note}" if a.note else f"Added by {by}."
         return "POST", "/api/tasks", {"project": a.key, "title": a.title, "description": desc,

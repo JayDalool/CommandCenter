@@ -48,11 +48,14 @@ with the bot or a channel the bot is in, are read; everything else is ignored. A
                 a new DM (deploy_go), and only "deploy" there tells it to deploy.
                 Top level, not in a thread (CC-083, Jay 2026-12-13): without a ticket key "approve" only asks which ticket;
                 "approve KEY" records.
+    release     (CC-088, a release list's thread in the DM) only ticket IDs from that list, which pulls them from
+                the release (ReleaseMail.pull). Anything else there gets a why and does nothing.
     otherwise   the text goes to the project's lead (Daemon.deliver_to_lead, the in-app chat's store), and the
                 lead's reply comes back in the same thread.
 
 A message outside a thread goes to the lead of that channel's project; in #cto or the DM, to the CTO.
 """
+import contextvars
 import asyncio
 import collections
 import contextlib
@@ -111,6 +114,31 @@ SLACK_GATES = LOW_RISK_GATES | PLAN_GATES | SHIP_GATES
 # fix) and "replan: …" is Re-plan, the same three steps as the ticket's blocked card. None merges or deploys.
 UNBLOCK_PROJECTS = frozenset({"commandcenter", "gyst"})
 REPLY_SCOPES = ("answers", "answers_low_risk", "all")
+_TOP_LEVEL = contextvars.ContextVar("cc_slack_top_level", default=False)
+# CC-093: seen_events keeps only the last SEEN_EVENTS_MAX events, so Slack delivering an older message again gets a
+# new chat id and could file a second ticket. Only a message that is fresh when it arrives may be a request.
+REQUEST_MAX_AGE_S = 3600
+REQUEST_MAX_FUTURE_S = 60
+# CC-093: channel:ts of every request candidate, pruned by age (not count): 500 newer messages inside the hour push an
+# event out of seen_events, and its replay would still look fresh and could become a second ticket.
+CANDIDATES_KEY = "notify:candidates"
+
+
+def _has_quote_block(blocks):
+    if isinstance(blocks, dict):
+        blocks = [blocks]
+    for b in blocks if isinstance(blocks, list) else []:
+        if isinstance(b, dict) and (b.get("type") == "rich_text_quote" or _has_quote_block(b.get("elements"))):
+            return True
+    return False
+
+
+def quotes_others(ev):
+    """CC-093: Jay's message quotes or forwards someone else's words (attachments, files, a quote block, or a line
+    starting with > or &gt;), so it is not his own request. It is still delivered to the lead as a message."""
+    if ev.get("attachments") or ev.get("files") or _has_quote_block(ev.get("blocks")):
+        return True
+    return any(line.lstrip().startswith((">", "&gt;")) for line in str(ev.get("text") or "").splitlines())
 APPROVE_RE = re.compile(r"^\s*(approve|approved|yes|y|ok|okay|go|go ahead|lgtm|:\+1:|👍|✅)\s*[.!]*\s*$", re.I)
 # Only these words merge or deploy: an "ok" or 👍 on a merge DM or a deploy plan does neither (handle_reply).
 MERGE_RE = re.compile(r"^\s*(merge|merge it|merge now)\s*[.!]*\s*$", re.I)
@@ -200,7 +228,12 @@ class ChannelList(dict):
 
 class SlackError(Exception):
     """A failure of a Slack call, worded only by ccd (method, HTTP code, class name or a fixed code), never by what
-    the remote side or a lower library said: CC-106."""
+    the remote side or a lower library said: CC-106. `uncertain` (CC-088): the request may have reached Slack and been
+    carried out (a timeout, a lost or garbled response, a 5xx), so a post must not be sent again on the strength of it."""
+
+    def __init__(self, what="", uncertain=False):
+        super().__init__(what)
+        self.uncertain = uncertain
 
 
 # CC-106: Slack's own error code is shown only when it is one of these. A pattern would also admit a connection value
@@ -498,7 +531,8 @@ class SlackWeb:
         for attempt in range(retries + 1):
             try:
                 with self.open(req, timeout=15) as r:
-                    out = json.loads(r.read() or b"{}")
+                    # An empty 200 is an unreadable answer, not "{}": the request was sent and done (CC-088).
+                    out = json.loads(r.read())
                     granted = (getattr(r, "headers", None) or {}).get("x-oauth-scopes")
                     if granted is not None and (token or self.bot) == self.bot:
                         self.scopes = {x.strip() for x in granted.split(",") if x.strip()}
@@ -506,13 +540,16 @@ class SlackWeb:
                 if http_code(e) == 429 and attempt < retries:
                     time.sleep(retry_wait(e))
                     continue
-                raise SlackError(f"{method}: HTTP {http_code(e)}") from None
+                raise SlackError(f"{method}: HTTP {http_code(e)}", uncertain=http_code(e) >= 500) from None
             except Exception as e:  # noqa: BLE001 — http.client's and the JSON reader's errors carry remote text
-                raise SlackError(f"{method}: {class_name(e)}") from None
+                # The request may have been sent and done, with only the answer lost or unreadable (CC-088).
+                raise SlackError(f"{method}: {class_name(e)}", uncertain=True) from None
             if not isinstance(out, dict):
-                raise SlackError(f"{method}: unreadable answer")
+                raise SlackError(f"{method}: unreadable answer", uncertain=True)
             if out.get("ok") is not True:          # exactly true: "true", 1, [] or a missing ok are failures
-                raise SlackError(f"{method}: {slack_code(out.get('error'))}")
+                # Only an explicit ok:false is Slack refusing. Any other shape of a 200 (missing ok, "true", 1) is a
+                # reply we cannot trust, so the request may have been done: uncertain, never retried (CC-088).
+                raise SlackError(f"{method}: {slack_code(out.get('error'))}", uncertain=out.get("ok") is not False)
             return out
         raise SlackError(f"{method}: rate limited")
 
@@ -529,7 +566,9 @@ class SlackWeb:
         r = self.call("chat.postMessage", body)
         ts = r.get("ts")
         if not (type(ts) is str and TS_RE.fullmatch(ts)):
-            raise SlackError("chat.postMessage: unexpected answer")
+            # Slack said ok, so the message is posted; only its id is unusable. Not a definite failure: a retry
+            # would post a second copy (CC-088).
+            raise SlackError("chat.postMessage: unexpected answer", uncertain=True)
         return r
 
     def upload(self, channel, thread_ts, name, data):
@@ -1104,16 +1143,20 @@ class Notifier:
 
     async def post(self, where, text, thread_ts=None, item=None, who=None, broadcast=False):
         """Post to a channel name, or 'dm'. Records the thread so a reply can find its item. Returns ts or None."""
-        if not self.settings["slack"]:
-            return None
         try:
-            cid = await (self.dm_id() if where == "dm" else self.channel_id(where))
-            as_, prefix = self._as(who)
-            started = self.clock()
-            r = await self._call(self.slack().post, cid, redact(prefix + text)[0][:POST_LIMIT], thread_ts, as_, broadcast)
+            return await self.post_or_raise(where, text, thread_ts, item, who, broadcast)
         except SlackError as e:
             self._fail(f"slack {where}", e)
             return None
+
+    async def post_or_raise(self, where, text, thread_ts=None, item=None, who=None, broadcast=False):
+        """post(), raising the SlackError (with its `uncertain`) for a caller that must not post twice (CC-088)."""
+        if not self.settings["slack"]:
+            return None
+        cid = await (self.dm_id() if where == "dm" else self.channel_id(where))
+        as_, prefix = self._as(who)
+        started = self.clock()
+        r = await self._call(self.slack().post, cid, redact(prefix + text)[0][:POST_LIMIT], thread_ts, as_, broadcast)
         self.status.update(slack="ok", lastSentAt=self.clock())
         ts = r.get("ts")
         if where == "dm" and thread_ts is None and ts:
@@ -1650,13 +1693,35 @@ class Notifier:
         here = thread or ev.get("ts")
         item = self.threads.get(f"{cid}:{thread}") if thread else None
         if item is None and thread:
-            item = self._ticket_item(cid, thread)
+            item = self._ticket_item(cid, thread) or self.mail.find_thread(cid, thread)
+        # CC-093: top-level means no thread, or the thread's own parent; carried to to_lead without changing the
+        # many handler signatures between. Default False, so a path that never sets it is never a request.
+        try:
+            age = self.clock() - float(ev.get("ts"))
+        except (TypeError, ValueError, OverflowError):   # OverflowError: a whole-number ts too big for a float
+            age = None   # no readable ts: cannot show it is fresh, so it is not a request
+        fresh = age is not None and -REQUEST_MAX_FUTURE_S <= age <= REQUEST_MAX_AGE_S
+        candidate = bool(fresh and not quotes_others(ev) and (not thread or thread == ev.get("ts")))
+        if candidate:
+            cand_key, now = f"{cid}:{ev.get('ts')}", self.clock()
+            cands = {k: t for k, t in (self.store.get(CANDIDATES_KEY, {})[0] or {}).items()
+                     if now - t <= REQUEST_MAX_AGE_S + REQUEST_MAX_FUTURE_S}
+            if cand_key in cands:
+                candidate = False          # the same message again: it already had its chance to be a request
+            else:
+                cands[cand_key] = now
+            self.store.put(CANDIDATES_KEY, cands)    # written before the delivery, so a crash cannot allow a replay
         bare = "thread_ts" not in ev and not ev.get("files")
-        result = await self.handle_reply(cid, item, text, bare=bare, at=ev.get("ts"))
+        token = _TOP_LEVEL.set(candidate)
+        try:
+            result = await self.handle_reply(cid, item, text, ev, bare=bare, at=ev.get("ts"))
+        finally:
+            _TOP_LEVEL.reset(token)
         self.d._event("notify", "notify.slack_reply", f"Slack reply: {result['did']}",
                       project=result.get("project"), ref=(item or {}).get("ref"),
                       data={"kind": result["did"], "count": len(text)})
-        if result.get("say"):
+        # CC-088: nothing posts in quiet hours, so a release thread's answer is dropped then (nothing is held or queued).
+        if result.get("say") and not ((item or {}).get("type") == "release" and in_quiet(self.settings, self.clock())):
             if result.get("bare"):
                 for part in approval_reply_parts(result["say"]):
                     await self._reply(cid, here, "*CommandCenter* · " + part)
@@ -1680,8 +1745,20 @@ class Notifier:
             return False
         return True
 
-    async def handle_reply(self, cid, item, text, *, bare=False, at=None):
+    async def handle_reply(self, cid, item, text, ev=None, *, bare=False, at=None):
+        if item and item.get("type") == "release":
+            # CC-088: a release list's thread only pulls. This returns before every approve, merge, deploy and
+            # lead path, so no other word there does anything but get a why (tech review A6).
+            return await self.mail.pull(item, text, ev or {})
         match = BARE_APPROVE_RE.fullmatch(text) if bare and item is None else None
+        approving = APPROVE_RE.match(text) or MERGE_RE.match(text) or DEPLOY_RE.match(text)
+        in_gate = item is not None and (item.get("type") == "deploy_go" or
+                                        (item.get("type") == "need" and item.get("kind") == "gate"))
+        if (match or (in_gate and approving)) and quotes_others(ev or {}):
+            # CC-083 (Codex p7 1, round 2): quoted or forwarded words never approve, keyed or bare, top level or in a
+            # gate, merge or deploy thread. Jay types it himself. Answers, "fix" and "replan" are not blocked here.
+            return {"did": "quoted_approval", "bare": True, "project": (item or {}).get("project"),
+                    "say": "Not approved: this message quotes or forwards other words. Type approve KEY yourself."}
         r = await self._handle_reply(cid, item, text, bare_match=match, at=at)
         if str(r.get("did") or "").startswith("lead_") and (looks_like_pick(text) or named_answers(text)):
             open_ = self.open_by_id()
@@ -2111,8 +2188,8 @@ class Notifier:
                 out.append((f"unknown:{kind}", n.get("ref"), None))
         for item in self.threads.values():
             kind = item.get("type")
-            if kind in ("need", "ticket", "origin", "test"):
-                continue       # needs are read live above; ccd's own ticket and test posts decide nothing
+            if kind in ("need", "ticket", "origin", "test", "release"):
+                continue       # needs are read live above; ccd's own ticket, test and release-list posts decide nothing
             if kind != "deploy_go":
                 out.append((f"unknown:{kind}", item.get("ref"), None))
             elif mine(item.get("project")) and not item.get("stale"):
@@ -2145,8 +2222,9 @@ class Notifier:
             decisions, candidates = None, [(n, None) for n in gates]
         relevant = [(n, item) for n, item in candidates if not key or n["ref"] == key]
         # Jay's decision (2026-12-13): a bare "approve" without a ticket key never closes anything; it only asks which
-        # ticket. "approve KEY" names the decision, and it keeps the shown-and-newest checks. Replies in a decision's
-        # own thread still work as before.
+        # ticket. "approve KEY" names the decision: it must still be the decision Jay was shown (same gate, plan digest,
+        # since and text), and a newer lead or agent message in the conversation still refuses it. A newer question on
+        # another ticket does not. Replies in a decision's own thread still work as before.
         alone = bool(key)
 
         def label(n):
@@ -2316,7 +2394,8 @@ class Notifier:
             return {"did": "lead_unavailable", "project": conversation,
                     "say": "Messages to leads arrive with the chat update. Open CommandCenter for now."}
         try:
-            r = await deliver(conversation, text, via="slack", ref=ref, author="jay")
+            r = await deliver(conversation, text, via="slack", ref=ref, author="jay", verified_jay=True,
+                              top_level=_TOP_LEVEL.get())
         except Exception as e:  # noqa: BLE001
             return {"did": "lead_failed", "project": conversation,
                     "say": f"Could not pass that on: {esc(error_line(e))}"}
