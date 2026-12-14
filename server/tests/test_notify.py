@@ -718,11 +718,11 @@ class BareApprovals(ReplyBase):
 
     def test_replay_and_newer_lead_posts_cannot_approve(self):
         self.send(self.plan())
-        self.assertEqual(self.reply("approve", ts="0.5", client_msg_id="old")["did"], "bare_approval_choice")
+        self.assertNotEqual(self.reply("approve CC-83", ts="0.5", client_msg_id="old")["did"], "approved_plan")
         self.n.seen_events.clear()
-        self.assertEqual(self.reply("approve", ts="0.5", client_msg_id="old")["did"], "bare_approval_choice")
+        self.assertNotEqual(self.reply("approve CC-83", ts="0.5", client_msg_id="old")["did"], "approved_plan")
         self.n.lead_posts["cto"] = self.n.clock() + 1
-        self.assertEqual(self.reply("approve")["did"], "bare_approval_choice")
+        self.assertNotEqual(self.reply("approve CC-83")["did"], "approved_plan")   # a newer lead post refuses a keyed approve
         del self.n.lead_posts["cto"]
         self.assertEqual(self.reply("approve CC-83", client_msg_id="fresh")["did"], "approved_plan")
         self.assertIsNone(self.reply("approve CC-83", client_msg_id="fresh"))

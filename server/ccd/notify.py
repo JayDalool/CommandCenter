@@ -1715,9 +1715,13 @@ class Notifier:
             # lead path, so no other word there does anything but get a why (tech review A6).
             return await self.mail.pull(item, text, ev or {})
         match = BARE_APPROVE_RE.fullmatch(text) if bare and item is None else None
-        if match and quotes_others(ev or {}):
-            # CC-083 (Codex p7 1): quoted or forwarded words never approve, keyed or bare. Jay types it himself.
-            return {"did": "quoted_approval", "bare": True, "project": None,
+        approving = APPROVE_RE.match(text) or MERGE_RE.match(text) or DEPLOY_RE.match(text)
+        in_gate = item is not None and (item.get("type") == "deploy_go" or
+                                        (item.get("type") == "need" and item.get("kind") == "gate"))
+        if (match or (in_gate and approving)) and quotes_others(ev or {}):
+            # CC-083 (Codex p7 1, round 2): quoted or forwarded words never approve, keyed or bare, top level or in a
+            # gate, merge or deploy thread. Jay types it himself. Answers, "fix" and "replan" are not blocked here.
+            return {"did": "quoted_approval", "bare": True, "project": (item or {}).get("project"),
                     "say": "Not approved: this message quotes or forwards other words. Type approve KEY yourself."}
         r = await self._handle_reply(cid, item, text, bare_match=match, at=at)
         if str(r.get("did") or "").startswith("lead_") and (looks_like_pick(text) or named_answers(text)):
