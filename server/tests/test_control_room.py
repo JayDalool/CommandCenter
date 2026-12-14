@@ -5,16 +5,73 @@ import asyncio
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
-from ccd import coordid, pty, records, registry
+from ccd import budgets, coordid, pty, records, registry
 from ccd.pipeline import Pipeline, needs_acceptance, visible_stage  # noqa: F401
 from ccd.tasks import TaskError
 
 from .test_api import JSON
+from .test_budget_week import settings, use
 from .test_pipeline import HEAD, PLAN, Base
 from .test_tasks_api import PipelineApi
+
+
+class CriteriaSaveHttp(unittest.IsolatedAsyncioTestCase):
+    async def test_conflicting_criteria_save_returns_409_before_any_write(self):
+        from httpx import ASGITransport, AsyncClient
+
+        from ccd.api import create_app
+        from ccd.config import task_projects
+        from ccd.daemon import Daemon
+        from ccd.store import Store
+        from ccd.tasks import TaskStore
+
+        from .helpers import cfg
+        from .test_api import TOKEN
+
+        config = cfg()
+        tasks = TaskStore(":memory:", task_projects(config))
+        store = Store(":memory:")
+        self.addCleanup(tasks.close)
+        self.addCleanup(store.close)
+        daemon = Daemon(config, store, None, tasks=tasks, policy={})
+        # The global request audit records refused HTTP requests after the response. Trace ticket saves alone.
+        daemon.audit = None
+        key = tasks.create("samvision", "Synthetic criterion save")[0]["key"]
+        tid = tasks._id_of(key)
+        port = 7799
+        headers = dict(JSON, host=f"127.0.0.1:{port}", **{"x-ccd-actor": "agent:coordinator"})
+        guarded, _ = create_app(daemon, TOKEN, port)
+        async with AsyncClient(transport=ASGITransport(app=guarded), base_url=f"http://127.0.0.1:{port}") as client:
+            url = f"/api/tasks/{key}/work/criteria"
+            first = await client.post(url, json={"criteria": ["Original"]}, headers=headers)
+            self.assertEqual(first.status_code, 200, first.text)
+            base = {"criteria": [{"id": "c1", "text": "Original"}]}
+            newer = await client.post(url, json={"criteria": [{"id": "c1", "text": "Newer"}], "base": base},
+                                      headers=headers)
+            self.assertEqual(newer.status_code, 200, newer.text)
+            # A sparse ticket can have a flow row even when it has no work row.
+            for sparse in (False, True):
+                with self.subTest(sparse=sparse):
+                    if sparse:
+                        tasks.db.execute("DELETE FROM ticket_work WHERE ticket_id=?", (tid,))
+                    before = list(tasks.db.iterdump())
+                    trace = []
+                    tasks.db.set_trace_callback(trace.append)
+                    try:
+                        reply = await client.post(url, json={"criteria": ["Stale"], "base": base, "priority": "HIGH"},
+                                                  headers=headers)
+                    finally:
+                        tasks.db.set_trace_callback(None)
+                    self.assertEqual(reply.status_code, 409, reply.text)
+                    self.assertIn("criteria changed since your draft", reply.json()["error"])
+                    dml = [sql.split(None, 2)[:2] for sql in trace
+                           if sql.lstrip().upper().startswith(("INSERT ", "UPDATE ", "DELETE ", "REPLACE "))]
+                    self.assertEqual(dml, [])
+                    self.assertEqual(list(tasks.db.iterdump()), before)
 
 
 class Questions(Base):
@@ -499,6 +556,12 @@ class TaskCheck(Base):
 
 class ControlRoomApi(PipelineApi):
     """Over HTTP with a fake herdr: answers go to the SAME task Claude session, never a new one."""
+    def enable_full_budget_hold(self):
+        self.daemon.budget_holds_on = True
+        self.tickets.add_budget_change("jay", "hq", "settings", settings())
+        use(self.tickets.db, time.time(), 100)
+        self.assertEqual(self.daemon.budget_level("samvision"), 100)
+
     def task_agent(self, status="idle"):
         self.fake.add_agent("w7:p1", "/srv/server/apps/samvisionai", name="sv-056", status=status)
         self.client.portal.call(self.daemon.resync, "test")
@@ -573,8 +636,12 @@ class ControlRoomApi(PipelineApi):
                 {"answers": [{"id": q["id"], "answer": "XLSX"}]}), headers=dict(JSON, **self.dev())).json()
             self.assertEqual((out["complete"], out["delivered"], out["deliveredTo"]), (True, True, "lead"), out)
             msgs = self.daemon.chat.history("samvision")
-            self.assertEqual(len(msgs), 1)
-            self.assertEqual((msgs[0]["side"], msgs[0]["ref"], msgs[0]["via"]), ("jay", "SV-056", "app"))
+            # CC-092: ccd first posts the ticket's question message in Messages (side lead, ref questions:SV-056); Jay's
+            # answer is the message after it.
+            self.assertEqual(len(msgs), 2)
+            self.assertEqual((msgs[0]["side"], msgs[0]["ref"]), ("lead", "questions:SV-056"))
+            self.assertEqual((msgs[1]["side"], msgs[1]["ref"], msgs[1]["via"]), ("jay", "SV-056", "app"))
+            msgs = msgs[1:]
             self.assertIn("1. XLSX", msgs[0]["text"])
             self.assertNotIn("Format?", msgs[0]["text"])                           # agent text never as Jay's words
             self.assertIn("pipeline_cli work SV-056", msgs[0]["text"])
@@ -1039,9 +1106,110 @@ class ControlRoomApi(PipelineApi):
                              content=json.dumps({"env": "live", "what": "second", "verification": "verifier pass"}))
         self.assertEqual(r.status_code, 200, r.text)
 
+    def test_c4_steps_remain_available_during_a_full_budget_hold(self):
+        from .helpers import make_proof
+
+        self.tickets.create("samvision", "Feature", number=56, description="Improve the results", priority="HIGH")
+        intake = self.step("intake", {"size": "standard", "criteria": ["Show the results"]})
+        self.assertEqual(intake.status_code, 200, intake.text)
+        self.tickets.create("samvision", "Concurrent task", number=57, status="IN_PROGRESS")
+        self.tickets.create("samvision", "Unhealthy preview", number=58, status="VERIFYING")
+        self.tickets.create("samvision", "Slack-approved release", number=59, status="VERIFYING")
+        self.enable_full_budget_hold()
+        dev = dict(JSON, **self.dev())
+        agent = dict(JSON, **{"x-ccd-actor": "agent:coordinator"})
+        head = "94" * 20
+        start = {"branch": "SV-056-feature", "worktree": "/srv/server/worktrees/sv/SV-056"}
+
+        def check_steps(cases, key="SV-056"):
+            for op, body, actor in cases:
+                with self.subTest(step=op):
+                    response = self.post(f"/api/tasks/{key}/work/{op}", body, dict(agent, **{"x-ccd-actor": actor}))
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertNotIn("needsApproval", response.json())
+
+        check_steps((
+            ("plan", {"plan": {"summary": "Show the results"}, "session": "inv-1"}, "agent:planner"),
+            ("plan-review", {"verdict": "APPROVE", "note": "ok", "session": "tr-1"}, "agent:tech-reviewer"),
+        ))
+        with self.subTest(step="start"):
+            response = self.step("start", start)
+            self.assertEqual(response.status_code, 409, response.text)
+            self.assertIn("Budget hold", response.json()["error"])
+            self.assertEqual(self.status(), "READY_TO_IMPLEMENT")
+        # An owner start lets the fixture reach the later stages without granting the agent a budget exception.
+        response = self.step("start", start, "jay")
+        self.assertEqual(response.status_code, 200, response.text)
+        check_steps((
+            ("link", {"pr": f"{registry.github_of('samvision')}#156"}, "agent:coordinator"),
+        ))
+        self.at_head(head)
+        self.poll()
+        check_steps((
+            ("user-check", {"result": "pass", "head": head, "note": "Tried it", "session": "ur-1",
+                            "criteria": ["c1=pass:Opened the results view and saw all three fixture rows."],
+                            "proof": make_proof(self.daemon.pipeline.evidence_root, "samvision", self.key, head)},
+             "agent:user-reviewer"),
+            ("review", {"verdict": "APPROVE", "head": head, "session": "cr-1"}, "agent:reviewer"),
+        ))
+        with self.subTest(step="merge"):
+            response = self.post("/api/jay/merge", {"project": "samvision", "items": [{"key": self.key, "head": head}]}, dev)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual([item["key"] for item in response.json()["merging"]], [self.key])
+            self.assertEqual(response.json()["errors"], [])
+        self.gh.data["samvision"]["prs"] = []
+        self.gh.data["samvision"]["merged"] = [{"number": 156, "title": "SV-056: Feature", "url": "u",
+                                                "baseRefName": "main", "headRefOid": head,
+                                                "mergedAt": "2026-10-03T00:00:00Z",
+                                                "mergeCommit": {"oid": "f" * 40}}]
+        self.poll()
+        check_steps((
+            ("deploy-request", {"env": "live", "what": "Feature", "verification": "Check health"}, "agent:coordinator"),
+        ))
+        with self.subTest(step="go-live"):
+            response = self.post("/api/jay/go-live", {"project": "samvision", "keys": [self.key]}, dev)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["approved"], [self.key])
+            self.assertEqual(response.json()["errors"], [])
+        check_steps((
+            ("deployed", {"env": "live", "result": "pass", "evidence": "Health check passed"}, "agent:coordinator"),
+            ("verify", {"result": "pass", "evidence": "Results rendered"}, "agent:verifier"),
+            ("close", {"note": "Verified the results after deploy"}, "agent:coordinator"),
+        ))
+        check_steps((
+            ("handoff", {"done": "Investigated", "next": "Review the evidence"}, "agent:coordinator"),
+            ("ask", {"questions": ["Which output format?"]}, "agent:coordinator"),
+            ("reply", {"text": "The preview also supports CSV."}, "agent:coordinator"),
+            ("evidence", {"kind": "test", "ref": "unit suite"}, "agent:implementer"),
+            ("writer", {"owner": "codex"}, "agent:implementer"),
+            ("stale", {"reason": "The feature supersedes this task"}, "agent:coordinator"),
+            ("block", {"reason": "Waiting for the output format"}, "agent:coordinator"),
+        ), key="SV-057")
+        check_steps((
+            ("deploy-request", {"env": "live", "what": "Release", "verification": "Check health"}, "agent:coordinator"),
+        ), key="SV-059")
+        # Deploy-plan is only available after an approval from Slack, so seed that approval on a separate ticket.
+        self.client.portal.call(self.daemon.pipeline.confirm, "SV-059", "deploy", "jay", "slack")
+        check_steps((
+            ("deploy-plan", {"summary": "Restart the service and check health."}, "agent:coordinator"),
+        ), key="SV-059")
+        with self.subTest(step="rollback"):
+            # Rollback is a safety kind. ccd records the failed deployment and restored health as evidence.
+            self.assertTrue(budgets.would_start({"kind": "rollback", "project": "samvision", "billable": True},
+                                               {("company", "*")})["start"])
+            response = self.post("/api/tasks/SV-058/work/deploy-request",
+                                 {"env": "preview", "what": "Preview", "verification": "Check health"}, agent)
+            self.assertEqual(response.status_code, 200, response.text)
+            response = self.post("/api/tasks/SV-058/work/deployed",
+                                 {"env": "preview", "result": "fail", "evidence": "Rolled back and restored health"}, agent)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["status"], "BLOCKED")
+        self.assertFalse(any(event["kind"] == "budget.over_budget_press" for event in self.store.since(0)))
+
     def test_go_live_approves_pending_live_deploys_and_asks_only_for_a_prepared_deploy(self):
         self.night()
         self.ticket("VERIFYING")
+        self.enable_full_budget_hold()
         self.step("deploy-request", {"env": "live", "what": "valuation v2", "verification": "verifier pass"})
         self.assertEqual(self.get("/api/tasks/SV-056/work").json()["gate"], "deploy")
         body = json.dumps({"project": "samvision"})
@@ -1068,6 +1236,7 @@ class ControlRoomApi(PipelineApi):
 
     def test_ticket_deploy_gate_approval_asks_claude_to_prepare_and_wait_for_jay_in_the_pane(self):
         self.ticket("VERIFYING")
+        self.enable_full_budget_hold()
         self.step("deploy-request", {"env": "live", "what": "valuation v2", "verification": "verifier pass"})
         self.task_agent()
         self.assertEqual(self.get("/api/tasks/SV-056/work").json()["gate"], "deploy")
@@ -1313,6 +1482,7 @@ class ControlRoomApi(PipelineApi):
         a = self.ready_pr(130, 80, "a1" * 20)
         self.tickets.relate(a, "blocked_by", b, "jay")                               # b must go first anyway
         c = self.ready_pr(129, 79, "c1" * 20)
+        self.enable_full_budget_hold()
         for k in (a, b, c):
             self.assertEqual(self.tickets.get(k)["status"], "READY_TO_MERGE")
             self.assertEqual(self.get(f"/api/tasks/{k}/work").json()["gate"], "merge")   # SamVision: Jay merges

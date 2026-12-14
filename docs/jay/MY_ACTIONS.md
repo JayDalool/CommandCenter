@@ -3,6 +3,12 @@
 Steps only Jay can do. Newest first. Delete a line when it's done.
 
 - [ ] CC-114 · After Go Live: send a new test DM, reply in its thread, see the acknowledgment · docs/runbooks/slack-and-ntfy.md
+- [ ] CC-093 · Issue scoped GYST and Command Center lead tokens · docs/API.md
+- [ ] CC-086 · After the backend and screens both ship, set `"budget_holds": true` in ccd's `config.json` and restart ccd to enable weekly holds.
+- [ ] CC-104 · Before deploy: update jay-dev reviewer seats to use --proof · https://github.com/JayDalool/CommandCenter/blob/main/docs/flow/seats/user-reviewer.md
+- [ ] CC-128 · Switch on Automatic deploy records in HQ Settings, when ready · docs/runbooks/auto-deploy-policy.md
+- [ ] CC-122 · Check /#/qc on phone and desktop after deploy f3b0d4e · https://github.com/JayDalool/CommandCenter/pull/183
+- [ ] CC-114 · Live Slack checks c1, c4, c6 after deploy f3b0d4e · https://github.com/JayDalool/CommandCenter/blob/main/docs/runbooks/slack-and-ntfy.md
 - [ ] CC-105 · 1/7 Before deploy: check checkout .git/config; no zaylolabs config entry · docs/runbooks/zaylolabs-onboarding.md
 - [ ] CC-105 · 2/7 Say whether a push to main deploys the website · docs/runbooks/zaylolabs-onboarding.md
 - [ ] CC-105 · 3/7 After deploy: check the checkout, add config entry, restart · docs/runbooks/zaylolabs-onboarding.md

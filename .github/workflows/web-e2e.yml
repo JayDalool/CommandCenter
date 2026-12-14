@@ -4,6 +4,7 @@ name: web-e2e
 # runner. Read-only, no secrets. Every route must load clean in Dark and Light, and on a pull request every screen
 # must look exactly as it does on the base branch. See web/app/e2e/README.md.
 on:
+  workflow_dispatch:
   pull_request:
     branches: [main]
     # labeled/unlabeled: adding or removing classic-ui-change re-runs this check (only this workflow, never ci.yml).
@@ -16,8 +17,9 @@ on:
 permissions:
   contents: read
 
+# Manual runs get their own group: a dispatch on main must never cancel main's push-to-main run (CC-134, Jay-approved).
 concurrency:
-  group: web-e2e-${{ github.ref }}
+  group: ${{ github.event_name == 'workflow_dispatch' && format('web-e2e-manual-{0}', github.run_id) || format('web-e2e-{0}', github.ref) }}
   cancel-in-progress: true
 
 jobs:
@@ -44,7 +46,9 @@ jobs:
       - run: npx playwright install --with-deps --only-shell chromium
       - run: npm run build
       - name: every route loads clean
-        run: npm run test:e2e -- --grep-invert @parity
+        env:
+          PLAYWRIGHT_HTML_OPEN: "never"
+        run: npm run test:e2e -- --grep-invert @parity ${{ github.event_name == 'workflow_dispatch' && '--reporter=list' || '' }}
 
       - name: build the base branch
         if: github.event_name == 'pull_request'

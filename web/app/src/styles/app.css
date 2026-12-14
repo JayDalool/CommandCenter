@@ -300,6 +300,13 @@ tr:focus-visible, .row-btn:focus-visible { outline-offset: -2px; }
 .dialog-head { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
 .dialog-body { padding: 14px; display: grid; gap: 10px; }
 .dialog-foot { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--line); background: var(--surface-2); }
+/* CC-157: a dialog taller than the window scrolled nowhere (the scrim is fixed, so the page cannot move it) and Go Live
+   could not be approved on a phone. Cap the dialog, keep head and foot in view, scroll the body. Scoped to
+   .dialog > .dialog-body: Connect reuses .dialog-body outside a dialog, and the palette and Search scrims stay as they are. */
+.dialog { display: flex; flex-direction: column; max-height: calc(88vh - 12px); max-height: calc(100dvh - 12vh - 12px); }
+.dialog > .dialog-head, .dialog > .dialog-foot { flex: none; }
+.dialog > .dialog-body { min-height: 0; overflow-y: auto; overscroll-behavior: contain; grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
+.dialog-head .panel-title { white-space: normal; min-width: 0; overflow-wrap: anywhere; }
 
 .palette { width: min(640px, 92vw); background: var(--surface); border-radius: var(--radius-lg); box-shadow: var(--shadow-pop); overflow: hidden; }
 .palette-input { display: flex; align-items: center; gap: 10px; padding: 0 14px; border-bottom: 1px solid var(--line); }

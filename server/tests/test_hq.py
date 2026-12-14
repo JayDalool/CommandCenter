@@ -331,6 +331,15 @@ class Briefing(HqBase):
         self.assertIs(body["quiet"], False)
         self.assertEqual(body["totals"]["merged"], 1)
 
+    def test_briefing_highlights_lead_replies_and_omit_ccd_relays(self):
+        for author in ("ccd", "agent:lead-commandcenter"):
+            self.daemon._event("chat", "chat.reply", f"{author} replied", project="commandcenter",
+                               data={"author": author})
+        projects = self.get("/api/briefing").json()["projects"]
+        project = next(p for p in projects if p["key"] == "commandcenter")
+        replies = [h["text"] for h in project["highlights"] if h["kind"] == "chat.reply"]
+        self.assertEqual(replies, ["agent:lead-commandcenter replied"])
+
     def test_highlights_are_at_most_eight(self):
         for i in range(12):
             self.daemon._event("github", "pr.opened", f"PR #{i} opened", project="gyst", ref=f"#{i}",

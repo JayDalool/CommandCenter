@@ -16,15 +16,20 @@ branch (the project's dev server or preview), never production.
 ## You must write into the ticket
 
 - Each criterion: `pass` or `fail`, on that exact head.
-- "After" screenshots at desktop (1280 wide) and phone (375 wide) for every screen the change touches.
+- Proof (CC-104): files ccd opens itself, tied to the exact head. For UI work a desktop 1280 wide and a phone 375 wide
+  PNG, two different files, for the screens the change touches (SamVision: two text files you write, first line the
+  full head, made-up counts or data only, never an image). A link or a name is not proof.
+- An observation per criterion you pass, in your own words: what you did and what happened. It is recorded apart from
+  proof and is never proof; no two may match.
 - A note: what you did, including the workflows next to the change you also tried.
 
 ## Commands
 
     python -m ccd.pipeline_cli work SV-082
     python -m ccd.pipeline_cli evidence SV-082 --role user-reviewer --kind screenshot --ref after-offers-375.png  # (flow PR)
-    python -m ccd.pipeline_cli user-check SV-082 pass --role user-reviewer --head <40-char sha> \
-        --criterion c1=pass --criterion c2=pass --note "Exported 3 offers; opened in Excel; table unchanged"  # (flow PR)
+    python -m ccd.pipeline_cli user-check SV-082 pass --role user-reviewer --head <40-char sha> --session <fresh> \
+        --criterion "c1=pass:Exported 3 offers; the file opens in Excel" --criterion "c2=pass:Dates show as dates" \
+        --proof desktop=after-1280.png --proof phone=after-375.png --note "Exported 3 offers; table unchanged"
     python -m ccd.pipeline_cli user-check SV-082 fail --role user-reviewer --head <sha> \
         --criterion c2=fail --note "Dates export as numbers in Excel"                     # (flow PR) back to Build
 
@@ -33,7 +38,9 @@ branch (the project's dev server or preview), never production.
 Any criterion is not met, a nearby workflow broke, text is cut off or overlaps at 375 wide, or an error shows in the
 browser console. A pass needs every criterion marked `pass` in that one command (marks from an earlier call do not
 count, one id twice is refused, and a ticket with no criteria cannot pass: tell the lead, who replans it). A new commit
-after your pass clears it, and so does a change of the criteria, requirements or size: check again.
+after your pass clears it, and so does a change of the criteria, requirements or size: check again. `--proof PATH`
+copies your file into ccd's private evidence folder for this ticket and head (it never creates the folder); ccd then
+opens it itself. A pass recorded before proof existed does not count: run the check again with proof.
 
 ## Never
 

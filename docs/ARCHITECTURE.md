@@ -410,7 +410,7 @@ Only facts decide a tick: report status, the coordinator's herdr status, ticket 
 (`Daemon._activity`) and the clock. With herdr down only "complete" and the cutoff can act. `pipeline.Pipeline.held`
 (Jay-first rule) follows direct `blocks` relations only.
 
-scripts/go-live.sh deploys origin/main only (CC-030); another branch needs `--branch <name> --i-know`, and `--dry-run` prints the target without changing anything.
+scripts/go-live.sh deploys origin/main only (CC-030); another branch needs `--branch <name> --i-know`, and `--dry-run` prints the target without changing anything. CC-129: before any change, the gate `server/ccd/ci_gate.py` refuses unless main's CI is a green backend+web pair on the exact sha being deployed; `--i-know` does not skip it, and the switch fast-forwards to the checked sha only.
 ### Auto-merge of reviewed low-risk PRs (CC-025, ADR 0007)
 
 ```text

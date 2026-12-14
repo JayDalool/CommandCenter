@@ -375,7 +375,8 @@ export interface TicketWork {
   stages: { stage: PipelineStage; state: "done" | "active" | "blocked" | "todo" }[];
   plan: { summary?: string; requirements?: string[]; approach?: string; affected?: string[]; risk?: string; tests?: string[]; questions?: string[] };
   planState: "none" | "proposed" | "accepted";
-  policy: { plan: "auto" | "owner"; planReasons: string[]; merge: string; ui: boolean; deploy: boolean };
+  /** `tiers`: the project has approval tiers (CC-082: GYST and Command Center); absent from an older ccd. */
+  policy: { plan: "auto" | "owner"; planReasons: string[]; merge: string; ui: boolean; deploy: boolean; tiers?: boolean };
   gate: PipelineGate | null; gateReason: string | null; confirmed: string[];
   branch: string | null; worktree: string | null; prs: string[];
   roles: Record<string, { model: string | null; session: string | null; at: number }>;
@@ -402,6 +403,8 @@ export interface TicketWork {
   size?: TicketSize | null;
   requirements?: string[];
   criteria?: Criterion[];
+  /** The latest technical review; `tier` and `tierReason` only on a project with approval tiers (CC-082). */
+  planReview?: { verdict: "APPROVE" | "SEND_BACK"; tier?: 1 | 2; tierReason?: string } | null;
   flow?: TicketFlow;
   handoffs?: Handoff[];
   closing?: { note: string; by: string; at: number } | null;
@@ -764,7 +767,11 @@ export interface ReleaseWindow { weekday: number; time: string; tz: string; next
  *  noon on a release day, or the window's start when it opens before noon. A change merged by then goes out in that
  *  day's window. Once it has passed it is next week's, while `window.next` is still this week's window until that
  *  has ended. */
-export interface ReleaseState { window: ReleaseWindow; cutoff: number; projects: Record<string, { live: boolean }> }
+/** CC-128: Jay's standing auto-deploy policy, present on commandcenter only. `on` is the effective state (a record that
+ *  is not valid reads as off, and `invalid` says why); `auditId` is the signed audit row that turned it on;
+ *  `available` is false when ccd has no developer gate to sign with. */
+export interface AutoDeployState { on: boolean; auditId: number | null; invalid: string | null; available: boolean }
+export interface ReleaseState { window: ReleaseWindow; cutoff: number; projects: Record<string, { live: boolean; autoDeploy?: AutoDeployState }> }
 /** Work mode for one project (GET /api/work-mode, ccd/workmode.py), in epoch seconds. `why` is ccd's last reason for
  *  sending its idle lead nothing (or "reminded"); `next` the ticket keys a reminder would name, in its order. */
 export interface WorkModeProject {
@@ -783,3 +790,15 @@ export interface DevDevice {
   id: string; label: string; kind: "plain" | "ssh" | "remember"; remembered: boolean;
   createdAt: number; lastUsedAt: number; expiresAt: number; current: boolean;
 }
+
+/** One HQ QC card (CC-122): a feature shipped to live, with Jay's latest pass or fail. */
+export interface QcCard {
+  key: string; title: string; version: string;
+  link: string;        // the feature's UI_TESTS link ("#/..."), or the ticket when there is none
+  ticketLink: string;  // "#/tasks/KEY"
+  changed: string; shippedAt: string; releaseNote: string; uiLink: string;
+  steps: string; expected: string;
+  evidence: { userCheck: string; screenshots: string[] };
+  result: "open" | "pass" | "fail"; note: string; sent: boolean; closed: boolean;
+}
+export interface QcState { live: { stamp: string | null; sha: string | null }; cards: QcCard[] }

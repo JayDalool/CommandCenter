@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # go-live.sh — switch the LIVE Command Center (127.0.0.1:7777) to origin/main, safely, in one step.
 #
-#   scripts/go-live.sh [--dry-run] [--branch <name> --i-know]
+#   scripts/go-live.sh [--dry-run] [--branch <name> --i-know] [--launch-id <32 hex>]
 #
 #   scripts/go-live.sh --dry-run                  # print the target sha, the new commits and the rollback runbook; change nothing
 #   scripts/go-live.sh                            # deploy origin/main
 #   scripts/go-live.sh --branch <name> --i-know   # emergency only: deploy another branch
+#   scripts/go-live.sh --launch-id <id>           # CC-128: the one-time ID ccd put in the Go Live message; optional. It only
+#                                                 # lets ccd match this release to that press; it is no permission to deploy
 #   CC_REPO=/srv/server/repos/CommandCenter bash go-live.sh   # run a copy fetched from the branch
 #
 # main is the reviewed release line. Any other branch is unreviewed and needs --branch <name> --i-know.
@@ -15,6 +17,8 @@
 #   2. fetches, prints the target sha, the new commits and the commits leaving live (live = the commit named by
 #      the UI release ccd serves, else HEAD), and refuses if the local branch has diverged
 #      (--dry-run stops here and writes nothing)
+#      CC-129: then the CI gate (server/ccd/ci_gate.py) refuses unless main's CI is a green backend+web pair on
+#      that exact sha; --i-know does not skip it. The switch fast-forwards to that sha and nothing else.
 #   3. backs up tasks.db with SQLite's backup API (~/command-center/backups/tasks.db.pre-<branch>-<stamp>;
 #      CCD_BACKUP_DIR names another absolute folder for a rehearsal)
 #   4. frees the branch if another worktree (e.g. ~/cc-preview) has it checked out (that worktree is
@@ -24,7 +28,8 @@
 #      Windows launcher offered under Settings → Desktop app
 #   7. links Claude's /night-shift and /ui-test skills into ~/.claude/skills and sets the AskUserQuestion hook in
 #      ~/.claude/settings.json (scripts/install-claude-commands.sh)
-#   8. restarts ccd (which applies any additive tasks.db migration)
+#   8. leaves ccd the launch context (CC-128, server/ccd/launch_context.py), then restarts ccd (which applies any
+#      additive tasks.db migration)
 #   9. runs the release check (server/ccd/release_check.py) for about 3 minutes in this pane (CC-063): it changes
 #      nothing. Healthy: one line, exit 0. Not healthy: it alerts Jay in Messages and here, linking the rollback
 #      runbook, and go-live exits non-zero (3 failed, 2 the check could not run or gave a code it
@@ -35,16 +40,23 @@
 set -Eeuo pipefail
 
 usage() {
-  echo "usage: go-live.sh [--dry-run] [--branch <name> --i-know]   (default branch: main, the reviewed release line)" >&2
+  echo "usage: go-live.sh [--dry-run] [--branch <name> --i-know] [--launch-id <32 hex>]   (default branch: main, the reviewed release line)" >&2
   exit 2
 }
 BRANCH=main
 DRY_RUN=0
 I_KNOW=0
+LAUNCH_ID=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
     --i-know) I_KNOW=1 ;;
+    --launch-id)
+      # CC-128: exactly what ccd issues (32 lowercase hex); anything else is a usage error before anything changes.
+      [ $# -ge 2 ] || usage
+      [[ "$2" =~ ^[0-9a-f]{32}$ ]] || usage
+      LAUNCH_ID="$2"
+      shift ;;
     --branch)
       [ $# -ge 2 ] || usage
       case "$2" in ""|-*) usage ;; esac
@@ -153,6 +165,14 @@ if git show-ref -q --verify "refs/heads/$BRANCH" && ! git merge-base --is-ancest
   exit 1
 fi
 
+# CC-129: deploy only what main's CI says is green on this exact sha. The gate runs for every branch (a
+# non-main branch never has a main CI run, so --i-know cannot get it past the gate), before the dry-run exit, so a
+# dry run gives the same verdict a real run would. It is read-only; see server/ccd/ci_gate.py.
+if ! python3 -I "$REPO/server/ccd/ci_gate.py" --sha "$TARGET"; then
+  echo "go-live: main CI is not green on ${TARGET:0:12} (nothing was changed)" >&2
+  exit 1
+fi
+
 if [ "$DRY_RUN" = 1 ]; then
   echo
   echo "Rollback would be:"
@@ -209,9 +229,15 @@ trap on_err ERR
 echo "== switch to $BRANCH"
 if git show-ref -q --verify "refs/heads/$BRANCH"; then
   git switch -q "$BRANCH"
-  git merge -q --ff-only "origin/$BRANCH"
+  # CC-129: fast-forward to the sha the gate checked, not to whatever origin/$BRANCH says by now.
+  git merge -q --ff-only "$TARGET"
 else
   git switch -q -c "$BRANCH" --track "origin/$BRANCH"
+  git merge -q --ff-only "$TARGET"
+fi
+if [ "$(git rev-parse HEAD)" != "$TARGET" ]; then
+  echo "go-live: the checkout is not at the checked sha ${TARGET:0:12} (nothing was deployed)" >&2
+  exit 1
 fi
 echo "   now at $(git rev-parse --short HEAD)"
 
@@ -242,6 +268,33 @@ fi
 STEP="Claude skills"
 echo "== Claude skills (/night-shift, /ui-test) and the AskUserQuestion hook"
 scripts/install-claude-commands.sh | sed 's/^/   /'
+
+STEP="launch context"
+# CC-128: tell ccd which release this restart is, for every branch (a branch release replaces a main one, so an old main
+# context never outlives it). ccd's auto-deploy policy reads it once at startup and also needs Jay's audited Go Live
+# press; a missing context only means no automatic records, so a failure here never stops the release.
+# The helper is bounded on its own (LAUNCH_CONTEXT_TIMEOUT, default 10 s): a writer that stalls takes the same path as
+# a missing helper, so the restart and the release check still run (Codex review P1). The warning is best effort too:
+# with stderr closed an unguarded echo would fire the ERR trap before the restart (P2).
+# GNU timeout treats 0 as "no limit", so the override must be a plain positive whole number of seconds (at most 120);
+# anything else falls back to 10 (Codex review of c615b11, P2).
+LC_TIMEOUT="${LAUNCH_CONTEXT_TIMEOUT:-10}"
+case "$LC_TIMEOUT" in
+  *[!0-9]*) LC_TIMEOUT="" ;;
+  # Bound the normalized digits before numeric comparison. Bash can wrap a huge decimal into 1..120 (CC-128).
+  *) LC_TIMEOUT="${LC_TIMEOUT#"${LC_TIMEOUT%%[!0]*}"}" ;;
+esac
+if [ -z "$LC_TIMEOUT" ] || [ "${#LC_TIMEOUT}" -gt 3 ] || [ "$LC_TIMEOUT" -gt 120 ]; then
+  LC_TIMEOUT=10
+  echo "go-live: invalid LAUNCH_CONTEXT_TIMEOUT; using 10 seconds" >&2 || true
+fi
+LC_LAUNCH=()
+[ -z "$LAUNCH_ID" ] || LC_LAUNCH=(--launch "$LAUNCH_ID")
+timeout -k 2 "$LC_TIMEOUT" python3 -I "$REPO/server/ccd/launch_context.py" \
+    --file "$DEPLOY_DIR/launch-context.json" --branch "$BRANCH" \
+    --to "$(git rev-parse HEAD)" --from "$PREV_SHA" --web "$(basename "$NEW_LINK")" ${LC_LAUNCH[@]+"${LC_LAUNCH[@]}"} \
+  || { rm -f "$DEPLOY_DIR/launch-context.json" 2>/dev/null || true
+       echo "go-live: the launch context was not written; no automatic deploy records for this release" >&2 || true; }
 
 STEP="restart ccd"
 echo "== restart ccd"

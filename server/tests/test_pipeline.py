@@ -37,6 +37,15 @@ class Base(unittest.TestCase):
         return {"ref": "JayDalool/SamVisionAI#1", "head": head, "ciGreen": green, "draft": draft}
 
 
+class MessagesApproval(Base):
+    def test_pipeline_refuses_shipping_missing_plan_digest_and_urgent_approval(self):
+        for gate, extra in (("deploy", {}), ("merge", {}), ("plan", {}),
+                            ("plan", {"plan_digest_seen": "digest", "urgent": True})):
+            with self.subTest(gate=gate, extra=extra), self.assertRaises(TaskError) as exc:
+                self.pl.confirm(self.ticket(), gate, "jay", via="messages", **extra)
+            self.assertEqual(exc.exception.status, 403)
+
+
 class Triage(Base):
     """CC-076 (c20, c8): a blocked ticket names its next step and owner, or the lead triages it today."""
 
