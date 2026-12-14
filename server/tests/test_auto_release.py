@@ -653,6 +653,25 @@ class Hold(Base):
                 self.assertEqual(self.store.db.execute("SELECT value FROM kv WHERE key=?",
                                                        ("auto_release:commandcenter",)).fetchone()[0], raw)  # not overwritten
 
+    def test_a_stored_row_the_reader_drops_makes_the_ledger_unreadable_and_is_never_written_over(self):
+        """A decision row with an infinite window, or a row that is not an object, is dropped by the row filter; that
+        must read as unreadable, not as an empty ledger that the next tick records over."""
+        good = '{"phase": "decision", "window": %s, "at": 1, "eligible": true, "blockers": [], "items": []}' % W
+        for name, raw in (("infinite window", '{"rows": [{"phase": "decision", "window": Infinity}], "hold": null}'),
+                          ("non-object row", '{"rows": [42, %s], "hold": null}' % good)):
+            with self.subTest(name):
+                self.setUp()
+                self.ready()
+                self.store.db.execute("INSERT OR REPLACE INTO kv(key, value, at) VALUES (?,?,0)",
+                                      ("auto_release:commandcenter", raw))
+                self.assertTrue(self.ar.ledger("commandcenter")["unreadable"])
+                self.tick(DUE + 60)
+                out = self.ar.public(["commandcenter"])["projects"]["commandcenter"]
+                self.assertTrue(out["unreadable"])
+                self.assertIsNone(out["wouldRelease"])
+                self.assertEqual(self.store.db.execute("SELECT value FROM kv WHERE key=?",
+                                                       ("auto_release:commandcenter",)).fetchone()[0], raw)
+
     def test_a_readable_ledger_says_not_unreadable(self):
         self.ready()
         self.tick(DUE + 60)

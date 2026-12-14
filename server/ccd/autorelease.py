@@ -375,8 +375,11 @@ class AutoRelease:
             rows = []
         elif not isinstance(rows, list):
             rows, bad = [], True
-        rows = [r for r in rows if isinstance(r, dict) and isinstance(r.get("phase"), str)
+        kept = [r for r in rows if isinstance(r, dict) and isinstance(r.get("phase"), str)
                 and (r["phase"] != "decision" or read_time(r.get("window"), now=float("inf")) is not None)]
+        if len(kept) != len(rows):      # a stored row the filter drops is unreadable, not absent: never write over it
+            bad = True
+        rows = kept
         rows, cleaned = self._clean(rows)
         bad = bad or cleaned
         hold = led.get("hold")
