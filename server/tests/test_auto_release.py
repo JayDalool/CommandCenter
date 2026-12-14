@@ -990,7 +990,8 @@ class HttpGet(ApiBase):
         self.assertEqual(set(body), {"window", "cutoff", "projects", "autoRelease"})
         self.assertEqual(set(body["window"]), {"weekday", "time", "tz", "next", "hours"})
         self.assertEqual(body["window"]["weekday"], 3)
-        self.assertTrue(all(set(v) == {"live"} for v in body["projects"].values()))
+        # CC-128 adds autoDeploy to commandcenter alone; the other projects keep just "live".
+        self.assertTrue(all(set(v) - {"autoDeploy"} == {"live"} for v in body["projects"].values()))
         a = body["autoRelease"]
         self.assertEqual((a["mode"], a["stopped"], sorted(a["projects"])), ("off", None, ["commandcenter", "gyst"]))
         cc = a["projects"]["commandcenter"]
