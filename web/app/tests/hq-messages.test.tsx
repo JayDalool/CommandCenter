@@ -99,6 +99,31 @@ describe("Messages", () => {
     expect(msg).not.toHaveTextContent("lead,");
   });
 
+  it("a ccd question message has an Answer button that binds the reply to it; Cancel drops it; other rows have none", async () => {
+    load();
+    vi.mocked(app.api.chatHistory).mockResolvedValue({ conversation: "samvision", lead: lead(), messages: [
+      MSGS[1],
+      { ...MSGS[0], id: 8, side: "lead", author: "ccd", via: "cli", seenAt: null, files: [], ref: null, text: "Estimate: 80% of budget." },
+      { ...MSGS[0], id: 9, side: "lead", author: "ccd", via: "cli", seenAt: null, files: [], ref: "questions:SV-12", text: "SV-12 has 1 open question." }] });
+    const sent: ChatMessage = { ...MSGS[0], id: 10, text: "1. b", seenAt: null, replyTo: 9 };
+    const send = vi.spyOn(app.api, "chatSend").mockResolvedValue({ ok: true, message: sent, delivery: "queued" });
+    const c = await show("#/messages?c=samvision");
+    const buttons = within(c).getAllByRole("button", { name: /^Answer / });
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0]).toHaveAccessibleName("Answer SV-12's questions");
+    const box = within(c).getByRole("textbox", { name: "Message the SamVision lead" });
+    await act(async () => { fireEvent.click(buttons[0]); });
+    expect(c).toHaveTextContent("Answering SV-12's questions");
+    expect(box).toHaveFocus();
+    await act(async () => { fireEvent.click(within(c).getByRole("button", { name: "Cancel" })); });
+    expect(c).not.toHaveTextContent("Answering SV-12");
+    await act(async () => { fireEvent.click(buttons[0]); });
+    fireEvent.change(box, { target: { value: "1. b" } });
+    await act(async () => { fireEvent.keyDown(box, { key: "Enter" }); });
+    expect(send).toHaveBeenCalledWith("samvision", "1. b", [], 9);
+    expect(c).not.toHaveTextContent("Answering SV-12");
+  });
+
   it("the open conversation shows who it is with, and a line for each new day", async () => {
     load();
     // 2026-10-27 15:00 UTC is "now": one message two days before, two yesterday, two today

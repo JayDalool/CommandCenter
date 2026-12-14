@@ -603,6 +603,15 @@ Jay talks to the CTO and each project lead in HQ's Messages (docs/API.md, Messag
   characters). Downloads are `application/octet-stream` + `attachment` + `Content-Security-Policy: sandbox`. HQ shows
   an image by fetching its bytes and making a `blob:` of the stored image type; the UI's CSP gains `img-src blob:`
   for that, and nothing else. Markdown is shown as plain text, never rendered as HTML.
+- **Answering a ticket's questions from Messages (CC-092).** ccd posts the open questions of a ticket in Jay's own
+  projects as one lead-side `ccd` row (ref `questions:KEY`) and records that row's id in ccd.db kv `chat:questions`,
+  which no route writes. A reply counts as Jay's answer only when it replies to such a row (row and record agree on
+  key, conversation and a digest of the question text), carries Developer Unlock for Jay, the project is still
+  own and not paused, and every recorded question is still open. It is recorded as `jay:messages` through
+  `task_answers`, which refuses task-check questions and ignores `scopeChange` for Messages. A bound reply is never an
+  approval: the bare-approve matcher is not called, and the question message says an answer approves no plan, merge or
+  deploy. ccd's replies relay nothing to Slack and never quote Jay's words. Residual: a process running as `jay` can
+  mint an unlock session or write chat.db and ccd.db directly.
 - **Starting a lead** (C7) is the one place ccd starts a Claude. Only Jay, only from Messages, only while
   `chat_start_leads` is true, never for a paused project, and never when an unidentified Claude already sits in the
   lead's folder. An enabled weekly hold asks Jay to confirm the start and records his confirmation. It runs
