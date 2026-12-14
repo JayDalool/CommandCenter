@@ -797,6 +797,18 @@ What it does **not** hold, said plainly:
   write a stored pass without a `scope` key straight into tasks.db, and it counts as a pass written before CC-116. The
   API never writes one without it.
 
+### Bare approvals (CC-083)
+
+A top-level Slack approval uses the existing Slack member and team checks for Jay. A Messages approval uses
+the existing Developer Unlock session and a Jay-side message. ccd records that proof at send time. A bare approval
+never closes a decision by itself: it only asks which ticket. "approve KEY" closes the named gate when it is still the decision Jay was shown (same gate, plan digest, since and text) and was shown before the reply. A newer question, deploy plan or unknown kind on another item does not block it. A newer lead, CTO or agent message in the same conversation, a pending relay or a failed read refuses it and lists the choices. 
+A newer lead or agent message, a pending relay or a failed read refuses a keyed approve; a bare approve only lists the decisions. `approve KEY` names its decision. A plan approval is tied to the digest of the shown plan. Merge, deploy, client projects,
+and SamVision or MFE plans are excluded from bare approvals. SamVision and MFE plan approvals use CommandCenter.
+
+Developer Unlock and these databases share the daemon's Unix-user trust boundary. A process running as Jay can
+mint a Developer Unlock session or write the chat database and notification state directly, as it can write the
+tasks database. The stored proof records what ccd verified through its normal ingress.
+
 ### Backlog requests from Messages (CC-093)
 
 A GYST or Command Center lead can file a backlog ticket from a same-project message attributed to Jay and received via

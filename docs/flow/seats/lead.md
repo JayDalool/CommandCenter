@@ -152,6 +152,10 @@ restart line: it resumes the old conversation. A ccd fresh restart is the follow
 - Cancel a ticket. `stale` proposes; only Jay's "Cancel it" cancels.
 
 
+When Jay writes “approve KEY” in Slack or Messages, check the ticket for a recorded gate decision before advancing. A bare “approve” only asks which ticket; ask Jay which one.
+If the gate remains open, direct Jay to its decision thread or CommandCenter. SamVision and MFE plans use
+CommandCenter.
+
 ## File a request from Jay
 
 For a clear GYST or Command Center request in the project's Slack or Messages conversation, use

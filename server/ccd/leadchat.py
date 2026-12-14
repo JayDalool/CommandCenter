@@ -185,17 +185,42 @@ class LeadChat:
                         data={"conversation": conv, "messageId": msg["id"], "author": actor,
                               "files": len(msg["files"])})
             return {"ok": True, "message": msg}
+        from .notify import BARE_APPROVE_RE
         self._jay_rate(conv)
         text = body.get("text") or ""
+        bare = not files and reply_to is None and isinstance(text, str) and BARE_APPROVE_RE.fullmatch(text)
         ref = chat_mod.REQUEST_SOURCE_REF if (
             verified_jay and reply_to is None and self._may_be_request(conv, text)) else None
-        msg = self._chat_add(conv, "jay", "jay", text, via="app", ref=ref, reply_to=reply_to,
-                             file_ids=files)
-        delivery = await self._chat_deliver(conv)
+        proven = actor == "jay" and verified_jay
+        msg = self._chat_add(conv, "jay", "jay", text, via="app", ref=ref, reply_to=reply_to, file_ids=files,
+                             proven=proven, seen=bool(bare and proven))
+        if bare and proven:
+            notifier = self.notifier
+            result = await notifier.match_bare_approve(text, conv, at=msg["at"], via="messages") if notifier else None
+            self._chat_ccd_reply(conv, msg, result["say"] if result else "Open Needs You in CommandCenter to approve.")
+            delivery = "handled"
+        else:
+            if bare:
+                self._chat_ccd_reply(conv, msg, "Not an approval: unlock CommandCenter on this device to approve "
+                                               "from Messages.")
+            elif files and reply_to is None and isinstance(text, str) and BARE_APPROVE_RE.fullmatch(text):
+                # CC-083 (Codex p7 1): a forwarded file never approves, keyed or bare; Jay types it himself.
+                self._chat_ccd_reply(conv, msg, "Not approved: this message forwards a file. Type approve KEY yourself.")
+            delivery = await self._chat_deliver(conv)
         self._event("chat", "chat.sent", f"Jay messaged {self.chat_lead(conv)['name']} ({delivery})",
                     project=self._proj_key(conv), data={"conversation": conv, "messageId": msg["id"],
                                                         "delivery": delivery, "files": len(msg["files"])})
         return {"ok": True, "message": msg, "delivery": delivery}
+
+    def _chat_ccd_reply(self, conv, original, text):
+        # CC-083: callers cannot claim the system author, and a system reply never enters the lead's inbox.
+        from .notify import approval_reply_parts
+        text = chat_mod.SECRET_RE.sub("[redacted]", text)
+        text = "".join(c for c in text if chat_mod.ok_text_char(c))
+        for part in approval_reply_parts(text):
+            msg = self._chat_add(conv, "lead", "ccd", part, reply_to=original["id"])
+            self._event("chat", "chat.reply", f"CommandCenter replied in Messages ({conv})", project=self._proj_key(conv),
+                        data={"conversation": conv, "messageId": msg["id"], "author": "ccd", "files": 0})
 
     def _may_be_request(self, conv, text):
         """CC-093: decided once, when the message arrives, and stored as the direct-jay ref. Refused when it is
