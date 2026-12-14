@@ -38,10 +38,20 @@ cd /srv/server/repos/CommandCenter/server
 ```
 
 Send a new test DM with this version and reply in its thread. When ccd has recorded the test DM, it acknowledges the
-reply there and passes it to no one. Use a fresh test because older test DMs may no longer have a record. A missing
-acknowledgment only means you did not see a reply from ccd. Check the inbound socket and the last outbound error,
-since posting the acknowledgment can fail after ccd received the reply. Check, in order: Settings → Slack shows "Your replies: connected"
-(`notify_cli status`, `socket`); the Slack app subscribes to the bot events `message.im` (and `message.groups` for
+reply there and passes it to no one. In a test thread every reply is only acknowledged: `305 1` and `questions` do
+nothing there, because they are not answers. Use a fresh test because older test DMs may no longer have a record.
+
+If the test post times out, Slack may still show the message, but ccd did not get a reply to record, so it keeps no
+test record for it. A reply in that thread is then ordinary chat, handled like any other forgotten DM thread (see below), with no test acknowledgment. Run
+the test again. If ccd is rolled back to a version before this one, the code does nothing special for test threads
+that were already recorded: do not rely on the acknowledgment until you have sent a fresh test.
+
+A missing acknowledgment only means you did not see a reply from ccd. ccd acknowledges nothing for a reply that is
+only a file, for an edited message, or for a reply sent while Slack is off in ccd; ccd skips them without a word.
+Otherwise check the inbound socket and the last outbound error, since posting the acknowledgment can fail after ccd
+received the reply. Check, in order: Settings → Slack and phone shows "Your replies: connected" (the other two states
+are "reconnecting", with "see Last error below" when the last error came from the socket, and "off"; also
+`notify_cli status`, `socket`); the Slack app subscribes to the bot events `message.im` (and `message.groups` for
 the private channels) and App Home → Messages Tab lets you send messages to the app; `jay_member_id` is your own
 member ID (ccd drops everyone else's messages without a word), and `team_id`, if set, is this workspace.
 
@@ -123,20 +133,20 @@ ccd reads only messages whose author is `jay_member_id`, never edits or bot mess
   Jay uses) takes the question's recommended option, and is refused on a question without one. `questions` (or
   "show me the questions") lists the open ones with their numbers: in the DM or `#cto` all of them, in a project
   channel that project's, in a ticket's thread that ticket's. Client projects' questions are never listed or
-  answered.
+  answered. These replies do nothing in a test DM's thread, which only acknowledges.
 - **A ticket's thread:** the questions step shows the questions and their options there. A bare pick (`1`,
   `recommended`) answers exactly what ccd last showed in that thread when those questions are still open; with
   several open, only `recommended` (each one's own) or a named pick. Otherwise ccd shows the open questions and
   records nothing. Everything else goes to the project's lead, tagged with the ticket; it never approves a gate.
 - **The DM itself, outside a thread:** a bare pick answers the questions DM only while that DM is ccd's latest
   top-level post there (not after a lead's reply or another item). In a DM thread ccd no longer remembers, a bare pick
-  is never answered: it goes to the CTO once, and ccd says it was not recorded as an answer. Say `questions` and use
-  the question number to answer.
+  is never answered: it goes on as chat, once. When a question is open, ccd also says it was not recorded as an
+  answer; with none open it says nothing. Say `questions` and use the question number to answer.
 - **Anything else** goes to the project's lead through Messages (`Daemon.deliver_to_lead`), and the lead's reply comes
   back in the same thread. Ordinary chat in a forgotten DM thread still goes to the CTO. Outside a thread, a project
   channel goes to its lead; `#cto` and the DM go to the CTO. When
-  that text looks like a pick (`1`, `305 1` for a question that is not open), ccd adds that it was not recorded as an
-  answer and how to record one.
+  that text looks like a pick (`1`, `305 1` for a question that is not open) and a question is open, ccd adds that it
+  was not recorded as an answer and how to record one.
 
 ## Files
 
