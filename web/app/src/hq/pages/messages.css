@@ -135,12 +135,22 @@
 :root[data-ui="hq"] .hq-chat-pending small { color: var(--hq-muted); white-space: nowrap; }
 :root[data-ui="hq"] .hq-chat-pending button { display: grid; place-items: center; padding: 2px; border: 0; background: none; color: var(--hq-muted); cursor: pointer; }
 
+/* CC-092: the Answer button under ccd's question message, and the chip above the box while a reply is bound to it.
+   Same pill and tokens as the pending-file chips; 44px tall on a phone for a touch target. */
+:root[data-ui="hq"] .hq-msg-answer { justify-self: start; margin-top: 6px; }
+:root[data-ui="hq"] .hq-chat-answering {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0; padding: 4px 6px 4px 10px;
+  border: 1px solid var(--hq-line-2); border-radius: var(--hq-r-pill); background: var(--hq-panel-2); font-size: var(--hq-fs-xs);
+}
+:root[data-ui="hq"] .hq-chat-answering .hq-btn { height: 28px; padding: 0 10px; }
+
 /* a phone: the list, or one conversation with a way back */
 @media (max-width: 760px) {
   :root[data-ui="hq"] .hq-chat { grid-template-columns: minmax(0, 1fr); height: calc(100dvh - 230px); min-height: 360px; }
   :root[data-ui="hq"] .hq-messages.has-thread .hq-hero { display: none; }
   :root[data-ui="hq"] .hq-messages.has-thread .hq-chat { height: calc(100dvh - 190px); }
   :root[data-ui="hq"] .hq-chat-box .hq-btn.is-primary { padding: 0 12px; }
+  :root[data-ui="hq"] .hq-msg-answer, :root[data-ui="hq"] .hq-chat-answering .hq-btn { min-height: 44px; }
   :root[data-ui="hq"] .hq-chat-side { border-right: 0; }
   :root[data-ui="hq"] .hq-messages.has-thread .hq-chat-side { display: none; }
   :root[data-ui="hq"] .hq-messages:not(.has-thread) .hq-chat-thread { display: none; }

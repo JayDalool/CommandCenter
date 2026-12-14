@@ -238,7 +238,7 @@ starting a lead), `ccd/chat_cli.py` (`scripts/cc-inbox`, `scripts/cc-reply`). No
 |---|---|---|
 | `GET /api/chat` | Jay | conversations: `lead` {name, state, running, idle, paused}, `unread` (lead messages Jay has not read), `waiting` (Jay's messages the lead has not read), `last`, `canStart`, `limits` |
 | `GET /api/chat/{conv}` | Jay | history, oldest first; `?before=<id>&limit=` (at most 200) |
-| `POST /api/chat/{conv}/messages` | Jay, or that conversation's lead | `{text, files?: [ids], replyTo?}`. Jay: at most 30 a minute per conversation (429). Jay: `delivery` is `nudged` (the idle lead got the fixed nudge), `queued` (busy, or a draft in its input line: ccd nudges when it is free, then reminds at most 3 times, 15 minutes apart, until it reads), `lead-offline` or `lead-paused`. An agent: stored as the lead's reply, event `chat.reply` |
+| `POST /api/chat/{conv}/messages` | Jay, or that conversation's lead | `{text, files?: [ids], replyTo?}`. Jay: at most 30 a minute per conversation (429). Jay: `delivery` is `nudged` (the idle lead got the fixed nudge), `queued` (busy, or a draft in its input line: ccd nudges when it is free, then reminds at most 3 times, 15 minutes apart, until it reads), `lead-offline` or `lead-paused`. An agent: stored as the lead's reply, event `chat.reply`. CC-092: when a ticket in one of Jay's own projects gets open questions, ccd posts one lead-side message (author `ccd`, ref `questions:KEY`, no `chat.reply`, no Slack). Jay's send with `replyTo` that message, with the Developer Unlock header, answers those questions as `jay:messages` (never an approval; the numbered, lettered and `Other:` forms are Slack's). Anything unproven, stale, with files, ending in `?` or replying to another message records nothing, and ccd answers with a `ccd` row saying why |
 | `POST /api/chat/{conv}/seen` | Jay | marks the lead's messages read (`{upTo?}`) |
 | `GET /api/chat/{conv}/inbox` | that conversation's lead | Jay's unread messages, then marked read (`?peek=1` keeps them unread) |
 | `POST /api/chat/{conv}/start` | Jay | starts the stopped lead when `config.json` sets `chat_start_leads: true` (409 otherwise). The weekly budget confirmation applies before starting a lead. The CTO conversation checks the account line. Never for a paused project, or when a Claude already sits in the lead's folder unidentified (adopt it instead) |
@@ -249,6 +249,14 @@ The nudge (`leadchat.NUDGE_TEXT`) names only the conversation and the two comman
 message id and delivery, never message text. "That conversation's lead" is the actor `agent:lead-<conv>`, or
 `agent:cto` for `cto` (what cc-inbox and cc-reply send); every other agent actor is refused (403). `GET /api/state` carries `chat: {unread}`. Slack delivery calls
 `Daemon.deliver_to_lead(conversation, text, via="slack", ref=…)`, which stores and nudges the same way and never starts a lead.
+
+CC-083 adds `proven` to stored chat messages. A Jay-side send stores `proven: 1` when the
+`X-CCD-Developer` session passes Developer Unlock. Agent sends and older rows store zero. A proven, top-level
+`approve` or `approved` with an optional ticket key and no files gets `delivery: "handled"` and a CommandCenter
+reply in the conversation. The original is stored as seen. A bare send with no ticket key never closes a decision: it only asks which ticket. "approve KEY" closes the named gate when it is still the decision Jay was shown (same gate, plan digest, since and text) and was shown before the reply. A newer question on another ticket does not block it. A newer message from a lead or agent in the same conversation does, and is refused with the choice list.
+A newer lead, CTO or agent post in scope, a pending relay or a failed read refuses a keyed approve and lists the choices; a newer question, deploy plan or unknown kind on another item does not. Without Unlock,
+the message goes to the lead and CommandCenter explains how to unlock. Merge, deploy, client-project gates, and
+SamVision or MFE plans require their dedicated approval paths.
 
 ## HQ next: milestones, briefing, project logos (contracts.md 1-3, 2026-11-13)
 
