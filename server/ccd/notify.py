@@ -46,6 +46,8 @@ with the bot or a channel the bot is in, are read; everything else is ignored. A
                 "answers"). "merge" merges that one PR at the head the DM showed, as the Merge button does. A
                 deploy takes two replies: "approve" (or "deploy") asks the agent to PREPARE; its plan comes back as
                 a new DM (deploy_go), and only "deploy" there tells it to deploy.
+                Top level, not in a thread (CC-083, Jay 2026-12-13): without a ticket key "approve" only asks which ticket;
+                "approve KEY" records.
     otherwise   the text goes to the project's lead (Daemon.deliver_to_lead, the in-app chat's store), and the
                 lead's reply comes back in the same thread.
 
@@ -122,7 +124,7 @@ POST_LIMIT = 3900   # characters of one Slack post ccd sends; longer text is cut
 # reply never confirms them.
 NO_PLAN_REPLY = frozenset({"samvision", "mfe"})
 # CC-083: the bare trigger is strict ("approve" or "approve KEY", nothing else) so a casual "ok" or a longer sentence
-# never confirms a gate; it only counts when exactly one gate was shown (match_bare_approve).
+# never confirms a gate. Without a ticket key it never records anything; it only asks which ticket (match_bare_approve).
 BARE_APPROVE_RE = re.compile(
     r"\s*approved?(?:\s+(" + KEY_RE.pattern[1:-1] + r"))?\s*[.!]?\s*", re.I | re.ASCII
 )
@@ -2078,7 +2080,6 @@ class Notifier:
                 shown.append((posted, item))
         return max(shown, key=lambda entry: entry[0])[1] if shown else None
 
-    BARE_OPEN_KINDS = {"gate"}    # the only open kind a bare "approve" may close (and only an allowed gate, shown)
 
     def _open_decisions(self, scope, needs):
         """CC-083: everything in this scope that still waits on Jay, as (kind, ref, detail) tuples: gates (hidden ones
@@ -2132,10 +2133,9 @@ class Notifier:
         except Exception:  # noqa: BLE001 — a read that fails is an unknown: nothing is recorded, Jay is asked
             decisions, candidates = None, [(n, None) for n in gates]
         relevant = [(n, item) for n, item in candidates if not key or n["ref"] == key]
-        # CC-083 allow rule: a bare word closes a decision only when it is the one open decision in scope. A named
-        # "approve KEY" is Jay's own choice of decision and keeps the shown-and-newest checks only.
         # Jay's decision (2026-12-13): a bare "approve" without a ticket key never closes anything; it only asks which
-        # ticket. "approve KEY" is the only way to record from Slack, and it keeps the shown-and-newest checks.
+        # ticket. "approve KEY" names the decision, and it keeps the shown-and-newest checks. Replies in a decision's
+        # own thread still work as before.
         alone = bool(key)
 
         def label(n):
