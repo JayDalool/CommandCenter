@@ -40,12 +40,12 @@ describe("DeploymentSection", () => {
     expect(ps[0].textContent).toContain("No release record for the latest merge ccccccc yet");     // above the older receipts
     expect(ps[1].textContent).toContain("Shipped in build 20261211T031508Z-e0900b3");
   });
-  it("no 'not in a release yet' line when the latest merge has a receipt or there is no merge", () => {
+  it("no release-record line when the latest merge has a receipt or there is no merge", () => {
     const a = render(<DeploymentSection work={{ liveReleases: [R1], merge: { sha: R1.sha } }} />);
-    expect(a.container.textContent).not.toContain("not in a release yet");
+    expect(a.container.textContent).not.toContain("No release record");
     a.unmount();
     const b = render(<DeploymentSection work={{ liveReleases: [R1], merge: null }} />);
-    expect(b.container.textContent).not.toContain("not in a release yet");
+    expect(b.container.textContent).not.toContain("No release record");
   });
   it("neither deploy nor receipts shows nothing", () => {
     const { container } = render(<DeploymentSection work={{ deploy: null, liveReleases: [] }} />);
