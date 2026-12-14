@@ -426,6 +426,22 @@ complete, or after 3 reminders with no ticket or report change. The reminder tex
 ticket text is ever typed. (Go Live, End night shift and the other buttons are Jay's own presses and do not
 make this check.)
 
+**Fresh session (CC-070)** types into a project lead's pane three times, each through herdr `agent.prompt` to an
+idle pane: a fixed notes request, `/clear`, and a fixed opening line. It is Jay's press only (`POST
+/api/coordinators/fresh`, `jay` **and** Developer Unlock, two presses). `act_fresh_lead` has no Slack, agent or timer
+caller (a test asserts the call sites). Before each of the three sends ccd re-checks, on fresh state, that the
+project is not paused and has no night shift, that the lead is identified, idle and its input line is plainly
+empty. The texts are constants with only the project key and a ready-file path built by ccd; the request body is
+never typed. The ready file is read as ccd's own constant path (fixed when the notes were requested), opened one directory at
+a time without following links (the base, the project folder, then the file, each relative to the previous
+descriptor); it must be a regular file, only its first 256 bytes are read, a first line that reaches that limit is
+rejected, and only a yes or no leaves the function. The operation is bound to the pane and Claude session of the
+notes request, `/clear` must produce a new session id in that pane before the opening line, herdr's `agent.prompt`
+has no submit-time condition so every guard fails closed on a fresh read (Claude's `Try "…"` text counts as a
+draft) and pause and night shift are re-read synchronously right before each send, and a lead ccd could not watch
+continuously (reconnect, snapshot-only) is never cleared on an old ready file. A lead that went busy after writing the file is not cleared. The
+actor is self-asserted, as for the night shift, so Developer Unlock is the real gate. A fresh session starts no new work, so a weekly budget hold does not block it (CC-086); anything the lead starts afterwards still goes through the budget gate.
+
 **What a Go Live approval is.** A live-deploy gate that Go Live confirms is a full approval in the pipeline:
 afterwards any agent may record `deployed --env live` for that ticket. That the deploy waits for Jay's
 confirmation in the coordinator's pane is enforced only by the message text, not by ccd. The record is marked

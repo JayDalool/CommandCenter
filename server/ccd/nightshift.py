@@ -84,6 +84,23 @@ def input_is_empty(text):
     return bool(BOTTOM_BORDER_RE.fullmatch(below))
 
 
+def prompt_typed(text):
+    """What the LAST prompt line holds, stricter than input_is_empty (CC-070): "" when it is empty, the typed text
+    (a dim `Try "..."` placeholder included, since from text alone it looks like a draft) when it has any, and None
+    when no prompt line can be parsed or a further line of a draft follows. The caller decides what text it accepts."""
+    lines = str(text or "").splitlines()[-60:]
+    at = next((i for i in range(len(lines) - 1, -1, -1) if PROMPT_RE.match(lines[i])), None)
+    if at is None:
+        return None
+    typed = (PROMPT_RE.match(lines[at]).group(1) or "").strip()
+    if not typed:
+        # CC-113: a bare ">" is empty only when input_is_empty says so (nothing but a border above and below);
+        # a pasted ">" inside a draft must never read as an empty box a session could be cleared over.
+        return "" if input_is_empty(text) is True else None
+    below = next((ln for ln in lines[at + 1:] if ln.strip().strip("│┃").strip()), "")
+    return typed if not below or BOTTOM_BORDER_RE.fullmatch(below) else None
+
+
 def cutoff_after(started, hhmm=CUTOFF_DEFAULT):
     """The first local HH:MM strictly after `started` (epoch s): the shift's morning cutoff."""
     m = CUTOFF_RE.match(str(hhmm or "")) or CUTOFF_RE.match(CUTOFF_DEFAULT)
