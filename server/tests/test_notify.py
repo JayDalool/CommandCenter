@@ -901,8 +901,8 @@ class BareApprovals(ReplyBase):
             self.assertEqual(self.reply("approve", ts)["did"], "approval_refused")
         self.assertEqual(self.d.confirmed, [])
 
-    # CC-083 allow rule: a bare "approve" closes a decision only when it is the one open decision in scope, it was
-    # shown, and nothing newer by anyone but ccd was shown or is pending. Each row is a case found in review.
+    # CC-083 rule (key only): a bare "approve" never closes a decision. "approve KEY" closes the named decision only
+    # when it was shown and nothing newer from a lead or agent in the conversation refuses it. Each row is a case found in review.
     def after_plan(self, offset=5):
         self.clock_at(at(12) + offset)
 
