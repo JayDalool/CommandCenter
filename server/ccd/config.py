@@ -31,6 +31,9 @@ ATTACH_DIR = SHARE_DIR / "attachments"
 CHAT_FILES_DIR = SHARE_DIR / "chat-files"
 LOGO_DIR = SHARE_DIR / "project-logos"
 LAUNCHER_DIR = Path(os.environ.get("CCD_LAUNCHER_DIR", SHARE_DIR / "launcher"))
+# CC-128: where go-live.sh leaves the release journal and its launch context (CCD_DEPLOY_DIR as in go-live.sh), and
+# the folder holding the live UI release link. ccd only reads them.
+DEPLOY_DIR = Path(os.environ.get("CCD_DEPLOY_DIR", Path.home() / "command-center" / "deploys" / "commandcenter"))
 HERDR_SOCKET = Path(os.environ.get("CCD_HERDR_SOCKET", Path.home() / ".config" / "herdr" / "herdr.sock"))
 
 # While this file exists ccd's auto-merge does nothing (CC-025). Checked right before every merge.

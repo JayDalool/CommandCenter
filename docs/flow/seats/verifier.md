@@ -24,6 +24,8 @@ live means the weekly window. A live deploy always waits for Jay's approval; not
 
 One verifier run may check several merged tickets; record one `verify` per ticket, each with its own commit.
 
+**CommandCenter with the auto-deploy policy on (CC-128).** After a Go Live, ccd records a `deployed` pass or fail itself on each carried ticket (`system:auto-deploy`, naming the policy and Jay's enable audit row). Verify after that record exists; do not run `deploy-request --env live` for it, and do not record `deployed` by hand unless ccd's note says it recorded nothing for the ticket. A failed release blocks the ticket and it never closes on a later `verify pass`: after Jay clears the failure, it needs a successful replacement deployment (`deploy-request`, Jay's approval, `deployed --result pass`) before it can close; the closing record then cites that release.
+
 After `verify pass`, a standard or risky ticket waits for the lead's closing note.
 
 ## Fail it when

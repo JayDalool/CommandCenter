@@ -11,7 +11,7 @@ import { loadHqFrame } from "../src/components/Shell";
 import { developer, setDevSession } from "../src/api/developer";
 import { ApiError } from "../src/api/client";
 import { clock, cutText, dayText, refreshRelease, release, resetRelease, windowText } from "../src/hq/release";
-import type { ReleaseState } from "../src/api/types";
+import type { AutoDeployState, ReleaseState } from "../src/api/types";
 import { ev, state, tasks } from "./helpers";
 
 const TZ = "America/Winnipeg";
@@ -305,6 +305,49 @@ describe("Settings › Operating profiles", () => {
     expect(setLive).toHaveBeenCalledWith("gyst", true);
     expect(within(row(main, "GYST")).getByRole("button", { name: "Live" })).toHaveAttribute("aria-pressed", "true");
     expect(release.get().data!.projects.gyst.live).toBe(true);
+  });
+
+  it("CC-128: the automatic deploy switch is on Command Center only, starts off, and sends one narrow change", async () => {
+    const withAuto = (on: boolean, extra: Partial<AutoDeployState> = {}): ReleaseState => {
+      const r = rel([]);
+      r.projects.commandcenter = { live: false, autoDeploy: { on, auditId: on ? 7 : null, invalid: null, available: true, ...extra } };
+      return r;
+    };
+    vi.spyOn(app.api, "release").mockResolvedValue(withAuto(false));
+    const set = vi.spyOn(app.api, "setAutoDeploy").mockResolvedValue(withAuto(true));
+    load();
+    const main = await show("#/settings?tab=profiles");
+    const r = row(main, "Automatic deploy records");
+    expect(r).toHaveTextContent("Off.");
+    expect(r).toHaveTextContent("deploys nothing");
+    expect([...group(main)!.querySelectorAll(".hq-set-row")].filter((x) => x.textContent!.startsWith("Automatic deploy"))).toHaveLength(1);
+    unlock();
+    fireEvent.click(within(r).getByRole("button", { name: "Off" }));                 // already so: nothing sent
+    expect(set).not.toHaveBeenCalled();
+    fireEvent.click(within(r).getByRole("button", { name: "On" }));
+    await settle();
+    expect(set.mock.calls).toEqual([["commandcenter", true]]);
+    expect(within(row(main, "Automatic deploy records")).getByRole("button", { name: "On" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("CC-128: a record that is not valid shows as off and cannot be pressed on blindly; no developer gate disables it", async () => {
+    const r = rel([]);
+    r.projects.commandcenter = { live: false, autoDeploy: { on: false, auditId: null, invalid: "the audit chain is broken", available: true } };
+    vi.spyOn(app.api, "release").mockResolvedValue(r);
+    load();
+    const main = await show("#/settings?tab=profiles");
+    expect(row(main, "Automatic deploy records")).toHaveTextContent("the stored record is not valid (the audit chain is broken)");
+    cleanup(); resetRelease();
+    r.projects.commandcenter.autoDeploy = { on: false, auditId: null, invalid: null, available: false };
+    const main2 = await show("#/settings?tab=profiles");
+    expect(within(row(main2, "Automatic deploy records")).getByRole("button", { name: "On" })).toBeDisabled();
+  });
+
+  it("CC-128: an older ccd or another project shows no automatic deploy row", async () => {
+    vi.spyOn(app.api, "release").mockResolvedValue(rel(["gyst"]));
+    load();
+    const main = await show("#/settings?tab=profiles");
+    expect(group(main)!.textContent).not.toContain("Automatic deploy");
   });
 
   it("a refusal is shown in ccd's words and nothing changes", async () => {

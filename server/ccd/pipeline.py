@@ -494,6 +494,9 @@ class Pipeline:
         self.auto_merge = False
         # The release window (ccd/release.py, set by the daemon): a live project's live deploys wait for it.
         self.releases = None
+        # CC-128: reads the auto-deploy switch (ccd/autodeploy.py Switch.read, set by the daemon). None = no policy,
+        # so no automatic record is ever written or honoured.
+        self.auto_authority = None
         # CC-116: what TaskStore.update settled after its COMMIT, as (ticket, changes, events), for the daemon to
         # announce (Daemon._announce empties it). Filled only after the commit: a rolled-back edit leaves nothing.
         self.settled = []
@@ -758,8 +761,8 @@ class Pipeline:
             out.append({"stage": s, "state": state})
         return out
 
-    def needs(self):
-        """Open owner gates, for the one Needs Jay queue."""
+    def needs(self, *, include_hidden_gates=False):
+        """Open owner gates and questions, with questions taking precedence in the Needs Jay queue."""
         rows = self.db.execute(
             "SELECT t.key, t.project, t.title, t.status, w.gate, w.gate_reason, w.updated_at FROM ticket_work w "
             "JOIN tickets t ON t.id=w.ticket_id WHERE w.gate IS NOT NULL AND t.archived=0 "
@@ -779,7 +782,7 @@ class Pipeline:
             item = {"project": p, "ref": k, "text": text[:300], "kind": "questions", "gate": None, "questions": n,
                     "stale": bool(stale), "url": None, "flags": ["questions"] + (["stale"] if stale else []),
                     "status": st, "since": at}
-            if k in gated:   # one item per ticket: the questions come first, they are what unblocks it
+            if k in gated and not include_hidden_gates:   # one item per ticket: the questions come first, they are what unblocks it
                 out = [o for o in out if o["ref"] != k]
             out.append(item)
         return out
@@ -1752,7 +1755,13 @@ class Pipeline:
 
         def fn(tid, t, w, at):
             self._need(t, ("VERIFYING",), "verification")
-            work = {"verification": {"result": result, "evidence": evidence, "at": at, "by": actor},
+            ev = evidence
+            auto = (w.get("deploy") or {}).get("auto") or {}
+            if result == "pass" and auto.get("policy"):
+                # CC-128 c4: a verification of an automatic deploy record names the policy and the release it came from.
+                tag = f" [policy {auto['policy']}; release {str(auto.get('to') or '')[:12]}]"
+                ev = evidence[:2000 - len(tag)] + tag
+            work = {"verification": {"result": result, "evidence": ev, "at": at, "by": actor},
                     "roles": self._role(w, "verifier", model, session, at)}
             if result == "fail":
                 reason = f"verification failed: {evidence}"[:300]
@@ -1764,16 +1773,101 @@ class Pipeline:
             return status, work, [("pipeline.verified", "verification passed", {"verify": "pass"})] + events
         return self._tx(key, actor, fn)
 
+    def _auto_deploy_ok(self, w):
+        """CC-128: the deploy record in `w` is a policy pass and the policy is on, under the same enable, right now.
+        Only then does it stand in for Jay's deploy gate. Off (or off and on again) means the gate opens as usual."""
+        d = w.get("deploy") or {}
+        a = d.get("auto") or {}
+        if d.get("result") != "pass" or not a.get("policy") or self.auto_authority is None:
+            return False
+        try:
+            cur = self.auto_authority()
+        except Exception:  # noqa: BLE001 — an unreadable switch is off
+            return False
+        return bool(cur.get("on")) and cur.get("auditId") is not None and cur.get("auditId") == a.get("enableAuditId")
+
+    def auto_deployed(self, key, result, release, audit=None):
+        """CC-128: record one automatic deployed pass or fail for a ticket the release carried, as system:auto-deploy.
+        One transaction (F5): the switch is read, eligibility is rechecked, the ticket is written and the system
+        audit row (`audit(ticket, kind, text)`) is written, all under the same write lock. Never overwrites an existing
+        deploy result; a closed ticket keeps its status and gates; only commandcenter tickets whose merge commit is
+        in `release["shas"]` and only while the policy is on under `release["enableAuditId"]`."""
+        if result not in ("pass", "fail"):
+            raise TaskError(400, "result must be pass or fail")
+
+        def fn(tid, t, w, at):
+            if t["project"] != "commandcenter":
+                raise TaskError(409, f"{t['key']} is not a commandcenter ticket")
+            cur = self.auto_authority() if self.auto_authority is not None else {"on": False}
+            if not cur.get("on") or cur.get("auditId") != release.get("enableAuditId"):
+                raise TaskError(409, "auto-deploy is off, or was switched again since this release began")
+            sha = (w.get("merge") or {}).get("sha")
+            if not sha or sha not in release["shas"]:
+                raise TaskError(409, f"{t['key']} has no merge commit in this release")
+            d = w.get("deploy") or {}
+            if d.get("result"):
+                raise TaskError(409, f"{t['key']} already has a deploy result")
+            closed = t["status"] in CLOSED_STATUSES
+            if not closed and t["status"] != "VERIFYING":
+                raise TaskError(409, f"{t['key']} is {t['status']}, not VERIFYING or closed")
+            policy_id = release["policy"]
+            auto = {"policy": policy_id, "enableAuditId": release["enableAuditId"], "from": release["from"],
+                    "to": release["to"], "web": release["web"], "ci": release.get("ci"),
+                    "releasedAt": release.get("releasedAt"), "outsideWindow": bool(release.get("outsideWindow"))}
+            evidence = (f"automatic: policy {policy_id} (enabled by audit row {release['enableAuditId']}); release "
+                        f"{release['from'][:12]}..{release['to'][:12]}, web {release['web']}; the release check "
+                        f"{'passed' if result == 'pass' else 'failed'}"
+                        + (f"; CI run {release['ci']['run']} attempt {release['ci']['attempt']}" if release.get("ci") else "")
+                        + ("; released outside the weekly window" if release.get("outsideWindow") else ""))
+            # CC-128 review (P1): build a clean live record. A pending preview/dev request carries approvedAt and
+            # approvedBy="policy"; inheriting them would let a manual live pass after Off ride on that approval.
+            # Only an existing LIVE request keeps its own request and approval (Jay's, for that request).
+            keep = {k: v for k, v in d.items() if k in ("what", "verification", "requestedAt", "requestedBy",
+                                                         "approvedAt", "approvedBy", "urgent")} if d.get("env") == "live" else {}
+            d = dict(keep, env="live", result=result, evidence=evidence, deployedAt=at, deployedBy="system:auto-deploy",
+                     auto=auto)
+            self.db.execute("INSERT INTO ticket_evidence(ticket_id, at, actor, stage, kind, ref, note) "
+                            "VALUES (?,?,?,?,?,?,?)",
+                            (tid, at, "system:auto-deploy", "VERIFY", "deploy", f"live deployment {result} (automatic)",
+                             evidence))
+            events = [("pipeline.auto_deployed", f"automatic live deployment {result} by policy {policy_id}",
+                       {"policy": policy_id, "result": result, "to": release["to"]})]
+            if audit is not None:
+                for kind, text, _data in events:
+                    audit(t, kind, text)
+            if closed:
+                return {}, {"deploy": d}, events
+            if result == "fail":
+                work = {"deploy": dict(d, approvedAt=None)}
+                reason = f"live deployment failed: {evidence}"[:300]
+                work.update(gate="failure", gate_reason=reason, blocked={"stage": "VERIFY", "reason": reason, "at": at})
+                return {"status": "BLOCKED"}, work, events + [("pipeline.blocked", reason, {"stage": "VERIFY"})]
+            work = {"deploy": d}
+            # CC-128 review (P2): a stored deploy gate (opened by verify or by a live request) is satisfied by this
+            # pass whatever order they came in; clear only that gate (a ui gate or another hold is kept).
+            if w["gate"] == "deploy":
+                work.update(gate=None, gate_reason=None)
+            if (w["verification"] or {}).get("result") == "pass":
+                status, more, ev = self._after_verify(t, dict(w, deploy=d, gate=None if w["gate"] == "deploy" else w["gate"]))
+                work.update(more)
+                return status, work, events + ev
+            return {}, work, events
+        return self._tx(key, "system:auto-deploy", fn)
+
     def _after_verify(self, t, w):
         pol = policy(t)
         f = self._flow(t["id"])
         risky = f["size"] in flow_mod.SIZES and flow_mod.effective_size(f["size"], pol) == "risky"
         for g, on in (("ui", pol["ui"]), ("deploy", pol["deploy"] or risky)):
+            if g == "deploy" and on and self._auto_deploy_ok(w):
+                continue    # CC-128: Jay's standing policy, on right now under the enable that recorded this pass
             if on and g not in w["confirmed"]:
                 return {}, {"gate": g, "gate_reason": "verified; owner check left"}, \
                     [("pipeline.gate_opened", f"{g} gate", {"gate": g})]
         d = w.get("deploy") or {}
-        if d.get("requestedAt") and d.get("result") != "pass":
+        if d.get("result") == "fail" or (d.get("requestedAt") and d.get("result") != "pass"):
+            # CC-128 review (P1): an automatic failure has no requestedAt, yet a failed live release must never close
+            # as DONE; it needs a successful replacement deployment first.
             # A live deployment was asked for: the ticket closes only once it is deployed and verified live.
             # Its deploy gate (if Jay has not approved yet) stays open.
             return {}, {}, []
@@ -1783,13 +1877,19 @@ class Pipeline:
             return {}, {}, []       # standard / risky: the lead's closing note finishes it (`close`)
         return {"status": "DONE"}, {"gate": None, "gate_reason": None}, [("pipeline.done", "done", {})]
 
-    def release_items(self, project, start, cutoff, since, now):
+    def release_items(self, project, start, cutoff, since, now, pulled=(), urgent_after=None):
         """Read-only (CC-078): what the release digest for the window starting at `start` lists, from one read of
         ticket_work. scheduled: a live deploy waiting for this window, or an open merged ticket whose merge is on or
         before the window's cutoff and has no live deploy request yet (Go Live ships main as it is). verified: a live
         deploy that passed after `since`, closed tickets included. held: a live deploy waiting for a later window.
-        Urgent deploys have no window and are not listed. Changes nothing."""
+        Urgent deploys have no window and are not listed. Changes nothing.
+        CC-088, for a correction email: keys in `pulled` (Jay pulled them by Slack reply) move from scheduled to held,
+        marked "pulled"; with `urgent_after`, "urgent" lists the live deploys Jay approved as urgent after that
+        time, whatever they did next (a deploy that passed seconds later, or a closed ticket, is still an urgent
+        approval the correction email owes: CC-088 c3). With neither, the output is exactly the digest's."""
         out = {"scheduled": [], "verified": [], "held": []}
+        if urgent_after is not None:
+            out["urgent"] = []
         rows = self.db.execute(
             "SELECT t.key, t.title, t.status, w.merge, w.deploy FROM tickets t JOIN ticket_work w ON w.ticket_id=t.id "
             "WHERE t.project=?", (project,)).fetchall()
@@ -1798,20 +1898,29 @@ class Pipeline:
             d = json.loads(deploy) if deploy else {}
             row = {"key": key, "title": title}
             live = d.get("env") == "live"
+            # Tracked on its own, before the deployment's result or the ticket's status can drop it (CC-088 c3).
+            if urgent_after is not None and d.get("urgent") and live and (d.get("approvedAt") or 0) > urgent_after:
+                out["urgent"].append(dict(row))
             if live and d.get("result") == "pass":
                 if (d.get("deployedAt") or 0) > since:
                     out["verified"].append(row)
                 continue
-            if status in CLOSED or d.get("urgent"):
+            if status in CLOSED:
                 continue
+            if d.get("urgent"):
+                continue
+            this = out["scheduled"]
+            if key in pulled:
+                row["pulled"] = True
+                this = out["held"]
             if live and d.get("requestedAt") and not d.get("result"):
                 held = self._held({"project": project}, {"merge": m, "deploy": d}, now)
                 if held == start:
-                    out["scheduled"].append(row)
+                    this.append(row)
                 elif held and held > start:
                     out["held"].append(row)
             elif m.get("at") is not None and m["at"] <= cutoff:
-                out["scheduled"].append(row)
+                this.append(row)
         for v in out.values():
             v.sort(key=lambda r: (r["key"].rsplit("-", 1)[0], int(r["key"].rsplit("-", 1)[-1])))
         return out
@@ -1839,6 +1948,10 @@ class Pipeline:
             raise TaskError(403, "only Jay closes an owner gate")
         if gate not in GATES:
             raise TaskError(400, f"gate must be one of {', '.join(GATES)}")
+        # CC-083: the deploy fallback below treats other sources as full live approvals.
+        if via == "messages" and (gate not in {"plan", "failure", "ui"} or urgent
+                                  or (gate == "plan" and not plan_digest_seen)):
+            raise TaskError(403, "Messages approvals are limited to a shown plan, blocker or UI gate")
         by = f"{actor}:{via}" if via else actor
         said = ("approved for a prepared deploy (Jay confirms in the pane)" if via in ("go-live", "gate")
                 else "approved for a prepared deploy (Jay confirms it from Slack)" if via == "slack"
@@ -1865,6 +1978,8 @@ class Pipeline:
             confirmed = sorted(set(w["confirmed"]) | add)
             work = {"confirmed": confirmed, "gate": None, "gate_reason": None}
             events = [("pipeline.gate_confirmed", f"Jay confirmed the {gate} gate", {"gate": gate, "via": via or "ui"})]
+            if via == "messages":
+                events[0][2]["approvedBy"] = by
             if urgent:
                 events.append(("pipeline.deploy_urgent", "Jay approved it as urgent: no release window", {}))
             if gate == "plan":
@@ -2251,6 +2366,12 @@ class Pipeline:
             if cur.get("env") == "live" and cur.get("requestedAt") and not cur.get("result") and env != "live":
                 raise TaskError(409, "a live deployment is waiting for Jay; it cannot be replaced by a "
                                      f"{env} request")
+            if (t["project"] == "commandcenter" and cur.get("env") == "live" and cur.get("result") == "fail"
+                    and cur.get("auto") and env != "live"):
+                # CC-128 review (P1): an automatic live failure is replaced only by a live record; a preview or dev
+                # pass must not let the ticket close without a successful live redeploy. Scoped to what CC-128 writes:
+                # other projects (P2) and a failure recorded by hand keep their old rules.
+                raise TaskError(409, "the live deployment failed; only a new live request can replace it")
             d = {"env": env, "what": what, "verification": verification, "requestedAt": at, "requestedBy": actor,
                  "approvedAt": None, "result": None}
             held = self._held(t, w, at) if env == "live" else None
@@ -2365,7 +2486,9 @@ class Pipeline:
                 if held:
                     when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(held))
                     raise TaskError(409, f"{t['project']} is live: this deploy waits for the release window ({when})")
-            d = dict(d, result=result, evidence=evidence, deployedAt=at, deployedBy=actor)
+            # CC-128 review: a manual record never keeps the automatic one's policy provenance.
+            d = dict({k: v for k, v in d.items() if k != "auto"}, result=result, evidence=evidence, deployedAt=at,
+                     deployedBy=actor)
             self.db.execute("INSERT INTO ticket_evidence(ticket_id, at, actor, stage, kind, ref, note) VALUES (?,?,?,?,?,?,?)",
                             (tid, at, actor, "VERIFY", "deploy", f"{env} deployment {result}", evidence))
             work = {"deploy": d}

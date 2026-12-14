@@ -15,7 +15,8 @@ ui_fix = "ask"
 # tier1_folders that exist (answers 307 and 416).
 # Tier 2 (Jay's plan gate): a new screen or feature, a migration, anything customers see,
 # or a plan touching tier2_paths. Unclear = Tier 2. Must equal ccd/registry.py.
-plan_tiers = "on"
+# CC-156: off by Owner decision; the intake small-ticket floor runs only while on.
+plan_tiers = "off"
 tier2_paths = ["server/ccd/autonomy.py", "server/ccd/broker.py", "server/ccd/security.py", "server/ccd/profiles.py", "server/ccd/merge_policy.py", "policy/**", ".claude/**", ".github/**", "AGENTS.md", "CLAUDE.md", "docs/adr/0010-recovery-delegation.md", "docs/decisions/D-058.md"]
 tier1_exts = ["py", "ts", "tsx", "js", "jsx", "go", "sh", "md", "css"]
 # Answer 416: Tier 1 files also sit in one of these folders (or below one), never at or below tier1_not.

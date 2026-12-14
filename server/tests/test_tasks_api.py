@@ -578,6 +578,34 @@ class PipelineApi(Automation):
         self.assertEqual(self.client.put("/api/release/projects/samvision", content=body,
                                          headers=dict(h, **{"x-ccd-actor": "agent:coordinator"})).status_code, 403)
 
+    def test_auto_deploy_switch_is_jays_commandcenter_only_and_committed_before_the_200(self):
+        """CC-128 (c1, F2, F4): off by default; Jay with Developer Unlock; its own signed audit row exists when the
+        200 arrives; another project is refused; a body with anything else is refused."""
+        url = "/api/release/projects/commandcenter/policy"
+        self.assertNotIn("autoDeploy", self.get("/api/release").json()["projects"]["samvision"])
+        self.assertEqual(self.get("/api/release").json()["projects"]["commandcenter"]["autoDeploy"],
+                         {"on": False, "auditId": None, "invalid": None, "available": True})
+        on = json.dumps({"on": True})
+        self.assertEqual(self.client.put(url, content=on, headers=JSON).status_code, 403)          # no Developer Unlock
+        dev = self.client.post("/api/developer/unlock", content=json.dumps({"token": self.DEV}), headers=JSON).json()
+        h = dict(JSON, **{"x-ccd-developer": dev["session"]})
+        self.assertEqual(self.client.put(url, content=on, headers=dict(h, **{"x-ccd-actor": "agent:coordinator"})).status_code, 403)
+        self.assertEqual(self.client.put("/api/release/projects/samvision/policy", content=on, headers=h).status_code, 409)
+        self.assertEqual(self.client.put("/api/release/projects/nope/policy", content=on, headers=h).status_code, 404)
+        for bad in ({"on": "yes"}, {"on": True, "x": 1}, {}):
+            self.assertEqual(self.client.put(url, content=json.dumps(bad), headers=h).status_code, 400)
+        rows = lambda: self.daemon.tasks.db.execute("SELECT summary FROM audit_events WHERE method='SWITCH'").fetchall()  # noqa: E731
+        self.assertEqual(rows(), [])                                    # every refusal above wrote nothing
+        r = self.client.put(url, content=on, headers=h)
+        self.assertEqual(r.status_code, 200, r.text)
+        auto = r.json()["projects"]["commandcenter"]["autoDeploy"]
+        self.assertTrue(auto["on"])
+        self.assertEqual(len(rows()), 1)                                # committed with the 200, not after it
+        self.assertEqual(self.client.put(url, content=on, headers=h).status_code, 200)
+        self.assertEqual(len(rows()), 1)                                # a repeat writes nothing
+        off = self.client.put(url, content=json.dumps({"on": False}), headers=h)
+        self.assertFalse(off.json()["projects"]["commandcenter"]["autoDeploy"]["on"])
+
     def test_the_delivery_flow_over_http_and_the_flow_view(self):
         """Intake, technical review, user check, code review, merge, verify, the closing note; /api/flow shows it."""
         self.tickets.create("samvision", "feature", number=56, status="INBOX", description="Comps miss sold homes")
@@ -784,6 +812,20 @@ class PipelineApi(Automation):
         self.assertEqual(self.step("confirm", {"gate": "plan"}, "agent:coordinator", dev).status_code, 403)  # not Jay
         r = self.step("confirm", {"gate": "plan"}, "jay", dev)
         self.assertEqual((r.status_code, r.json()["status"]), (200, "READY_TO_IMPLEMENT"))
+
+    def test_samvision_and_mfe_plan_approvals_stay_on_the_original_ticket(self):
+        headers = dict(JSON, **self.unlock())
+        for project in ("samvision", "mfe"):
+            t, _ = self.tickets.create(project, "Test decision", needs_jay=True)
+            key = t["key"]
+            self.daemon.pipeline.plan(key, {"summary": "Decision", "risk": "high"}, "agent:planner")
+            path = f"/api/tasks/{key}/work/confirm"
+            self.assertEqual(self.post(path, {"gate": "plan"}).status_code, 403)
+            r = self.post(path, {"gate": "plan"}, headers=headers)
+            self.assertEqual(r.status_code, 200, r.text)
+            work = self.daemon.task_work(key)
+            self.assertEqual((work["key"], work["gate"], work["planState"]), (key, None, "accepted"))
+
 
     def test_review_refuses_a_ticket_with_several_open_prs(self):
         self.ticket("IN_REVIEW")
@@ -1204,7 +1246,7 @@ class PinnedPr(Automation):
         self.step("role", {"role": "planner", "session": f"inv-{number}"}, "agent:planner")
         # CC-082: Command Center has approval tiers; with no tier an APPROVE is Tier 2 and waits for Jay, so these
         # lanes (which test PR pinning, not the plan gate) record a Tier 1 on a plan that names a plain, ordinary path.
-        tiered = project == "commandcenter"
+        tiered = bool(registry.pipeline_of(project).get("plan_tiers"))
         # CC-082: ccd reads the project's folders from its git checkout at review time. A test must not depend on this
         # machine's checkout (CI has none, so every Tier 1 was refused and the lane never reached Build), so say which
         # folders exist.

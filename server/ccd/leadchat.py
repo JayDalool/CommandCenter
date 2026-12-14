@@ -29,6 +29,7 @@ from . import chat as chat_mod
 from . import coordinators, registry, sources
 from . import herdr as herdr_mod
 from . import nightshift as nightshift_mod
+from . import notify as notify_mod
 
 log = logging.getLogger("ccd")
 
@@ -42,6 +43,9 @@ NUDGE_MAX = 3
 CHAT_TICK = 20
 CTO_MODEL = "opus"
 AGENT_RE = re.compile(r"^agent:[a-z0-9_:-]{1,64}$")
+QUESTIONS_KV = "chat:questions"     # ccd.db kv: the question messages ccd wrote; no route writes it (CC-092)
+QUESTIONS_KEEP = 200
+TICKET_RE = re.compile(r"\b[A-Z][A-Z0-9-]{0,20}-\d{1,6}\b")
 JAY_PER_MINUTE = 30        # Jay's messages per conversation per minute (a stuck client cannot flood a lead's inbox)
 
 
@@ -168,7 +172,7 @@ class LeadChat:
         q.append(now)
         recent[conv] = q
 
-    async def chat_send(self, conv, body, actor):
+    async def chat_send(self, conv, body, actor, *, verified_jay=False):
         """POST /api/chat/{conv}/messages. Jay: store and deliver. An agent: the lead's reply (cc-reply)."""
         from .daemon import ActionError
         self._need_chat(conv)
@@ -185,16 +189,247 @@ class LeadChat:
                         data={"conversation": conv, "messageId": msg["id"], "author": actor,
                               "files": len(msg["files"])})
             return {"ok": True, "message": msg}
+        from .notify import BARE_APPROVE_RE
         self._jay_rate(conv)
-        msg = self._chat_add(conv, "jay", "jay", body.get("text") or "", via="app", reply_to=reply_to,
-                             file_ids=files)
-        delivery = await self._chat_deliver(conv)
+        text = body.get("text") or ""
+        if reply_to is not None:
+            state, info = self._question_binding(conv, reply_to)
+            if state == "bound":
+                return await self._answer_from_messages(conv, body, text, files, reply_to, info,
+                                                        proven=actor == "jay" and verified_jay)
+        bare = not files and reply_to is None and isinstance(text, str) and BARE_APPROVE_RE.fullmatch(text)
+        ref = chat_mod.REQUEST_SOURCE_REF if (
+            verified_jay and reply_to is None and self._may_be_request(conv, text)) else None
+        proven = actor == "jay" and verified_jay
+        msg = self._chat_add(conv, "jay", "jay", text, via="app", ref=ref, reply_to=reply_to, file_ids=files,
+                             proven=proven, seen=bool(bare and proven))
+        if bare and proven:
+            notifier = self.notifier
+            result = await notifier.match_bare_approve(text, conv, at=msg["at"], via="messages") if notifier else None
+            self._chat_ccd_reply(conv, msg, result["say"] if result else "Open Needs You in CommandCenter to approve.")
+            delivery = "handled"
+        else:
+            if bare:
+                self._chat_ccd_reply(conv, msg, "Not an approval: unlock CommandCenter on this device to approve "
+                                               "from Messages.")
+            elif files and reply_to is None and isinstance(text, str) and BARE_APPROVE_RE.fullmatch(text):
+                # CC-083 (Codex p7 1): a forwarded file never approves, keyed or bare; Jay types it himself.
+                self._chat_ccd_reply(conv, msg, "Not approved: this message forwards a file. Type approve KEY yourself.")
+            delivery = await self._chat_deliver(conv)
+            if reply_to is not None and state == "unbound":
+                self._chat_ccd_reply(conv, msg, f"Not recorded as an answer: reply to CommandCenter's question "
+                                                f"message for {info}.", relay=False)
         self._event("chat", "chat.sent", f"Jay messaged {self.chat_lead(conv)['name']} ({delivery})",
                     project=self._proj_key(conv), data={"conversation": conv, "messageId": msg["id"],
                                                         "delivery": delivery, "files": len(msg["files"])})
         return {"ok": True, "message": msg, "delivery": delivery}
 
-    async def deliver_to_lead(self, conversation, text, *, via="slack", ref=None, author="jay"):
+    def _chat_ccd_reply(self, conv, original, text, relay=True):
+        # CC-083: callers cannot claim the system author, and a system reply never enters the lead's inbox.
+        from .notify import approval_reply_parts
+        text = chat_mod.SECRET_RE.sub("[redacted]", text)
+        text = "".join(c for c in text if chat_mod.ok_text_char(c))
+        for part in approval_reply_parts(text):
+            msg = self._chat_add(conv, "lead", "ccd", part, reply_to=original["id"])
+            if not relay:
+                continue        # CC-092: the Slack DM already shows the questions; these notes stay in Messages
+            self._event("chat", "chat.reply", f"CommandCenter replied in Messages ({conv})", project=self._proj_key(conv),
+                        data={"conversation": conv, "messageId": msg["id"], "author": "ccd", "files": 0})
+
+    # ---------- CC-092: answer a ticket's questions by replying to ccd's question message ----------
+
+    def _questions_to_messages(self, ticket):
+        """One lead-side message from ccd per batch of open questions in one of Jay's own projects, with its record
+        in ccd.db kv. Never raises (it runs inside a pipeline step) and relays nothing to Slack: the DM shows them."""
+        try:
+            key, conv = ticket["key"], ticket["project"]
+            if (self.chat is None or conv not in self.chat_ids() or conv == chat_mod.CTO
+                    or registry.class_of(conv) != "own" or registry.paused(conv)):
+                return
+            qs = self._open_plain_questions(key)
+            if not qs:
+                return
+            qids = [q["id"] for q in qs]
+            records = self.store.get(QUESTIONS_KV, {})[0] or {}
+            if any(r.get("key") == key and r.get("qids") == qids for r in records.values()):
+                return
+            cut = notify_mod._cut
+            lines = [f"CommandCenter: {key} has {len(qs)} open question{'s' if len(qs) != 1 else ''}, written by an "
+                     f"agent. Reply to this message to answer; Developer Unlock needed. An answer never approves a "
+                     f"plan, merge or deploy."]
+            for i, q in enumerate(qs, 1):
+                lines.append(f"{i}. {cut(q['text'], 400)}" if len(qs) > 1 else cut(q["text"], 400))
+                if q.get("kind") == "choice":
+                    for j, o in enumerate(q.get("options") or []):
+                        mark = f"{notify_mod.LETTERS[j]})" if len(qs) > 1 and j < len(notify_mod.LETTERS) else f"{j + 1}."
+                        rec = "  (recommended)" if q.get("recommended") == j else ""
+                        lines.append(f"   {mark} {cut(o, 200)}{rec}")
+                elif q.get("kind") == "yesno":
+                    lines.append("   yes or no")
+            text = chat_mod.SECRET_RE.sub("[redacted]", "\n".join(lines))
+            text = "".join(c for c in text if chat_mod.ok_text_char(c))[:chat_mod.TEXT_MAX]
+            msg = self._chat_add(conv, "lead", "ccd", text, via="cli", ref=f"questions:{key}")
+            records[str(msg["id"])] = {"key": key, "conversation": conv, "qids": qids, "digest": self._qdigest(qs),
+                                       "at": msg["at"]}
+            for old in sorted(records, key=int)[:-QUESTIONS_KEEP]:
+                del records[old]
+            self.store.put(QUESTIONS_KV, records)
+        except Exception as e:  # noqa: BLE001
+            log.warning("questions to Messages failed: %s", type(e).__name__)
+
+    def _open_plain_questions(self, key):
+        """The ticket's open questions that are not task-checks; None when they cannot be read."""
+        try:
+            qs = self.task_work(key).get("questions") or []
+        except Exception:  # noqa: BLE001
+            return None
+        return [q for q in qs if q.get("answer") is None and not q.get("purpose")]
+
+    def _still_matches(self, conv, rec):
+        """(say, questions): say is why this recorded message may not be answered now, else None. CC-092: the row
+        must still BE the ticket's open question set (same ids, same text digest), in this project, own and live;
+        a replaced, answered, newer-batch or unreadable set records nothing."""
+        key = rec["key"]
+        if registry.class_of(conv) != "own" or registry.paused(conv):
+            return "This project does not take answers from Messages; nothing recorded.", None
+        try:
+            mine = self.tasks.get(key)["project"] == conv
+        except Exception:  # noqa: BLE001
+            mine = False
+        if not mine:
+            return "That message is not for a ticket of this project; nothing recorded.", None
+        now = self._open_plain_questions(key)
+        if now is None:
+            return "Could not read that ticket's questions; nothing recorded.", None
+        by_id = {q["id"]: q for q in now}
+        qs = [by_id.get(i) for i in rec["qids"]]
+        if None in qs or self._qdigest(qs) != rec.get("digest"):
+            return "These questions changed since this message; nothing recorded.", None
+        if len(now) != len(qs):
+            return f"A newer question message for {key} is open; reply to that one. Nothing recorded.", None
+        return None, qs
+
+    @staticmethod
+    def _qdigest(qs):
+        import hashlib
+        return hashlib.sha256(json.dumps([[q["id"], q["text"], q.get("options")] for q in qs]).encode()).hexdigest()[:16]
+
+    def _question_binding(self, conv, reply_to):
+        """("bound", record) only for a message ccd wrote (chat row AND ccd's own kv record); ("unbound", key) for a
+        message that looks like one (ccd's own question row without a record, or a lead message naming a ticket with
+        open questions); else (None, None)."""
+        try:
+            row = self.chat.get(reply_to)
+        except chat_mod.ChatError:
+            return None, None
+        if row["conversation"] != conv or row["side"] != "lead":
+            return None, None
+        ref = row.get("ref") or ""
+        if row["author"] == "ccd":
+            if not ref.startswith("questions:"):
+                return None, None
+            key = ref[len("questions:"):]
+            rec = (self.store.get(QUESTIONS_KV, {})[0] or {}).get(str(row["id"]))
+            if rec and rec.get("key") == key and rec.get("conversation") == conv:
+                return "bound", rec
+            return "unbound", key
+        for key in dict.fromkeys(TICKET_RE.findall(row.get("text") or "")):
+            try:
+                mine = self.tasks.get(key)["project"] == conv
+            except Exception:  # noqa: BLE001
+                continue
+            if mine and self._open_plain_questions(key):
+                return "unbound", key
+        return None, None
+
+    async def _answer_from_messages(self, conv, body, text, files, reply_to, rec, proven):
+        """Jay's reply to ccd's question message. Only a proven, still-valid, parseable reply records anything,
+        and then only as an answer: never an approval (the bare-approve matcher is not called)."""
+        key = rec["key"]
+        answers, say, to_lead = None, None, False
+        if not proven:
+            say = "Not recorded: unlock CommandCenter on this device to answer from Messages."
+        elif isinstance(text, str) and text.rstrip().endswith("?"):
+            say, to_lead = "Sent to the lead as your question; nothing recorded.", True
+        elif files:
+            say = "An answer is text only; nothing recorded."
+        else:
+            say, qs = self._still_matches(conv, rec)
+            if not say:
+                answers, bad = notify_mod.parse_answers(qs, text)
+                if bad:
+                    say = bad["say"]
+        msg = self._chat_add(conv, "jay", "jay", text, via="app", reply_to=reply_to, file_ids=files,
+                             proven=proven, seen=not to_lead)
+        delivery = "handled"
+        if to_lead:
+            delivery = await self._chat_deliver(conv)
+        if answers:
+            try:
+                r = await self.task_answers(key, {"answers": answers}, actor="jay", developer=True, via="messages")
+                say = notify_mod.answered_say(r)
+            except Exception as e:  # noqa: BLE001
+                why = notify_mod._cut(e.message, 200) if hasattr(e, "message") else notify_mod.error_line(e)
+                say = f"Could not record that: {why}."
+        self._chat_ccd_reply(conv, msg, say, relay=False)
+        self._event("chat", "chat.sent", f"Jay answered in Messages ({conv})", project=self._proj_key(conv),
+                    data={"conversation": conv, "messageId": msg["id"], "delivery": delivery, "files": len(msg["files"])})
+        return {"ok": True, "message": msg, "delivery": delivery}
+
+    def _may_be_request(self, conv, text):
+        """CC-093: decided once, when the message arrives, and stored as the direct-jay ref. Refused when it is
+        under four words or read as a pick or an approve by notify's parsers; when the project has an open
+        question for Jay or the lead's last message asked one; or when it names the ticket key or PR of any open
+        need in the project, in any letter case ("approve the plan for GYST-210"). Other open gates, tasks and
+        actions do not block a request. If the state cannot be read, refuse."""
+        from .notify import APPROVE_RE, looks_like_pick, named_answers
+
+        text = str(text or "")
+        # The parsers that decide what an answer is elsewhere, not a second list: "1, 2 and 3" is a pick however
+        # many words it has.
+        if len(text.split()) < 4 or APPROVE_RE.match(text) or looks_like_pick(text) or named_answers(text):
+            return False
+        try:
+            # A question the lead typed in Messages is a chat row, not an open need: when the last message in the
+            # conversation is the lead's and asks something, Jay's next message may be the answer.
+            last = self.chat.history(conv, limit=1) if getattr(self, "chat", None) is not None else []
+            if last and last[-1]["side"] == "lead" and "?" in (last[-1]["text"] or ""):
+                return False
+            needs = [n for n in self.state().get("needs") or [] if n.get("project") == conv]
+            if any(n.get("kind") == "questions" for n in needs):
+                return False
+            for n in needs:
+                ref = str(n.get("ref") or "")
+                # Only a ticket key or a PR number is a name; refs like "actions" or "CI" are board labels, and
+                # comparing them would refuse "add a filter to the actions page".
+                if self._KEY_REF.fullmatch(ref):
+                    # Leading zeros are optional ("GYST-1" names GYST-001), so the padded form cannot be dodged.
+                    prefix, number = ref.rsplit("-", 1)
+                    if re.search(rf"(?<![A-Za-z0-9-]){re.escape(prefix)}-0*{int(number)}(?![A-Za-z0-9])", text, re.I):
+                        return False
+                    numbers = self._linked_pr_numbers(ref)
+                elif re.fullmatch(r"#\d{1,9}", ref):
+                    numbers = [int(ref[1:])]
+                else:
+                    continue
+                # Needs carry no PR field: a ticket's PR comes from its link. "#210", "PR 210" and the PR URL, as
+                # whole numbers, so "#21" does not name PR 210.
+                if any(re.search(rf"(?:#|\b(?:pr|pull\s+request)[\s:#-]*|/pull/){num}(?!\d)", text, re.I) for num in numbers):
+                    return False
+        except Exception:  # noqa: BLE001
+            return False  # cannot tell what is open: treat it as an answer
+        return True
+
+    _KEY_REF = re.compile(r"[A-Z][A-Z0-9-]{0,20}-\d{1,6}")
+
+    def _linked_pr_numbers(self, key):
+        """PR numbers linked to a ticket; none when it has no PR or is not a task-store ticket."""
+        if self.tasks is None or not self.tasks.exists(key):
+            return []
+        return [l["number"] for l in self.tasks.get(key)["links"] if l["kind"] == "pr" and l.get("number")]
+
+    async def deliver_to_lead(self, conversation, text, *, via="slack", ref=None, author="jay", verified_jay=False,
+                              top_level=False):
         """Jay's words for a lead from somewhere other than HQ (Slack). Stored and delivered like an HQ message;
         never starts a lead (that needs Jay's press and budget check in HQ). Returns {ok, message, delivery}."""
         from .daemon import ActionError
@@ -204,6 +439,11 @@ class LeadChat:
         if via not in ("slack", "app"):
             raise ActionError(400, "via must be slack or app")
         self._jay_rate(conversation)
+        # Preserve any ticket reference, while keeping ccd relays out of the direct-request filing path.
+        # CC-093: a Slack message is a candidate only when it is top-level (thread_ts absent or its own ts); a thread
+        # reply answers something and is stored without the mark, so no unmatched thread can slip through as a request.
+        if verified_jay and via == "slack" and top_level and self._may_be_request(conversation, text):
+            ref = f"{chat_mod.REQUEST_SOURCE_REF}:{ref}" if ref else chat_mod.REQUEST_SOURCE_REF
         msg = self._chat_add(conversation, "jay", "jay", text, via=via, ref=ref)
         delivery = await self._chat_deliver(conversation)
         self._event("chat", "chat.sent", f"Jay messaged {self.chat_lead(conversation)['name']} from {via} ({delivery})",

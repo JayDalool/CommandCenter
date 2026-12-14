@@ -32,7 +32,7 @@ A ticket in RESEARCHING with a recorded plan. You must not be the investigator's
 
 ## Tier (GYST and Command Center)
 
-On these two projects every APPROVE carries `--tier 1|2|unsure --tier-reason "…"` ([FLOW.md](../FLOW.md#approval-tiers-gyst-and-command-center)).
+While `plan_tiers` is on (CC-156: it is off now, so leave `--tier` out and ccd returns 400 if you pass it), on these two projects every APPROVE carries `--tier 1|2|unsure --tier-reason "…"` ([FLOW.md](../FLOW.md#approval-tiers-gyst-and-command-center)).
 Tier 2 (opens Jay's plan gate): a new screen or feature, a migration, anything customers see, a D-007 rail, `.github/**`,
 agent instruction files, and on GYST every D-005 category (data model, retention, privacy, encryption, deletion,
 personal-data handling, authentication), also off the listed paths. A `tasks.db` migration is Tier 2 even though its code

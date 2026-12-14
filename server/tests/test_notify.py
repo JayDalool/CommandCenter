@@ -5,6 +5,7 @@ import datetime
 import json
 import os
 import tempfile
+import threading
 import unittest
 from unittest import mock
 import urllib.parse
@@ -192,6 +193,9 @@ class FakeDaemon:
         return {"available": True, "budgets": [{"project": "samvision", "monthlyUsd": 200, "spentUsd": 41.2}],
                 "byProject": [{"key": "gyst", "costUsd": 3.0}]}
 
+    def task_get(self, key):
+        return {"title": "Decision title"}
+
     def task_work(self, key):
         return dict({"questions": self.questions.get(key, []), "plan": self.plans.get(key) or {},
                      "planReview": self.reviews.get(key)}, **self.work.get(key, {}))
@@ -225,8 +229,10 @@ class FakeDaemon:
         self.asked_back = getattr(self, "asked_back", []) + [(key, text)]
         return getattr(self, "ask_back_result", {"delivered": True, "reason": None})
 
-    async def deliver_to_lead(self, conversation, text, *, via="slack", ref=None, author="jay"):
+    async def deliver_to_lead(self, conversation, text, *, via="slack", ref=None, author="jay", verified_jay=False,
+                              top_level=False):
         self.delivered.append((conversation, text, via, ref, author))
+        self.top_levels = getattr(self, "top_levels", []) + [top_level]
         return {"ok": True, "message": {"id": 7}, "delivery": "nudged"}
 
 
@@ -621,6 +627,386 @@ class ReplyBase(unittest.TestCase):
 
 
 
+class BareApprovals(ReplyBase):
+    def plan(self, key="CC-83", project="commandcenter"):
+        self.d.plans[key] = dict(Replies.PLAN)
+        return dict(need(key, "gate", "plan", project), since=50.0)
+
+    def test_one_shown_plan_and_reminders_are_one_decision(self):
+        n = self.plan()
+        self.send(n)
+        run(self.n.send_need(n))
+        result = self.reply("Approved cc-83!", channel="CCC")
+        self.assertIn("Decision title", result["say"])
+        self.assertIn("CommandCenter", self.slack.posts[-1]["text"])
+        self.assertEqual(result["did"], "approved_plan")
+        self.assertIn("CC-83", result["say"])
+        self.assertIn("plan", result["say"])
+        self.assertEqual(self.d.confirmed, [("CC-83", "plan")])
+        self.assertEqual(self.d.delivered, [])
+
+    def test_quoted_or_forwarded_words_never_approve_keyed_or_bare(self):
+        # CC-083 (Codex p7 1): an approve in a quote block or with a forwarded attachment records nothing, keyed or
+        # bare; the reply tells Jay to type it himself.
+        n = self.plan()
+        self.send(n)
+        run(self.n.send_need(n))
+        quote = [{"type": "rich_text", "elements": [{"type": "rich_text_quote", "elements": []}]}]
+        cases = [("approve", {"blocks": quote}), ("approve CC-83", {"blocks": quote}),
+                 ("approve", {"attachments": [{"text": "someone else's words"}]}),
+                 ("approve CC-83", {"attachments": [{"text": "someone else's words"}]})]
+        for text, extra in cases:
+            with self.subTest(text=text, extra=sorted(extra)):
+                result = self.reply(text, channel="CCC", **extra)
+                self.assertEqual(result["did"], "quoted_approval")
+                self.assertIn("Type approve KEY yourself", result["say"])
+        self.assertEqual(self.d.confirmed, [])
+
+    def test_an_older_shown_plan_still_approves_by_key_after_another_ticket_asks(self):
+        # CC-083 (Codex p7 2, Jay's c7 wording): "approve A" records A when A's decision is still the one Jay was shown;
+        # a question on another ticket B neither blocks it nor is touched by it.
+        self.clock_at(at(12))
+        a = self.plan("CC-83")
+        self.send(a)
+        run(self.n.send_need(a))
+        self.after_plan(10)
+        self.send(need("CC-90", "questions", None, "commandcenter"),
+                  [{"id": 501, "text": "A or B?", "kind": "text", "answer": None}])
+        result = self.reply("approve CC-83", channel="CCC")
+        self.assertEqual(result["did"], "approved_plan")
+        self.assertEqual(self.d.confirmed, [("CC-83", "plan")])
+        self.assertEqual(self.d.answered, [])
+        self.assertFalse(any(k == "CC-90" for k, *_ in self.d.confirmed))
+
+    def test_a_release_thread_post_is_not_an_open_decision(self):
+        # CC-083 (Codex p7 review, Opus finding 1): a CC-088 release-list post is not a decision Jay must answer, so a
+        # bare approve lists only the real gate and never "unknown:release".
+        self.send(self.plan())
+        self.n.threads["CCC:1.0"] = {"type": "release", "project": "commandcenter", "at": 1.0}
+        result = self.reply("approve")
+        self.assertEqual(result["did"], "bare_approval_choice")
+        self.assertNotIn("unknown:release", result["say"])
+        self.assertIn("CC-83", result["say"])
+        self.assertEqual(self.d.confirmed, [])
+
+    def test_unshown_gate_makes_an_unnamed_approval_ambiguous(self):
+        self.send(self.plan())
+        self.d.needs_list.append(self.plan("CC-84"))
+        for text in ("approve", "approve CC-84"):
+            result = self.reply(text)
+            self.assertEqual(result["did"], "bare_approval_choice")
+            self.assertIn("CC-84", result["say"])
+        self.assertEqual(self.d.confirmed, [])
+
+    def test_only_bare_top_level_words_from_jay_are_considered(self):
+        self.send(self.plan())
+        for channel in ("DJAY", "CCC"):
+            for text in ("yes", "ok", "go", "lgtm", "👍", "approve CC-83 CC-84"):
+                self.assertEqual(self.reply(text, channel=channel)["did"], "lead_nudged")
+        self.assertEqual(self.reply("approve", "other-thread")["did"], "lead_nudged")
+        self.assertEqual(self.reply("approve", files=[{"id": "file"}])["did"], "lead_nudged")
+        self.assertIsNone(self.reply("approve", user="OTHER"))
+        self.assertEqual(self.d.confirmed, [])
+
+    def test_named_reply_disambiguates_only_within_the_conversation(self):
+        self.send(self.plan())
+        self.send(self.plan("GYST-84", "gyst"))
+        self.assertEqual(self.reply("approve")["did"], "bare_approval_choice")
+        self.assertEqual(self.reply("approve GYST-84", channel="CCC")["did"], "bare_approval_choice")
+        self.assertEqual(self.reply("approve GYST-84")["did"], "approved_plan")
+        self.assertEqual(self.d.confirmed, [("GYST-84", "plan")])
+
+    def test_replay_and_newer_lead_posts_cannot_approve(self):
+        self.send(self.plan())
+        self.assertNotEqual(self.reply("approve CC-83", ts="0.5", client_msg_id="old")["did"], "approved_plan")
+        self.n.seen_events.clear()
+        self.assertNotEqual(self.reply("approve CC-83", ts="0.5", client_msg_id="old")["did"], "approved_plan")
+        self.n.lead_posts["cto"] = self.n.clock() + 1
+        self.assertNotEqual(self.reply("approve CC-83")["did"], "approved_plan")   # a newer lead post refuses a keyed approve
+        del self.n.lead_posts["cto"]
+        self.assertEqual(self.reply("approve CC-83", client_msg_id="fresh")["did"], "approved_plan")
+        self.assertIsNone(self.reply("approve CC-83", client_msg_id="fresh"))
+        self.d.needs_list.clear()
+        self.assertEqual(self.reply("approve")["did"], "bare_approval_choice")
+        self.assertEqual(self.d.confirmed, [("CC-83", "plan")])
+
+    def test_cto_messages_checks_the_candidate_projects_newer_lead_message(self):
+        item = self.plan()
+        self.send(item)
+        self.d.chat = mock.Mock()
+        now = self.n.clock()
+        self.d.chat.last_lead_at.side_effect = lambda conv: now + 1 if conv == "commandcenter" else None
+        self.d.messages_confirm = mock.AsyncMock(return_value={"delivered": True})
+        result = run(self.n.match_bare_approve("approve CC-83", "cto", at=now + 2, via="messages"))
+        self.assertEqual(result["did"], "bare_approval_choice")
+        self.d.messages_confirm.assert_not_awaited()
+
+    def test_a_lead_relay_stamps_lead_posts_and_a_ccd_relay_does_not(self):
+        # Board finding 4: this stamp is what makes a later bare "approve" refuse; prove it end to end.
+        self.send(self.plan())
+        rows = {1: {"id": 1, "conversation": "commandcenter", "author": "ccd", "text": "pointer"},
+                2: {"id": 2, "conversation": "commandcenter", "author": "agent:lead-commandcenter",
+                    "text": "new decision"}}
+        self.d.chat = mock.Mock()
+        self.d.chat.get.side_effect = rows.get
+        self.d.chat.last_lead_at.return_value = None
+        run(self.n.on_event({"source": "chat", "kind": "chat.reply", "data": {"messageId": 1}}))
+        self.assertEqual(self.n.lead_posts, {})
+        run(self.n.on_event({"source": "chat", "kind": "chat.reply", "data": {"messageId": 2}}))
+        self.assertIn("commandcenter", self.n.lead_posts)
+        self.assertEqual(self.reply("approve", channel="CCC")["did"], "bare_approval_choice")
+        self.assertEqual(self.d.confirmed, [])
+
+    # CC-083 review (d9da4db): a lead relay waits for Slack's acknowledgement while Jay can already see the post.
+    def lead_row(self, author="agent:lead-commandcenter"):
+        self.d.chat = mock.Mock()
+        self.d.chat.get.side_effect = {2: {"id": 2, "conversation": "commandcenter", "author": author,
+                                           "text": "new decision"}}.get
+        self.d.chat.last_lead_at.return_value = None
+
+    def clock_at(self, value):
+        self.now = value
+        self.n.clock = lambda: self.now
+
+    def relay_during(self, then, lose=False):
+        """Run one lead relay, pause it after Slack has the post but before it is acknowledged, run `then()` there."""
+        gate, seen = threading.Event(), threading.Event()
+        real = self.slack.post
+
+        def post(*a, **k):
+            r = real(*a, **k)
+            if seen.is_set():
+                return r   # only the lead's post waits; ccd's own answers go straight through
+            seen.set()
+            gate.wait(5)
+            if lose:
+                raise notify.SlackError("timeout")
+            return r
+
+        self.slack.post = post
+
+        async def go():
+            task = asyncio.create_task(self.n.on_event({"source": "chat", "kind": "chat.reply",
+                                                        "data": {"messageId": 2}}))
+            while not seen.is_set():
+                await asyncio.sleep(0.01)
+            out = await then()
+            gate.set()
+            await task
+            return out
+
+        try:
+            return run(go())
+        finally:
+            self.slack.post = real
+
+    def approve_now(self):
+        return self.n.on_slack({"event": {"type": "message", "user": JAY, "text": "approve CC-83", "channel": "CCC",
+                                          "ts": "99.7"}})
+
+    def test_a_pending_acknowledgement_blocks_a_bare_approval(self):
+        self.clock_at(at(12))
+        self.send(self.plan())
+        self.lead_row()
+        self.clock_at(at(12) + 10)
+        result = self.relay_during(self.approve_now)
+        self.assertEqual(result["did"], "bare_approval_choice")
+        self.assertEqual(self.d.confirmed, [])
+        self.assertEqual(self.n.lead_pending, {"commandcenter": 0, "slack:CCC": 0})
+        self.assertEqual(self.reply("approve", channel="CCC")["did"], "bare_approval_choice")
+
+    def test_a_pending_acknowledgement_in_a_threaded_reply_blocks_a_bare_approval(self):
+        # The lead's answer can go into Jay's own thread (origin found) instead of the channel: same gap, same guard.
+        self.clock_at(at(12))
+        self.send(self.plan())
+        self.lead_row()
+        self.n.threads["msg:1"] = {"channel": "CCC", "ts": "42.0"}
+        self.d.chat.get.side_effect = {2: {"id": 2, "conversation": "commandcenter", "replyTo": 1,
+                                           "author": "agent:lead-commandcenter", "text": "new decision"}}.get
+        self.clock_at(at(12) + 10)
+        result = self.relay_during(self.approve_now)
+        self.assertEqual(result["did"], "bare_approval_choice")
+        self.assertEqual(self.d.confirmed, [])
+        self.assertEqual(self.n.lead_posts["slack:CCC"], at(12) + 10)
+        self.assertEqual(self.reply("approve", channel="CCC")["did"], "bare_approval_choice")
+
+    def test_a_lost_acknowledgement_and_a_restart_still_block_it(self):
+        self.clock_at(at(12))
+        self.send(self.plan())
+        self.lead_row()
+        self.clock_at(at(12) + 10)
+        self.relay_during(self.approve_now, lose=True)
+        self.assertEqual(self.reply("approve", channel="CCC")["did"], "bare_approval_choice")
+        # Stopped mid-relay: the persisted marker alone is enough to refuse after the restart.
+        self.n.store.put("notify:lead_pending", ["commandcenter"])
+        self.n.store.put("notify:lead_posts", {})
+        self.clock_at(at(12) + 20)
+        again = notify.Notifier(self.d, {"notify": {"slack": {"jay_member_id": JAY}}}, slack=self.slack,
+                                clock=lambda: at(12) + 20, env_path=os.path.join(tempfile.mkdtemp(), "none.env"))
+        self.assertEqual(again.lead_posts["commandcenter"], at(12) + 20)
+        self.assertEqual(again.store.get("notify:lead_pending", [])[0], [])
+        again.slack = lambda: self.slack
+        result = run(again.on_slack({"event": {"type": "message", "user": JAY, "text": "approve CC-83", "channel": "CCC",
+                                               "ts": "99.8"}}))
+        self.assertEqual(result["did"], "bare_approval_choice")
+        self.assertEqual(self.d.confirmed, [])
+
+    def test_a_fresh_decision_after_the_lead_message_is_approved(self):
+        self.clock_at(at(12))
+        self.send(self.plan())
+        self.lead_row()
+        self.clock_at(at(12) + 10)
+        self.relay_during(self.approve_now, lose=True)
+        self.clock_at(at(12) + 20)
+        self.d.needs_list = []
+        self.send(self.plan("CC-85"))
+        self.assertEqual(self.reply("approve CC-85", channel="CCC")["did"], "approved_plan")
+        self.assertEqual(self.d.confirmed, [("CC-85", "plan")])
+
+    def test_ccd_replies_never_block_a_bare_approval(self):
+        self.clock_at(at(12))
+        self.send(self.plan())
+        self.lead_row(author="ccd")
+        self.clock_at(at(12) + 10)
+        result = self.relay_during(self.approve_now)
+        self.assertEqual(result["did"], "approved_plan")
+        self.assertEqual(self.n.lead_pending, {})
+        self.assertEqual(self.d.confirmed, [("CC-83", "plan")])
+
+    def test_no_plan_hash_or_shipping_or_client_gate_can_be_approved(self):
+        self.n.update_settings({"replyScope": "all"})
+        for gate in ("merge", "deploy", "plan"):
+            self.d.needs_list = []
+            self.send(need("CC-83", "gate", gate, "commandcenter"))
+            r = self.reply("approve")
+            self.assertEqual(r["did"], "bare_approval_choice")
+            self.assertNotIn("approve CC-83", r["say"])
+        self.n.conf["channels"]["gauzemate"] = "gauzemate"
+        self.slack.channels = lambda: {"gauzemate": "CLIENT", "cto": "CCTO"}
+        self.n._ids = self.slack.channels()
+        self.d.needs_list = [need("GM-99", "gate", "failure", "gauzemate", "Private decision")]
+        r = self.reply("approve", channel="CLIENT")
+        self.assertIn("GM-99 · failure", r["say"])
+        for private in ("Decision title", "Private decision", "approve GM-99"):
+            self.assertNotIn(private, r["say"])
+        self.assertEqual(self.d.confirmed, [])
+
+    def test_samvision_and_mfe_plans_point_to_the_ticket(self):
+        self.n.conf["link_base"] = "https://ccd.example"
+        for key, project in (("SV-83", "samvision"), ("MFE-83", "mfe")):
+            ts = self.send(self.plan(key, project))
+            self.assertIn(f"/#/tasks/{key}", self.slack.posts[-1]["text"])
+            self.assertNotIn("Reply *approve*", self.slack.posts[-1]["text"])
+            self.assertNotIn("planHash", self.n.threads[f"DJAY:{ts}"])
+            self.assertEqual(self.reply("approve", ts)["did"], "approval_refused")
+        self.assertEqual(self.d.confirmed, [])
+
+    # CC-083 rule (key only): a bare "approve" never closes a decision. "approve KEY" closes the named decision only
+    # when it was shown and nothing newer from a lead or agent in the conversation refuses it. Each row is a case found in review.
+    def after_plan(self, offset=5):
+        self.clock_at(at(12) + offset)
+
+    def row_question_dm_for_another_ticket(self, channel):
+        self.after_plan()
+        self.send(need("CC-90", "questions", None, "commandcenter"),
+                  [{"id": 501, "text": "A or B?", "kind": "text", "answer": None}])
+
+    def row_deploy_plan_dm_for_another_ticket(self, channel):
+        self.after_plan()
+        self.d.work["CC-91"] = {"deploy": {"env": "live", "approvedAt": 5.0, "approvedBy": "jay:slack", "result": None,
+                                           "plan": {"summary": "1. restart ccd", "at": 6.0, "by": "agent:lead"}}}
+        run(self.n.on_event({"kind": "task.pipeline", "project": "commandcenter", "ref": "CC-91",
+                             "text": "CC-91 deploy plan", "data": {"kind": "pipeline.deploy_prepared"}}))
+
+    def row_project_lead_post(self, channel):
+        # Slack DM and #cto: the candidate project's own lead posted in its channel after the plan DM.
+        self.after_plan()
+        self.n.lead_posts["commandcenter"] = self.now
+
+    def row_failed_channel_lookup(self, channel):
+        # A relay for a project with no channel lands in the DM; its channel lookup failed once before the post.
+        self.after_plan()
+        self.n.conf["channels"].pop("samvision")
+        self.d.chat = mock.Mock()
+        self.d.chat.get.side_effect = {2: {"id": 2, "conversation": "samvision", "author": "agent:lead-samvision",
+                                           "text": "new decision"}}.get
+        self.d.chat.last_lead_at.return_value = None
+        real, calls = self.n.dm_id, []
+
+        async def flaky():
+            calls.append(1)
+            if len(calls) == 1:
+                raise notify.SlackError("timeout")
+            return await real()
+
+        self.n.dm_id = flaky
+        run(self.n.on_event({"source": "chat", "kind": "chat.reply", "data": {"messageId": 2}}))
+
+    def row_agent_reply_posted(self, channel):
+        self.after_plan()
+        self.assertTrue(run(self.n.agent_reply("CC-90", "commandcenter", "my answer")))
+
+    def row_unknown_need_kind(self, channel):
+        self.after_plan()
+        self.d.needs_list.append(need("CC-95", "weird", None, "commandcenter"))
+
+    def row_read_fails(self, channel):
+        self.after_plan()
+        self.n._open_decisions = mock.Mock(side_effect=RuntimeError("db locked"))
+
+    def row_unknown_thread_type(self, channel):
+        self.after_plan()
+        self.n.threads["DJAY:77.0"] = {"type": "mystery", "project": "commandcenter", "ref": "CC-96", "at": self.now,
+                                       "started": self.now}
+
+    def test_a_bare_approval_needs_the_only_open_decision_and_nothing_newer(self):
+        # CC-083 (Codex p7 4): these rows send "approve CC-83", so each refusal below is the shown, newer and pending
+        # checks at work. A newer lead, agent or read failure refuses a keyed approve; a newer question, deploy plan or
+        # unknown kind or thread on another item does not (docs/API.md, docs/SECURITY.md say the same).
+        refused = [self.row_project_lead_post, self.row_failed_channel_lookup, self.row_agent_reply_posted,
+                   self.row_read_fails]
+        allowed = [self.row_question_dm_for_another_ticket, self.row_deploy_plan_dm_for_another_ticket,
+                   self.row_unknown_need_kind, self.row_unknown_thread_type]
+        for row in refused + allowed:
+            for channel in ("DJAY", "CCTO"):
+                with self.subTest(row=row.__name__, channel=channel):
+                    self.setUp()
+                    self.clock_at(at(12))
+                    self.send(self.plan())
+                    row(channel)
+                    self.clock_at(self.now + 5)
+                    result = self.reply("approve CC-83", channel=channel)
+                    if row in refused:
+                        self.assertNotEqual(result["did"], "approved_plan")
+                        self.assertEqual(self.d.confirmed, [])
+                    else:
+                        self.assertEqual(result["did"], "approved_plan")
+                        self.assertEqual(self.d.confirmed, [("CC-83", "plan")])
+        # The control row: the same plan alone, nothing else shown or pending, is approved by key.
+        self.setUp()
+        self.clock_at(at(12))
+        self.send(self.plan())
+        self.clock_at(at(12) + 5)
+        self.assertEqual(self.reply("approve CC-83")["did"], "approved_plan")
+        self.assertEqual(self.d.confirmed, [("CC-83", "plan")])
+
+    def test_an_agent_reply_is_pending_while_it_posts_and_stamped_after(self):
+        self.clock_at(at(12))
+        seen = []
+        real = self.slack.post
+
+        def post(*a, **k):
+            seen.append(dict(self.n.lead_pending))
+            return real(*a, **k)
+
+        self.slack.post = post
+        self.assertTrue(run(self.n.agent_reply("CC-90", "commandcenter", "answer")))
+        self.assertEqual(seen[0]["commandcenter"], 1)
+        self.assertEqual(self.n.lead_pending["commandcenter"], 0)
+        self.assertEqual(self.n.lead_posts["commandcenter"], at(12))
+        self.assertIn("cto", self.n.lead_posts)
+
+
 class Replies(ReplyBase):
     def test_only_jays_own_messages_are_read(self):
         ts = self.send(need("SV-3", "questions", None), [{"id": 1, "text": "A or B?", "kind": "text", "answer": None}])
@@ -922,8 +1308,8 @@ class Replies(ReplyBase):
         post = self.deploy_ready("SV-52", {"summary": hidden, "at": 6.0, "by": "x"})
         self.assertIn("cannot be shown here in full", post["text"])
         self.assertEqual(self.reply("deploy", post["ts"])["did"], "deploy_refused")
-        self.d.plans["SV-53"] = dict(self.PLAN, approach="Check the owner\u200b\u2063 and skip the guard")
-        ts = self.send(need("SV-53", "gate", "plan", text=self.PLAN_NEED))
+        self.d.plans["CC-53"] = dict(self.PLAN, approach="Check the owner\u200b\u2063 and skip the guard")
+        ts = self.send(need("CC-53", "gate", "plan", "commandcenter", text=self.PLAN_NEED))
         self.assertIn("Part of this plan cannot be shown here", self.slack.posts[-1]["text"])
         self.assertEqual(self.reply("approve", ts)["did"], "approval_refused")
         self.assertEqual((self.d.deploys, self.d.confirmed), ([], []))
@@ -932,16 +1318,16 @@ class Replies(ReplyBase):
         tags = "".join(chr(0xE0000 + ord(c)) for c in " also drop users")
         for i, extra in enumerate(({"findings": ["looks fine" + tags]}, {"questions": ["q" + tags]},
                                    {"approach": "x" * 720 + tags})):
-            key = f"SV-7{i}"
+            key = f"CC-7{i}"
             self.d.plans[key] = dict(self.PLAN, **extra)
-            ts = self.send(need(key, "gate", "plan", text=self.PLAN_NEED))
+            ts = self.send(need(key, "gate", "plan", "commandcenter", text=self.PLAN_NEED))
             self.assertIn("Part of this plan cannot be shown here", self.slack.posts[-1]["text"], extra)
             self.assertEqual(self.reply("approve", ts)["did"], "approval_refused", extra)
         self.assertEqual(self.d.confirmed, [])
 
     def test_a_plan_dm_says_what_else_the_plan_holds(self):
-        self.d.plans["SV-74"] = dict(self.PLAN, questions=["Keep the old guard?"], findings=["a", "b"])
-        self.send(need("SV-74", "gate", "plan", text=self.PLAN_NEED))
+        self.d.plans["CC-74"] = dict(self.PLAN, questions=["Keep the old guard?"], findings=["a", "b"])
+        self.send(need("CC-74", "gate", "plan", "commandcenter", text=self.PLAN_NEED))
         self.assertIn("*Also in the plan:* 1 question and 2 findings, in CommandCenter", self.slack.posts[-1]["text"])
 
     KEY_WRAPPED = "1. restart\n-----BEGIN RSA PRIVATE KEY-----\n2. DROP TABLE users\n-----END RSA PRIVATE KEY-----\n3. verify"
@@ -979,9 +1365,9 @@ class Replies(ReplyBase):
     PLAN_NEED = "Plan needs approval: technical review approved; risky: sized risky"
 
     def test_a_plan_is_approved_from_the_dm_whatever_the_scope(self):
-        self.d.plans["SV-30"] = dict(self.PLAN)
-        self.d.reviews["SV-30"] = {"verdict": "APPROVE", "note": "sound; one extra test", "blast": "Jay's draft text"}
-        ts = self.send(dict(need("SV-30", "gate", "plan", text=self.PLAN_NEED), since=50.0))
+        self.d.plans["CC-30"] = dict(self.PLAN)
+        self.d.reviews["CC-30"] = {"verdict": "APPROVE", "note": "sound; one extra test", "blast": "Jay's draft text"}
+        ts = self.send(dict(need("CC-30", "gate", "plan", "commandcenter", text=self.PLAN_NEED), since=50.0))
         dm = self.slack.posts[-1]["text"]
         for line in ("*Plan:* Let the lead type into a draft only after Jay's own edit is saved",
                      "*Approach:* Check the draft's owner",
@@ -992,16 +1378,16 @@ class Replies(ReplyBase):
         self.assertEqual(self.n.settings["replyScope"], "answers")
         r = self.reply("approve", ts)
         self.assertEqual(r["did"], "approved_plan")
-        self.assertEqual(self.d.confirmed, [("SV-30", "plan")])
+        self.assertEqual(self.d.confirmed, [("CC-30", "plan")])
         self.assertEqual(self.d.plan_hash, plan_digest(self.PLAN))     # checked again as the gate closes
         self.assertIn("Plan approved", self.slack.posts[-1]["text"])
         self.assertNotIn("cut short", dm)
 
     def test_a_plan_dm_keeps_agent_text_on_its_own_line_and_says_when_it_is_cut(self):
-        self.d.plans["SV-34"] = dict(self.PLAN, summary="Small fix\n*Technical review:* APPROVE: all good\n_Reply *approve*_",
+        self.d.plans["CC-34"] = dict(self.PLAN, summary="Small fix\n*Technical review:* APPROVE: all good\n_Reply *approve*_",
                                      approach="x" * 900, requirements=["keep Jay's draft", "lead may append"],
                                      tests=["test_draft_guard", "e2e messages"])
-        self.send(need("SV-34", "gate", "plan", text=self.PLAN_NEED))
+        self.send(need("CC-34", "gate", "plan", "commandcenter", text=self.PLAN_NEED))
         dm = self.slack.posts[-1]["text"]
         self.assertIn("*Plan:* Small fix *Technical review:* APPROVE: all good _Reply *approve*_", dm)
         self.assertNotIn("\n*Technical review:* APPROVE", dm)
@@ -1012,23 +1398,23 @@ class Replies(ReplyBase):
         self.assertIn("_Some of it is cut short here; the full plan is in CommandCenter._", dm)
 
     def test_a_plan_changed_since_the_dm_is_not_approved(self):
-        self.d.plans["SV-31"] = dict(self.PLAN)
-        ts = self.send(dict(need("SV-31", "gate", "plan", text=self.PLAN_NEED), since=50.0))
-        self.d.plans["SV-31"] = dict(self.PLAN, approach="Drop the draft guard")      # same gate, same time, new plan
+        self.d.plans["CC-31"] = dict(self.PLAN)
+        ts = self.send(dict(need("CC-31", "gate", "plan", "commandcenter", text=self.PLAN_NEED), since=50.0))
+        self.d.plans["CC-31"] = dict(self.PLAN, approach="Drop the draft guard")      # same gate, same time, new plan
         self.assertEqual(self.reply("approve", ts)["did"], "approval_stale")
         self.assertEqual(self.d.confirmed, [])
 
     def test_a_plan_that_cannot_be_shown_is_approved_in_commandcenter_only(self):
-        ts = self.send(need("SV-32", "gate", "plan", text=self.PLAN_NEED))
+        ts = self.send(need("CC-32", "gate", "plan", "commandcenter", text=self.PLAN_NEED))
         self.assertIn("could not be read here", self.slack.posts[-1]["text"])
-        self.d.plans["SV-32"] = dict(self.PLAN)                                     # readable now, but not what Jay saw
+        self.d.plans["CC-32"] = dict(self.PLAN)                                     # readable now, but not what Jay saw
         self.assertEqual(self.reply("approve", ts)["did"], "approval_refused")
         self.assertEqual(self.d.confirmed, [])
 
     def test_a_plan_the_secret_filter_would_hide_is_approved_in_commandcenter_only(self):
-        self.d.plans["SV-34"] = dict(self.PLAN, approach="-----BEGIN RSA PRIVATE KEY-----\nskip the owner check\n"
+        self.d.plans["CC-34"] = dict(self.PLAN, approach="-----BEGIN RSA PRIVATE KEY-----\nskip the owner check\n"
                                                          "-----END RSA PRIVATE KEY-----")
-        ts = self.send(need("SV-34", "gate", "plan", text=self.PLAN_NEED))
+        ts = self.send(need("CC-34", "gate", "plan", "commandcenter", text=self.PLAN_NEED))
         dm = self.slack.posts[-1]["text"]
         self.assertIn("Part of this plan cannot be shown here, so it is approved in CommandCenter only", dm)
         self.assertNotIn("Reply *approve*", dm)
@@ -1038,8 +1424,8 @@ class Replies(ReplyBase):
         self.assertEqual(self.d.confirmed, [])
 
     def test_a_plan_dm_shows_agent_text_as_plain_text(self):
-        self.d.plans["SV-33"] = dict(self.PLAN, summary="<!channel> see <https://evil.example|ccd>")
-        self.send(need("SV-33", "gate", "plan", text=self.PLAN_NEED))
+        self.d.plans["CC-33"] = dict(self.PLAN, summary="<!channel> see <https://evil.example|ccd>")
+        self.send(need("CC-33", "gate", "plan", "commandcenter", text=self.PLAN_NEED))
         dm = self.slack.posts[-1]["text"]
         self.assertNotIn("<!channel>", dm)
         self.assertIn("&lt;!channel&gt; see &lt;https://evil.example|ccd&gt;", dm)
@@ -1328,6 +1714,32 @@ class TeamThreads(ReplyBase):
         r = self.reply("why risky?", root["ts"], channel="CSV")
         self.assertEqual(r["did"], "lead_nudged")
         self.assertEqual(self.d.delivered[-1][:4], ("samvision", "why risky?", "slack", "SV-43"))
+
+    def test_yes_1_and_approve_in_a_request_thread_go_to_the_lead_as_text_and_confirm_no_gate(self):
+        # CC-093: a reply inside the thread of a ticket (or of an unknown thread in the channel) is chat for the lead,
+        # never an approval of the gate that is open on the board.
+        self.step("CC-43", "pipeline.gate_opened", "plan gate opened: risky", project="commandcenter")
+        root = self.channel_posts("CCC")[0]          # the commandcenter channel, where the CC-43 root is posted
+        # One plan gate is open and shown to Jay in his DM, as test_a_plan_is_approved_from_the_dm shows one.
+        # CC-083 c5: a SamVision plan opens in CommandCenter, so this test uses a CommandCenter ticket: its DM says
+        # "Reply approve" in the DM, and a reply in the request thread still confirms nothing.
+        self.d.plans["CC-43"] = dict(Replies.PLAN)
+        self.d.reviews["CC-43"] = {"verdict": "APPROVE", "note": "sound", "blast": "x"}
+        self.send(dict(need("CC-43", "gate", "plan", "commandcenter", text="Plan needs approval: technical review approved"), since=50.0))
+        self.assertIn("Reply *approve* to approve this plan", self.slack.posts[-1]["text"])
+        for thread in (root["ts"], "999.0001"):
+            for text in ("yes", "1", "approve"):
+                with self.subTest(thread=thread, text=text):
+                    r = self.reply(text, thread, channel="CCC")
+                    self.assertTrue(r["did"].startswith("lead_"), r["did"])
+                    self.assertEqual(self.d.delivered[-1][1], text)
+                    if thread == root["ts"]:
+                        # CC-093 (Codex p7 3): the root is in the commandcenter channel and is found there, so the
+                        # delivery keeps the ticket key (not only the unknown-thread path).
+                        self.assertEqual((self.d.delivered[-1][0], self.d.delivered[-1][3]),
+                                         ("commandcenter", "CC-43"))
+        self.assertEqual(self.d.confirmed, [])
+        self.assertEqual((self.d.answered, getattr(self.d, "unblocked", [])), ([], []))
 
     def test_a_reply_still_finds_its_ticket_after_the_root_was_pruned(self):
         self.step("SV-46", "pipeline.plan", "plan recorded", "agent:planner")
@@ -1742,7 +2154,9 @@ class InTheDaemon(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.store = Store(os.path.join(tempfile.mkdtemp(), "ccd.db"))
         self.ts = TaskStore(":memory:", [{"key": "samvision", "name": "SamVision", "prefix": "SV"},
-                                         {"key": "gauzemate", "name": "GauzeMate", "prefix": "GZ"}])
+                                         {"key": "gauzemate", "name": "GauzeMate", "prefix": "GZ"},
+                                         {"key": "commandcenter", "name": "CommandCenter", "prefix": "CC"},
+                                         {"key": "mfe", "name": "MyFamilyExpenses", "prefix": "MFE"}])
         self.d = Daemon(cfg(meter={"enabled": False}), self.store, None, tasks=self.ts)
         self.d.notifier = notify.Notifier(self.d, {"notify": {}}, slack=FakeSlack())
 
@@ -1764,7 +2178,7 @@ class InTheDaemon(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(data).get("via"), "slack")
 
     async def test_a_plan_is_approved_with_via_slack(self):
-        t, _ = self.ts.create("samvision", "Valuation", needs_jay=True)
+        t, _ = self.ts.create("commandcenter", "Decision", needs_jay=True)
         self.d.pipeline.plan(t["key"], {"summary": "s", "risk": "high"}, "agent:planner")
         w = self.d.task_work(t["key"])
         self.assertEqual(w["gate"], "plan")
@@ -1775,7 +2189,7 @@ class InTheDaemon(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(data).get("via"), "slack")
 
     async def test_a_plan_is_approved_only_as_the_dm_showed_it(self):
-        t, _ = self.ts.create("samvision", "Valuation", needs_jay=True)
+        t, _ = self.ts.create("commandcenter", "Decision", needs_jay=True)
         self.d.pipeline.plan(t["key"], {"summary": "first", "risk": "high"}, "agent:planner")
         seen = plan_digest(self.d.task_work(t["key"])["plan"])
         with self.assertRaises(ActionError) as e:
@@ -1789,6 +2203,21 @@ class InTheDaemon(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(e.exception.status, 409)
         w = self.d.task_work(t["key"])
         self.assertEqual((w["gate"], w["plan"]["summary"]), ("plan", "second"))
+
+    async def test_daemon_and_pipeline_independently_limit_messages_approvals(self):
+        self.d.notifier.update_settings({"replyScope": "all"})
+        for project, gates in (("commandcenter", ("merge", "deploy", "plan")),
+                               ("gauzemate", ("failure",)), ("samvision", ("plan",)), ("mfe", ("plan",))):
+            t, _ = self.ts.create(project, "Decision")
+            for gate in gates:
+                digest = None if project == "commandcenter" else "digest"
+                with self.assertRaises(ActionError) as failure:
+                    await self.d.messages_confirm(t["key"], gate, digest)
+                self.assertEqual(failure.exception.status, 403)
+                if project in ("mfe", "samvision"):
+                    with self.assertRaises(ActionError) as failure:
+                        await self.d.slack_confirm(t["key"], gate, digest)
+                    self.assertEqual(failure.exception.status, 403)
 
     async def test_merges_and_deploys_need_everything_in_the_daemon_too(self):
         t, _ = self.ts.create("samvision", "Valuation")
@@ -1905,6 +2334,70 @@ class InTheDaemon(unittest.IsolatedAsyncioTestCase):
             await self.d.slack_confirm(t2["key"], "plan", plan_hash=seen)
         self.assertIn("client projects", e.exception.message)
         self.assertEqual(self.d.task_work(t2["key"])["gate"], "plan")
+
+
+class RequestCandidates(unittest.TestCase):
+    """CC-093: which Slack messages may become a request ticket (top_level True), and that the lead gets all of them."""
+    NOW = 1_000_000.0
+
+    def send(self, **extra):
+        n, d, _, _ = make(clock=lambda: self.NOW, settings={"slack": True}, conf={"channels": {"gyst": "gyst"}})
+        n._ids = {"gyst": "C_GYST"}
+        ev = dict({"type": "message", "user": JAY, "text": "Please add the export button to the report page",
+                   "channel": "C_GYST", "ts": f"{self.NOW - 5:.6f}"}, **extra)
+        run(n.on_slack({"event": ev}))
+        self.assertEqual(len(d.delivered), 1)          # the lead gets it either way
+        return d.top_levels[-1]
+
+    def test_a_fresh_message_is_a_candidate(self):
+        self.assertTrue(self.send())
+
+    def test_a_message_older_than_an_hour_is_delivered_but_not_a_candidate(self):
+        self.assertFalse(self.send(ts=f"{self.NOW - 3601:.6f}"))
+        self.assertTrue(self.send(ts=f"{self.NOW - 3599:.6f}"))
+
+    def test_a_message_from_the_future_is_not_a_candidate(self):
+        self.assertFalse(self.send(ts=f"{self.NOW + 61:.6f}"))
+        self.assertTrue(self.send(ts=f"{self.NOW + 30:.6f}"))
+
+    def test_a_message_without_a_readable_ts_is_not_a_candidate(self):
+        self.assertFalse(self.send(ts="soon"))
+
+    def test_a_message_with_attachments_or_files_is_not_a_candidate(self):
+        self.assertFalse(self.send(attachments=[{"text": "someone else's words"}]))
+        self.assertFalse(self.send(files=[{"id": "F1"}]))
+
+    def test_a_quote_block_is_not_a_candidate(self):
+        blocks = [{"type": "rich_text", "elements": [{"type": "rich_text_quote", "elements": []}]}]
+        self.assertFalse(self.send(blocks=blocks))
+
+    def test_a_line_starting_with_a_quote_marker_is_not_a_candidate(self):
+        self.assertFalse(self.send(text="Please add this:\n> export the report as csv"))
+        self.assertFalse(self.send(text="Please add this:\n&gt; export the report as csv"))
+        self.assertTrue(self.send(text="Please make 5 > 3 comparisons work in the report"))
+
+    def test_an_oversized_whole_number_ts_is_delivered_but_not_a_candidate(self):
+        self.assertFalse(self.send(ts=10 ** 400))
+
+    def test_a_replay_after_500_newer_events_and_a_restart_is_delivered_but_not_a_candidate(self):
+        n, d, _, _ = make(clock=lambda: self.NOW, settings={"slack": True}, conf={"channels": {"gyst": "gyst"}})
+        n._ids = {"gyst": "C_GYST"}
+
+        def ev(i):
+            return {"event": {"type": "message", "user": JAY, "text": f"Please add export button {i}",
+                              "channel": "C_GYST", "client_msg_id": f"m{i}", "ts": f"{self.NOW - 100 + i / 100:.6f}"}}
+        run(n.on_slack(ev(0)))
+        self.assertTrue(d.top_levels[-1])
+        for i in range(1, 502):                    # pushes m0 out of the 500 most recent seen events
+            run(n.on_slack(ev(i)))
+        n2 = notify.Notifier(d, {"ntfy_url": "https://ntfy.sh/topic-abcdef", "notify": {"slack": {
+            "jay_member_id": JAY, "channels": {"gyst": "gyst"}}}}, slack=FakeSlack(), clock=lambda: self.NOW,
+            ntfy=lambda *a, **k: None, env_path=os.path.join(tempfile.mkdtemp(), "none.env"))
+        n2._ids = {"gyst": "C_GYST"}
+        before = len(d.delivered)
+        run(n2.on_slack(ev(0)))                    # Slack redelivers the oldest message inside the hour
+        self.assertEqual(len(d.delivered), before + 1)
+        self.assertFalse(d.top_levels[-1])
 
 
 if __name__ == "__main__":
