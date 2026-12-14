@@ -1137,6 +1137,20 @@ class HttpGate(ApiBase):
         self.assertIn("a PR whose files are only docs and tests needs no check", reason)
         self.assertNotIn("label", reason)
 
+    def test_cc112_the_unpinned_poll_stores_the_read_the_gates_use(self):
+        # A docs-only PR must show code review, an app PR a user check, from the key-led poll itself (no pin).
+        for no, path, stage in ((58, "docs/API.md", "codeReview"), (59, "web/app/src/App.tsx", "userCheck")):
+            with self.subTest(path=path):
+                t, _ = self.tickets.create("samvision", "feature", number=no, status="INBOX", description="Comps")
+                k = t["key"]
+                self.step("intake", {"size": "small", "criteria": ["It works"], "priority": "MEDIUM"}, key=k)
+                self.step("start", {"branch": f"{k}-feature", "worktree": f"/srv/w/{k}"}, key=k)
+                node = dict(gh_pr(no, f"{k}: feature"), headRefName=f"{k}-feature", headRefOid=f"{no}" * 20,
+                            files=[{"path": path, "changeType": "MODIFIED"}], filesComplete=True)
+                self.gh.data["samvision"]["prs"] = self.gh.data["samvision"]["prs"] + [node]
+                self.poll()
+                self.assertEqual(self.work(k)["flow"]["stage"], stage)
+
     def test_a_scope_edit_during_the_send_is_an_error_for_gate_and_gateless_tickets_alike(self):
         a, ha = self.lane(56, 56)                              # merge gate open
         b, hb = self.lane(57, 57, confirm=True)                 # Jay's OK already given: no gate

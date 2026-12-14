@@ -2496,6 +2496,24 @@ class SurfaceRoute(Base):
         for path in ("docs/API.md", "README.md", "server/ccd/notes.md", "docs/adr/0001-x.md"):
             self.assertFalse(flow.surface_read(self.prf([{"path": path, "changeType": "MODIFIED"}]))["owed"], path)
 
+    def test_served_files_server_modules_and_docs_scripts_owe_a_check(self):
+        for path in ("web/app/public/tests/banner.png", "web/app/public/live.test.js", "server/ccd/test_mode.py",
+                     "docs/cli.py", "docs/serve.sh"):
+            rec = flow.surface_read(self.prf([{"path": path, "changeType": "MODIFIED"}]))
+            self.assertTrue(rec["owed"], path)
+        for path in ("web/app/src/x.test.tsx", "web/app/e2e/flow.spec.ts", "server/tests/test_x.py", "tests/a_test.py"):
+            rec = flow.surface_read(self.prf([{"path": path, "changeType": "MODIFIED"}]))
+            self.assertFalse(rec["owed"], path)
+
+    def test_a_late_poll_for_an_older_head_does_not_replace_the_current_read(self):
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.DOCS))
+        self.pl.sync_pr(k, self.prf(self.APP, head=HEAD2))
+        self.pl.sync_pr(k, self.prf(self.DOCS))             # the late response for the first head
+        w = self.pl.work(k)
+        self.assertEqual(w["flow"]["stage"], "userCheck")
+        self.assertEqual(self.ts.get(k)["userSurface"]["head"], HEAD2)
+
     def test_the_merge_gate_confirm_refuses_a_ready_ticket_whose_files_owe_a_check(self):
         k = self.small_in_review()
         self.approve(k, self.prf(self.DOCS))

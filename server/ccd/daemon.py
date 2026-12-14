@@ -3693,8 +3693,8 @@ class Daemon(LeadChat, HqDaemon):
                     # What the pipeline needs to tie a recorded review to this PR's current head.
                     # "–" (no checks configured) counts as ready, as for GitHub approvals above, but the
                     # pipeline says "no CI checks" for it, never "green" (ciNone).
-                    pr_state = {"ref": ref, "head": pr.get("headRefOid") or "", "ciGreen": ci in ("✓", "–"),
-                                "ciNone": ci == "–", "draft": bool(pr.get("isDraft"))}
+                    # CC-112: with the changed files too (as _pin_open does), so the board and the gates read one route.
+                    pr_state = self._pr_of(ref, pr)
                     for k in keys:
                         if not self.tasks.has_link(k, "github", "pr", ref):
                             t, _ = self.tasks.link(k, "github", "pr", ref, github.pr_ref_url(ref), pr.get("title"),

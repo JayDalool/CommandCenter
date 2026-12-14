@@ -90,6 +90,13 @@ def route(size, pol, head=None):
 # owe the check. Cheaper to over-ask a person than to merge an unseen change to the app.
 DOC_FILES = re.compile(r"\.(md|rst)$", re.IGNORECASE)
 DOC_DIRS = re.compile(r"^docs?/", re.IGNORECASE)
+# Prose only: a script or page under docs/ (docs/cli.py, docs/serve.sh) is code, not a doc.
+DOC_PROSE = re.compile(r"\.(md|rst|txt|adoc)$", re.IGNORECASE)
+# Files a browser is served as-is, even when they sit in a tests directory or are named like a test.
+SERVED_PATHS = re.compile(r"(^|/)(public|static|templates)/", re.IGNORECASE)
+# Test files for the exemption: a test directory or a test suffix. A bare test_*.py is not enough (server/ccd/test_mode.py
+# is a server module).
+SURFACE_TESTS = re.compile(r"^(tests?/.*|.*/tests?/.*|.*/e2e/.*|.*\.(test|spec)\.[jt]sx?|.*_test\.(py|go))$")
 
 
 def surface_read(pr):
@@ -112,11 +119,14 @@ def surface_read(pr):
         if change in ("RENAMED", "COPIED"):
             rec["why"] = f"{path} was renamed or copied and its old path is unknown"
             return rec
-        if TEST_PATHS.match(path):
+        # A served file is UI before any test or doc rule (web/app/public/tests/banner.png, public/live.test.js).
+        if SERVED_PATHS.search(path):
+            rec["why"] = f"{path} is served to people"
+            return rec
+        if SURFACE_TESTS.match(path):
             continue
-        # A file under web/, public/ or static/ is served to people even when it is prose (a .md there is content, not a
-        # doc), and a script or page under docs/ can be shown too: only non-UI prose or docs/ files count.
-        if (DOC_FILES.search(path) or DOC_DIRS.match(path)) and not UI_PATHS.search(path):
+        # A .md under web/ is content, not a doc; under docs/ only prose counts, not a script or a page.
+        if not UI_PATHS.search(path) and (DOC_FILES.search(path) or (DOC_DIRS.match(path) and DOC_PROSE.search(path))):
             continue
         rec["why"] = f"{path} is not a doc or a test"
         return rec
