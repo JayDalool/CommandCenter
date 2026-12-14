@@ -53,7 +53,9 @@ EVENT_DATA_KEYS = ("from", "to", "status", "number", "ci", "stage", "kind", "rea
                    # Pipeline steps: who recorded one (jay, agent:<role>), so Slack posts it under that seat
                    "actor",
                    # Work mode (ccd/workmode.py): the switch, a rest's end, the ticket keys a reminder named
-                   "on", "until", "tickets")
+                   "on", "until", "tickets",
+                   # CC-128: the commit a ccd process started from (the next startup's "previous release")
+                   "commit")
 
 
 class Store:

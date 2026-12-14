@@ -133,8 +133,22 @@ def pulled(store, project):
     """CC-088: the ticket keys Jay pulled from the app's newest digest. Read from ccd.db on every call, so Go Live sees
     a pull with Slack, Release email or the notifier off (tech review A2). A pull lasts until the app's next digest
     row, not until its window ends: Go Live is Jay's press at any time (A1)."""
-    rows = store.get(f"release_mail:{project}", [])[0] or []
-    return set(rows[0].get("pulls") or {}) if rows else set()
+    rows = store.get(f"release_mail:{project}", [])[0]       # no key at all gives the [] default: never had a digest
+    # CC-128 (Codex p3): a record that is not what the writer makes is UNREADABLE, never "none pulled": the callers
+    # then approve nothing and record nothing. Only an empty list (no digest yet), a digest without `pulls`, and an
+    # empty `pulls` dict mean "none pulled". The writer never writes null, so null raises too.
+    if not isinstance(rows, list):
+        raise ValueError("the release mail record is malformed")
+    if not rows:
+        return set()
+    if not isinstance(rows[0], dict):
+        raise ValueError("the release mail record is malformed")
+    if "pulls" not in rows[0]:
+        return set()
+    p = rows[0]["pulls"]
+    if not isinstance(p, dict) or not all(isinstance(k, str) and KEY_RE.fullmatch(k) for k in p):
+        raise ValueError("the pulls record is malformed")
+    return set(p)
 
 
 def parse_pull(text):

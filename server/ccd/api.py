@@ -86,6 +86,10 @@
     GET   /api/release               live per project, the weekly release window (next start) and the merge cutoff
     PUT   /api/release/window        Jay AND Developer Unlock. {weekday 0=Sunday..6, time "HH:MM"} (Winnipeg time)
     PUT   /api/release/projects/{project}  Jay AND Developer Unlock. {live: true|false}
+    PUT   /api/release/projects/{project}/policy  Jay AND Developer Unlock, commandcenter only. {on: true|false}
+                                     CC-128: Jay's standing auto-deploy policy (off by default). The 200 comes only after
+                                     its own signed audit row is committed. GET /api/release shows it as
+                                     projects.commandcenter.autoDeploy {on, auditId, invalid, available}.
     GET   /api/work-mode             work mode per project: on/off, why nothing was sent, the tickets that move next
     POST  /api/budgets/week         Jay AND Developer Unlock. {weekUsd, weekTokens?, shares {app: whole %}, week? {weekday
                                      0=Sunday..6, hour 0..23, tz}}: the weekly estimated-dollar budget (US dollars, cents) and
@@ -175,8 +179,11 @@
                                      and asks its idle coordinator to PREPARE the deploy by the repo's runbook
                                      (steps, checks, rollback plan) and wait: Jay confirms the deploy himself in
                                      the coordinator's pane. ccd runs no deploy. 409 while the night shift runs, within
-                                     30 min of a Go Live, or while the last one is unfinished. A ticket that cannot
-                                     be approved comes back in `errors`; the others still go through.
+                                     30 min of a Go Live, while the last one is unfinished, or `Go Live is already
+                                     being sent` (one press per project at a time). 503 when the launch ID
+                                     (CommandCenter's auto-deploy records) cannot be made, or cannot be stored with
+                                     the policy on: nothing is sent. A ticket that cannot be approved comes back
+                                     in `errors`; the others still go through.
     POST  /api/tasks/{key}/answers   Jay AND Developer Unlock. answer Claude's questions; the last answer
                                      resumes the SAME task Claude session (never starts one)
     GET   /api/tasks/{key}/record    the ticket's task.md / workflow.md (Command Center storage, never a repo)
@@ -649,6 +656,10 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
         dev = gate is not None and gate.check(request.headers.get(DEV_HEADER) or "")
         return daemon.release_set("project", body, request.state.actor, developer=dev,
                                   project=request.path_params["project"])
+
+    async def release_auto_deploy(request, body):
+        dev = gate is not None and gate.check(request.headers.get(DEV_HEADER) or "")
+        return daemon.autodeploy_set(request.path_params["project"], body, request.state.actor, developer=dev)
 
     async def budget_settings(request, body):
         dev = gate is not None and gate.check(request.headers.get(DEV_HEADER) or "")
@@ -1701,6 +1712,7 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
         Route("/api/release", guarded(release_state), methods=["GET"]),
         Route("/api/release/window", guarded(release_window), methods=["PUT"]),
         Route("/api/release/projects/{project}", guarded(release_live), methods=["PUT"]),
+        Route("/api/release/projects/{project}/policy", guarded(release_auto_deploy), methods=["PUT"]),
         Route("/api/work-mode", guarded(work_mode_state), methods=["GET"]),
         Route("/api/work-mode/projects/{project}", guarded(work_mode_set), methods=["PUT"]),
         Route("/api/budgets/week", guarded(budget_settings), methods=["POST"]),
