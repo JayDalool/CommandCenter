@@ -571,6 +571,9 @@ class HqDaemon:
                 data = json.loads(data or "{}")
             except ValueError:
                 data = {}
+            if kind == "chat.reply" and data.get("author") == "ccd":
+                # CC-083: ccd's own relays (e.g. a decision pointer) are not a lead replying.
+                continue
             failing = kind in ("pr.ci_changed", "ci.main_changed") and data.get("to") == FAILING
             if kind == "task.pipeline":
                 label = PIPELINE_HIGHLIGHTS.get(data.get("kind"))

@@ -77,7 +77,8 @@ and the whole change is at most 3 files plus their tests. Otherwise the bundle i
 ## Approval tiers (GYST and Command Center)
 
 On GYST and Command Center the technical reviewer records a tier with its reason on every APPROVE (`--tier 1|2|unsure
---tier-reason "…"`; D-010). The tier decides only whether Jay approves the plan first.
+--tier-reason "…"`; D-010), but only while `plan_tiers` is on. CC-156: it is off now (Jay, "tiers off for now"); with it off,
+only a risky plan opens Jay's plan gate and ccd rejects `--tier` with a 400. The tier decides only whether Jay approves the plan first.
 
 - **Tier 2** opens Jay's plan gate and nothing else: a new screen or feature, a database migration, anything customers
   see, the D-007 rails (`autonomy.py`, `broker.py`, `security.py`, `profiles.py`, `merge_policy.py`, `policy/**`, agent
@@ -98,7 +99,7 @@ On GYST and Command Center the technical reviewer records a tier with its reason
   make it Tier 2 (the same floor that bars `small`: a reviewer can raise a tier, never lower it below), and when the plan
   needed Jay before (a re-plan stays Tier 2).
 - **Tier 1** is a fix, polish, tests or a small change in such files. It goes straight to Build. Jay still merges those PRs.
-- **Small tickets are Tier 1.** They skip technical review, so no tier is recorded; the Work panel shows "Tier: 1 · small ticket".
+- **Small tickets are Tier 1** while `plan_tiers` is on (off since CC-156: no tier, no Tier row). They skip technical review, so no tier is recorded; the Work panel shows "Tier: 1 · small ticket".
   A small ticket must exclude every Tier 2 trigger (the bundle rule already keeps protected paths out).
 - **Unclear is Tier 2.** An APPROVE without a tier, or with `unsure`, is recorded as Tier 2.
 - A tier never lowers a size and never closes a gate that size, labels, flags or type open; Tier 2 changes no size and adds
@@ -143,6 +144,13 @@ rounds.
 | History: who had it, when, what they handed over | ccd, from the event trail |
 
 Never put secrets, tokens, customer data, licensed data or pasted terminal output in a ticket.
+
+## Requests from Slack and Messages
+
+For GYST and Command Center, the project lead can file a clear request from Jay in the project's conversation as an
+Inbox ticket using `pipeline_cli add --from-message`. Use a short summary of the request. The ticket is linked to the
+source message, and a repeated filing names the existing ticket. For an unclear request, ask one multiple-choice
+question through the existing AskUserQuestion path. File the request once Jay has clarified it.
 
 ## Parents and children
 
@@ -195,12 +203,26 @@ multiple-choice question with 2 or 3 options, one recommended with a one-line wh
 (`pipeline_cli ask … --option … --recommend N --why "…"`). Jay always also gets "Something else" and "Talk it
 through". Asking does not end your session; the answer comes back to it, or to the lead when it has ended.
 
+A lead acts on the recorded gate decision in the ticket. If Jay writes “approve” in Slack or Messages,
+the lead checks the gate record before proceeding. CommandCenter never records a bare approval. "approve KEY" records only an eligible
+decision shown to Jay and lists the open gates when it needs him to choose. SamVision and MFE plan approvals
+are recorded on the original ticket through CommandCenter.
+
 ## Releases
 
 Each project is **Live** or **Not live**; only Jay changes it. Not live: no release window, no banner. Live: one release
 a week, Wednesday 10 p.m. America/Winnipeg; merged after noon on release day waits a week; a risky urgent fix needs
 Jay's approval to go outside the window. Who runs a deploy does not change: nothing deploys automatically, and a live deploy always waits for Jay. No app is
 live today.
+
+**Auto-deploy policy (CC-128, CommandCenter only, off until Jay turns it on in HQ).** It does not deploy: it changes who
+writes the record. After a Go Live Jay pressed and `scripts/go-live.sh` ran, ccd records `deployed` pass (release check
+healthy) or fail on each CommandCenter ticket that release carried, as `system:auto-deploy`, naming the policy and the
+release. No per-ticket approval is asked. The lead gets one Messages note per release (the verifier is not messaged); the verifier then verifies
+as usual, and the verification evidence carries the policy and release. If ccd could not prove the release (no launch
+context, a branch release, a restart in the check window, main moved on a pass, CI not green) it records nothing and
+alerts Jay: record each ticket by hand with `deployed`. Other projects, GYST included, are unchanged. Details and limits:
+[docs/SECURITY.md](../SECURITY.md).
 
 ## Never, in any seat
 
