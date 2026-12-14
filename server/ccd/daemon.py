@@ -33,6 +33,7 @@ from . import pipeline as pipeline_mod
 from . import workers as workers_mod
 from . import inbox as inbox_mod
 from . import audit as audit_mod
+from . import autodeploy as autodeploy_mod
 from . import identity as identity_mod
 from . import nodekeys as nodekeys_mod
 from . import broker as broker_mod
@@ -133,6 +134,25 @@ GO_LIVE_TEMPLATE = (
     "--env live --result pass|fail --evidence \"…\" (it is refused if the approval did not go through: tell Jay).\n"
     "Report in one line when the preparation is ready: {project} go-live plan ready — <commit> — <checks> — "
     "<rollback target>."
+)
+
+# CC-128 review (P2): with the policy on, ccd records the CommandCenter tickets itself after the restart; a coordinator
+# who records them first leaves the policy provenance out of the record.
+GO_LIVE_AUTO_NOTE = (
+    "\nAUTOMATIC RECORDS ARE ON for this project (Jay's standing policy): after the release check, ccd records each "
+    "carried ticket's deployed result itself and tells you in one note. So on exit 0 or 3 do NOT record tickets "
+    "yourself; wait for that note. Only if the note says ccd refused or recorded nothing for a ticket, or no note "
+    "arrives within 15 minutes of the restart, record it by hand as above."
+)
+
+# CC-128 review (P1): one random launch ID per accepted Go Live press, so ccd can tell which launch this press was for.
+# It is not a secret and not a permission: the sentence that Jay confirms the deploy in the pane stays in the text above.
+GO_LIVE_LAUNCH_NOTE = (
+    "\nLAUNCH ID for this press: {launch}. It is one-time, not a secret, and not a permission to deploy: Jay still "
+    "confirms the deploy in this pane. Only after he has, pass it to the go-live command: scripts/go-live.sh "
+    "--launch-id {launch} (with the options the runbook gives), on the real run only, never with --dry-run. ccd "
+    "uses it once, within one hour, to match that release to this press; without it ccd records nothing "
+    "automatically."
 )
 
 # The per-ticket deploy gate (GateCard "Approve live deploy", WorkPanel "Approve deploy"): the same rule as Go Live.
@@ -391,6 +411,14 @@ class Daemon(LeadChat, HqDaemon):
         # record; none refuses a request or stops work. Identity enforcement and budget limits are Phase 2.
         has_db = getattr(tasks, "db", None) is not None
         self.audit = audit_mod.Audit(tasks.db) if has_db else None
+        # CC-128: Jay's standing auto-deploy policy (ccd/autodeploy.py). Built on first use because the developer
+        # gate that signs its enable row is attached after construction (__main__.build). Off until Jay turns it on.
+        self._autodeploy_obj = None
+        self._go_live_locks = {}        # project -> asyncio.Lock: one Go Live delivery at a time
+        self.autodeploy_paths = {}      # tests and rehearsals: journal, context, web link, repo
+        # Only the real ccd (__main__.build) reads the release journal, the launch context and git at startup; the
+        # test suite and previews never touch live deploy data (CC-128).
+        self.autodeploy_at_start = False
         self.actor_tokens = identity_mod.ActorTokens(tasks.db) if has_db else None
         meter_cfg = (cfg.get("meter") or {}) if isinstance(cfg, dict) else {}
         self.meter = meter_mod.Meter(tasks.db, roots=meter_cfg.get("roots"), attribute=self._meter_attribute) \
@@ -472,7 +500,11 @@ class Daemon(LeadChat, HqDaemon):
         if self.notifier is not None:
             loops += self.notifier.loops()
         self._loops = [asyncio.create_task(fn(), name=fn.__name__) for fn in loops]
-        self._event("daemon", "daemon.started", f"ccd {__version__} started", data={"pid": os.getpid()})
+        prev_start = self._autodeploy_prev_start()
+        commit = self._autodeploy_commit()
+        self._event("daemon", "daemon.started", f"ccd {__version__} started",
+                    data={"pid": os.getpid(), **({"commit": commit} if commit else {})})
+        self._autodeploy_start(commit, prev_start)
         self._log_merge_policy()
         self._log_policy()
         self._ledger_start()
@@ -2061,8 +2093,190 @@ class Daemon(LeadChat, HqDaemon):
         return {"projects": out}
 
     def release_state(self, now=None):
-        """GET /api/release: the window (with its next start), the merge cutoff, and live per project."""
-        return self.releases.public([p["key"] for p in self._projects()], _now() if now is None else now)
+        """GET /api/release: the window (with its next start), the merge cutoff, and live per project. CC-128:
+        commandcenter alone also carries `autoDeploy` (on, the enabling audit row, why it is off if its record is bad).
+        That read walks only the audit rows that are new; PUT and startup walk the full chain."""
+        out = self.releases.public([p["key"] for p in self._projects()], _now() if now is None else now)
+        ad = self._autodeploy()
+        if ad is not None and autodeploy_mod.PROJECT in out["projects"]:
+            st = ad.switch.read()
+            out["projects"][autodeploy_mod.PROJECT]["autoDeploy"] = {
+                "on": st["on"], "auditId": st["auditId"], "invalid": st["invalid"],
+                "available": ad.switch.signer is not None}
+        return out
+
+    def _autodeploy(self):
+        """The AutoDeploy for this ccd, or None when there is no audit trail (no tasks.db)."""
+        if self._autodeploy_obj is None and self.audit is not None and self.pipeline is not None:
+            gate = getattr(self, "dev_gate", None)
+            switch = autodeploy_mod.Switch(self.audit, gate.sign if gate is not None else None,
+                                           profile_hash=getattr(self.policy, "fingerprint", None))
+            self.pipeline.auto_authority = switch.read
+            paths = self.autodeploy_paths
+            repo = paths.get("repo") or Path(__file__).resolve().parents[2]
+            self._autodeploy_obj = autodeploy_mod.AutoDeploy(
+                switch=switch, store=self.store, pipeline=self.pipeline, audit=self.audit,
+                chat=self.chat if hasattr(self, "chat") else None, releases=self.releases,
+                event=lambda kind, text, severity: self._event("tasks", kind, text, project=autodeploy_mod.PROJECT,
+                                                               severity=severity),
+                on_result=lambda t, ch, ev: self._pipeline_result(t, ch, ev, actor=autodeploy_mod.ACTOR),
+                git=paths.get("git") or autodeploy_mod.git_runner(repo),
+                journal_path=paths.get("journal") or config_mod.DEPLOY_DIR / "releases.jsonl",
+                context_path=paths.get("context") or config_mod.DEPLOY_DIR / "launch-context.json",
+                web_link=paths.get("web") or Path(os.environ.get(
+                    "CCD_SHARE_DIR", Path.home() / ".local" / "share" / "command-center")) / "web" / "current",
+                **({"ci": paths["ci"]} if "ci" in paths else {}))
+        return self._autodeploy_obj
+
+    def autodeploy_set(self, project, body, actor="jay", developer=False):
+        """PUT /api/release/projects/{project}/policy {on}: Jay with Developer Unlock, commandcenter only. The
+        switch's own audit row is committed inside Switch.turn, before this returns, so before the 200 (CC-128 F2);
+        the generic AuditTrail row written after the response never counts as authority."""
+        if actor != "jay" or not developer:
+            raise ActionError(403, "Developer Unlock required: the auto-deploy policy is Jay's")
+        if self._project(project) is None:
+            raise ActionError(404, f"unknown project {project}")
+        if project != autodeploy_mod.PROJECT:
+            raise ActionError(409, f"auto-deploy is for {autodeploy_mod.PROJECT} only")
+        if not isinstance(body, dict) or set(body) != {"on"} or not isinstance(body["on"], bool):
+            raise ActionError(400, "body must be exactly {\"on\": true or false}")
+        ad = self._autodeploy()
+        if ad is None:
+            raise ActionError(503, "auto-deploy needs the audit trail")
+        try:
+            ad.switch.turn(body["on"])
+        except autodeploy_mod.SwitchError as e:
+            raise ActionError(e.status, e.message)
+        self._event("tasks", "release.auto_deploy", f"auto-deploy is {'on' if body['on'] else 'off'}",
+                    project=autodeploy_mod.PROJECT, data={"on": body["on"]})
+        return self.release_state()
+
+    def _go_live_text(self, project, pending, launch_id=None):
+        text = GO_LIVE_TEMPLATE.format(project=project, approved=", ".join(pending) or "none")
+        if project == autodeploy_mod.PROJECT and self._auto_deploy_on():
+            text += GO_LIVE_AUTO_NOTE
+        if project == autodeploy_mod.PROJECT and launch_id:
+            text += GO_LIVE_LAUNCH_NOTE.format(launch=launch_id)
+        return text
+
+    def _issue_launch_id(self, project):
+        """A new launch ID for this Go Live press (CC-128), or None when ccd has no auto-deploy; a failure to make
+        one raises 503. Not stored
+        yet: _keep_launch_id does that once the coordinator has the text (review P1)."""
+        if project != autodeploy_mod.PROJECT:
+            return None
+        try:
+            ad = self._autodeploy()
+            return ad.issue_launch_id() if ad is not None else None
+        except Exception as e:  # noqa: BLE001
+            # A press that goes out without its ID would record nothing, and an older press's ID would look like the
+            # only one (CC-128): a storage failure, refused before anything is sent. No auto-deploy object at all
+            # (ad is None) is not a failure and still goes out as before.
+            raise ActionError(503, "Go Live could not be recorded, nothing was sent") from e
+
+    def _keep_launch_id(self, project, launch_id):
+        """Store the press's ID BEFORE the message goes out (CC-128 round 3, P1) and return the older press's record
+        (kept in memory for _restore_launch_id). If it cannot be stored the press is refused here, so no press can be
+        delivered without its ID on record and an older press never looks like the only one. Returns (the ID to
+        send, the older record). Only with the auto-deploy policy CONFIRMED off (the switch read, off, nothing invalid) a
+        store failure only drops the ID: the press still goes out and records nothing, which the press count
+        already guarantees. An unreadable or invalid switch refuses like On (503, nothing sent)."""
+        if launch_id is None or project != autodeploy_mod.PROJECT:
+            return None, None
+        try:
+            ad = self._autodeploy()
+            return (launch_id, ad.store_launch_id(launch_id)) if ad is not None else (None, None)
+        except Exception as e:  # noqa: BLE001
+            if self._policy_confirmed_off():
+                return None, None
+            raise ActionError(503, "Go Live could not be recorded, nothing was sent") from e
+
+    def _policy_confirmed_off(self):
+        """True only when the switch was READ and says off with nothing invalid. An unreadable switch (READ_ERROR, an
+        exception) or any other invalid record is not a confirmed Off (CC-128, Codex p3): the press may be On, so
+        its ID must be on record. Unlike _auto_deploy_on, where unreadable stays off."""
+        try:
+            ad = self._autodeploy()
+            if ad is None:
+                return False
+            cur = ad.switch.read()
+            return cur["on"] is False and cur["invalid"] is None
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _restore_launch_id(self, project, launch_id, prior):
+        """The delivery failed after the ID was stored: give the older press its record back. A ccd restart in
+        between loses `prior` and records nothing automatically (the safe side)."""
+        if launch_id is None or project != autodeploy_mod.PROJECT:
+            return
+        try:
+            ad = self._autodeploy()
+            if ad is not None:
+                ad.abandon_launch_id(launch_id, prior)
+        except Exception:  # noqa: BLE001 — the older press then records nothing; Jay records by hand
+            pass
+
+    def _auto_deploy_on(self):
+        try:
+            ad = self._autodeploy()
+            return bool(ad is not None and ad.switch.read()["on"])
+        except Exception:  # noqa: BLE001 — an unreadable switch is off: the manual instructions stand
+            return False
+
+    def _autodeploy_prev_start(self):
+        """(commit, at) of the last daemon.started event, read before this start's own is written."""
+        try:
+            rows = self.store.recent(limit=1, kind="daemon.started")
+        except Exception:  # noqa: BLE001
+            return (None, None)
+        if not rows:
+            return (None, None)
+        c = (rows[0].get("data") or {}).get("commit")
+        return (c if isinstance(c, str) else None, rows[0]["at"] if c else None)
+
+    def _autodeploy_commit(self):
+        if not self.autodeploy_at_start and "git" not in self.autodeploy_paths:
+            return None
+        try:
+            ad = self._autodeploy()
+            return autodeploy_mod.head_commit(ad.git) if ad is not None else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _autodeploy_start(self, commit, prev):
+        """At startup: log the effective state, take the journal cursor, and schedule the one decision. Never stops ccd."""
+        if not self.autodeploy_at_start:
+            return
+        try:
+            ad = self._autodeploy()
+            if ad is None:
+                return
+            ad.chat = self.chat if hasattr(self, "chat") else None
+            auth = ad.begin(commit, prev, _now())
+            log.info(json.dumps({"msg": "auto-deploy policy", "on": auth["on"], "invalid": auth["invalid"],
+                                 "blockers": len(ad.blockers)}))
+            if auth["on"] or auth["invalid"]:
+                self._loops.append(asyncio.create_task(self._autodeploy_task(ad), name="autodeploy_task"))
+        except Exception as e:  # noqa: BLE001
+            log.warning(json.dumps({"msg": "auto-deploy start failed", "error": repr(e)[:200]}))
+
+    async def _autodeploy_task(self, ad):
+        """One decision per process, after the checker's budget plus a margin (monotonic, so a clock jump cannot move
+        it). Git and GitHub reads run off the event loop; everything that touches tasks.db stays on it, and the writes
+        run with no await between the recheck and the ticket."""
+        try:
+            await asyncio.sleep(max(0.0, ad.deadline - ad.mono()))
+            p = ad.prepare()
+            if p.get("done"):
+                return
+            facts = await asyncio.to_thread(ad.check_external, p)
+            ad.write_records(p, facts)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 — a crash here alerts Jay; it never records anything
+            log.warning(json.dumps({"msg": "auto-deploy decision failed", "error": repr(e)[:200]}))
+            ad._notice("The automatic deploy step failed before it recorded anything for release "
+                       f"{str(ad.commit or '')[:12]}. Record its tickets by hand.", "failed")
 
     def release_set(self, what, body, actor="jay", developer=False, project=None):
         """PUT /api/release/window {weekday, time} or /api/release/projects/{project} {live}: Jay with Developer Unlock."""
@@ -2925,6 +3139,8 @@ class Daemon(LeadChat, HqDaemon):
             return
         try:
             for kind, text, _data in events:
+                if kind == "pipeline.auto_deployed":
+                    continue      # CC-128 F5: already written inside the ticket's own transaction
                 self.audit.record(actor="system:ccd", verified=True, via="system", method="EVENT", path=str(kind),
                                   status=0, project=ticket.get("project"), ref=ticket.get("key"), summary=text,
                                   profile_hash=getattr(self.policy, "fingerprint", None))
@@ -4562,16 +4778,32 @@ class Daemon(LeadChat, HqDaemon):
                 isinstance(k, str) and re.fullmatch(r"[A-Za-z]{1,8}-\d{1,6}", k) for k in keys):
             raise ActionError(400, "keys must be the list of ticket keys the confirm box showed")
         shown = [k.upper() for k in dict.fromkeys(keys)]
+        # CC-128: the 30-minute guard only counts once a press is delivered (went_live), so two overlapping presses
+        # could both pass it and the second replace the first's launch ID. One press per project at a time; a second
+        # one is refused at once (never queued: a hung delivery must not hold later presses). No await sits between
+        # locked() and the acquire, so two presses cannot both get in.
+        lock = self._go_live_locks.setdefault(project, asyncio.Lock())
+        if lock.locked():
+            raise ActionError(409, "Go Live is already being sent")
+        async with lock:
+            return await self._go_live_locked(project, actor, shown)
+
+    async def _go_live_locked(self, project, actor, shown):
         blocked = self._go_live_blocked(project)
         if blocked:
             raise ActionError(409, blocked)
         # Approve only what Jay saw AND is still open: a gate that opened after the page loaded stays open for him.
         open_now = [a["key"] for a in self.go_live_review(project)["approves"]]
         pending = [k for k in shown if k in open_now]
-        pulled = releasemail.pulled(self.store, project)
+        try:
+            pulled = releasemail.pulled(self.store, project)
+        except Exception as e:  # noqa: BLE001 — unreadable pulls: nothing approved, nothing sent (CC-128, Codex p3)
+            raise ActionError(503, "Go Live could not run: the Slack pulls could not be read, nothing was sent") from e
         skipped = [{"key": k, "reason": releasemail.PULL_REASON if k in pulled
                     else "its live-deploy gate is no longer open"} for k in shown if k not in open_now]
-        text = GO_LIVE_TEMPLATE.format(project=project, approved=", ".join(pending) or "none")
+        # CC-128 x CC-088 order: the pull checks above run first, so a press they stop stores no launch ID and
+        # replaces no older one. The ID is only made here; it is stored right before the message, below.
+        launch_id = self._issue_launch_id(project)
         self._broker("go_live.approve", project, ("Go Live: " + (", ".join(pending) or "none"))[:200])
         # The coordinator must be reachable before anything is approved: no approval without the message. Every
         # check that can refuse (409) runs before it; after it, a ticket that cannot be approved (its gate moved
@@ -4581,12 +4813,27 @@ class Daemon(LeadChat, HqDaemon):
         # approved tickets stays true (Codex round 1). Nothing awaits between the check above and this line.
         self.going_live += 1
         try:
-            name = await self._to_coordinator(project, "go-live", text, {"approved": pending})
+            # CC-128: before the message, with the hold on, so the stored set of merged tickets is taken at the same
+            # point as before. With the policy on a store failure sends nothing (503; the finally below gives the
+            # counter back); only a CONFIRMED off sends the press without an ID (security read L3, Codex p3).
+            launch_id, prior = self._keep_launch_id(project, launch_id)
+            try:
+                # Inside the restore: a text that cannot be built must not leave this ID replacing the older press's.
+                text = self._go_live_text(project, pending, launch_id)
+                name = await self._to_coordinator(project, "go-live", text, {"approved": pending})
+            except BaseException:
+                self._restore_launch_id(project, launch_id, prior)   # a press that failed left the earlier ID valid
+                raise
             approved, errors = [], []
             for key in pending:
                 # Defense in depth (tech review A4): pulls are read again right before each approval.
-                if key in releasemail.pulled(self.store, project):
-                    skipped.append({"key": key, "reason": releasemail.PULL_REASON})
+                try:
+                    held = key in releasemail.pulled(self.store, project)
+                    reason = releasemail.PULL_REASON
+                except Exception:  # noqa: BLE001 — unreadable counts as pulled: not approved, its gate stays open
+                    held, reason = True, "the Slack pulls could not be read, so it was not approved"
+                if held:
+                    skipped.append({"key": key, "reason": reason})
                     continue
                 try:
                     self._pipeline_result(*self._wrap(self.pipeline.confirm, key, "deploy", actor, "go-live"),
@@ -4612,7 +4859,12 @@ class Daemon(LeadChat, HqDaemon):
         open_ = sorted((t for t in self.tasks.list(project=project) if t["status"] not in tasks_mod.CLOSED),
                        key=lambda t: t["number"])
         marks = self.pipeline.compact(t["id"] for t in open_)
-        pulled = releasemail.pulled(self.store, project)
+        try:
+            pulled = releasemail.pulled(self.store, project)
+        except Exception:  # noqa: BLE001 — the HQ page must not break: approve nothing and say why
+            out["warnings"].append({"key": "Slack", "title": "Slack pulls",
+                                    "reason": "the Slack pulls could not be read: nothing can be approved until they can"})
+            return out
         for t in open_:
             m = marks.get(t["id"]) or {}
             row = {"key": t["key"], "title": CONTROL_RE.sub(" ", str(t["title"])).strip()[:100]}
