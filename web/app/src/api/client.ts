@@ -327,8 +327,10 @@ export class Api {
     return this.req<{ conversation: string; messages: ChatMessage[]; lead: ChatLead }>("GET",
       `/api/chat/${encodeURIComponent(conv)}${before ? `?before=${before}` : ""}`);
   }
-  chatSend(conv: string, text: string, files: string[] = []) {
-    return this.req<ChatSendResult>("POST", `/api/chat/${encodeURIComponent(conv)}/messages`, { text, files });
+  /** `replyTo`: the id of ccd's question message when Jay answers a ticket's questions (CC-092); the server decides
+   *  whether it binds, so the button only offers the reply. */
+  chatSend(conv: string, text: string, files: string[] = [], replyTo?: number) {
+    return this.req<ChatSendResult>("POST", `/api/chat/${encodeURIComponent(conv)}/messages`, replyTo ? { text, files, replyTo } : { text, files });
   }
   chatSeen(conv: string, upTo?: number) {
     return this.req<{ ok: true; seen: number }>("POST", `/api/chat/${encodeURIComponent(conv)}/seen`, upTo ? { upTo } : {});
