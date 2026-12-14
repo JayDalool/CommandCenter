@@ -229,8 +229,10 @@ class FakeDaemon:
         self.asked_back = getattr(self, "asked_back", []) + [(key, text)]
         return getattr(self, "ask_back_result", {"delivered": True, "reason": None})
 
-    async def deliver_to_lead(self, conversation, text, *, via="slack", ref=None, author="jay"):
+    async def deliver_to_lead(self, conversation, text, *, via="slack", ref=None, author="jay", verified_jay=False,
+                              top_level=False):
         self.delivered.append((conversation, text, via, ref, author))
+        self.top_levels = getattr(self, "top_levels", []) + [top_level]
         return {"ok": True, "message": {"id": 7}, "delivery": "nudged"}
 
 
@@ -1663,6 +1665,27 @@ class TeamThreads(ReplyBase):
         self.assertEqual(r["did"], "lead_nudged")
         self.assertEqual(self.d.delivered[-1][:4], ("samvision", "why risky?", "slack", "SV-43"))
 
+    def test_yes_1_and_approve_in_a_request_thread_go_to_the_lead_as_text_and_confirm_no_gate(self):
+        # CC-093: a reply inside the thread of a ticket (or of an unknown thread in the channel) is chat for the lead,
+        # never an approval of the gate that is open on the board.
+        self.step("CC-43", "pipeline.gate_opened", "plan gate opened: risky")
+        root = self.channel_posts()[0]
+        # One plan gate is open and shown to Jay in his DM, as test_a_plan_is_approved_from_the_dm shows one.
+        # CC-083 c5: a SamVision plan opens in CommandCenter, so this test uses a CommandCenter ticket: its DM says
+        # "Reply approve" in the DM, and a reply in the request thread still confirms nothing.
+        self.d.plans["CC-43"] = dict(Replies.PLAN)
+        self.d.reviews["CC-43"] = {"verdict": "APPROVE", "note": "sound", "blast": "x"}
+        self.send(dict(need("CC-43", "gate", "plan", "commandcenter", text="Plan needs approval: technical review approved"), since=50.0))
+        self.assertIn("Reply *approve* to approve this plan", self.slack.posts[-1]["text"])
+        for thread in (root["ts"], "999.0001"):
+            for text in ("yes", "1", "approve"):
+                with self.subTest(thread=thread, text=text):
+                    r = self.reply(text, thread, channel="CCC")
+                    self.assertTrue(r["did"].startswith("lead_"), r["did"])
+                    self.assertEqual(self.d.delivered[-1][1], text)
+        self.assertEqual(self.d.confirmed, [])
+        self.assertEqual((self.d.answered, getattr(self.d, "unblocked", [])), ([], []))
+
     def test_a_reply_still_finds_its_ticket_after_the_root_was_pruned(self):
         self.step("SV-46", "pipeline.plan", "plan recorded", "agent:planner")
         root = self.channel_posts()[0]
@@ -2256,6 +2279,70 @@ class InTheDaemon(unittest.IsolatedAsyncioTestCase):
             await self.d.slack_confirm(t2["key"], "plan", plan_hash=seen)
         self.assertIn("client projects", e.exception.message)
         self.assertEqual(self.d.task_work(t2["key"])["gate"], "plan")
+
+
+class RequestCandidates(unittest.TestCase):
+    """CC-093: which Slack messages may become a request ticket (top_level True), and that the lead gets all of them."""
+    NOW = 1_000_000.0
+
+    def send(self, **extra):
+        n, d, _, _ = make(clock=lambda: self.NOW, settings={"slack": True}, conf={"channels": {"gyst": "gyst"}})
+        n._ids = {"gyst": "C_GYST"}
+        ev = dict({"type": "message", "user": JAY, "text": "Please add the export button to the report page",
+                   "channel": "C_GYST", "ts": f"{self.NOW - 5:.6f}"}, **extra)
+        run(n.on_slack({"event": ev}))
+        self.assertEqual(len(d.delivered), 1)          # the lead gets it either way
+        return d.top_levels[-1]
+
+    def test_a_fresh_message_is_a_candidate(self):
+        self.assertTrue(self.send())
+
+    def test_a_message_older_than_an_hour_is_delivered_but_not_a_candidate(self):
+        self.assertFalse(self.send(ts=f"{self.NOW - 3601:.6f}"))
+        self.assertTrue(self.send(ts=f"{self.NOW - 3599:.6f}"))
+
+    def test_a_message_from_the_future_is_not_a_candidate(self):
+        self.assertFalse(self.send(ts=f"{self.NOW + 61:.6f}"))
+        self.assertTrue(self.send(ts=f"{self.NOW + 30:.6f}"))
+
+    def test_a_message_without_a_readable_ts_is_not_a_candidate(self):
+        self.assertFalse(self.send(ts="soon"))
+
+    def test_a_message_with_attachments_or_files_is_not_a_candidate(self):
+        self.assertFalse(self.send(attachments=[{"text": "someone else's words"}]))
+        self.assertFalse(self.send(files=[{"id": "F1"}]))
+
+    def test_a_quote_block_is_not_a_candidate(self):
+        blocks = [{"type": "rich_text", "elements": [{"type": "rich_text_quote", "elements": []}]}]
+        self.assertFalse(self.send(blocks=blocks))
+
+    def test_a_line_starting_with_a_quote_marker_is_not_a_candidate(self):
+        self.assertFalse(self.send(text="Please add this:\n> export the report as csv"))
+        self.assertFalse(self.send(text="Please add this:\n&gt; export the report as csv"))
+        self.assertTrue(self.send(text="Please make 5 > 3 comparisons work in the report"))
+
+    def test_an_oversized_whole_number_ts_is_delivered_but_not_a_candidate(self):
+        self.assertFalse(self.send(ts=10 ** 400))
+
+    def test_a_replay_after_500_newer_events_and_a_restart_is_delivered_but_not_a_candidate(self):
+        n, d, _, _ = make(clock=lambda: self.NOW, settings={"slack": True}, conf={"channels": {"gyst": "gyst"}})
+        n._ids = {"gyst": "C_GYST"}
+
+        def ev(i):
+            return {"event": {"type": "message", "user": JAY, "text": f"Please add export button {i}",
+                              "channel": "C_GYST", "client_msg_id": f"m{i}", "ts": f"{self.NOW - 100 + i / 100:.6f}"}}
+        run(n.on_slack(ev(0)))
+        self.assertTrue(d.top_levels[-1])
+        for i in range(1, 502):                    # pushes m0 out of the 500 most recent seen events
+            run(n.on_slack(ev(i)))
+        n2 = notify.Notifier(d, {"ntfy_url": "https://ntfy.sh/topic-abcdef", "notify": {"slack": {
+            "jay_member_id": JAY, "channels": {"gyst": "gyst"}}}}, slack=FakeSlack(), clock=lambda: self.NOW,
+            ntfy=lambda *a, **k: None, env_path=os.path.join(tempfile.mkdtemp(), "none.env"))
+        n2._ids = {"gyst": "C_GYST"}
+        before = len(d.delivered)
+        run(n2.on_slack(ev(0)))                    # Slack redelivers the oldest message inside the hour
+        self.assertEqual(len(d.delivered), before + 1)
+        self.assertFalse(d.top_levels[-1])
 
 
 if __name__ == "__main__":

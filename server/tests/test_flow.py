@@ -80,6 +80,702 @@ class Base(unittest.TestCase):
         return e.exception.message
 
 
+class MessageRequests(unittest.TestCase):
+    def setUp(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from ccd.chat import Chat
+        from ccd.daemon import Daemon
+        from ccd.store import Store
+
+        from .helpers import cfg
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        projects = [{"key": "gyst", "name": "GYST", "prefix": "GYST"},
+                    {"key": "commandcenter", "name": "Command Center", "prefix": "CC"}]
+        self.tasks = TaskStore(":memory:", projects)
+        self.addCleanup(self.tasks.close)
+        self.store = Store(":memory:")
+        self.addCleanup(self.store.close)
+        self.daemon = Daemon(cfg(), self.store, None, tasks=self.tasks, policy={})
+        self.daemon.chat = Chat(root / "messages.db", root / "blobs", max_bytes=1024)
+        self.addCleanup(self.daemon.chat.close)
+        self.source = "Please implement the synthetic request with private scratch details."
+        self.lead = self.daemon.lead_actor("gyst")
+        self.tokens = {project: self.daemon.actor_tokens.issue(self.daemon.lead_actor(project), "jay",
+                                                              project=project)["token"]
+                       for project in ("gyst", "commandcenter")}
+        self.daemon._chat_deliver = mock.AsyncMock(return_value="queued")
+
+    def source_message(self, project="gyst", via="app"):
+        import asyncio
+
+        if via == "slack":
+            result = asyncio.run(self.daemon.deliver_to_lead(project, self.source, verified_jay=True,
+                                                                  top_level=True))
+        else:
+            result = asyncio.run(self.daemon.chat_send(project, {"text": self.source}, "jay", verified_jay=True))
+        return result["message"]
+
+    def request(self, mid, project="gyst"):
+        return {"project": project, "title": "Add synthetic backlog item",
+                "description": "Track the requested example.", "fromMessage": mid}
+
+    def refused(self, status, fn, *args):
+        from ccd.daemon import ActionError
+
+        with self.assertRaises(ActionError) as caught:
+            fn(*args)
+        self.assertEqual(caught.exception.status, status)
+        self.assertNotIn(self.source, str(caught.exception.message))
+        return caught.exception.message
+
+    def test_one_inbox_ticket_and_provenance_for_each_jay_source(self):
+        for project, via in (("gyst", "slack"), ("commandcenter", "app")):
+            with self.subTest(via=via):
+                message = self.source_message(project, via)
+                body = self.request(message["id"], project)
+                actor = self.daemon.lead_actor(project)
+                ticket = self.daemon.task_create(body, actor, self.tokens[project])
+                self.assertEqual((ticket["project"], ticket["status"]), (project, "INBOX"))
+                self.assertEqual([(link["provider"], link["kind"], link["ref"]) for link in ticket["links"]],
+                                 [("messages", "request", f"{project}:{message['id']}")])
+                before = list(self.tasks.db.iterdump())
+                msg = self.refused(409, self.daemon.task_create, body, actor, self.tokens[project])
+                self.assertIn(ticket["key"], msg)
+                self.assertEqual(list(self.tasks.db.iterdump()), before)
+                events = [event for event in self.store.since(0) if event["ref"] == ticket["key"]]
+                self.assertEqual([event["kind"] for event in events], ["task.created"])
+                self.assertEqual(events[0]["data"], {"fromMessage": message["id"], "conversation": project})
+                self.assertNotIn(self.source, json.dumps([ticket, events]))
+
+    def test_request_link_failure_rolls_back_ticket_and_counter(self):
+        before = list(self.tasks.db.iterdump())
+        audit = self.tasks._audit
+
+        def fail_link_audit(tid, actor, kind, *args, **kwargs):
+            if kind == "linked":
+                raise TaskError(400, "link audit failed")
+            return audit(tid, actor, kind, *args, **kwargs)
+
+        with mock.patch.object(self.tasks, "_audit", side_effect=fail_link_audit):
+            with self.assertRaises(TaskError):
+                self.tasks.create_requested("gyst", "Synthetic request", "", self.lead, "gyst", 1)
+        self.assertEqual(list(self.tasks.db.iterdump()), before)
+        ticket = self.tasks.create_requested("gyst", "Synthetic request", "", self.lead, "gyst", 1)
+        with self.assertRaises(TaskError) as caught:
+            self.tasks.create_requested("gyst", "Synthetic request", "", self.lead, "gyst", 1)
+        self.assertEqual(caught.exception.status, 409)
+        self.assertIn(ticket["key"], caught.exception.message)
+
+    def test_wrong_lead_paused_project_and_invalid_source_never_create(self):
+        good = self.source_message(via="slack")
+        wrong = self.source_message("commandcenter")
+        reply = self.daemon.chat.add("gyst", "lead", self.lead, self.source, via="cli")
+        non_app = self.daemon.chat.add("gyst", "jay", "jay", self.source, via="cli")
+        before = list(self.tasks.db.iterdump())
+        self.refused(403, self.daemon.task_create, self.request(good["id"]), "agent:lead-commandcenter",
+                     self.tokens["commandcenter"])
+        for mid in (wrong["id"], reply["id"], non_app["id"], 999, True, 1.5):
+            self.refused(403, self.daemon.task_create, self.request(mid), self.lead, self.tokens["gyst"])
+        self.refused(400, self.daemon.task_create, dict(self.request(good["id"]), priority="LOW"), self.lead, self.tokens["gyst"])
+        self.refused(400, self.daemon.task_create, dict(self.request(good["id"]), description=self.source), self.lead,
+                     self.tokens["gyst"])
+        with mock.patch("ccd.daemon.registry.paused", return_value="paused for the test"):
+            self.refused(403, self.daemon.task_create, self.request(good["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(list(self.tasks.db.iterdump()), before)
+        self.assertFalse(any(e["kind"] == "task.created" for e in self.store.since(0)))
+
+    def test_thread_replies_reply_to_rows_and_bare_approves_never_file(self):
+        import asyncio
+
+        lead_row = self.daemon.chat.add("gyst", "lead", self.lead, "Question for Jay", via="cli")
+        thread = asyncio.run(self.daemon.deliver_to_lead("gyst", self.source, ref="GYST-9", verified_jay=True))["message"]
+        reply = asyncio.run(self.daemon.chat_send("gyst", {"text": self.source, "replyTo": lead_row["id"]}, "jay",
+                                                  verified_jay=True))["message"]
+        approve = asyncio.run(self.daemon.chat_send("gyst", {"text": "approve"}, "jay", verified_jay=True))["message"]
+        before = list(self.tasks.db.iterdump())
+        for message in (thread, reply, approve):
+            self.refused(403, self.daemon.task_create, self.request(message["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(list(self.tasks.db.iterdump()), before)
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_supplied_token_must_prove_the_matching_scoped_lead(self):
+        message = self.source_message()
+        body = self.request(message["id"])
+        valid = {"kind": "agent", "actor": self.lead, "project": "gyst"}
+        for hit in (None, dict(valid, project="commandcenter"), dict(valid, actor="agent:lead-commandcenter"),
+                    dict(valid, project=None), dict(valid, kind="svc")):
+            with self.subTest(hit=hit), mock.patch.object(self.daemon.actor_tokens, "lookup", return_value=hit):
+                self.refused(403, self.daemon.task_create, body, self.lead, "synthetic-token")
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+        with mock.patch.object(self.daemon.actor_tokens, "lookup", return_value=valid) as lookup:
+            ticket = self.daemon.task_create(body, self.lead, "synthetic-token")
+        lookup.assert_called_once_with("synthetic-token")
+        self.assertEqual(ticket["status"], "INBOX")
+
+    def test_generic_link_cannot_add_or_remove_message_provenance(self):
+        message = self.source_message()
+        ticket = self.daemon.task_create(self.request(message["id"]), self.lead, self.tokens["gyst"])
+        before = list(self.tasks.db.iterdump())
+        for remove in (False, True):
+            self.refused(400, self.daemon.task_link, ticket["key"],
+                         {"provider": "messages", "kind": "request", "ref": f"gyst:{message['id']}", "remove": remove},
+                         "jay")
+        self.assertEqual(list(self.tasks.db.iterdump()), before)
+
+    def test_missing_lead_actor_token_returns_403(self):
+        msg = self.source_message()
+        self.refused(403, self.daemon.task_create, self.request(msg["id"]), self.lead)
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_ccd_answer_relays_are_not_direct_jay_requests(self):
+        import asyncio
+
+        for via in ("slack", "app"):
+            with self.subTest(via=via):
+                asyncio.run(self.daemon._answers_to_lead({"key": "GYST-1"}, "gyst",
+                    [{"batch": 1, "answer": self.source}], 1, False, via))
+                message = self.daemon.chat.history("gyst", limit=1)[0]
+                self.assertEqual((message["side"], message["author"], message["via"]), ("jay", "jay", via))
+                self.refused(403, self.daemon.task_create, self.request(message["id"]), self.lead,
+                             self.tokens["gyst"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_tokenless_app_message_cannot_supply_its_own_provenance(self):
+        import asyncio
+
+        from ccd.chat import REQUEST_SOURCE_REF
+
+        out = asyncio.run(self.daemon.chat_send("gyst", {"text": self.source, "ref": REQUEST_SOURCE_REF}, "jay"))
+        self.assertEqual(out["message"]["via"], "app")
+        self.assertIsNone(out["message"]["ref"])
+        self.refused(403, self.daemon.task_create, self.request(out["message"]["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_repeat_names_the_original_ticket_even_after_archive(self):
+        message = self.source_message()
+        body = self.request(message["id"])
+        actor_token = self.tokens["gyst"]
+        ticket = self.daemon.task_create(body, self.lead, actor_token)
+        self.tasks.update(ticket["key"], {"archived": True})
+        before = list(self.tasks.db.iterdump())
+        self.assertIn(ticket["key"], self.refused(409, self.daemon.task_create, body, self.lead, actor_token))
+        self.assertEqual(list(self.tasks.db.iterdump()), before)
+
+    def test_task_store_link_reserves_message_provenance(self):
+        ticket, _ = self.tasks.create("gyst", "Synthetic existing ticket")
+        before = list(self.tasks.db.iterdump())
+        for remove in (False, True):
+            with self.assertRaises(TaskError) as caught:
+                self.tasks.link(ticket["key"], "messages", "request", "gyst:7", remove=remove)
+            self.assertEqual(caught.exception.status, 400)
+        self.assertEqual(list(self.tasks.db.iterdump()), before)
+
+    def test_filed_request_enters_workmode_as_intake_and_yields_to_started_work(self):
+        message = self.source_message()
+        ticket = self.daemon.task_create(self.request(message["id"]), self.lead, self.tokens["gyst"])
+        ready = self.daemon.work_next("gyst")
+        self.assertEqual([(row["key"], row["stage"]) for row in ready], [(ticket["key"], "intake")])
+        started, _ = self.tasks.create("gyst", "Started ticket", status="IN_PROGRESS")
+        self.assertEqual([row["key"] for row in self.daemon.work_next("gyst")], [started["key"]])
+        self.assertEqual(self.tasks.get(ticket["key"])["status"], "INBOX")
+
+    def ask_for_clarification(self):
+        import asyncio
+
+        self.daemon.herdr_state["ok"] = True
+        self.daemon.panes = [{"pane_id": "wE:p2", "session_id": "lead-session", "agent": "claude", "live": True}]
+        questions = [{"question": "Which view should change?", "header": "View", "multiSelect": False,
+                      "options": [{"label": "Overview", "description": ""}, {"label": "Details", "description": ""}]}]
+        with mock.patch.object(self.daemon, "_lead_conversation", return_value="gyst"):
+            return asyncio.run(self.daemon.ask_from_session_async({"sessionId": "lead-session", "questions": questions}))
+
+    def test_ask_hook_sends_one_multiple_choice_question_instead_of_a_ticket(self):
+        result = self.ask_for_clarification()
+        self.assertEqual((result["routed"], result["conversation"]), ("lead", "gyst"))
+        messages = self.daemon.chat.history("gyst")
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0]["side"], "lead")
+        for text in ("Which view should change?", "Overview", "Details"):
+            self.assertIn(text, messages[0]["text"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_notify_relays_the_clarification_once_without_filing_a_ticket(self):
+        import asyncio
+
+        from ccd.notify import Notifier
+
+        self.ask_for_clarification()
+        notifier = Notifier(self.daemon, {})
+        notifier.post = mock.AsyncMock(return_value="slack-ts")
+        notifier.channel_id = mock.AsyncMock(return_value="C_GYST")
+        notifier.dm_id = mock.AsyncMock(return_value="D_JAY")
+        event, = [item for item in self.store.since(0) if item["kind"] == "chat.reply"]
+        asyncio.run(notifier.on_event(event))
+        notifier.post.assert_awaited_once()
+        body = notifier.post.await_args.args[1]
+        for text in ("Which view should change?", "Overview", "Details"):
+            self.assertIn(text, body)
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_only_jays_verified_slack_event_marks_direct_request_provenance(self):
+        import asyncio
+
+        from ccd.notify import Notifier
+
+        cfg = {"notify": {"slack": {"jay_member_id": "U_JAY", "channels": {"gyst": "gyst"}}}}
+        notifier = Notifier(self.daemon, cfg)
+        notifier.settings["slack"] = True
+        notifier._ids = {"gyst": "C_GYST"}
+        notifier._dm = "D_JAY"
+        notifier._reply = mock.AsyncMock()
+        notifier.clock = lambda: 10.0   # CC-093: the fixtures' small ts values must be fresh
+        event = {"type": "message", "channel": "C_GYST", "text": self.source, "ts": "1.0"}
+        self.assertIsNone(asyncio.run(notifier.on_slack({"event": dict(event, user="U_OTHER")})))
+        self.assertEqual(self.daemon.chat.history("gyst"), [])
+        routed = asyncio.run(notifier.on_slack({"event": dict(event, user="U_JAY")}))
+        msg = self.daemon.chat.get(routed["message_id"])
+        self.assertEqual(msg["via"], "slack")
+        ticket = self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(ticket["status"], "INBOX")
+
+    def slack_notifier(self):
+        from ccd.notify import Notifier
+
+        cfg = {"notify": {"slack": {"jay_member_id": "U_JAY", "channels": {"gyst": "gyst"}}}}
+        notifier = Notifier(self.daemon, cfg)
+        notifier.settings["slack"] = True
+        notifier._ids = {"gyst": "C_GYST"}
+        notifier._dm = "D_JAY"
+        notifier._reply = mock.AsyncMock()
+        notifier.clock = lambda: 10.0   # CC-093: the fixtures' small ts values must be fresh
+        return notifier
+
+    def slack_message(self, notifier, text=None, channel="C_GYST", **extra):
+        import asyncio
+
+        event = {"type": "message", "channel": channel, "user": "U_JAY", "text": text or self.source, **extra}
+        return asyncio.run(notifier.on_slack({"event": event}))
+
+    def file_from(self, routed):
+        return self.daemon.task_create(self.request(routed["message_id"]), self.lead, self.tokens["gyst"])
+
+    def test_slack_reply_inside_a_thread_never_files_even_when_the_thread_is_unmatched(self):
+        # CC-093 review: the thread was not matched, so the reply was stored as a top-level direct request.
+        notifier = self.slack_notifier()
+        top = self.slack_message(notifier, ts="1.0")
+        reply = self.slack_message(notifier, ts="2.0", thread_ts="1.0")
+        self.assertEqual(self.daemon.chat.get(reply["message_id"])["via"], "slack")
+        self.refused(403, self.daemon.task_create, self.request(reply["message_id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+        self.assertEqual(self.file_from(top)["status"], "INBOX")
+        self.assertEqual(len(self.tasks.list(project="gyst")), 1)
+
+    def test_slack_thread_parent_is_top_level_but_a_broadcast_reply_is_dropped_or_refused(self):
+        notifier = self.slack_notifier()
+        parent = self.slack_message(notifier, ts="5.0", thread_ts="5.0")
+        self.assertEqual(self.file_from(parent)["status"], "INBOX")
+        # A thread reply also shown in the channel carries thread_ts of its parent, and Slack's thread_broadcast subtype.
+        self.assertIsNone(self.slack_message(notifier, ts="6.0", thread_ts="5.0", subtype="thread_broadcast"))
+        broadcast = self.slack_message(notifier, ts="7.0", thread_ts="5.0", client_msg_id="x")
+        self.refused(403, self.daemon.task_create, self.request(broadcast["message_id"]), self.lead,
+                     self.tokens["gyst"])
+        self.assertEqual(len(self.tasks.list(project="gyst")), 1)
+
+    def test_slack_dm_never_files_a_project_ticket(self):
+        notifier = self.slack_notifier()
+        routed = self.slack_message(notifier, channel="D_JAY", ts="1.0")
+        self.refused(403, self.daemon.task_create, self.request(routed["message_id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_messages_top_level_files_one_ticket_and_a_reply_or_an_unstored_value_does_not(self):
+        import asyncio
+
+        top = self.source_message()
+        lead_row = self.daemon.chat.add("gyst", "lead", self.lead, "Question for Jay", via="cli")
+        reply = asyncio.run(self.daemon.chat_send("gyst", {"text": self.source, "replyTo": lead_row["id"]}, "jay",
+                                                  verified_jay=True))["message"]
+        # An older row, stored before this value existed, has no ref at all.
+        old = self.daemon.chat.add("gyst", "jay", "jay", self.source, via="slack")
+        self.refused(403, self.daemon.task_create, self.request(reply["id"]), self.lead, self.tokens["gyst"])
+        self.refused(403, self.daemon.task_create, self.request(old["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(self.daemon.task_create(self.request(top["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+        self.assertEqual(len(self.tasks.list(project="gyst")), 1)
+
+    def test_a_short_answer_never_files_with_or_without_an_open_question(self):
+        import asyncio
+
+        for text in ("1", "approve it", "do it", "sounds good", "go ahead", "yes please"):
+            with self.subTest(text=text):
+                msg = asyncio.run(self.daemon.chat_send("gyst", {"text": text}, "jay", verified_jay=True))["message"]
+                self.refused(403, self.daemon.task_create, self.request(msg["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def send_with(self, needs, text, project="gyst"):
+        import asyncio
+
+        with mock.patch.object(self.daemon, "state", return_value={"needs": needs}):
+            return asyncio.run(self.daemon.chat_send(project, {"text": text}, "jay", verified_jay=True))["message"]
+
+    def test_a_clear_request_files_once_while_a_gate_a_task_and_an_action_are_open(self):
+        needs = [{"project": "gyst", "kind": "gate", "ref": "GYST-7", "gate": "plan"},
+                 {"project": "gyst", "kind": "ticket", "ref": "GYST-8"},
+                 {"project": "gyst", "kind": "action", "ref": "pane-1"}]
+        msg = self.send_with(needs, self.source)
+        self.assertEqual(self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+        self.assertEqual(len(self.tasks.list(project="gyst")), 1)
+
+    def test_a_request_is_refused_while_a_question_is_open_in_its_project_only(self):
+        needs = [{"project": "gyst", "kind": "questions", "ref": "GYST-1"}]
+        held = self.send_with(needs, self.source)
+        other = self.send_with(needs, self.source, "commandcenter")
+        self.refused(403, self.daemon.task_create, self.request(held["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(self.daemon.task_create(self.request(other["id"], "commandcenter"),
+                                                 self.daemon.lead_actor("commandcenter"),
+                                                 self.tokens["commandcenter"])["status"], "INBOX")
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def board(self, project):
+        """Needs built by the functions that build the live board: tasks.needs() for a flagged ticket with a linked
+        PR, and model.derive() for the project's My actions need. No hand-written fields."""
+        import tempfile
+        from pathlib import Path
+
+        from ccd import model
+
+        from .helpers import PROJECTS, cfg
+
+        ticket, _ = self.tasks.create(project, "Needs Jay with a pull request")
+        self.tasks.update(ticket["key"], {"flags": {"needs_jay": True}})
+        self.tasks.link(ticket["key"], "github", "pr", "JayDalool/CommandCenter#210")
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "docs" / "jay").mkdir(parents=True)
+        (root / "docs" / "jay" / "MY_ACTIONS.md").write_text("- [ ] a step only Jay can do\n")
+        c = cfg()
+        for p in c["projects"]:
+            p["path"] = str(root) if p["key"] == "gyst" else "/nonexistent"
+        empty = {"issues": [], "prs": [], "merged": [], "closed": [], "ci": []}
+        snap = model.derive(c, {p["key"]: empty for p in PROJECTS}, [], {}, {}, {p["key"]: [] for p in PROJECTS}, {})
+        needs = snap["needs"] + self.tasks.needs()
+        self.assertIn("actions", [n["ref"] for n in needs])
+        self.assertIn(ticket["key"], [n["ref"] for n in needs])
+        return ticket["key"], needs
+
+    def test_a_request_naming_an_open_items_key_in_any_letter_case_is_refused(self):
+        key, needs = self.board("gyst")
+        for text in (f"approve the plan for {key}", f"please approve the plan for {key.lower()} now"):
+            with self.subTest(text=text):
+                msg = self.send_with(needs, text)
+                self.refused(403, self.daemon.task_create, self.request(msg["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(len(self.tasks.list(project="gyst")), 1)    # only the board's own ticket
+
+    def test_a_key_without_its_leading_zeros_names_the_same_open_item(self):
+        # A padded key (GYST-001) is written GYST-1 in speech; the review found that form filing a new ticket.
+        key, needs = self.board("gyst")
+        prefix, number = key.rsplit("-", 1)
+        for text in (f"please approve the plan for {prefix.lower()}-{int(number)} now",
+                     f"please approve the plan for {prefix}-000{int(number)} now"):
+            with self.subTest(text=text):
+                msg = self.send_with([dict(n, ref=f"{prefix}-{int(number):03d}") if n["ref"] == key else n
+                                      for n in needs], text)
+                self.refused(403, self.daemon.task_create, self.request(msg["id"]), self.lead, self.tokens["gyst"])
+        near = self.send_with(needs, f"please approve the plan for {prefix}-{int(number) + 10} now")
+        self.assertEqual(self.daemon.task_create(self.request(near["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+
+    def test_the_actions_board_label_is_not_a_name_so_an_actions_page_request_files(self):
+        _, needs = self.board("gyst")
+        msg = self.send_with(needs, "add a filter to the actions page")
+        self.assertEqual(self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+
+    def test_a_request_naming_the_pr_linked_to_an_open_ticket_is_refused_whole_number_only(self):
+        _, needs = self.board("gyst")
+        for text in ("please merge PR 210 for me now", "please merge #210 for me now", "check the PR 210 link please",
+                     "see https://github.com/JayDalool/CommandCenter/pull/210 and merge"):
+            with self.subTest(text=text):
+                msg = self.send_with(needs, text)
+                self.refused(403, self.daemon.task_create, self.request(msg["id"]), self.lead, self.tokens["gyst"])
+        near = self.send_with(needs, "please fix the bug in #21 for me")
+        self.assertEqual(self.daemon.task_create(self.request(near["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+
+    def test_a_request_naming_a_ticket_with_nothing_open_still_files(self):
+        needs = [{"project": "gyst", "kind": "gate", "ref": "GYST-210"}]
+        msg = self.send_with(needs, "add a hint like the one in GYST-21")
+        self.assertEqual(self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+
+    def test_an_unreadable_state_refuses(self):
+        import asyncio
+
+        with mock.patch.object(self.daemon, "state", side_effect=RuntimeError("down")):
+            msg = asyncio.run(self.daemon.chat_send("gyst", {"text": self.source}, "jay", verified_jay=True))["message"]
+        self.refused(403, self.daemon.task_create, self.request(msg["id"]), self.lead, self.tokens["gyst"])
+
+    def test_picks_and_approves_are_answers_however_many_words_they_have(self):
+        for text in ("1, 2 and 3", "1 2 3 4", "approve   ", "Answer: 2 3 1 2"):
+            with self.subTest(text=text):
+                msg = self.send_with([], text)
+                self.refused(403, self.daemon.task_create, self.request(msg["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_a_question_mark_in_the_leads_last_message_holds_the_next_message_on_slack_and_messages(self):
+        import asyncio
+
+        self.daemon.chat.add("gyst", "lead", self.lead, "Which view should change?", via="cli")
+        notifier = self.slack_notifier()
+        slack = self.slack_message(notifier, "2, and include the archived ones too", ts="1.0")
+        # Slack's message is now the last row and Jay's own, so the lead asks again before the Messages one.
+        self.daemon.chat.add("gyst", "lead", self.lead, "Which view should change?", via="cli")
+        app = asyncio.run(self.daemon.chat_send("gyst", {"text": "the overview, and include the archived ones"},
+                                                "jay", verified_jay=True))["message"]
+        self.refused(403, self.daemon.task_create, self.request(slack["message_id"]), self.lead, self.tokens["gyst"])
+        self.refused(403, self.daemon.task_create, self.request(app["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_a_clear_request_after_a_lead_statement_without_a_question_files_once(self):
+        self.daemon.chat.add("gyst", "lead", self.lead, "The export job finished and nothing else is queued.", via="cli")
+        msg = self.send_with([], "Please add a weekly export of the reading list")
+        self.assertEqual(self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+        self.assertEqual(len(self.tasks.list(project="gyst")), 1)
+
+    def test_one_open_need_of_any_other_kind_still_lets_a_clear_request_file(self):
+        needs = [{"project": "gyst", "kind": "merge", "ref": "#7", "text": "merge", "url": None}]
+        msg = self.send_with(needs, "Please add a weekly export of the reading list")
+        self.assertEqual(self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+
+    def test_a_budget_hold_stops_an_agent_from_filing_a_request_and_writes_nothing(self):
+        message = self.source_message()
+        before = list(self.tasks.db.iterdump())
+        self.daemon.budget_holds_on = True
+        with mock.patch.object(self.daemon, "budget_lines", return_value=[{"holdLevel": 80, "name": "All apps"}]):
+            self.refused(409, self.daemon.task_create, self.request(message["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(list(self.tasks.db.iterdump()), before)
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+        # With the hold switched off the same request files.
+        self.daemon.budget_holds_on = False
+        self.assertEqual(self.daemon.task_create(self.request(message["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+
+    def test_the_copy_check_ignores_punctuation_and_looks_across_both_fields(self):
+        message = self.source_message()
+        source = self.source                      # "Please implement the synthetic request with private scratch details."
+        words = source.rstrip(".").split()
+        cases = {"final period removed": {"title": source.rstrip(".")},
+                 "quoted": {"description": f'Jay said "{source}"'},
+                 "split over both fields": {"title": " ".join(words[:3]), "description": " ".join(words[3:])},
+                 "punctuation swapped": {"description": source.replace(" ", ", ")}}
+        for name, fields in cases.items():
+            with self.subTest(name):
+                body = dict(self.request(message["id"]), **fields)
+                self.refused(400, self.daemon.task_create, body, self.lead, self.tokens["gyst"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+        # A real summary files.
+        fresh = self.source_message()
+        self.assertEqual(self.daemon.task_create(self.request(fresh["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+
+    def test_a_non_latin_message_is_compared_by_its_letters(self):
+        text = "Пожалуйста, добавьте еженедельный экспорт списка чтения"
+        msg = self.daemon.chat.add("gyst", "jay", "jay", text, via="app", ref="direct-jay")
+        body = dict(self.request(msg["id"]), description=text.rstrip(".").upper().replace(",", ""))
+        self.refused(400, self.daemon.task_create, body, self.lead, self.tokens["gyst"])
+        self.assertEqual(self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+
+    def test_two_creates_on_separate_connections_give_one_ticket_one_link_and_one_409(self):
+        import os
+        import threading
+        from pathlib import Path
+
+        path = os.path.join(self.enterContext(tempfile.TemporaryDirectory()), "tasks.db")
+        projects = [{"key": "gyst", "name": "GYST", "prefix": "GYST"}]
+        stores = [TaskStore(path, projects), TaskStore(path, projects)]
+        for st in stores:
+            self.addCleanup(st.close)
+        gate, outcomes = threading.Barrier(2), []
+
+        def file_one(store):
+            gate.wait()
+            try:
+                outcomes.append(("ok", store.create_requested("gyst", "A summary", "More", self.lead, "gyst", 5)["key"]))
+            except TaskError as e:
+                outcomes.append((e.status, str(e.message)))
+
+        threads = [threading.Thread(target=file_one, args=(st,)) for st in stores]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sorted(str(o[0]) for o in outcomes), ["409", "ok"])
+        self.assertEqual(stores[0].db.execute("SELECT COUNT(*) FROM tickets").fetchone()[0], 1)
+        self.assertEqual(stores[0].db.execute("SELECT COUNT(*) FROM ticket_links WHERE provider='messages'").fetchone()[0], 1)
+
+    def test_only_the_known_callers_deliver_to_the_lead_and_only_slack_marks_a_verified_request(self):
+        import re
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parent.parent / "ccd"
+        callers, verified = {}, set()
+        for f in sorted(root.glob("*.py")):
+            for line in f.read_text().splitlines():
+                code = line.split("#", 1)[0]
+                if "deliver_to_lead" in code and not re.search(r"\bdef deliver_to_lead\b", code) and \
+                        ("deliver_to_lead(" in code or '"deliver_to_lead"' in code):
+                    callers[f.name] = callers.get(f.name, 0) + 1
+                if "verified_jay=True" in code:
+                    verified.add(f.name)
+        # A new caller must be read for the request rule (CC-093) before this list grows.
+        self.assertEqual(callers, {"api.py": 1, "daemon.py": 1, "notify.py": 1})
+        self.assertEqual(verified, {"notify.py"})
+
+    def test_pull_request_wording_names_the_pr_of_an_open_ticket(self):
+        _, needs = self.board("gyst")
+        msg = self.send_with(needs, "please look at pull request 210 for me")
+        self.refused(403, self.daemon.task_create, self.request(msg["id"]), self.lead, self.tokens["gyst"])
+
+    def test_no_error_body_event_or_ticket_field_carries_the_message_text(self):
+        import asyncio
+
+        private = "zebra-quartz-meridian"
+        text = f"Please add the {private} export for the reading list"
+        msg = self.daemon.chat.add("gyst", "jay", "jay", text, via="app", ref="direct-jay")
+        reply = self.daemon.chat.add("gyst", "jay", "jay", text, via="app", ref=None)
+        bodies = []
+        for fn, body, status in ((self.daemon.task_create, dict(self.request(msg["id"]), description=text), 400),
+                                 (self.daemon.task_create, self.request(reply["id"]), 403)):
+            with self.assertRaises(Exception) as caught:
+                fn(body, self.lead, self.tokens["gyst"])
+            self.assertEqual(caught.exception.status, status)
+            bodies.append(str(caught.exception.message))
+        ticket = self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])
+        with self.assertRaises(Exception) as dup:
+            self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(dup.exception.status, 409)
+        bodies.append(str(dup.exception.message))
+        events = json.dumps([e for e in self.store.since(0) if str(e.get("kind", "")).startswith("task.")], default=str)
+        everything = " ".join(bodies) + events + json.dumps(ticket, default=str)
+        self.assertNotIn(private, everything)
+
+    def test_a_request_ticket_has_the_same_policy_flow_and_gates_as_a_plain_create(self):
+        from ccd import pipeline
+
+        message = self.source_message()
+        filed = self.daemon.task_create(self.request(message["id"]), self.lead, self.tokens["gyst"])
+        plain, _ = self.tasks.create("gyst", "Add synthetic backlog item", "agent:lead-gyst",
+                                     description="Track the requested example.")
+
+        def shape(key):
+            ticket = self.tasks.get(key)
+            work = self.daemon.pipeline.work(key)
+            return ({f: ticket[f] for f in ("status", "type", "priority", "assignee", "labels", "flags", "archived")},
+                    pipeline.policy(ticket), work["stage"], work["size"], work["gate"])
+
+        self.assertEqual(shape(filed["key"]), shape(plain["key"]))
+
+    def test_a_refused_pipeline_cli_add_prints_ccds_reason_and_exits_1(self):
+        import contextlib
+        import io
+
+        from ccd.daemon import ActionError
+
+        def through_ccd(method, path, body=None, actor=None, **kw):
+            try:
+                return 0, self.daemon.task_create(body, actor, self.tokens["gyst"])
+            except ActionError as e:
+                return 1, {"error": e.message}
+
+        err = io.StringIO()
+        with mock.patch.object(pipeline_cli, "call", through_ccd), contextlib.redirect_stderr(err):
+            code = pipeline_cli.main(["add", "gyst", "--from-message", "999", "--title", "A request",
+                                      "--note", "Summary"])
+        self.assertEqual(code, 1)
+        self.assertEqual(err.getvalue().strip(), "refused: The source message could not be found.")
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_samvision_mfe_gauzemate_and_an_empty_text_request_are_refused(self):
+        message = self.source_message()
+        for project in ("samvision", "mfe", "gauzemate"):
+            with self.subTest(project=project):
+                # The allow-list's own text: a wrong token or source would also be a 403.
+                why = self.refused(403, self.daemon.task_create, self.request(message["id"], project),
+                                   self.daemon.lead_actor(project), self.tokens["gyst"])
+                self.assertIn("Backlog requests are limited", why)
+        # An empty message cannot be stored, so it has no id to file from; the store refuses it first.
+        from ccd.chat import ChatError
+
+        with self.assertRaises(ChatError):
+            self.daemon.chat.add("gyst", "jay", "jay", "   ", via="app", ref="direct-jay")
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_the_message_link_carries_no_title(self):
+        message = self.source_message()
+        ticket = self.daemon.task_create(self.request(message["id"]), self.lead, self.tokens["gyst"])
+        rows = self.tasks.db.execute("SELECT provider, kind, title FROM ticket_links").fetchall()
+        self.assertEqual([(p, k, bool(t)) for p, k, t in rows], [("messages", "request", False)])
+        self.assertFalse(self.tasks.get(ticket["key"])["links"][0]["title"])
+
+    def test_a_request_tickets_first_plan_waits_behind_another_tickets_unseated_review(self):
+        # CC-093 c1: another ticket's review has waited over four hours with nobody on it, so new work (the request
+        # ticket's first plan) is refused until that review has someone; the request ticket gets no shortcut.
+        pl = self.daemon.pipeline
+        other, _ = self.tasks.create("gyst", "Already in review", description="Comps table is empty for sold homes")
+        pl.intake(other["key"], "standard", ["It works", "It is tested"], "agent:coordinator", priority="MEDIUM")
+        pl.role(other["key"], "planner", "agent:planner", session="inv-1")
+        pl.plan(other["key"], PLAN, "agent:planner", session="inv-1")      # now waiting for technical review
+        def filed():
+            message = self.source_message()
+            return self.daemon.task_create(self.request(message["id"]), self.lead, self.tokens["gyst"])["key"]
+
+        young, old = filed(), filed()
+        # Younger than four hours: the same first-plan call is accepted, so the refusal below comes from the rule.
+        with mock.patch.object(pipeline, "_now", return_value=pipeline._now() + 3 * 3600):
+            pl.plan(young, PLAN, "agent:planner")
+        with mock.patch.object(pipeline, "_now", return_value=pipeline._now() + 5 * 3600):
+            before = list(self.tasks.db.iterdump())
+            with self.assertRaises(TaskError) as caught:
+                pl.plan(old, PLAN, "agent:planner")
+            self.assertEqual(caught.exception.status, 409)
+            why = str(caught.exception.message)
+            self.assertIn(other["key"], why)
+            self.assertIn("more than 4 hours", why)
+            self.assertEqual(list(self.tasks.db.iterdump()), before)       # nothing written
+            pl.role(other["key"], "tech-reviewer", "agent:tech-reviewer", session="tr-1")   # now someone holds it
+            pl.plan(old, PLAN, "agent:planner")
+
+    def test_a_four_word_request_with_nothing_open_still_files_once(self):
+        import asyncio
+
+        msg = asyncio.run(self.daemon.chat_send("gyst", {"text": "add a dark mode"}, "jay", verified_jay=True))["message"]
+        self.assertEqual(self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+        self.assertEqual(len(self.tasks.list(project="gyst")), 1)
+
+    def test_copy_check_ignores_case_and_extra_spaces(self):
+        message = self.source_message()
+        for body in ({"description": self.source.upper()},
+                     {"title": "  ".join(self.source.split()).replace(" ", "   ")},
+                     {"description": "See: " + self.source.lower()}):
+            with self.subTest(body=body):
+                self.refused(400, self.daemon.task_create, dict(self.request(message["id"]), **body), self.lead,
+                             self.tokens["gyst"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_cli_builds_a_project_lead_request_without_accessing_ccd(self):
+        self.assertEqual(pipeline_cli.build(["add", "gyst", "--from-message", "42", "--title", "A request",
+                                             "--note", "Short summary"]),
+                         ("POST", "/api/tasks", {"project": "gyst", "title": "A request",
+                                                 "description": "Short summary", "fromMessage": 42},
+                          "agent:lead-gyst"))
+
+
 class Intake(Base):
     def test_intake_needs_a_description_a_size_and_a_criterion(self):
         k = self.ticket(description="")
@@ -992,6 +1688,308 @@ class ReviewedMerge(Base):
                            pr=self.pr_b())
         self.assertIn(f"intake --parent {parent}", msg)
         self.assertNotIn(f"intake --parent {child}", msg)
+
+
+class AllowedBy(Base):
+    """CC-117: every recorded merge says who allowed it (`allowedBy`) and the head that merged. A merge nobody
+    allowed, or one whose head GitHub did not give, is flagged once per (ticket, PR, head). Record only: no gate,
+    status or merge decision changes."""
+    A = "JayDalool/SamVisionAI#1"
+    B = "JayDalool/SamVisionAI#2"
+    SHA = "f" * 40
+
+    def prb(self, head):
+        return dict(self.pr(head), ref=self.B)
+
+    def ready(self, confirm=True, head=HEAD, pr=None):
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k, head)
+        self.pl.review(k, "APPROVE", head, "agent:reviewer", session="cr-1", pr=pr or self.pr(head))
+        if confirm:
+            self.pl.confirm(k, "merge", "jay")
+        return k
+
+    def kinds(self, k, kind):
+        return [json.loads(d or "{}") for (d,) in self.pl.db.execute(
+            "SELECT data FROM ticket_events WHERE ticket_id=? AND kind=? ORDER BY id", (self.ts._id_of(k), kind))]
+
+    def flags(self, k):
+        return self.kinds(k, "pipeline.unreviewed_merge")
+
+    def flag_text(self, k):
+        return [e["trigger"] for e in self.ts.get(k)["timeline"] if e["kind"] == "pipeline.unreviewed_merge"]
+
+    def move(self, k):
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="PR merged")
+
+    def merge(self, k, ref=None, head=HEAD):
+        self.move(k)
+        return self.pl.merged(k, ref or self.A, self.SHA, head=head)
+
+    def row(self, k):
+        return self.pl._row(self.ts._id_of(k))["merge"]
+
+    def pinned(self, k, ref, head, sha=None):
+        with mock.patch.object(self.pl, "_pin_of", return_value=ref), \
+                mock.patch.object(self.pl, "pins", return_value={ref.lower(): k}):
+            return self.pl.pin_merged(k, ref, head, sha or self.SHA)
+
+    def assertRecorded(self, k, allowed, head=HEAD):
+        row, ev = self.row(k), self.kinds(k, "pipeline.merged")[-1]
+        self.assertEqual((row["head"], row["allowedBy"]), (head, allowed))
+        self.assertEqual((ev["head"], ev["allowedBy"]), (head, allowed))
+
+    # T1
+    def test_t1_jay_ok_for_this_pr_and_head_is_jay_ui_and_not_flagged(self):
+        k = self.ready()
+        (c,) = [e for e in self.kinds(k, "pipeline.gate_confirmed") if e["gate"] == "merge"]
+        self.assertEqual((c["pr"], c["head"]), (self.A, HEAD))
+        self.merge(k)
+        self.assertRecorded(k, "jay:ui")
+        self.assertEqual(self.flags(k), [])
+
+    def test_t1_a_slack_confirm_is_jay_slack(self):
+        k = self.ready(confirm=False)
+        self.pl.confirm(k, "merge", "jay", via="slack")
+        self.merge(k)
+        self.assertRecorded(k, "jay:slack")
+        self.assertEqual(self.flags(k), [])
+
+    # T-J1: only Jay's live OK is missing; the review (J2) and the stamped confirm (J3) both still match
+    def test_a_dropped_jay_ok_with_the_same_pr_re_approved_at_the_same_head_records_nobody(self):
+        k = self.ready()
+        self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", [{"summary": "fix", "category": "code"}],
+                       session="cr-2", pr=self.pr(HEAD))
+        self.assertNotIn(f"merge:{HEAD}", self.pl.work(k)["confirmed"])
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="rework")
+        self.passed(k, HEAD)
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-3", pr=self.pr(HEAD))
+        self.merge(k)
+        self.assertRecorded(k, "nobody")
+        self.assertEqual(len(self.flags(k)), 1)
+
+    # T2
+    def test_t2_ccd_low_risk_merge_is_not_flagged_and_another_pr_or_head_is_nobody(self):
+        k = self.ready(confirm=False)
+        self.pl.auto_merged(k, HEAD, self.A, "green")
+        self.merge(k)
+        self.assertRecorded(k, "ccd:low-risk")
+        self.assertEqual(self.flags(k), [])
+        for pr_ref, auto_head in ((self.B, HEAD), (self.A, HEAD2)):
+            with self.subTest(pr=pr_ref, head=auto_head):
+                k2 = self.ready(confirm=False)
+                self.pl.auto_merged(k2, auto_head, pr_ref, "green")
+                self.merge(k2)
+                self.assertRecorded(k2, "nobody")
+                self.assertEqual(len(self.flags(k2)), 1)
+
+    # T4
+    def test_t4_a_review_switched_to_another_pr_at_one_head_is_nobody(self):
+        k = self.ready()
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-2", pr=self.prb(HEAD))
+        self.merge(k, self.B)
+        self.assertRecorded(k, "nobody")
+        self.assertEqual(len(self.flags(k)), 1)
+
+    # T5
+    def test_t5_a_confirm_without_a_pr_head_stamp_is_nobody_never_jay(self):
+        # A confirm written before CC-117: merge:<head> is live and the event carries only gate and via. (The audit
+        # trail is append-only, so the old shape is built, not edited.)
+        k = self.ready(confirm=False)
+        tid = self.ts._id_of(k)
+        self.pl.db.execute("UPDATE ticket_work SET confirmed=? WHERE ticket_id=?", (json.dumps([f"merge:{HEAD}"]), tid))
+        self.pl.db.execute("INSERT INTO ticket_events (ticket_id, at, actor, kind, data) VALUES (?, 1.0, 'jay', "
+                           "'pipeline.gate_confirmed', ?)", (tid, json.dumps({"gate": "merge", "via": "ui"})))
+        self.merge(k)
+        self.assertRecorded(k, "nobody")
+        self.assertEqual(len(self.flags(k)), 1)
+        self.assertIn("with no recorded Jay OK for that PR at that head", json.dumps(self.ts.get(k)["timeline"]))
+
+    def test_t5_an_unstamped_confirm_plus_a_stamped_one_for_the_head_is_jay(self):
+        k = self.ready()
+        tid = self.ts._id_of(k)
+        self.pl.db.execute("INSERT INTO ticket_events (ticket_id, at, actor, kind, data) VALUES (?, 1.0, 'jay', "
+                           "'pipeline.gate_confirmed', ?)", (tid, json.dumps({"gate": "merge", "via": "ui"})))
+        self.merge(k)
+        self.assertRecorded(k, "jay:ui")
+        self.assertEqual(self.flags(k), [])
+
+    # T6
+    def test_t6_approved_without_jays_ok_is_nobody_flagged_once(self):
+        k = self.ready(confirm=False)
+        self.merge(k)
+        self.assertRecorded(k, "nobody")
+        (f,) = self.flags(k)
+        self.assertTrue(f["reviewed"])
+        self.pl.merged(k, self.A, self.SHA, head=HEAD)
+        self.assertEqual(len(self.flags(k)), 1)
+
+    # T7
+    def test_t7_jays_ok_for_another_head_is_nobody(self):
+        k = self.ready()
+        self.merge(k, head=HEAD2)
+        self.assertRecorded(k, "nobody", HEAD2)
+        self.assertEqual(len(self.flags(k)), 1)
+
+    # T8
+    def test_t8_no_usable_head_is_unknown_and_flagged(self):
+        for head in (None, "xyz"):
+            with self.subTest(head=head):
+                k = self.ready()
+                self.move(k)
+                self.pl.merged(k, self.A, self.SHA, head=head)
+                row = self.row(k)
+                self.assertEqual((row["head"], row["allowedBy"]), (None, "unknown"))
+                self.assertEqual(len(self.flags(k)), 1)
+                self.assertIn("no head from GitHub", json.dumps(self.ts.get(k)["timeline"]))
+        k = self.approved()
+        self.in_review(k)
+        self.move(k)
+        self.pl.merged(k, self.A, self.SHA)
+        (f,) = self.flag_text(k)
+        self.assertIn("without a recorded approval", f)
+        self.assertIn("no head from GitHub", f)
+        self.assertEqual(len(self.flags(k)), 1)
+
+    # T9
+    def test_t9_a_non_moving_pin_replay_flags_once(self):
+        k = self.approved()
+        self.pl.start(k, f"{k}-x", WT + k, "agent:coordinator")
+        self.pinned(k, self.A, HEAD)
+        self.pinned(k, self.A, HEAD)
+        self.assertEqual(len(self.flags(k)), 1)
+        self.assertEqual(self.status(k), "IN_PROGRESS")
+
+    # T10
+    def test_t10_a_different_case_merged_call_writes_no_second_merge(self):
+        k = self.ready(confirm=False)
+        self.move(k)
+        self.pl.merged(k, "Owner/Repo#5", self.SHA, head=HEAD)
+        n_flags = len(self.flags(k))
+        t, work, events = self.pl.merged(k, "owner/repo#5", self.SHA, head=HEAD.upper())
+        self.assertEqual((work, events), ([], []))
+        self.assertEqual(len(self.kinds(k, "pipeline.merged")), 1)
+        self.assertEqual(self.row(k)["pr"], "Owner/Repo#5")
+        self.assertEqual(len(self.flags(k)), n_flags)
+
+    def test_t10_a_pinned_ref_in_another_case_flags_once(self):
+        k = self.approved()
+        self.pl.start(k, f"{k}-x", WT + k, "agent:coordinator")
+        self.pinned(k, self.A, HEAD)
+        # The PR reference differs in case, the head does not (an upper-case head would fail SHA_RE before the dedup).
+        self.pinned(k, self.A.upper(), HEAD)
+        self.assertEqual(len(self.flags(k)), 1)
+
+    # T11
+    def test_t11_another_head_gets_its_own_flag(self):
+        k = self.approved()
+        self.pl.start(k, f"{k}-x", WT + k, "agent:coordinator")
+        self.pinned(k, self.A, HEAD2)
+        self.pinned(k, self.A, HEAD)
+        self.assertEqual([f["head"] for f in self.flags(k)], [HEAD2, HEAD])
+
+    # T12
+    def test_t12_non_moving_then_moving_at_one_pair_keeps_the_first_flag(self):
+        k = self.approved()
+        self.in_review(k)
+        self.pinned(k, self.A, HEAD)                    # no review yet: not moving
+        self.assertEqual(len(self.flags(k)), 1)
+        first = self.flag_text(k)
+        self.passed(k)
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr=self.pr())
+        self.pinned(k, self.A, HEAD)                    # now moving, and nobody OK'd it
+        self.assertEqual(self.status(k), "VERIFYING")
+        self.assertEqual(self.flag_text(k), first)
+        self.assertRecorded(k, "nobody")
+
+    # T13
+    def test_t13_a_pinned_flag_then_an_ordinary_merge_of_the_same_pair_flags_once(self):
+        k = self.approved()
+        self.pl.start(k, f"{k}-x", WT + k, "agent:coordinator")
+        self.pinned(k, self.A, HEAD)
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="PR open")
+        self.move(k)
+        self.pl.merged(k, self.A.lower(), self.SHA, head=HEAD)
+        self.assertEqual(self.row(k)["pr"], self.A.lower())
+        self.assertEqual(len(self.flags(k)), 1)
+
+    # T14
+    def test_t14_a_pinned_moving_merge_with_jays_ok_is_jay_without_a_flag(self):
+        k = self.ready()
+        self.pinned(k, self.A, HEAD)
+        self.assertEqual(self.status(k), "VERIFYING")
+        self.assertRecorded(k, "jay:ui")
+        self.assertEqual(self.flags(k), [])
+
+    def test_t14_a_pinned_moving_merge_without_it_is_nobody_flagged_once_and_a_replay_adds_nothing(self):
+        k = self.ready(confirm=False)
+        self.pinned(k, self.A, HEAD)
+        self.assertEqual(self.status(k), "VERIFYING")
+        self.assertRecorded(k, "nobody")
+        (f,) = self.flags(k)
+        self.assertEqual((f["pr"], f["head"], f["allowedBy"], f["reviewed"]), (self.A, HEAD, "nobody", True))
+        self.assertIn(f"{self.A} merged at {HEAD[:7]} with no recorded Jay OK for that PR at that head",
+                      json.dumps(self.ts.get(k)["timeline"]))
+        self.pinned(k, self.A, HEAD)
+        self.assertEqual((len(self.flags(k)), len(self.kinds(k, "pipeline.merged"))), (1, 1))
+
+    # T16
+    def test_t16_an_evidence_note_cannot_stand_in_for_jays_ok(self):
+        k = self.ready(confirm=False)
+        self.pl.evidence(k, "note", "recovery-merge", "recovery merge by lead", "agent:coordinator")
+        self.merge(k)
+        self.assertRecorded(k, "nobody")
+        self.assertEqual(len(self.flags(k)), 1)
+
+    # T17
+    def test_t17_order_parity_and_no_other_change(self):
+        k = self.ready(confirm=False)
+        tid = self.ts._id_of(k)
+        last = self.pl.db.execute("SELECT MAX(id) FROM ticket_events WHERE ticket_id=?", (tid,)).fetchone()[0]
+        self.move(k)
+        self.pl.merged(k, self.A, self.SHA, head=HEAD)
+        after = [r[0] for r in self.pl.db.execute(
+            "SELECT kind FROM ticket_events WHERE ticket_id=? AND id>? AND kind LIKE 'pipeline.%'", (tid, last))]
+        self.assertEqual(after, ["pipeline.merged", "pipeline.unreviewed_merge"])
+        self.assertEqual(self.status(k), "VERIFYING")
+        self.assertIsNone(self.pl.work(k)["gate"])
+        self.assertFalse([e for e in self.ts.get(k)["timeline"] if e["kind"] == "security"])
+        self.assertRecorded(k, "nobody")
+
+    # T18
+    def test_t18_an_invalid_pinned_head_writes_nothing(self):
+        k = self.ready(confirm=False)
+        before = self.pl.db.execute("SELECT COUNT(*) FROM ticket_events").fetchone()[0]
+        for head in ("main", HEAD[:39], None):
+            self.pinned(k, self.A, head)
+        self.assertEqual(self.pl.db.execute("SELECT COUNT(*) FROM ticket_events").fetchone()[0], before)
+        self.assertEqual(self.status(k), "READY_TO_MERGE")
+
+    # T19
+    def test_t19_confirm_still_refuses_and_only_the_merge_gate_gets_the_stamp(self):
+        k = self.ready(confirm=False)
+        self.refused(403, self.pl.confirm, k, "merge", "agent:coordinator")
+        self.assertEqual(self.kinds(k, "pipeline.gate_confirmed"), [])
+        # A failure gate confirmed by Jay (a gate that really writes gate_confirmed) carries no pr or head.
+        k2 = self.approved()
+        self.pl.block(k2, "stuck", "agent:coordinator")
+        self.pl.confirm(k2, "failure", "jay")
+        stamped = self.kinds(k2, "pipeline.gate_confirmed")
+        self.assertEqual([e["gate"] for e in stamped], ["failure"])
+        for e in stamped:
+            self.assertNotIn("pr", e)
+            self.assertNotIn("head", e)
+        k3 = self.approved()
+        self.refused(409, self.pl.confirm, k3, "merge", "jay")      # no open merge gate: nothing is stamped
+        self.assertEqual(self.kinds(k3, "pipeline.gate_confirmed"), [])
+        # The owed case: the merge gate is open but the user check no longer counts; refused, nothing written.
+        k4 = self.ready(confirm=False)
+        self.pl._flow_set(self.ts._id_of(k4), 1.0, criteria=[])
+        self.assertEqual(self.pl.work(k4)["gate"], "merge")
+        self.assertIn("cannot be approved for merge", self.refused(409, self.pl.confirm, k4, "merge", "jay"))
+        self.assertEqual(self.kinds(k4, "pipeline.gate_confirmed"), [])
+        self.assertNotIn(f"merge:{HEAD}", self.pl.work(k4)["confirmed"])
 
 
 class Closing(Base):
