@@ -801,7 +801,7 @@ What it does **not** hold, said plainly:
 
 A top-level Slack approval uses the existing Slack member and team checks for Jay. A Messages approval uses
 the existing Developer Unlock session and a Jay-side message. ccd records that proof at send time. A bare approval
-never closes a decision by itself: it only asks which ticket. "approve KEY" closes the one named decision, and only when that decision was shown and is the newest (gates, open questions, deploy plans). Anything newer or pending by anyone other than ccd (a lead, CTO or agent post), a kind ccd does
+never closes a decision by itself: it only asks which ticket. "approve KEY" closes the named decision when it is still the decision Jay was shown (gates, open questions, deploy plans; same gate, plan digest, since and text) and was shown before the reply. A newer question on another ticket does not block it. A newer message from a lead or agent in the same conversation, or a pending one, does, as does a kind ccd does
 not know, or a read that fails forces the decision list. `approve KEY` names its decision. A plan approval is tied to the digest of the shown plan. Merge, deploy, client projects,
 and SamVision or MFE plans are excluded from bare approvals. SamVision and MFE plan approvals use CommandCenter.
 

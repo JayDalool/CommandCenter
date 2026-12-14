@@ -203,6 +203,9 @@ class LeadChat:
             if bare:
                 self._chat_ccd_reply(conv, msg, "Not an approval: unlock CommandCenter on this device to approve "
                                                "from Messages.")
+            elif files and reply_to is None and isinstance(text, str) and BARE_APPROVE_RE.fullmatch(text):
+                # CC-083 (Codex p7 1): a forwarded file never approves, keyed or bare; Jay types it himself.
+                self._chat_ccd_reply(conv, msg, "Not approved: this message forwards a file. Type approve KEY yourself.")
             delivery = await self._chat_deliver(conv)
         self._event("chat", "chat.sent", f"Jay messaged {self.chat_lead(conv)['name']} ({delivery})",
                     project=self._proj_key(conv), data={"conversation": conv, "messageId": msg["id"],

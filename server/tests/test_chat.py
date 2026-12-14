@@ -346,13 +346,13 @@ class ChatApi(ApiBase):
         conv = "commandcenter"
         notifier = self.daemon.notifier
         clock[0] -= 1
-        self.send(conv, "approve", headers=headers)
+        self.send(conv, f"approve {key}", headers=headers)
         self.assertEqual(self.daemon.task_work(key)["gate"], "plan")
         clock[0] += 2
         self.daemon.chat.add(conv, "lead", "agent:lead-commandcenter", "Please approve this other idea")
         clock[0] += 1
-        self.send(conv, "approve", headers=headers)
-        event = {"type": "message", "user": "U1", "text": "approve", "ts": "99.0", "channel": "CCC"}
+        self.send(conv, f"approve {key}", headers=headers)
+        event = {"type": "message", "user": "U1", "text": f"approve {key}", "ts": "99.0", "channel": "CCC"}
         self.assertEqual(asyncio.run(notifier.on_slack({"event": event}))["did"], "bare_approval_choice")
         self.assertEqual(self.daemon.task_work(key)["gate"], "plan")
         item = next(n for n in notifier.needs() if n["ref"] == key)

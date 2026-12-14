@@ -1715,6 +1715,10 @@ class Notifier:
             # lead path, so no other word there does anything but get a why (tech review A6).
             return await self.mail.pull(item, text, ev or {})
         match = BARE_APPROVE_RE.fullmatch(text) if bare and item is None else None
+        if match and quotes_others(ev or {}):
+            # CC-083 (Codex p7 1): quoted or forwarded words never approve, keyed or bare. Jay types it himself.
+            return {"did": "quoted_approval", "bare": True, "project": None,
+                    "say": "Not approved: this message quotes or forwards other words. Type approve KEY yourself."}
         r = await self._handle_reply(cid, item, text, bare_match=match, at=at)
         if str(r.get("did") or "").startswith("lead_") and (looks_like_pick(text) or named_answers(text)):
             open_ = self.open_by_id()
@@ -2169,8 +2173,8 @@ class Notifier:
                 out.append((f"unknown:{kind}", n.get("ref"), None))
         for item in self.threads.values():
             kind = item.get("type")
-            if kind in ("need", "ticket", "origin", "test"):
-                continue       # needs are read live above; ccd's own ticket and test posts decide nothing
+            if kind in ("need", "ticket", "origin", "test", "release"):
+                continue       # needs are read live above; ccd's own ticket, test and release-list posts decide nothing
             if kind != "deploy_go":
                 out.append((f"unknown:{kind}", item.get("ref"), None))
             elif mine(item.get("project")) and not item.get("stale"):
@@ -2203,8 +2207,9 @@ class Notifier:
             decisions, candidates = None, [(n, None) for n in gates]
         relevant = [(n, item) for n, item in candidates if not key or n["ref"] == key]
         # Jay's decision (2026-12-13): a bare "approve" without a ticket key never closes anything; it only asks which
-        # ticket. "approve KEY" names the decision, and it keeps the shown-and-newest checks. Replies in a decision's
-        # own thread still work as before.
+        # ticket. "approve KEY" names the decision: it must still be the decision Jay was shown (same gate, plan digest,
+        # since and text), and a newer lead or agent message in the conversation still refuses it. A newer question on
+        # another ticket does not. Replies in a decision's own thread still work as before.
         alone = bool(key)
 
         def label(n):

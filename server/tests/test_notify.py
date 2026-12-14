@@ -645,6 +645,50 @@ class BareApprovals(ReplyBase):
         self.assertEqual(self.d.confirmed, [("CC-83", "plan")])
         self.assertEqual(self.d.delivered, [])
 
+    def test_quoted_or_forwarded_words_never_approve_keyed_or_bare(self):
+        # CC-083 (Codex p7 1): an approve in a quote block or with a forwarded attachment records nothing, keyed or
+        # bare; the reply tells Jay to type it himself.
+        n = self.plan()
+        self.send(n)
+        run(self.n.send_need(n))
+        quote = [{"type": "rich_text", "elements": [{"type": "rich_text_quote", "elements": []}]}]
+        cases = [("approve", {"blocks": quote}), ("approve CC-83", {"blocks": quote}),
+                 ("approve", {"attachments": [{"text": "someone else's words"}]}),
+                 ("approve CC-83", {"attachments": [{"text": "someone else's words"}]})]
+        for text, extra in cases:
+            with self.subTest(text=text, extra=sorted(extra)):
+                result = self.reply(text, channel="CCC", **extra)
+                self.assertEqual(result["did"], "quoted_approval")
+                self.assertIn("Type approve KEY yourself", result["say"])
+        self.assertEqual(self.d.confirmed, [])
+
+    def test_an_older_shown_plan_still_approves_by_key_after_another_ticket_asks(self):
+        # CC-083 (Codex p7 2, Jay's c7 wording): "approve A" records A when A's decision is still the one Jay was shown;
+        # a question on another ticket B neither blocks it nor is touched by it.
+        self.clock_at(at(12))
+        a = self.plan("CC-83")
+        self.send(a)
+        run(self.n.send_need(a))
+        self.after_plan(10)
+        self.send(need("CC-90", "questions", None, "commandcenter"),
+                  [{"id": 501, "text": "A or B?", "kind": "text", "answer": None}])
+        result = self.reply("approve CC-83", channel="CCC")
+        self.assertEqual(result["did"], "approved_plan")
+        self.assertEqual(self.d.confirmed, [("CC-83", "plan")])
+        self.assertEqual(self.d.answered, [])
+        self.assertFalse(any(k == "CC-90" for k, *_ in self.d.confirmed))
+
+    def test_a_release_thread_post_is_not_an_open_decision(self):
+        # CC-083 (Codex p7 review, Opus finding 1): a CC-088 release-list post is not a decision Jay must answer, so a
+        # bare approve lists only the real gate and never "unknown:release".
+        self.send(self.plan())
+        self.n.threads["CCC:1.0"] = {"type": "release", "project": "commandcenter", "at": 1.0}
+        result = self.reply("approve")
+        self.assertEqual(result["did"], "bare_approval_choice")
+        self.assertNotIn("unknown:release", result["say"])
+        self.assertIn("CC-83", result["say"])
+        self.assertEqual(self.d.confirmed, [])
+
     def test_unshown_gate_makes_an_unnamed_approval_ambiguous(self):
         self.send(self.plan())
         self.d.needs_list.append(self.plan("CC-84"))
@@ -916,10 +960,14 @@ class BareApprovals(ReplyBase):
                                        "started": self.now}
 
     def test_a_bare_approval_needs_the_only_open_decision_and_nothing_newer(self):
-        rows = [self.row_question_dm_for_another_ticket, self.row_deploy_plan_dm_for_another_ticket,
-                self.row_project_lead_post, self.row_failed_channel_lookup, self.row_agent_reply_posted,
-                self.row_unknown_need_kind, self.row_read_fails, self.row_unknown_thread_type]
-        for row in rows:
+        # CC-083 (Codex p7 4): these rows send "approve CC-83", so each refusal below is the shown, newer and pending
+        # checks at work. A newer lead, agent or read failure refuses a keyed approve; a newer question, deploy plan or
+        # unknown kind or thread on another item does not (docs/API.md, docs/SECURITY.md say the same).
+        refused = [self.row_project_lead_post, self.row_failed_channel_lookup, self.row_agent_reply_posted,
+                   self.row_read_fails]
+        allowed = [self.row_question_dm_for_another_ticket, self.row_deploy_plan_dm_for_another_ticket,
+                   self.row_unknown_need_kind, self.row_unknown_thread_type]
+        for row in refused + allowed:
             for channel in ("DJAY", "CCTO"):
                 with self.subTest(row=row.__name__, channel=channel):
                     self.setUp()
@@ -927,16 +975,18 @@ class BareApprovals(ReplyBase):
                     self.send(self.plan())
                     row(channel)
                     self.clock_at(self.now + 5)
-                    result = self.reply("approve", channel=channel)
-                    self.assertEqual(result["did"], "bare_approval_choice")
-                    self.assertEqual(self.d.confirmed, [])
-        # The control row: the same plan alone, nothing else shown or pending, is approved.
+                    result = self.reply("approve CC-83", channel=channel)
+                    if row in refused:
+                        self.assertNotEqual(result["did"], "approved_plan")
+                        self.assertEqual(self.d.confirmed, [])
+                    else:
+                        self.assertEqual(result["did"], "approved_plan")
+                        self.assertEqual(self.d.confirmed, [("CC-83", "plan")])
+        # The control row: the same plan alone, nothing else shown or pending, is approved by key.
         self.setUp()
         self.clock_at(at(12))
         self.send(self.plan())
         self.clock_at(at(12) + 5)
-        self.assertEqual(self.reply("approve")["did"], "bare_approval_choice")   # Jay: a bare approve only asks
-        self.assertEqual(self.d.confirmed, [])
         self.assertEqual(self.reply("approve CC-83")["did"], "approved_plan")
         self.assertEqual(self.d.confirmed, [("CC-83", "plan")])
 
@@ -1668,8 +1718,8 @@ class TeamThreads(ReplyBase):
     def test_yes_1_and_approve_in_a_request_thread_go_to_the_lead_as_text_and_confirm_no_gate(self):
         # CC-093: a reply inside the thread of a ticket (or of an unknown thread in the channel) is chat for the lead,
         # never an approval of the gate that is open on the board.
-        self.step("CC-43", "pipeline.gate_opened", "plan gate opened: risky")
-        root = self.channel_posts()[0]
+        self.step("CC-43", "pipeline.gate_opened", "plan gate opened: risky", project="commandcenter")
+        root = self.channel_posts("CCC")[0]          # the commandcenter channel, where the CC-43 root is posted
         # One plan gate is open and shown to Jay in his DM, as test_a_plan_is_approved_from_the_dm shows one.
         # CC-083 c5: a SamVision plan opens in CommandCenter, so this test uses a CommandCenter ticket: its DM says
         # "Reply approve" in the DM, and a reply in the request thread still confirms nothing.
@@ -1683,6 +1733,11 @@ class TeamThreads(ReplyBase):
                     r = self.reply(text, thread, channel="CCC")
                     self.assertTrue(r["did"].startswith("lead_"), r["did"])
                     self.assertEqual(self.d.delivered[-1][1], text)
+                    if thread == root["ts"]:
+                        # CC-093 (Codex p7 3): the root is in the commandcenter channel and is found there, so the
+                        # delivery keeps the ticket key (not only the unknown-thread path).
+                        self.assertEqual((self.d.delivered[-1][0], self.d.delivered[-1][3]),
+                                         ("commandcenter", "CC-43"))
         self.assertEqual(self.d.confirmed, [])
         self.assertEqual((self.d.answered, getattr(self.d, "unblocked", [])), ([], []))
 
