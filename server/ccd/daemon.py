@@ -29,6 +29,7 @@ from . import flow as flow_mod
 from . import chat as chat_mod
 from . import release as release_mod
 from . import receipts as receipts_mod
+from . import autorelease as autorelease_mod
 from . import releasemail
 from . import pipeline as pipeline_mod
 from . import workers as workers_mod
@@ -371,6 +372,10 @@ class Daemon(LeadChat, HqDaemon):
             # CC-104: user-check proof files live here, one folder per project, ticket and PR head (ccd/evidence.py).
             # None (no config) means a user check cannot pass: nothing is read from an unprepared root.
             self.pipeline.evidence_root = cfg.get("evidence_root") or None
+        # Automatic release, slice 1 (CC-081): a dry run that only records. config auto_release is read once, here.
+        self.auto_release = autorelease_mod.AutoRelease(
+            store, self.pipeline, self.releases, self.policy, mode=autorelease_mod.mode_of(cfg)) \
+            if self.pipeline is not None else None
         # Work mode: per project, Jay's switch for reminding an idle lead of tickets it can move (ccd/workmode.py).
         self.work = workmode_mod.WorkMode(cfg.get("work_mode_path") or STATE_DIR / "work-mode.json")
         # Auto-merge (CC-025): the config switch is read once, here. `gh_cli(args) -> (code, stdout, stderr)` is the
@@ -1226,6 +1231,17 @@ class Daemon(LeadChat, HqDaemon):
                 raise
             except Exception as e:  # noqa: BLE001 — the supervisor must never take ccd down
                 log.warning(json.dumps({"msg": "night shift tick failed", "error": repr(e)[:200]}))
+            try:
+                await self.auto_release_tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001 — the dry run must never take ccd down
+                log.warning(json.dumps({"msg": "auto-release tick failed", "error": type(e).__name__}))
+
+    async def auto_release_tick(self, now=None):
+        """CC-081: the automatic-release dry run. Records only; all of its work runs in a worker thread."""
+        if self.auto_release is not None:
+            await self.auto_release.tick([p["key"] for p in self._projects()], now)
 
     async def night_tick(self):
         """Remind each idle night-shift coordinator to continue, or end its shift (nightshift.NightShift.decide)."""
@@ -2179,7 +2195,11 @@ class Daemon(LeadChat, HqDaemon):
         """GET /api/release: the window (with its next start), the merge cutoff, and live per project. CC-128:
         commandcenter alone also carries `autoDeploy` (on, the enabling audit row, why it is off if its record is bad).
         That read walks only the audit rows that are new; PUT and startup walk the full chain."""
-        out = self.releases.public([p["key"] for p in self._projects()], _now() if now is None else now)
+        keys = [p["key"] for p in self._projects()]
+        out = self.releases.public(keys, _now() if now is None else now)
+        # CC-081: the automatic release dry run's record (the kv ledger only, no file or git read).
+        out["autoRelease"] = self.auto_release.public(keys) if self.auto_release is not None else \
+            {"mode": autorelease_mod.OFF, "stopped": None, "projects": {}}
         ad = self._autodeploy()
         if ad is not None and autodeploy_mod.PROJECT in out["projects"]:
             st = ad.switch.read()
