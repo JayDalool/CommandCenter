@@ -36,7 +36,9 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_opener = urllib.request.build_opener(_NoRedirect)
+# The request is loopback-only and carries a token, so a proxy named in the environment must never see it:
+# an empty ProxyHandler turns the default environment proxy lookup off.
+_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
 
 def _token(entry):
