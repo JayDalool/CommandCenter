@@ -196,7 +196,7 @@ class LeadChat:
             state, info = self._question_binding(conv, reply_to)
             if state == "bound":
                 return await self._answer_from_messages(conv, body, text, files, reply_to, info,
-                                                        proven=actor == "jay" and dev)
+                                                        proven=actor == "jay" and verified_jay)
         bare = not files and reply_to is None and isinstance(text, str) and BARE_APPROVE_RE.fullmatch(text)
         ref = chat_mod.REQUEST_SOURCE_REF if (
             verified_jay and reply_to is None and self._may_be_request(conv, text)) else None
