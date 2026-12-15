@@ -2,6 +2,7 @@
 
 Steps only Jay can do. Newest first. Delete a line when it's done.
 
+- [ ] CC-114 · After Go Live: send a new test DM, reply in its thread, see the acknowledgment · docs/runbooks/slack-and-ntfy.md
 - [ ] CC-093 · Issue scoped GYST and Command Center lead tokens · docs/API.md
 - [ ] CC-086 · After the backend and screens both ship, set `"budget_holds": true` in ccd's `config.json` and restart ccd to enable weekly holds.
 - [ ] CC-104 · Before deploy: update jay-dev reviewer seats to use --proof · https://github.com/JayDalool/CommandCenter/blob/main/docs/flow/seats/user-reviewer.md

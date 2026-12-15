@@ -250,8 +250,8 @@ class Sites1to4(Base):
                     self._socket(err, where)
                     self.assertRecorded(logs, f"{what}: {line}")
                     self.assertClean(logs)
-        # the guard sits inside the connection, so the loop itself stays up
-        self.assertEqual(self.n.status["socket"], "connected")
+        # The reply guard leaves the loop up, but this fake socket has now closed.
+        self.assertEqual(self.n.public()["status"]["socket"], "reconnecting")
 
 
 class Site5Files(Base):
