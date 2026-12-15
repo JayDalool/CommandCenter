@@ -1484,15 +1484,10 @@ class Pipeline:
         if rec.get("unread") and isinstance(cur, dict) and not cur.get("unread") \
                 and (cur.get("head"), cur.get("ref")) == (rec["head"], rec["ref"]):
             return
-        if isinstance(cur, dict) and cur.get("head") != rec["head"]:
-            # A late poll for a head the ticket already moved past must not replace the current read; remember the
-            # earlier heads (few) so a stale response is told apart from a new commit.
-            prior = list(cur.get("prior") or [])
-            if rec["head"] in prior:
-                return
-            rec = dict(rec, prior=(prior + [cur.get("head")])[-5:])
-        elif isinstance(cur, dict) and cur.get("prior"):
-            rec = dict(rec, prior=cur["prior"])
+        # The newest read wins, even when it is for an older head (a late response, or a force-push back to an earlier
+        # head). That can only delay: every promotion and approval asks surface_owed(read, head) for the exact head it
+        # decides, and a read for another head owes the check, so a wrong-head read never lets a PR through. The next
+        # poll reads the current head and repairs it. (Remembering earlier heads left the ticket stuck on a stale read.)
         if cur != rec:
             self._flow_set(tid, at, rounds=dict(f["rounds"], surface=rec))
 

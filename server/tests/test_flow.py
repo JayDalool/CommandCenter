@@ -2505,14 +2505,47 @@ class SurfaceRoute(Base):
             rec = flow.surface_read(self.prf([{"path": path, "changeType": "MODIFIED"}]))
             self.assertFalse(rec["owed"], path)
 
-    def test_a_late_poll_for_an_older_head_does_not_replace_the_current_read(self):
+    def stored_head(self, k):
+        return self.ts.get(k)["userSurface"]["head"]
+
+    def test_a_late_read_of_an_older_head_only_delays_and_the_next_poll_repairs_it(self):
+        # CC-112: the newest read wins. The late read is for another head than the one being decided, so it owes the
+        # check (a delay, never a pass); the next poll of the current head brings the right read back.
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.APP))
+        self.pl.sync_pr(k, self.prf(self.DOCS, head=HEAD2))
+        self.pl.sync_pr(k, self.prf(self.APP))              # the late response for the first head
+        self.assertEqual(self.pl.work(k)["flow"]["stage"], "userCheck")
+        self.assertEqual(self.stored_head(k), HEAD)       # the late read is stored; it exempts nothing at HEAD2
+        self.pl.sync_pr(k, self.prf(self.DOCS, head=HEAD2))
+        self.assertEqual(self.stored_head(k), HEAD2)
+        self.assertNotIn("userCheck", self.route(k))
+        t, _, _ = self.approve(k, self.prf(self.DOCS, head=HEAD2), HEAD2)
+        self.assertEqual(t["status"], "READY_TO_MERGE")
+
+    def test_a_head_outside_the_old_five_head_window_is_repaired_by_the_next_poll(self):
+        k = self.small_in_review()
+        heads = [f"{i:x}" * 40 for i in range(1, 9)]
+        for h in heads:
+            self.pl.sync_pr(k, self.prf(self.APP, head=h))
+        self.pl.sync_pr(k, self.prf(self.APP, head=heads[0]))   # a late read of a head eight commits back
+        self.assertEqual(self.stored_head(k), heads[0])
+        self.pl.sync_pr(k, self.prf(self.DOCS, head=heads[-1]))
+        self.assertEqual(self.stored_head(k), heads[-1])
+        self.assertNotIn("userCheck", self.route(k))
+        t, _, _ = self.approve(k, self.prf(self.DOCS, head=heads[-1]), heads[-1])
+        self.assertEqual(t["status"], "READY_TO_MERGE")
+
+    def test_a_force_push_back_to_an_earlier_head_takes_that_heads_read(self):
         k = self.small_in_review()
         self.pl.sync_pr(k, self.prf(self.DOCS))
         self.pl.sync_pr(k, self.prf(self.APP, head=HEAD2))
-        self.pl.sync_pr(k, self.prf(self.DOCS))             # the late response for the first head
-        w = self.pl.work(k)
-        self.assertEqual(w["flow"]["stage"], "userCheck")
-        self.assertEqual(self.ts.get(k)["userSurface"]["head"], HEAD2)
+        self.assertIn("userCheck", self.route(k))
+        self.pl.sync_pr(k, self.prf(self.DOCS))             # the branch is force-pushed back to the first head
+        self.assertEqual(self.stored_head(k), HEAD)
+        self.assertNotIn("userCheck", self.route(k))
+        t, _, _ = self.approve(k, self.prf(self.DOCS))
+        self.assertEqual(t["status"], "READY_TO_MERGE")
 
     def test_the_merge_gate_confirm_refuses_a_ready_ticket_whose_files_owe_a_check(self):
         k = self.small_in_review()
