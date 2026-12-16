@@ -85,9 +85,10 @@ def route(size, pol, head=None):
 
 
 # CC-112: a label (docs, tests, chore) says nothing about what a PR changes, so a small ticket is exempt from the user
-# check only when ccd has read the PR's complete changed-file list at the head being decided and every file is a doc
-# or a test. A missing, partial or older-head list, a rename or copy (the old path is unknown) and every other file
-# owe the check. Cheaper to over-ask a person than to merge an unseen change to the app.
+# check only when ccd has read the PR's complete changed-file list at the head being decided and every file is a doc,
+# a test, or server code that shows nothing to a person. A missing, partial or older-head list, a rename or copy (the
+# old path is unknown), a served file and any other file owe the check. Cheaper to over-ask a person than to merge an
+# unseen change to the app.
 DOC_FILES = re.compile(r"\.(md|rst)$", re.IGNORECASE)
 DOC_DIRS = re.compile(r"^docs?/", re.IGNORECASE)
 # Prose only: a script or page under docs/ (docs/cli.py, docs/serve.sh) is code, not a doc.
@@ -95,14 +96,16 @@ DOC_PROSE = re.compile(r"\.(md|rst|txt|adoc)$", re.IGNORECASE)
 # Files a browser is served as-is, even when they sit in a tests directory or are named like a test.
 SERVED_PATHS = re.compile(r"(^|/)(public|static|templates)/", re.IGNORECASE)
 # Test files for the exemption: a test directory or a test suffix. A bare test_*.py is not enough (server/ccd/test_mode.py
-# is a server module).
-# Server modules whose output a person reads (Slack, Messages, mail, the API the screens read). Declared here so that
-# a change to them owes a user check; anything else under server/ owes none. The list is confirmed by the project owner before this rule is relied on.
+# is a server module). The rule for files that owe nothing a person reads sits with SERVER_CODE below.
+# Server modules whose output a person reads. Declared here so that a change to them owes a user check; other server
+# code owes none. Each entry is justified by the USER_VISIBLE comment below. The owner confirms this list before it is
+# relied on; a new entry needs the same reason.
 SERVER_CODE = re.compile(r"^server/(ccd|scripts)/[^/]+\.py$|^server/[^/]+\.py$", re.IGNORECASE)
-# Each module below writes text a person reads outside the web screens: notify (Slack and ntfy posts), leadchat (Messages
-# replies), releasemail (release emails), chat (the Messages thread store the screens show), hq (the HQ data a screen
-# renders). api.py and daemon.py are not listed: the screens that read them are web/**, which already owes the check.
-USER_VISIBLE = re.compile(r"^server/ccd/(notify|leadchat|releasemail|chat|hq)\.py$", re.IGNORECASE)
+# Each module writes text a person reads outside the web screens: notify (Slack and ntfy posts), leadchat (Messages
+# replies), releasemail (release emails), chat (the Messages thread the screens show), hq (HQ data a screen renders),
+# daemon (posts to Messages through chat.add), autodeploy (posts the release-record notice through chat.add). api.py is
+# not listed: its JSON is read only by web/**, which already owes the check, and a change to api.py alone shows no text.
+USER_VISIBLE = re.compile(r"^server/ccd/(notify|leadchat|releasemail|chat|hq|daemon|autodeploy)\.py$", re.IGNORECASE)
 SURFACE_TESTS = re.compile(r"^(tests?/.*|.*/tests?/.*|.*/e2e/.*|.*\.(test|spec)\.[jt]sx?|.*_test\.(py|go))$")
 
 
@@ -135,14 +138,14 @@ def surface_read(pr):
         # A .md under web/ is content, not a doc; under docs/ only prose counts, not a script or a page.
         if not UI_PATHS.search(path) and (DOC_FILES.search(path) or (DOC_DIRS.match(path) and DOC_PROSE.search(path))):
             continue
-        # Server code that writes nothing a person reads (the owner approved "correct before merging") owes no
-        # screen check: it needs its functional tests and an independent review. Output a person reads is declared.
+        # Server code that writes nothing a person reads owes no screen check: it needs its functional tests and an
+        # independent review. Output a person reads is declared in USER_VISIBLE.
         if SERVER_CODE.match(path) and not USER_VISIBLE.search(path):
             continue
         rec["why"] = f"{path} is not a doc or a test"
         return rec
     rec["owed"] = False
-    rec["why"] = "every changed file is a doc or a test"
+    rec["why"] = "every changed file is a doc, a test or server code that shows nothing to a person"
     return rec
 
 
