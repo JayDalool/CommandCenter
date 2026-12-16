@@ -19,7 +19,7 @@ Routes by size. A ticket nobody has sized yet ("Not sized") keeps the steps it h
 technical review, no user check. Sizing it (intake, or the `criteria` op) puts it on its route.
 
     small     intake > build > codeReview > merge > release > done      (+ userCheck when policy().ui, or when the
-                                                                         PR's changed files are not all docs or tests, CC-112)
+                                                                         PR's changed files are not all docs, tests or server code outside the user-visible list, CC-112)
     standard  all nine
     risky     all nine; Jay approves the plan after techReview and approves the release
 """
@@ -95,23 +95,22 @@ DOC_DIRS = re.compile(r"^docs?/", re.IGNORECASE)
 DOC_PROSE = re.compile(r"\.(md|rst|txt|adoc)$", re.IGNORECASE)
 # Files a browser is served as-is, even when they sit in a tests directory or are named like a test.
 SERVED_PATHS = re.compile(r"(^|/)(public|static|templates)/", re.IGNORECASE)
-# Test files for the exemption: a test directory or a test suffix. A bare test_*.py is not enough (server/ccd/test_mode.py
-# is a server module). The rule for files that owe nothing a person reads sits with SERVER_CODE below.
-# Server modules whose output a person reads. Declared here so that a change to them owes a user check; other server
-# code owes none. Each entry is justified by the USER_VISIBLE comment below. The owner confirms this list before it is
-# relied on; a new entry needs the same reason.
+# Server code: a .py file directly in server/, server/ccd/ or server/scripts/. It owes no screen check unless USER_VISIBLE
+# names it. Repo scripts outside server/ are not matched here and owe the check.
 SERVER_CODE = re.compile(r"^server/(ccd|scripts)/[^/]+\.py$|^server/[^/]+\.py$", re.IGNORECASE)
 # Each module writes text a person reads outside the web screens: notify (Slack and ntfy posts), leadchat (Messages
 # replies), releasemail (release emails), chat (the Messages thread the screens show), hq (HQ data a screen renders),
 # daemon (posts to Messages through chat.add), autodeploy (posts the release-record notice through chat.add). api.py is
 # not listed: its JSON is read only by web/**, which already owes the check, and a change to api.py alone shows no text.
 USER_VISIBLE = re.compile(r"^server/ccd/(notify|leadchat|releasemail|chat|hq|daemon|autodeploy)\.py$", re.IGNORECASE)
+# Test files for the exemption: a test directory or a test suffix. A bare test_*.py is not enough (server/ccd/test_mode.py
+# is a server module).
 SURFACE_TESTS = re.compile(r"^(tests?/.*|.*/tests?/.*|.*/e2e/.*|.*\.(test|spec)\.[jt]sx?|.*_test\.(py|go))$")
 
 
 def surface_read(pr):
     """What ccd read of one PR's changed files, to store with the ticket: {head, ref, owed, why}. `owed` is False only
-    for a complete list of docs and tests at that head."""
+    for a complete list of docs, tests and server code outside the user-visible list at that head."""
     pr = pr or {}
     head, files = pr.get("head"), pr.get("files")
     rec = {"head": head, "ref": pr.get("ref"), "owed": True}
@@ -142,6 +141,9 @@ def surface_read(pr):
         # independent review. Output a person reads is declared in USER_VISIBLE.
         if SERVER_CODE.match(path) and not USER_VISIBLE.search(path):
             continue
+        if USER_VISIBLE.search(path):
+            rec["why"] = f"{path} writes text a person reads (a declared user-visible server module)"
+            return rec
         rec["why"] = f"{path} is not a doc or a test"
         return rec
     rec["owed"] = False

@@ -62,7 +62,7 @@ The lead sets the size at intake. The technical reviewer may raise it. Only Jay 
 
 | Size | For | Route |
 |---|---|---|
-| small | wording, a setting, a one-file fix with a test, or a bundle of small related items (see the bundle rule below) | Intake, Build, Code review, Merge, Release, Done. User check too when the ticket is a UI ticket (`ui` label, needs-ui-review flag or DESIGN type) or when its PR's files at the exact head are anything but docs and tests (CC-112) |
+| small | wording, a setting, a one-file fix with a test, or a bundle of small related items (see the bundle rule below) | Intake, Build, Code review, Merge, Release, Done. User check too when the ticket is a UI ticket (`ui` label, needs-ui-review flag or DESIGN type) or when its PR's files at the exact head are anything but docs, tests and server code outside the user-visible list (CC-112) |
 | standard | a feature or a bug across several files | all nine |
 | risky | security, sign-in, money, data migration, licensed or personal data, a redesign clients notice | all nine, plus Jay approves the plan after Technical review and approves the release |
 
@@ -255,8 +255,8 @@ never retry the same command unchanged.
 ## Small tickets and the user check by files (CC-112)
 
 A `docs`, `tests` or `chore` label never exempts a PR. A small ticket skips the user check only when ccd has read the
-PR's complete changed-file list at the head being decided and every file is a document (`*.md`, `*.rst`, or a file under `docs/`, none of them under
-`web/`, `public/`, `static/`, `templates/`, `frontend/` or `ui/`, which are served to people) or a test. Anything else owes the check: app code, styles, assets, and server code that shows text to a person (the modules listed as USER_VISIBLE in server/ccd/flow.py: notify, leadchat, releasemail, chat, hq, daemon, autodeploy; other server or CLI code owes no screen check but needs its tests and an independent review). Server code outside that list (a server
+PR's complete changed-file list at the head being decided and every file is a document (`*.md` or `*.rst` anywhere outside the folders below, or a prose file (`*.md`, `*.rst`, `*.txt`, `*.adoc`) under `docs/`; none of them under
+`web/`, `public/`, `static/`, `templates/`, `frontend/` or `ui/`, which are served to people) or a test. Anything else owes the check: app code, styles, assets, repo scripts outside `server/`, and the seven modules listed as USER_VISIBLE in server/ccd/flow.py (notify, leadchat, releasemail, chat, hq, daemon, autodeploy). Other `.py` files directly in `server/`, `server/ccd/` or `server/scripts/` owe no screen check but need their tests and an independent review. A server file outside that list (a server
 change can alter what a person sees; the lead may size the ticket down, never relabel it), a rename or copy (the old
 path is not known), a list that is missing, cut short (over 100 files) or read for another head. A new head is read
 again at the next poll and drops the old check and approval. An unread list is not an exemption: the ticket shows

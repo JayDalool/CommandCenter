@@ -1142,7 +1142,7 @@ class Pipeline:
         "READY_TO_MERGE": "the lead runs rework and a new commit is checked and reviewed again, or Jay moves it to "
                           "In Review in HQ for a user check, or drops the label that put a user check on its route",
         # CC-112: a ticket that owes the check because of its PR's files has no label to drop; dropping one would do
-        # nothing. Its ways out are a user check, or a PR whose files are only docs and tests.
+        # nothing. Its ways out are a user check, or a PR whose files are only docs, tests or server code outside the user-visible list.
         "FILES": "the lead runs rework and a new commit is checked and reviewed again (a PR whose files are only docs "
                  "and tests needs no check), or Jay moves it to In Review in HQ for a user check",
     }
