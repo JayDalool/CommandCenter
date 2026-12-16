@@ -2405,7 +2405,7 @@ class SurfaceRoute(Base):
         for files in (self.DOCS + self.APP,
                       [{"path": "docs/moved.md", "changeType": "RENAMED"}],
                       [{"path": "web/app/public/logo.svg", "changeType": "DELETED"}],
-                      [{"path": "server/ccd/daemon.py", "changeType": "MODIFIED"}]):
+                      [{"path": "server/ccd/notify.py", "changeType": "MODIFIED"}]):
             with self.subTest(files=files):
                 k = self.small_in_review(labels=["docs"])
                 self.refused(409, self.approve, k, self.prf(files))
@@ -2498,12 +2498,13 @@ class SurfaceRoute(Base):
 
     def test_served_files_server_modules_and_docs_scripts_owe_a_check(self):
         for path in ("web/app/public/tests/banner.png", "web/app/public/live.test.js", "docs/cli.py", "docs/serve.sh",
-                     "server/ccd/notify.py", "server/ccd/api.py"):
+                     "server/ccd/notify.py", "server/ccd/leadchat.py"):
             rec = flow.surface_read(self.prf([{"path": path, "changeType": "MODIFIED"}]))
             self.assertTrue(rec["owed"], path)
         # Dec 16 (Jay: "correct before merging"): server code that shows nothing to a person owes no screen check.
         for path in ("web/app/src/x.test.tsx", "web/app/e2e/flow.spec.ts", "server/tests/test_x.py", "tests/a_test.py",
-                     "server/ccd/test_mode.py", "server/ccd/pipeline.py", "server/ccd/flow.py"):
+                     "server/ccd/test_mode.py", "server/ccd/pipeline.py", "server/ccd/flow.py", "server/ccd/api.py",
+                     "server/ccd/daemon.py"):
             rec = flow.surface_read(self.prf([{"path": path, "changeType": "MODIFIED"}]))
             self.assertFalse(rec["owed"], path)
 

@@ -99,7 +99,10 @@ SERVED_PATHS = re.compile(r"(^|/)(public|static|templates)/", re.IGNORECASE)
 # Server modules whose output a person reads (Slack, Messages, mail, the API the screens read). Declared here so that
 # a change to them owes a user check; anything else under server/ owes none. Jay confirms this list (Dec 16).
 SERVER_CODE = re.compile(r"^server/(ccd|scripts)/[^/]+\.py$|^server/[^/]+\.py$", re.IGNORECASE)
-USER_VISIBLE = re.compile(r"^server/ccd/(notify|leadchat|releasemail|chat|api|hq|daemon)\.py$", re.IGNORECASE)
+# Each module below writes text a person reads outside the web screens: notify (Slack and ntfy posts), leadchat (Messages
+# replies), releasemail (release emails), chat (the Messages thread store the screens show), hq (the HQ data a screen
+# renders). api.py and daemon.py are not listed: the screens that read them are web/**, which already owes the check.
+USER_VISIBLE = re.compile(r"^server/ccd/(notify|leadchat|releasemail|chat|hq)\.py$", re.IGNORECASE)
 SURFACE_TESTS = re.compile(r"^(tests?/.*|.*/tests?/.*|.*/e2e/.*|.*\.(test|spec)\.[jt]sx?|.*_test\.(py|go))$")
 
 
