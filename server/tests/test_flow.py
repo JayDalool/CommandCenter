@@ -2501,7 +2501,7 @@ class SurfaceRoute(Base):
                      "server/ccd/notify.py", "server/ccd/leadchat.py"):
             rec = flow.surface_read(self.prf([{"path": path, "changeType": "MODIFIED"}]))
             self.assertTrue(rec["owed"], path)
-        # Dec 16 (Jay: "correct before merging"): server code that shows nothing to a person owes no screen check.
+        # Owner decision, "correct before merging": server code that shows nothing to a person owes no screen check.
         for path in ("web/app/src/x.test.tsx", "web/app/e2e/flow.spec.ts", "server/tests/test_x.py", "tests/a_test.py",
                      "server/ccd/test_mode.py", "server/ccd/pipeline.py", "server/ccd/flow.py", "server/ccd/api.py",
                      "server/ccd/daemon.py"):

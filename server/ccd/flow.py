@@ -97,7 +97,7 @@ SERVED_PATHS = re.compile(r"(^|/)(public|static|templates)/", re.IGNORECASE)
 # Test files for the exemption: a test directory or a test suffix. A bare test_*.py is not enough (server/ccd/test_mode.py
 # is a server module).
 # Server modules whose output a person reads (Slack, Messages, mail, the API the screens read). Declared here so that
-# a change to them owes a user check; anything else under server/ owes none. Jay confirms this list (Dec 16).
+# a change to them owes a user check; anything else under server/ owes none. The list is confirmed by the project owner before this rule is relied on.
 SERVER_CODE = re.compile(r"^server/(ccd|scripts)/[^/]+\.py$|^server/[^/]+\.py$", re.IGNORECASE)
 # Each module below writes text a person reads outside the web screens: notify (Slack and ntfy posts), leadchat (Messages
 # replies), releasemail (release emails), chat (the Messages thread store the screens show), hq (the HQ data a screen
@@ -135,7 +135,7 @@ def surface_read(pr):
         # A .md under web/ is content, not a doc; under docs/ only prose counts, not a script or a page.
         if not UI_PATHS.search(path) and (DOC_FILES.search(path) or (DOC_DIRS.match(path) and DOC_PROSE.search(path))):
             continue
-        # Server code that writes nothing a person reads (CTO, Dec 16, Jay approved "correct before merging") owes no
+        # Server code that writes nothing a person reads (the owner approved "correct before merging") owes no
         # screen check: it needs its functional tests and an independent review. Output a person reads is declared.
         if SERVER_CODE.match(path) and not USER_VISIBLE.search(path):
             continue
