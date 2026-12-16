@@ -96,6 +96,10 @@ DOC_PROSE = re.compile(r"\.(md|rst|txt|adoc)$", re.IGNORECASE)
 SERVED_PATHS = re.compile(r"(^|/)(public|static|templates)/", re.IGNORECASE)
 # Test files for the exemption: a test directory or a test suffix. A bare test_*.py is not enough (server/ccd/test_mode.py
 # is a server module).
+# Server modules whose output a person reads (Slack, Messages, mail, the API the screens read). Declared here so that
+# a change to them owes a user check; anything else under server/ owes none. Jay confirms this list (Dec 16).
+SERVER_CODE = re.compile(r"^server/(ccd|scripts)/[^/]+\.py$|^server/[^/]+\.py$", re.IGNORECASE)
+USER_VISIBLE = re.compile(r"^server/ccd/(notify|leadchat|releasemail|chat|api|hq|daemon)\.py$", re.IGNORECASE)
 SURFACE_TESTS = re.compile(r"^(tests?/.*|.*/tests?/.*|.*/e2e/.*|.*\.(test|spec)\.[jt]sx?|.*_test\.(py|go))$")
 
 
@@ -127,6 +131,10 @@ def surface_read(pr):
             continue
         # A .md under web/ is content, not a doc; under docs/ only prose counts, not a script or a page.
         if not UI_PATHS.search(path) and (DOC_FILES.search(path) or (DOC_DIRS.match(path) and DOC_PROSE.search(path))):
+            continue
+        # Server code that writes nothing a person reads (CTO, Dec 16, Jay approved "correct before merging") owes no
+        # screen check: it needs its functional tests and an independent review. Output a person reads is declared.
+        if SERVER_CODE.match(path) and not USER_VISIBLE.search(path):
             continue
         rec["why"] = f"{path} is not a doc or a test"
         return rec

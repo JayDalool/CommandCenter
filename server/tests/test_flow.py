@@ -2497,11 +2497,13 @@ class SurfaceRoute(Base):
             self.assertFalse(flow.surface_read(self.prf([{"path": path, "changeType": "MODIFIED"}]))["owed"], path)
 
     def test_served_files_server_modules_and_docs_scripts_owe_a_check(self):
-        for path in ("web/app/public/tests/banner.png", "web/app/public/live.test.js", "server/ccd/test_mode.py",
-                     "docs/cli.py", "docs/serve.sh"):
+        for path in ("web/app/public/tests/banner.png", "web/app/public/live.test.js", "docs/cli.py", "docs/serve.sh",
+                     "server/ccd/notify.py", "server/ccd/api.py"):
             rec = flow.surface_read(self.prf([{"path": path, "changeType": "MODIFIED"}]))
             self.assertTrue(rec["owed"], path)
-        for path in ("web/app/src/x.test.tsx", "web/app/e2e/flow.spec.ts", "server/tests/test_x.py", "tests/a_test.py"):
+        # Dec 16 (Jay: "correct before merging"): server code that shows nothing to a person owes no screen check.
+        for path in ("web/app/src/x.test.tsx", "web/app/e2e/flow.spec.ts", "server/tests/test_x.py", "tests/a_test.py",
+                     "server/ccd/test_mode.py", "server/ccd/pipeline.py", "server/ccd/flow.py"):
             rec = flow.surface_read(self.prf([{"path": path, "changeType": "MODIFIED"}]))
             self.assertFalse(rec["owed"], path)
 
