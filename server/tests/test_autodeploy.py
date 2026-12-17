@@ -1630,6 +1630,22 @@ class Flow(Base):
         self.assertEqual(self.store.get(autodeploy.LAUNCH_KEY)[0], before)
         self.assertEqual(s.going_live, 0)
 
+    def test_cc159_c4_a_go_live_refused_for_an_unreadable_release_mail_record_leaves_the_launch_id_as_it_was(self):
+        from ccd import daemon
+
+        async def send(*a):
+            return "lead"
+        s, seen, _p = self.merged_press(send)
+        # The real unreadable record, not a patched reader: a non-list, then a list holding a non-dict row.
+        for bad in ("garbage", [None]):
+            self.store.put("release_mail:commandcenter", bad)
+            before = self.store.get(autodeploy.LAUNCH_KEY)[0]
+            with self.assertRaises(daemon.ActionError) as cm:
+                self.run_press(s)
+            self.assertEqual(cm.exception.status, 503)
+            self.assertEqual(self.store.get(autodeploy.LAUNCH_KEY)[0], before, bad)
+            self.assertEqual((seen["stores"], s.going_live), (0, 0))
+
     def test_merge_a_refused_broker_check_stores_no_id_and_leaves_the_counter_clean(self):
         from ccd import daemon
 

@@ -1618,5 +1618,87 @@ class GoLivePulls(PullBase):
             self.assertNotIn(word, src)
 
 
+class FailClosed(PullBase):
+    """CC-159: a stored release mail record that is not a list of dicts is unreadable, and ccd never writes over it."""
+
+    KEY = "release_mail:gyst"
+
+    def failed_events(self):
+        return [e for e in self.d.events if e[0] == "notify.failed"]
+
+    def test_c5_a_non_list_record_is_never_overwritten_and_nothing_is_sent_for_that_app(self):
+        for bad in ("garbage", {"a": 1}, None, 5):
+            self.setUp()
+            self.store.put(self.KEY, bad)
+            self.wipe_notifier()                                   # a restart: the sweep must not write either
+            self.tick(DUE)
+            self.tick(MORNING)
+            self.tick(MORNING + 600)
+            self.assertEqual(self.store.get(self.KEY)[0], bad, bad)
+            self.assertEqual([m["Subject"] for m in self.mails() if m["Subject"].startswith(GN)], [], bad)
+            self.assertEqual([p for p in self.slack_posts if p["text"].startswith(f"*{GN}")], [], bad)
+            self.assertEqual(self.corrections(), [], bad)
+            with self.assertRaises(ValueError):
+                self.n.mail.ledger("gyst")
+            self.assertEqual(self.n.mail.rows.get("gyst"), None)   # the bad value is never cached
+            self.assertTrue(self.rows("samvision"), bad)           # the other app is still mailed
+
+    def test_c5_a_row_that_is_not_a_dict_counts_as_unreadable(self):
+        for bad in ([None], ["x"], [{"window": 1, "state": "delivered"}, 3]):
+            self.setUp()
+            self.store.put(self.KEY, bad)
+            self.wipe_notifier()
+            self.tick(DUE)
+            self.assertFalse(self.n.mail.readable("gyst"))
+            self.assertEqual(self.store.get(self.KEY)[0], bad)
+            self.assertEqual([m for m in self.mails() if m["Subject"].startswith(GN)], [])
+
+    def test_c5_an_absent_record_is_empty_and_an_empty_list_is_readable(self):
+        self.assertEqual(self.n.mail.ledger("gyst"), [])
+        self.store.put(self.KEY, [])
+        self.wipe_notifier()
+        self.assertEqual(self.n.mail.ledger("gyst"), [])
+
+    def test_c5_a_record_corrupted_while_a_good_copy_is_cached_is_not_overwritten(self):
+        post = self.listed()
+        good = self.store.get(self.KEY)[0]
+        self.assertTrue(good and self.n.mail.rows["gyst"])           # the good copy is cached
+        self.store.put(self.KEY, "garbage")
+        with self.assertRaises(ValueError):
+            self.n.mail._save("gyst")
+        self.assertEqual(self.store.get(self.KEY)[0], "garbage")
+        self.assertNotIn("gyst", self.n.mail.rows)                   # and the cached copy is dropped
+        self.say("GYST-12", thread=post["ts"])
+        self.tick(MORNING + 600)
+        self.assertEqual(self.store.get(self.KEY)[0], "garbage")
+        self.assertEqual(self.corrections(), [])
+
+    def test_c6_one_alert_while_unreadable_no_failed_event_each_tick_and_the_notifier_starts(self):
+        self.store.put(self.KEY, "garbage")
+        n = self.wipe_notifier()                                     # Notifier() must not raise on a bad record
+        self.assertIsNotNone(n.mail)
+        for t in (DUE, DUE + 60, DUE + 120):
+            self.tick(t)
+        mine = [a for a in n.mail.alerts() if a["project"] == "gyst"]
+        self.assertEqual([a["text"] for a in mine], [f"{GN} release mail record unreadable"])
+        self.assertEqual(len({a["id"] for a in mine}), 1)
+        self.assertEqual([e for e in self.failed_events() if "gyst" in e[1]], [])
+        self.assertEqual(n.public()["mail"]["last"]["project"], "samvision")   # status() still works
+        self.store.put(self.KEY, [])                                 # repaired: the alert clears
+        self.assertEqual([a for a in n.mail.alerts() if a["project"] == "gyst"], [])
+
+    def test_c6_a_slack_pull_is_refused_with_no_event_and_no_write_while_unreadable(self):
+        post = self.listed()
+        self.store.put(self.KEY, "garbage")
+        before = [e for e in self.d.events if e[0] == "release.pulled"]
+        item = {"type": "release", "project": "gyst", "window": WED}
+        r = run(self.n.mail.pull(item, "GYST-12", {}))
+        self.assertEqual(r["did"], "pull_refused")
+        self.assertIn("cannot be read", r["say"])
+        self.assertIsNone(self.n.mail.find_thread("DJAY", post["ts"]))   # the thread no longer resolves to the app
+        self.assertEqual([e for e in self.d.events if e[0] == "release.pulled"], before)
+        self.assertEqual(self.store.get(self.KEY)[0], "garbage")
+
+
 if __name__ == "__main__":
     unittest.main()

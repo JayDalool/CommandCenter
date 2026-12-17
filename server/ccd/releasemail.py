@@ -178,12 +178,40 @@ class ReleaseMail:
 
     # ----- ledger -----
 
+    def _stored(self, project):
+        """The stored ledger, or ValueError. CC-159: only an ABSENT key means "no digest yet". A record that is not a
+        list, or a row that is not a dict, is unreadable: the old `or []` read it as empty, and the next save then
+        overwrote what Jay may need to repair."""
+        value, at = self.n.store.get(f"release_mail:{project}", None)
+        if at is None:
+            return []
+        if not isinstance(value, list) or not all(isinstance(r, dict) for r in value):
+            raise ValueError("the release mail record is unreadable")
+        return list(value)
+
+    def readable(self, project):
+        """Whether the app's stored record can be used. Checks the store every time, so a record corrupted while a good
+        copy is cached is seen at once; the cached copy is dropped, never used again (CC-159)."""
+        try:
+            self._stored(project)
+            return True
+        except ValueError:
+            self.rows.pop(project, None)
+            return False
+
     def ledger(self, project):
         if project not in self.rows:
-            self.rows[project] = list(self.n.store.get(f"release_mail:{project}", [])[0] or [])
+            self.rows[project] = self._stored(project)      # a bad value raises here and is never cached
         return self.rows[project]
 
     def _save(self, project):
+        # CC-159: fail closed. Re-read before writing, so a record corrupted since it was cached is not replaced by
+        # the cached copy; nothing is written and the caller sees ValueError.
+        try:
+            self._stored(project)
+        except ValueError:
+            self.rows.pop(project, None)
+            raise
         self.rows[project] = self.rows[project][:LEDGER_MAX]
         self.n.store.put(f"release_mail:{project}", self.rows[project])
         dirty = getattr(self.n.d, "_dirty", None)
@@ -194,6 +222,8 @@ class ReleaseMail:
         """A row still `sending` at start means ccd died mid-send: the message may or may not have gone. Close it
         as failed+uncertain; it is never resent."""
         for p in self._projects():
+            if not self.readable(p):
+                continue        # CC-159: an unreadable record is left as it is; alerts() reports it
             changed = False
             for r in self.ledger(p):
                 if r["state"] == "sending":
@@ -218,6 +248,8 @@ class ReleaseMail:
         """The newest row over all apps, for GET /api/notify: no address, no error text."""
         best = None
         for p in self._projects():
+            if not self.readable(p):
+                continue
             rows = self.ledger(p)
             if rows and (best is None or (rows[0]["at"] or 0) > (best[1]["at"] or 0)):
                 best = (p, rows[0])
@@ -229,6 +261,11 @@ class ReleaseMail:
         out = []
         now = self.n.clock()
         for p in self._projects():
+            if not self.readable(p):
+                # One alert per app while the record is unreadable and Release email is on (daemon gates the call).
+                out.append({"id": f"mail:{p}:unreadable", "severity": "warn", "source": "notify", "project": p,
+                            "text": f"{self.n.name(p)} release mail record unreadable"})
+                continue
             rows = self.ledger(p)
             if rows and rows[0]["state"] == "failed":
                 r = rows[0]
@@ -366,6 +403,8 @@ class ReleaseMail:
             if not n.d.releases.live(p):
                 self.config_alerts.pop(p, None)
                 continue
+            if not self.readable(p):
+                continue        # CC-159: skipped here, so no notify.failed event every tick; alerts() shows it once
             try:
                 await self._project(p, now)
                 await self.correct(p)
@@ -521,6 +560,8 @@ class ReleaseMail:
         if not (isinstance(cid, str) and isinstance(ts, str) and cid and ts):
             return None
         for p in self._projects():
+            if not self.readable(p):
+                continue
             for r in self.ledger(p):
                 s = r.get("slack") or {}
                 if s.get("channel") == cid and s.get("ts") == ts:
@@ -540,7 +581,14 @@ class ReleaseMail:
         in the thread. Returns handle_reply's result."""
         n = self.n
         p = item.get("project")
-        rows = self.ledger(p) if p in self._projects() else []
+        def unreadable():
+            # CC-159: nothing is pulled and no release.pulled event is written while the record cannot be read.
+            return {"did": "pull_refused", "project": p,
+                    "say": "Nothing pulled: the release mail record cannot be read."}
+        try:
+            rows = self.ledger(p) if p in self._projects() else []
+        except ValueError:
+            return unreadable()
         row = rows[0] if rows and rows[0]["window"] == item.get("window") else None
 
         def no(why):
@@ -576,7 +624,10 @@ class ReleaseMail:
             if bad:
                 return no(f"{', '.join(bad)} {'is' if len(bad) == 1 else 'are'} {why}.")
         row["pulls"] = dict(have, **{k: {"at": now, "by": "jay:slack"} for k in keys})
-        self._save(p)
+        try:
+            self._save(p)
+        except ValueError:
+            return unreadable()     # the record went bad since it was read: no event, and nothing was written
         for k in keys:
             n.d._event("notify", "release.pulled", f"{k} pulled from the {n.name(p)} release by Jay in Slack",
                        project=p, ref=k, data={"kind": "release.pulled", "window": row["window"]})
