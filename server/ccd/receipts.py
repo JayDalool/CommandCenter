@@ -24,11 +24,12 @@ import re
 import sqlite3
 import subprocess
 import sys
+from datetime import datetime
 from dataclasses import dataclass, field
 
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 WEB = re.compile(r"^\d{8}T\d{6}Z-([0-9a-f]{7,40})$")
-UTC = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+UTC = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", re.ASCII)
 GIT_TIMEOUT = 30
 EXPECTED_NAME = "receipts-expected.json"        # in $CCD_DEPLOY_DIR, built by the verifier seat, never in the repo
 RECEIPTS_SRC = "server/ccd/receipts.py"         # the first build whose tree has it ends the one-time backfill range
@@ -148,6 +149,18 @@ def read_lines(path):
     return out
 
 
+def _utc(at):
+    """True for a real UTC instant. The shape alone let `2026-02-30T25:61:00Z` through, and a bad line that is
+    otherwise healthy would claim the merge before the next valid release (CC-140 review p3)."""
+    if not (isinstance(at, str) and UTC.fullmatch(at)):
+        return False
+    try:
+        datetime.strptime(at, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return False
+    return True
+
+
 def _readable(git, sha):
     return isinstance(sha, str) and git.has(sha)
 
@@ -162,7 +175,7 @@ def accept(line, git):
     if not (isinstance(frm, str) and HEX40.match(frm) and isinstance(to, str) and HEX40.match(to)):
         return False
     m = WEB.match(web) if isinstance(web, str) else None
-    if not m or not to.startswith(m.group(1)) or not (isinstance(at, str) and UTC.match(at)):
+    if not m or not to.startswith(m.group(1)) or not (_utc(at)):
         return False
     if not (git.has(frm) is True and git.has(to) is True):
         return None
@@ -437,6 +450,10 @@ def _verdict(lines, j, rows, exp_path, repo, git, unreadable, retry):
     n = exp["lines"]
     if len(lines) <= n:
         classes["n1-absent"] = 1
+        # M <= N: the module is already in a build up to line N, so the next accepted build can never be M = N+1 and
+        # the write gate will refuse this backfill whatever line N+1 is. --expect must not say 0 for it (CC-140 p3).
+        if j.m is not None and j.m <= n:
+            classes["lines"] = 1
     elif j.judged[n] is not True:
         classes["n1-not-accepted"] = 1
     elif j.m != n + 1:

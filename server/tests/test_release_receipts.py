@@ -167,6 +167,17 @@ class C1Forward(Env):
         await self.run_pass()
         self.assertEqual(self.receipts_of(k1)[0]["build"], f"20261211T031501Z-{m1[:7]}")
 
+    async def test_a_line_with_an_impossible_date_or_time_earns_no_receipt_and_the_next_valid_line_does(self):
+        c0 = self.commit("c0")
+        m1 = self.commit("m1")
+        k1 = self.ticket(m1)
+        self.append(self.line(c0, m1, at="2026-02-30T25:61:00Z"))
+        await self.run_pass()
+        self.assertEqual(self.receipts_of(k1), [])
+        self.append(self.line(c0, m1))
+        await self.run_pass()
+        self.assertEqual(len(self.receipts_of(k1)), 1)
+
     async def test_done_ticket_is_credited_but_other_projects_missing_sha_and_unknown_commits_are_not(self):
         c0 = self.commit("c0")
         m1 = self.commit("m1")
@@ -220,11 +231,36 @@ class C2Stays(Env):
             await self.run_pass()
         before = self.tasks.db.execute("SELECT id, data FROM ticket_events WHERE kind='pipeline.live_release'").fetchall()
         self.assertEqual(len(before), 1)
+        self.assertEqual(self.audit_rows(), 1)      # the first receipt's system audit was written before the crash
         await self.run_pass()
         after = self.tasks.db.execute("SELECT id, data FROM ticket_events WHERE kind='pipeline.live_release' "
                                       "ORDER BY id").fetchall()
         self.assertEqual(after[0], before[0])
         self.assertEqual(len(after), 2)
+        # CC-140 review p3: one receipt and one audit row per merge after the restart, not just the event count.
+        self.assertEqual(self.audit_rows(), 2)
+        for k in (k1, k2):
+            self.assertEqual(len(self.receipts_of(k)), 1)
+
+    async def test_a_crash_between_the_receipt_and_its_audit_row_keeps_the_receipt_and_leaves_one_audit_gap(self):
+        # Accepted gap: the receipt commits first and the system audit row follows it. A crash between them leaves a
+        # receipt with no audit row, and the restart does not add it, because a replayed receipt is a no-op that
+        # reports no event. The other receipts are audited normally.
+        c0 = self.commit("c0")
+        m1, m2 = self.commit("m1"), self.commit("m2")
+        k1, k2 = self.ticket(m1), self.ticket(m2)
+        self.append(self.line(c0, m2))
+        with mock.patch.object(self.daemon, "_audit_system", side_effect=RuntimeError("crash")), \
+                self.assertRaises(RuntimeError):
+            await self.run_pass()
+        self.assertEqual(self.events(), 1)
+        self.assertEqual(self.audit_rows(), 0)
+        self.daemon = self.new_daemon()
+        await self.run_pass()
+        self.assertEqual(self.events(), 2)
+        self.assertEqual(self.audit_rows(), 1)      # the gap: the first receipt has none
+        for k in (k1, k2):
+            self.assertEqual(len(self.receipts_of(k)), 1)
 
     async def test_a_reopened_ticket_has_two_receipts_newest_first_and_the_older_one_unchanged(self):
         c0 = self.commit("c0")
@@ -850,6 +886,18 @@ class Expect(Gate):
         self.expected(receipts=rows, deploySha=m4, predicted=[{"key": k5, "sha": m4}])
         self.assertEqual(self.dry(), 3)
 
+    def test_expect_exits_3_when_m_is_not_after_n_even_before_line_n1_exists(self):
+        """M == N with matching rows: the next accepted build cannot be M = N+1, so the gate will refuse the backfill
+        later; --expect must say so now instead of discarding n1-absent and exiting 0."""
+        m4 = self.commit("m4", parent=self.d)
+        k5 = self.ticket(m4)
+        self.log.write_text(self.L1 + self.line(self.m1, self.d))
+        l2 = json.loads(self.log.read_text().splitlines()[1])
+        rows = [self.rows[0]] + [{"key": k, "sha": s_, "line": 2, "web": l2["web"], "at": AT}
+                                 for k, s_ in ((self.k2, self.m2), (self.k3, self.m3), (self.k4, self.d))]
+        self.expected(receipts=rows, deploySha=m4, predicted=[{"key": k5, "sha": m4}])
+        self.assertEqual(self.dry(), 3)
+
     def test_expect_deeply_nested_file_exits_2(self):
         self.exp_path.write_text("[" * 200000)
         self.assertEqual(self.dry(), 2)
@@ -1040,6 +1088,11 @@ class PassGate(Gate):
         with self.assertNoLogs("ccd", "WARNING"):
             await self.run_pass()
         self.assertEqual(self.events(), 4)
+        # The two seeded receipts were written with no audit row (the crash gap); the restart audits only the two it
+        # wrote itself, and every merge still has exactly one receipt.
+        self.assertEqual(self.audit_rows(), 2)
+        for k in (self.k1, self.k2, self.k3, self.k4):
+            self.assertEqual(len(self.receipts_of(k)), 1)
 
     async def test_pass_after_full_backfill_matches_and_logs_nothing(self):
         self.append(self.L3)
