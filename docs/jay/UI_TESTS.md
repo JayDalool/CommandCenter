@@ -2,6 +2,7 @@
 
 Screens Jay must check. Newest first. Delete a line when it's done.
 
+- [ ] CC-140 · Ticket Deployment section: build id, UTC time, no 'waiting for you' · http://127.0.0.1:7777/#/tickets
 - [ ] CC-114 · Settings > Slack: 'Your replies' shows connected or reconnecting · http://127.0.0.1:7777/#/settings
 - [ ] CC-092 · Messages: ticket questions show CommandCenter + Answer; reply (unlocked) answers them · http://127.0.0.1:7777/#/messages
 - [ ] CC-128 · Settings: Automatic deploy records row, Off by default, Unlock to switch · http://127.0.0.1:7777/#/settings?tab=profiles

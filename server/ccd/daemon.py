@@ -28,6 +28,7 @@ from . import chat as chat_mod
 from . import flow as flow_mod
 from . import chat as chat_mod
 from . import release as release_mod
+from . import receipts as receipts_mod
 from . import autorelease as autorelease_mod
 from . import releasemail
 from . import pipeline as pipeline_mod
@@ -462,6 +463,10 @@ class Daemon(LeadChat, HqDaemon):
         self._closing = set()
         self._dirty = asyncio.Event()
         self._git_now = asyncio.Event()
+        self._receipt_diag = ""
+        self._receipt_held = {}
+        self._receipt_mark = None            # CC-140: in memory only, so every restart re-runs the pass once
+        self._live = {"build": None, "contains": {}}
         self._last_action = {}
 
         self.panes = []
@@ -861,6 +866,7 @@ class Daemon(LeadChat, HqDaemon):
                 self.weekly_quiet_list()
             except Exception as e:  # noqa: BLE001 — class name only: the text of an error may carry a title (CC-085)
                 log.warning(json.dumps({"msg": "weekly quiet list failed", "error": type(e).__name__}))
+            await self.git_receipts_safe()
             self._git_now.clear()
             try:
                 await asyncio.wait_for(self._git_now.wait(), float(self.cfg["git_seconds"]))
@@ -871,6 +877,79 @@ class Daemon(LeadChat, HqDaemon):
                 last_ondemand = _now()
             except asyncio.TimeoutError:
                 pass
+
+    async def git_receipts_safe(self):
+        """CC-140: a receipt pass failure is a log line (class only) and never stops the git loop or touches the
+        release checker's verdict; the mark is not advanced, so the next tick retries."""
+        try:
+            await self.release_receipts_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            # A refresh that failed leaves the live state unknown, never the value from before the failure.
+            self._live = {"build": None, "contains": {}}
+            log.warning(json.dumps({"msg": "release receipts failed", "error": type(e).__name__}))
+
+    def _receipt_paths(self):
+        deploy = Path(os.environ.get("CCD_DEPLOY_DIR") or Path.home() / "command-center" / "deploys" / "commandcenter")
+        share = Path(os.environ.get("CCD_SHARE_DIR", Path.home() / ".local" / "share" / "command-center"))
+        # The web folder the way go-live.sh and deploy-web.sh name it (CCD_WEB_DIR), else under the share folder.
+        web = Path(os.environ["CCD_WEB_DIR"]) if os.environ.get("CCD_WEB_DIR") else share / "web"
+        repo = self.cfg.get("release_repo") or registry.root_of("commandcenter")
+        return deploy / "releases.jsonl", repo, web / "current"
+
+    async def release_receipts_once(self):
+        """CC-140: credit each Command Center ticket's merge to the first healthy Go Live build that contained it.
+        Runs in git_loop because go-live restarts ccd before the checker appends its line, so the line is never
+        there at startup. Git runs off the loop; the writes happen on it, one transaction per receipt."""
+        if self.pipeline is None or not self.cfg.get("release_receipts", True):
+            return
+        log_path, repo, current = self._receipt_paths()
+        if not repo:
+            return
+        try:
+            st = os.stat(log_path)
+            stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            stamp = None
+        merges, have, merge_id = self.pipeline.receipt_facts()
+        expected = receipts_mod.expected_path()
+        try:
+            st = os.stat(expected)
+            exp_stamp = (st.st_mtime_ns, st.st_size, st.st_ino)     # writing or fixing the file re-runs the pass (c4)
+        except OSError:
+            exp_stamp = None
+        mark = (stamp, merge_id, exp_stamp)
+        if mark != self._receipt_mark:
+            # c4: the FULL set (nothing subtracted) goes through receipts.gate(), the only path to a write.
+            res = await asyncio.to_thread(receipts_mod.compute, log_path, repo, merges, ())
+            allowed, held = await asyncio.to_thread(
+                receipts_mod.gate, res.lines, res.credits, expected, repo, have=have, unreadable=res.unreadable,
+                retry=res.retry, git=res.git, judgment=res.judgment)
+            if res.diag and res.diag != self._receipt_diag:     # a retrying pass runs every git_seconds: log it once
+                log.warning(json.dumps({"msg": "release receipts", "note": res.diag}))
+            self._receipt_diag = res.diag
+            if held and held != self._receipt_held:     # class names and counts only: no title, key or text (CC-085)
+                log.warning(json.dumps({"msg": "release receipts held", "classes": held}))
+            self._receipt_held = held
+            for c in allowed:
+                self._pipeline_result(*self.pipeline.live_release(c.key, c.sha, c.build, c.at, c.to))
+                await asyncio.sleep(0)      # a backfill of many receipts must not stop ccd answering requests
+            if not res.retry and "unreadable-input" not in held:    # git could not answer: ask again next pass
+                self._receipt_mark = mark
+        await self._refresh_live(current, repo)
+
+    async def _refresh_live(self, current, repo):
+        """What web/current serves now, cached for task_work: a runbook rollback writes no log line, so this is
+        read on every pass, after the receipts, so a receipt written in this pass is already judged."""
+        try:
+            name = Path(os.readlink(current)).name      # read once: the name and its commit come from the same link
+        except OSError:
+            name = None
+        short = receipts_mod.build_short(name)
+        shas = self.pipeline.receipt_shas()
+        contains = await asyncio.to_thread(receipts_mod.live_state, name, short, repo, shas)
+        self._live = {"build": name, "contains": contains}
 
     # ---------- host ----------
 
@@ -1861,6 +1940,10 @@ class Daemon(LeadChat, HqDaemon):
         w = self._wrap(self.pipeline.work, key)
         w["session"] = self.task_session(w["key"])
         w["project"] = self.tasks.get(w["key"])["project"]
+        # CC-140: worked out by the receipt pass (git is never run on a read); None until that pass has run.
+        w["liveBuild"] = self._live["build"]
+        for r in w.get("liveReleases") or []:
+            r["liveNow"] = self._live["contains"].get(r["sha"])
         return w
 
     def _repo_entry(self, project, slug):

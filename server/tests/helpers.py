@@ -33,7 +33,7 @@ def cfg(**over):
         p.update(session=p["key"], ui_tests="docs/jay/UI_TESTS.md", actions="docs/jay/MY_ACTIONS.md",
                  links=[], commands=[])
     c.update(reconcile_seconds=0.4, github_seconds=3600, host_seconds=3600, git_seconds=3600,
-             plans_dir=tempfile.mkdtemp(prefix="plans-"), worktree_cleanup=False,
+             plans_dir=tempfile.mkdtemp(prefix="plans-"), worktree_cleanup=False, release_receipts=False,
              evidence_root=tempfile.mkdtemp(prefix="evidence-"))     # CC-104: never the real data dir
     c.update(over)
     return c

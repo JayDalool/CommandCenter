@@ -368,6 +368,9 @@ export interface Criterion {
   id: string; text: string; state: "open" | "pass" | "fail"; by: string | null; at: number | null; head: string | null;
 }
 export type PipelineStage = "PLAN" | "BUILD" | "REVIEW" | "MERGE" | "VERIFY" | "DONE";
+export interface LiveRelease {
+  sha: string; build: string; releasedAt: string; to?: string; liveNow?: boolean | null;
+}
 export type PipelineGate = "plan" | "merge" | "ui" | "deploy" | "failure";
 /** GET /api/tasks/{key}/work — the ticket's durable pipeline state (plans/TICKET-PIPELINE-V1.md). */
 export interface TicketWork {
@@ -394,6 +397,10 @@ export interface TicketWork {
   writer?: string | null;
   checkpoint?: Checkpoint | null;
   deploy?: DeployState | null;
+  /** CC-140: the first healthy Go Live build per merged ticket, newest release first (the first is the headline).
+   *  Never the deploy state: that resets on replan and rework. liveNow is null when ccd cannot tell. */
+  liveReleases?: LiveRelease[];
+  liveBuild?: string | null;
   released?: { ptys: string[]; claude: string | null; at: number } | null;
   visibleStage?: VisibleStage;
   session?: TaskSession;
