@@ -1689,7 +1689,8 @@ class FailClosed(PullBase):
         self.store.put(self.KEY, "garbage")
         self.tick(DUE)
         stub = types.SimpleNamespace(
-            policy=types.SimpleNamespace(problems=lambda: []), host={"data": {}, "oom24h": 0}, cfg={},
+            policy=types.SimpleNamespace(problems=lambda: []), host={"data": {}, "oom24h": 0},
+            cfg={"disk_warn_percent": 90, "swap_warn_percent": 90},
             herdr_state={"ok": True, "error": None}, gh={}, notifier=self.n)
         self.assertTrue(self.n.settings.get("releaseMail"))
         out = daemon.Daemon._compute_alerts(stub, {"blocked": [], "needs": []})
