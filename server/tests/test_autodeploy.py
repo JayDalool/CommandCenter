@@ -1635,7 +1635,9 @@ class Flow(Base):
 
         async def send(*a):
             return "lead"
-        s, seen, _p = self.merged_press(send)
+        # real_review: the daemon store is the real one, so the pull check reads the stored record. With a Mock
+        # store it would read [] and the 503 would come from somewhere else.
+        s, seen, _p = self.merged_press(send, real_review=True)
         # The real unreadable record, not a patched reader: a non-list, then a list holding a non-dict row.
         for bad in ("garbage", [None]):
             self.store.put("release_mail:commandcenter", bad)
@@ -1643,6 +1645,7 @@ class Flow(Base):
             with self.assertRaises(daemon.ActionError) as cm:
                 self.run_press(s)
             self.assertEqual(cm.exception.status, 503)
+            self.assertIn("Slack pulls could not be read", str(cm.exception), bad)
             self.assertEqual(self.store.get(autodeploy.LAUNCH_KEY)[0], before, bad)
             self.assertEqual(s.going_live, 0)
 
@@ -1814,11 +1817,13 @@ class Flow(Base):
             return "lead"
         self.open_gate(self.keys[0])
         s, seen, _p = self.merged_press(send, real_review=True)
+        before = self.store.get(autodeploy.LAUNCH_KEY)[0]
         with mock.patch.object(releasemail, "pulled", side_effect=ValueError("bad")):
             with self.assertRaises(daemon.ActionError) as cm:
                 self.run_press(s, self.keys[:1])
         self.assertEqual(cm.exception.status, 503)
         self.assertIn("Slack pulls could not be read", str(cm.exception))
+        self.assertEqual(self.store.get(autodeploy.LAUNCH_KEY)[0], before)      # CC-159: no launch ID stored
         self.assertEqual((sent, s.pipeline.confirm.call_count, s.going_live), ([], 0, 0))
 
     def test_pulled_unreadable_pulls_make_the_hq_review_say_so_instead_of_breaking(self):

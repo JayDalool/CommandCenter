@@ -212,6 +212,8 @@ class ReleaseMail:
         except ValueError:
             self.rows.pop(project, None)
             raise
+        # CC-159: a mail or Slack post sent before a refused _save is not recorded, so the next tick may send it
+        # again. That is accepted: the alternative is overwriting a record we cannot read.
         self.rows[project] = self.rows[project][:LEDGER_MAX]
         self.n.store.put(f"release_mail:{project}", self.rows[project])
         dirty = getattr(self.n.d, "_dirty", None)

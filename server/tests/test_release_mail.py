@@ -1661,6 +1661,7 @@ class FailClosed(PullBase):
 
     def test_c5_a_record_corrupted_while_a_good_copy_is_cached_is_not_overwritten(self):
         post = self.listed()
+        self.assertEqual(self.say("GYST-12", thread=post["ts"])["did"], "pulled")   # a pull succeeded first
         good = self.store.get(self.KEY)[0]
         self.assertTrue(good and self.n.mail.rows["gyst"])           # the good copy is cached
         self.store.put(self.KEY, "garbage")
@@ -1668,10 +1669,32 @@ class FailClosed(PullBase):
             self.n.mail._save("gyst")
         self.assertEqual(self.store.get(self.KEY)[0], "garbage")
         self.assertNotIn("gyst", self.n.mail.rows)                   # and the cached copy is dropped
-        self.say("GYST-12", thread=post["ts"])
-        self.tick(MORNING + 600)
+        self.tick(MORNING + 600)                                     # the pending correction must not be sent
         self.assertEqual(self.store.get(self.KEY)[0], "garbage")
         self.assertEqual(self.corrections(), [])
+
+    def test_c5_a_record_repaired_to_an_empty_list_resumes_mail_on_the_next_tick_without_a_restart(self):
+        self.store.put(self.KEY, "garbage")
+        self.tick(DUE)
+        self.assertEqual([m for m in self.mails() if m["Subject"].startswith(GN)], [])
+        self.store.put(self.KEY, [])                                 # repaired by hand, no restart
+        self.tick(DUE + 60)
+        self.assertEqual(len([m for m in self.mails() if m["Subject"].startswith(GN)]), 1)   # the digest is built again
+        rows = self.store.get(self.KEY)[0]                           # and the store is written again
+        self.assertEqual([r["state"] for r in rows], ["delivered"])
+
+    def test_c6_with_release_email_on_the_daemon_alert_list_holds_the_unreadable_alert_once(self):
+        import types
+        from ccd import daemon
+        self.store.put(self.KEY, "garbage")
+        self.tick(DUE)
+        stub = types.SimpleNamespace(
+            policy=types.SimpleNamespace(problems=lambda: []), host={"data": {}, "oom24h": 0}, cfg={},
+            herdr_state={"ok": True, "error": None}, gh={}, notifier=self.n)
+        self.assertTrue(self.n.settings.get("releaseMail"))
+        out = daemon.Daemon._compute_alerts(stub, {"blocked": [], "needs": []})
+        self.assertEqual([a["text"] for a in out if a["project"] == "gyst"],
+                         [f"{GN} release mail record unreadable"])
 
     def test_c6_one_alert_while_unreadable_no_failed_event_each_tick_and_the_notifier_starts(self):
         self.store.put(self.KEY, "garbage")
