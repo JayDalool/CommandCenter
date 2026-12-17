@@ -1682,7 +1682,7 @@ class FailClosed(PullBase):
         mine = [a for a in n.mail.alerts() if a["project"] == "gyst"]
         self.assertEqual([a["text"] for a in mine], [f"{GN} release mail record unreadable"])
         self.assertEqual(len({a["id"] for a in mine}), 1)
-        self.assertEqual([e for e in self.failed_events() if "gyst" in e[1]], [])
+        self.assertEqual([e for e in self.failed_events() if e[2]["data"]["kind"] == "release mail"], [])
         self.assertEqual(n.public()["mail"]["last"]["project"], "samvision")   # status() still works
         self.store.put(self.KEY, [])                                 # repaired: the alert clears
         self.assertEqual([a for a in n.mail.alerts() if a["project"] == "gyst"], [])

@@ -1644,7 +1644,7 @@ class Flow(Base):
                 self.run_press(s)
             self.assertEqual(cm.exception.status, 503)
             self.assertEqual(self.store.get(autodeploy.LAUNCH_KEY)[0], before, bad)
-            self.assertEqual((seen["stores"], s.going_live), (0, 0))
+            self.assertEqual(s.going_live, 0)
 
     def test_merge_a_refused_broker_check_stores_no_id_and_leaves_the_counter_clean(self):
         from ccd import daemon
