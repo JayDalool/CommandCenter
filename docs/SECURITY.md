@@ -897,6 +897,16 @@ What it does **not** give, said plainly:
 - **Upgrade.** Passes recorded before CC-104 have no proof and are held at the guards ("proof owed"); nothing is
   demoted or rewritten at the upgrade and no poll moves a row (answer 291).
 
+## Fleet report (CC-079)
+
+`GET /api/fleet` lets Jay or the CTO ask how many accounts each app has. Only counts cross the wire, and the report never
+touches an app's database: `ccd/fleet.py` makes one loopback HTTP call per app to that app's own read-only counts
+endpoint (`docs/fleet-contract.md`) with a bearer token from a file Jay creates (mode 0600; a looser file is refused).
+It imports no subprocess, sqlite3 or database driver (a test asserts it), follows no redirect, reads at most 4 KB and
+accepts only the exact reply schema; an app that breaks the contract is listed as did-not-respond with a fixed phrase,
+never its reply. The route answers only `jay` and `agent:cto`; `X-CCD-Actor` is self-asserted, so that is an honesty
+guard against another agent asking by accident, not authentication.
+
 ## Auto-deploy policy (CC-128, Jay's Dec 6 and Dec 7 decisions; off by default)
 
 What it is: one standing, revocable switch, **CommandCenter only**, that only Jay can set (Developer Unlock). With it on,

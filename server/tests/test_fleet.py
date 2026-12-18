@@ -1,5 +1,7 @@
 """Fleet report (CC-079): fake loopback apps, never a real database or customer data."""
 import ast
+import importlib
+import socket
 import json
 import os
 import tempfile
@@ -125,6 +127,31 @@ class FleetTest(unittest.TestCase):
                                             "status": "single-user", "health": "healthy"}])
         self.assertNotIn("gyst", [a["project"] for a in r["apps"]])
         self.assertEqual(fleet.build(apps, status_of=lambda c: None)["singleUser"][0]["health"], "unknown")
+
+    def test_proxy_from_the_environment_is_ignored(self):
+        # urllib reads the proxy variables when the opener is built, so rebuild the module under them.
+        proxy = socket.socket(); proxy.bind(("127.0.0.1", 0)); proxy.listen(5); proxy.settimeout(0.3)
+        addr = f"http://127.0.0.1:{proxy.getsockname()[1]}"
+        names = ("http_proxy", "HTTP_PROXY")
+        saved = {n: os.environ.get(n) for n in names}
+        app = FakeApp()
+        try:
+            for n in names:
+                os.environ[n] = addr
+            importlib.reload(fleet)
+            r = fleet.build({"samvision": self.entry(app, "sv")})
+            self.assertEqual(r["answered"], ["samvision"])
+            self.assertEqual(app.seen, ["Bearer tok"])
+            with self.assertRaises(socket.timeout):
+                proxy.accept()
+        finally:
+            for n, v in saved.items():
+                if v is None:
+                    os.environ.pop(n, None)
+                else:
+                    os.environ[n] = v
+            proxy.close()
+            importlib.reload(fleet)
 
     def test_cache_for_sixty_seconds(self):
         app = FakeApp(); apps = {"samvision": self.entry(app, "sv")}
