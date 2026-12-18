@@ -86,7 +86,7 @@ settings and Jay's address live only in `~/.config/command-center/mail.env` (`MA
 unless it is a plain file, owned by ccd's user, mode 0600 or stricter. They are never copied to the repo, ccd.db,
 events, logs, alerts or `GET /api/notify`; a failure records only the step, the exception class and the SMTP code.
 The mail path reads tickets and changes none: it cannot approve, request or record a deploy. The ledger
-(`ccd.db` kv `release_mail:<project>`) keeps window, state, attempts, message id and the ticket keys each digest listed.
+(`ccd.db` kv `release_mail:<project>`) keeps window, state, attempts, message id and the ticket keys each digest listed. A record that is not a list of rows (CC-159) is unreadable: ccd never writes over it, sends nothing for that app, refuses a Slack pull, and shows one "release mail record unreadable" alert.
 
 **Pulls by Slack (CC-088).** After a digest is delivered, ccd DMs Jay one list per app (held until quiet hours end)
 of the Scheduled keys, with titles unless a client project, as one message: if the keys do not fit one Slack message it
@@ -916,7 +916,7 @@ that user that is set on forging**):
   made by `DeveloperGate.sign` inside ccd (the secret is held in memory and is never printed, logged or returned by the code that signs). A copy of an old row
   carries its old number and link, and a copy of a whole run of rows gets new audit ids, so neither can read as On. The row is
   committed by `Audit.record` before the 200 is sent; if it cannot be written the answer is a 500 and the state is unchanged. The
-  generic audit row written after the response never counts. Anything else (a missing or wrong signature, a wrong number or link, a
+  generic audit row written after the response never counts. A row that is well formed, numbered and timed right but whose signature does not verify with the current token reads as off with `reason: "signature-mismatch"`: that is what a row from before a token rotation looks like and also what a forged row looks like, and ccd never treats it as either. A copy of a row whose own signature verifies but sits in the wrong place stays "out of order". Anything else (a missing or wrong signature, a wrong number or link, a
   duplicate, a broken audit chain, rows from before this format, no gate to check against) reads as **off** and alerts Jay once per
   start. Jay's On or Off over such a record writes a new signed row linked to whatever row is newest, so an Off sticks even if the stray row is later removed or the old token comes back (a read error, or a broken audit chain, writes nothing: both say so); that needs Developer Unlock and the current
   developer.token. **Trust boundary:** the one Unix user that runs ccd, go-live and the agents; the switch is a check against mistakes and stray rows, not against a process of that user. A process of that user can change or forge the switch's records; the owner accepted that risk. Off is also the default and the state after any doubt.

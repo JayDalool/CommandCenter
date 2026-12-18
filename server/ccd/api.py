@@ -90,7 +90,8 @@
     PUT   /api/release/projects/{project}/policy  Jay AND Developer Unlock, commandcenter only. {on: true|false}
                                      CC-128: Jay's standing auto-deploy policy (off by default). The 200 comes only after
                                      its own signed audit row is committed. GET /api/release shows it as
-                                     projects.commandcenter.autoDeploy {on, auditId, invalid, available}.
+                                     projects.commandcenter.autoDeploy {on, auditId, invalid, reason, available};
+                                     reason is "signature-mismatch" or null (CC-139).
     GET   /api/work-mode             work mode per project: on/off, why nothing was sent, the tickets that move next
     POST  /api/budgets/week         Jay AND Developer Unlock. {weekUsd, weekTokens?, shares {app: whole %}, week? {weekday
                                      0=Sunday..6, hour 0..23, tz}}: the weekly estimated-dollar budget (US dollars, cents) and

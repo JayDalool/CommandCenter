@@ -368,6 +368,9 @@ export interface Criterion {
   id: string; text: string; state: "open" | "pass" | "fail"; by: string | null; at: number | null; head: string | null;
 }
 export type PipelineStage = "PLAN" | "BUILD" | "REVIEW" | "MERGE" | "VERIFY" | "DONE";
+export interface LiveRelease {
+  sha: string; build: string; releasedAt: string; to?: string; liveNow?: boolean | null;
+}
 export type PipelineGate = "plan" | "merge" | "ui" | "deploy" | "failure";
 /** GET /api/tasks/{key}/work — the ticket's durable pipeline state (plans/TICKET-PIPELINE-V1.md). */
 export interface TicketWork {
@@ -394,6 +397,10 @@ export interface TicketWork {
   writer?: string | null;
   checkpoint?: Checkpoint | null;
   deploy?: DeployState | null;
+  /** CC-140: the first healthy Go Live build per merged ticket, newest release first (the first is the headline).
+   *  Never the deploy state: that resets on replan and rework. liveNow is null when ccd cannot tell. */
+  liveReleases?: LiveRelease[];
+  liveBuild?: string | null;
   released?: { ptys: string[]; claude: string | null; at: number } | null;
   visibleStage?: VisibleStage;
   session?: TaskSession;
@@ -770,7 +777,7 @@ export interface ReleaseWindow { weekday: number; time: string; tz: string; next
 /** CC-128: Jay's standing auto-deploy policy, present on commandcenter only. `on` is the effective state (a record that
  *  is not valid reads as off, and `invalid` says why); `auditId` is the signed audit row that turned it on;
  *  `available` is false when ccd has no developer gate to sign with. */
-export interface AutoDeployState { on: boolean; auditId: number | null; invalid: string | null; available: boolean }
+export interface AutoDeployState { on: boolean; auditId: number | null; invalid: string | null; reason?: "signature-mismatch" | null; available: boolean }
 export interface ReleaseState { window: ReleaseWindow; cutoff: number; projects: Record<string, { live: boolean; autoDeploy?: AutoDeployState }> }
 /** Work mode for one project (GET /api/work-mode, ccd/workmode.py), in epoch seconds. `why` is ccd's last reason for
  *  sending its idle lead nothing (or "reminded"); `next` the ticket keys a reminder would name, in its order. */

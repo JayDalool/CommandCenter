@@ -26,3 +26,15 @@ export function useWork(key: string | null): [TicketWork | null, (w: TicketWork)
   const set = useCallback((next: TicketWork) => { if (key) { works.patch({ [key]: next }); void app.refreshTicket(key); } }, [key]);
   return [w && w !== "missing" ? w : null, set];
 }
+
+/** CC-140: liveNow and liveBuild follow web/current, and a runbook rollback changes it without touching the ticket, so
+ * updatedAt never moves. An open page re-reads the work when it gets focus or becomes visible again. */
+export function useWorkRefreshOnFocus(key: string | null) {
+  useEffect(() => {
+    if (!key) return;
+    const again = () => { if (document.visibilityState !== "hidden") void loadWork(key); };
+    window.addEventListener("focus", again);
+    document.addEventListener("visibilitychange", again);
+    return () => { window.removeEventListener("focus", again); document.removeEventListener("visibilitychange", again); };
+  }, [key]);
+}

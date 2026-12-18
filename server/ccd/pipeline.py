@@ -648,6 +648,8 @@ class Pipeline:
         out["planReviews"] = self._plan_reviews(events)
         out["flow"], out["handoffs"] = flow_mod.view(t, out, f, events, out["policy"],
                                                      len(self._children(tid)["open"]))
+        # CC-140: receipts are events, never part of `deploy` (which resets on replan/rework and means "in progress").
+        out["liveReleases"] = self._live_releases(events)
         return out
 
     @staticmethod
@@ -1627,6 +1629,52 @@ class Pipeline:
             where = "before it merged" if stage == "before_merge" else "after it merged"
             return {}, {}, [("pipeline.base_changed", f"{pr_ref} base is {base}, not {target}, {where}",
                              {"pr": pr_ref, "base": base, "target": target, "stage": stage})]
+        return self._tx(key, "system:automation", fn)
+
+    @staticmethod
+    def _live_releases(events):
+        """CC-140: each release receipt on the ticket, newest release first (the first is the headline)."""
+        out = []
+        for _at, _actor, kind, _f, _a, _b, data in events:
+            if kind != "pipeline.live_release":
+                continue
+            try:
+                d = json.loads(data or "{}") if isinstance(data, str) else (data or {})
+            except ValueError:
+                continue
+            out.append({"sha": d.get("sha"), "build": d.get("build"), "releasedAt": d.get("releasedAt"),
+                        "to": d.get("to")})
+        return sorted(out, key=lambda r: str(r["releasedAt"] or ""), reverse=True)
+
+    def receipt_facts(self):
+        """(merges, have, mark) for the receipt pass: every recorded merge, the receipts already written, and the
+        highest merge event id (the pass re-runs only when the log or that id changed)."""
+        from . import receipts
+        mark = self.db.execute("SELECT COALESCE(MAX(id), 0) FROM ticket_events WHERE kind='pipeline.merged'").fetchone()[0]
+        return receipts.merge_candidates(self.db), receipts.existing(self.db), mark
+
+    def receipt_shas(self):
+        from . import receipts
+        return {s for _k, s in receipts.existing(self.db) if s}
+
+    def live_release(self, key, sha, build, released_at, to):
+        """CC-140: this ticket's merge `sha` first shipped in healthy Go Live build `build` at `released_at` (UTC).
+        An append-only event, one per (ticket, sha); it changes no status, gate, approval or deploy field. A replay
+        is a no-op that never opens the write transaction (so it does not touch updated_at)."""
+        def have(tid):
+            for (d,) in self.db.execute("SELECT data FROM ticket_events WHERE ticket_id=? AND "
+                                        "kind='pipeline.live_release'", (tid,)).fetchall():
+                if json.loads(d or "{}").get("sha") == sha:
+                    return True
+            return False
+        if have(self.ts._id_of(key)):
+            return self.ts.get(key), [], []
+
+        def fn(tid, t, w, at):
+            if have(tid):
+                return {}, {}, []
+            return {}, {}, [("pipeline.live_release", f"shipped in build {build}",
+                             {"sha": sha, "build": build, "releasedAt": released_at, "to": to})]
         return self._tx(key, "system:automation", fn)
 
     def _merge_allowed_by(self, tid, w, pr_ref, head):
