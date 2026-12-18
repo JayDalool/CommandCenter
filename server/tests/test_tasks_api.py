@@ -954,6 +954,67 @@ class PipelineApi(Automation):
         self.assertEqual(len(flagged), 1, flagged)
         self.assertEqual(flagged[0]["severity"], "action")
 
+    def _same_head_second_pr(self):
+        """CC-152: PR #94 is approved at a head and Jay OK'd it; #94 is replaced by #95 at the same head."""
+        self.ticket("INBOX")
+        self.step("plan", {"plan": {"summary": "the feature"}}, "agent:planner")
+        self.step("start", {"branch": "SV-056-feature", "worktree": "/srv/server/worktrees/sv/SV-056"})
+        head = "94" * 20
+        a = dict(pr(94, "SV-056: the feature"), headRefName="SV-056-feature", headRefOid=head)
+        b = dict(pr(95, "SV-056: the feature, again"), headRefName="SV-056-feature-b", headRefOid=head)
+        self.gh.data["samvision"]["prs"] = [a]
+        self.poll()
+        r = self.step("review", {"verdict": "APPROVE", "head": head, "session": "review-1"}, "agent:reviewer")
+        self.assertEqual(r.json()["status"], "READY_TO_MERGE", r.text)
+        self.daemon.pipeline.confirm("SV-056", "merge", "jay")
+        self.gh.data["samvision"]["prs"] = [b]
+        self.poll()
+        return head, a, b
+
+    def test_cc152_c1_a_fresh_approval_of_another_pr_at_the_same_head_opens_a_new_merge_gate(self):
+        head, a, b = self._same_head_second_pr()
+        r = self.step("review", {"verdict": "APPROVE", "head": head, "session": "review-2"}, "agent:reviewer")
+        self.assertEqual(r.status_code, 200, r.text)
+        w = self.get("/api/tasks/SV-056/work").json()
+        self.assertEqual(w["status"], "READY_TO_MERGE")
+        self.assertEqual(w["gate"], "merge")
+        self.assertNotIn(f"merge:{head}", w["confirmed"])
+        mine = [n for n in self.get("/api/state").json()["needs"] if n.get("ref") == "SV-056"]
+        self.assertEqual([n["kind"] for n in mine], ["gate"])
+
+    def test_cc152_c2_an_approval_of_the_same_pr_at_the_same_head_keeps_jays_ok(self):
+        self.ticket("INBOX")
+        self.step("plan", {"plan": {"summary": "the feature"}}, "agent:planner")
+        self.step("start", {"branch": "SV-056-feature", "worktree": "/srv/server/worktrees/sv/SV-056"})
+        head = "94" * 20
+        a = dict(pr(94, "SV-056: the feature"), headRefName="SV-056-feature", headRefOid=head)
+        self.gh.data["samvision"]["prs"] = [a]
+        self.poll()
+        self.step("review", {"verdict": "APPROVE", "head": head, "session": "review-1"}, "agent:reviewer")
+        self.daemon.pipeline.confirm("SV-056", "merge", "jay")
+        before = self.get("/api/tasks/SV-056/work").json()
+        r = self.step("review", {"verdict": "APPROVE", "head": head, "session": "review-2"}, "agent:reviewer")
+        self.assertEqual(r.status_code, 200, r.text)
+        w = self.get("/api/tasks/SV-056/work").json()
+        self.assertIn(f"merge:{head}", w["confirmed"])
+        self.assertEqual((w["status"], w["gate"]), (before["status"], before["gate"]))
+
+    def test_cc152_c3_after_jay_confirms_the_new_gate_the_merge_is_allowed_by_jay_and_not_flagged(self):
+        head, a, b = self._same_head_second_pr()
+        self.step("review", {"verdict": "APPROVE", "head": head, "session": "review-2"}, "agent:reviewer")
+        self.daemon.pipeline.confirm("SV-056", "merge", "jay")
+        self.gh.data["samvision"]["prs"] = []
+        self.gh.data["samvision"]["merged"] = [{"number": 95, "title": "SV-056: merged", "url": "u",
+                                                "baseRefName": "main", "mergedAt": "2026-10-03T00:00:00Z",
+                                                "mergeCommit": {"oid": "f" * 40}, "headRefOid": head}]
+        self.poll()
+        w = self.get("/api/tasks/SV-056/work").json()
+        self.assertEqual((w["status"], w["merge"]["pr"]), ("VERIFYING", "JayDalool/SamVisionAI#95"))
+        self.assertEqual((w["merge"]["allowedBy"], w["merge"]["reviewed"]), ("jay:ui", True))
+        flagged = [e for e in self.get("/api/activity?limit=200").json()["events"] if e["kind"] == "task.pipeline"
+                   and e["data"].get("kind") == "pipeline.unreviewed_merge"]
+        self.assertEqual(flagged, [])
+
     def test_a_merge_node_whose_merge_commit_is_not_an_object_still_records_who_allowed_it(self):
         """CC-117: a merged node whose mergeCommit is a string, not an object, must not raise after the ticket moved to
         VERIFYING (that left the merge with no allowedBy record): the merge is recorded, with no commit id."""

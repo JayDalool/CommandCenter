@@ -1410,6 +1410,19 @@ class Pipeline:
                 if w["gate"] == "merge":
                     work.update(gate=None, gate_reason=None)
                 t = dict(t, status="IN_REVIEW")
+            elif (str((pr or {}).get("ref") or "").lower() != str(w["review"].get("pr") or "").lower()
+                  and _merge_ok(w["confirmed"], head)):
+                # CC-152: Jay's merge OK is stored by head only. A fresh approval of a different PR at that same head
+                # (or one with no PR named) would otherwise inherit it and open no gate, so the new PR could merge
+                # as if Jay had never seen it. Drop the OK and close the gate; _ready re-decides from IN_REVIEW and
+                # opens a new one. The same PR at the same head (red CI turned green) keeps its OK.
+                w = dict(w, confirmed=_no_merge(w["confirmed"]))
+                work["confirmed"] = w["confirmed"]
+                if w["gate"] == "merge":
+                    work.update(gate=None, gate_reason=None)
+                if t["status"] == "READY_TO_MERGE":
+                    status = {"status": "IN_REVIEW"}
+                    t = dict(t, status="IN_REVIEW")
             st2, more, ev = self._ready(t, dict(w, gate=work.get("gate", w["gate"]),
                                                 review={"verdict": verdict, "head": head, "pr": (pr or {}).get("ref"),
                                                         "cycles": w["review"]["cycles"]}), pr)
