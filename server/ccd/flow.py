@@ -100,9 +100,12 @@ SERVED_PATHS = re.compile(r"(^|/)(public|static|templates)/", re.IGNORECASE)
 SERVER_CODE = re.compile(r"^server/(ccd|scripts)/[^/]+\.py$|^server/[^/]+\.py$", re.IGNORECASE)
 # Each module writes text a person reads outside the web screens: notify (Slack and ntfy posts), leadchat (Messages
 # replies), releasemail (release emails), chat (the Messages thread the screens show), hq (HQ data a screen renders),
-# daemon (posts to Messages through chat.add), autodeploy (posts the release-record notice through chat.add). api.py is
+# daemon (posts to Messages through chat.add), autodeploy (posts the release-record notice through chat.add), budgets
+# (the budget alert text posted to Messages), release_check (the "Release check FAILED" message posted to Messages),
+# pipeline (the deploy-plan DM text; any change to pipeline.py therefore owes a user check). api.py is
 # not listed: its JSON is read only by web/**, which already owes the check, and a change to api.py alone shows no text.
-USER_VISIBLE = re.compile(r"^server/ccd/(notify|leadchat|releasemail|chat|hq|daemon|autodeploy)\.py$", re.IGNORECASE)
+USER_VISIBLE = re.compile(r"^server/ccd/(notify|leadchat|releasemail|chat|hq|daemon|autodeploy|budgets|release_check|pipeline)\.py$",
+                          re.IGNORECASE)
 # Test files for the exemption: a test directory or a test suffix. A bare test_*.py is not enough (server/ccd/test_mode.py
 # is a server module).
 SURFACE_TESTS = re.compile(r"^(tests?/.*|.*/tests?/.*|.*/e2e/.*|.*\.(test|spec)\.[jt]sx?|.*_test\.(py|go))$")
