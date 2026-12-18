@@ -153,6 +153,79 @@ class FleetTest(unittest.TestCase):
             proxy.close()
             importlib.reload(fleet)
 
+    def _raw_app(self, reply):
+        """A loopback server that writes `reply` (bytes) verbatim and closes."""
+        srv = socket.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(5)
+        def run():
+            while True:
+                try:
+                    c, _ = srv.accept()
+                except OSError:
+                    return
+                c.recv(4096); c.sendall(reply); c.close()
+        threading.Thread(target=run, daemon=True).start()
+        self.addCleanup(srv.close)
+        return f"http://127.0.0.1:{srv.getsockname()[1]}/x"
+
+    def _entry_for(self, url, name):
+        p = Path(self.tmp.name) / f"{name}.token"
+        p.write_text("tok"); os.chmod(p, 0o600)
+        return {"url": url, "token_file": str(p)}
+
+    def test_malformed_http_does_not_abort_the_report(self):
+        good = FakeApp(); self.apps.append(good)
+        bad_status = self._raw_app(b"NOT HTTP AT ALL secret-remote-text\r\n\r\n")
+        bad_chunk = self._raw_app(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\nabc")
+        apps = {"samvision": self.entry(good, "sv"), "mfe": self._entry_for(bad_status, "m"),
+                "gauzemate": self._entry_for(bad_chunk, "g")}
+        r = fleet.build(apps)
+        self.assertEqual(r["answered"], ["samvision"])
+        self.assertEqual(sorted(r["didNotRespond"]), ["gauzemate", "mfe"])
+        self.assertNotIn("secret-remote-text", json.dumps(r))
+
+    def test_only_http_200_counts(self):
+        body = json.dumps(GOOD).encode()
+        url = self._raw_app(b"HTTP/1.1 206 Partial Content\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+        r = fleet.build({"samvision": self._entry_for(url, "sv")})
+        self.assertEqual(r["didNotRespond"], ["samvision"])
+        self.assertEqual(r["total"]["accounts"], 0)
+
+    def _cli(self, port, env_extra):
+        import subprocess, sys
+        tokfile = Path(self.tmp.name) / "cli.token"
+        tokfile.write_text("synthetic-cli-token"); os.chmod(tokfile, 0o600)
+        env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "no_proxy")}
+        env.update(CCD_TOKEN_FILE=str(tokfile), CCD_PORT=str(port), **env_extra)
+        script = Path(__file__).resolve().parents[2] / "scripts" / "cc-fleet"
+        return subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=30)
+
+    def test_cli_token_never_reaches_a_proxy_or_a_redirect(self):
+        proxy = socket.socket(); proxy.bind(("127.0.0.1", 0)); proxy.listen(5); proxy.settimeout(0.3)
+        target = FakeApp(); self.apps.append(target)
+        seen = []
+        class H(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.headers.get("X-CCD-Token"))
+                self.send_response(302); self.send_header("Location", target.url); self.end_headers()
+            def log_message(self, *a):
+                pass
+        redir = HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=redir.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (redir.shutdown(), redir.server_close(), proxy.close()))
+        paddr = f"http://127.0.0.1:{proxy.getsockname()[1]}"
+        res = self._cli(redir.server_port, {"http_proxy": paddr, "no_proxy": ""})
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(seen, ["synthetic-cli-token"])   # reached the intended loopback port directly
+        self.assertEqual(target.seen, [])                 # the redirect was not followed
+        with self.assertRaises(socket.timeout):
+            proxy.accept()                                # nothing went to the proxy
+        self.assertNotIn("synthetic-cli-token", res.stdout + res.stderr)
+
+    def test_cli_rejects_a_non_numeric_port(self):
+        res = self._cli("7777/../x", {})
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(res.stdout.strip(), "Command Center did not answer: CCD_PORT is not a port number")
+
     def test_cache_for_sixty_seconds(self):
         app = FakeApp(); apps = {"samvision": self.entry(app, "sv")}
         orig = registry.fleet_apps

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """cc-fleet: print the fleet report (account totals per app) from Command Center. See server/ccd/fleet.py."""
+import http.client
 import json
 import os
 import sys
@@ -12,15 +13,30 @@ sys.path.insert(0, os.path.join(HERE, "..", "server"))
 from ccd import config  # noqa: E402
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    # A redirect would send the token to another host (CC-079 review).
+    def redirect_request(self, *a, **k):
+        return None
+
+
+# The token goes to loopback only: an empty ProxyHandler stops http_proxy from receiving it (CC-079 review).
+_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+
+
 def main():
     port = os.environ.get("CCD_PORT", "7777")
+    if not (port.isascii() and port.isdigit() and 0 < int(port) < 65536):
+        print("Command Center did not answer: CCD_PORT is not a port number")
+        return 1
     req = urllib.request.Request(f"http://127.0.0.1:{port}/api/fleet", headers={
         "Host": f"127.0.0.1:{port}", "X-CCD-Token": config.TOKEN_PATH.read_text().strip(),
         "X-CCD-Actor": os.environ.get("CCD_ACTOR", "agent:cto")})
     try:
-        r = json.load(urllib.request.urlopen(req, timeout=15))
-    except (urllib.error.URLError, OSError, ValueError) as e:
-        print(f"Command Center did not answer: {getattr(e, 'reason', e)}")
+        with _opener.open(req, timeout=15) as resp:
+            r = json.load(resp)
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
+        # Fixed text: a reply or a proxy error must not be echoed (CC-079 review).
+        print("Command Center did not answer")
         return 1
     print(r["definition"])
     for a in r["apps"]:

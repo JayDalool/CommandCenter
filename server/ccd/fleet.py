@@ -4,6 +4,7 @@ Only counts cross the wire. This module imports no subprocess, sqlite3 or databa
 asserts it): it can ask an app a question over loopback HTTP and nothing else. The contract each app implements is
 docs/fleet-contract.md; each app's endpoint is its own repository's change.
 """
+import http.client
 import json
 import os
 import stat
@@ -71,10 +72,15 @@ def _fetch(entry):
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/json"})
     try:
         with _opener.open(req, timeout=TIMEOUT_S) as r:
+            # The contract says HTTP 200; urllib also hands back 206 and other 2xx (CC-079 review).
+            if r.status != 200:
+                return None, "no answer"
             raw = r.read(MAX_BODY + 1)
     except urllib.error.HTTPError as e:
         return None, f"refused (HTTP {e.code})"
-    except (urllib.error.URLError, OSError, ValueError):
+    # HTTPException covers a malformed status line or a short chunk (BadStatusLine, IncompleteRead): one bad app
+    # must not abort the whole report, and the remote text is never echoed (CC-079 review).
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
         return None, "no answer"
     if len(raw) > MAX_BODY:
         return None, "reply too large"
