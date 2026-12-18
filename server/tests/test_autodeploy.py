@@ -284,6 +284,22 @@ class SwitchTests(Base):
         self.assertEqual((m.group(2), m.group(4)), ("4", rotated._link(*old[2])))
         self.assertEqual(self.ts.db.execute("SELECT id, summary FROM audit_events WHERE method='SWITCH' ORDER BY id LIMIT 3").fetchall(), old)
 
+    def test_cc139_off_over_a_mismatch_record_writes_one_signed_off_row_linked_to_the_newest_and_keeps_earlier_rows(self):
+        self.switch.turn(True)
+        rotated = Switch(self.audit, self._rotated())
+        rows = lambda: self.ts.db.execute("SELECT id, summary FROM audit_events WHERE method='SWITCH' ORDER BY id").fetchall()  # noqa: E731
+        before = rows()
+        self.assertEqual(rotated.read(full=True)["reason"], "signature-mismatch")
+        r = rotated.turn(False)
+        self.assertEqual((r["on"], r["reason"], r["invalid"]), (False, None, None))
+        after = rows()
+        self.assertEqual((after[:1], len(after)), (before, 2))
+        m = autodeploy.SWITCH_RE.fullmatch(after[1][1])
+        self.assertEqual((m.group(1), m.group(2), m.group(4)), ("off", "2", rotated._link(*before[0])))
+        self.assertEqual(m.group(5), rotated.signer(Switch.message(2, False, "jay", int(m.group(3)), m.group(4))))
+        again = rotated.read(full=True)
+        self.assertEqual((again["on"], again["reason"]), (False, None))
+
     def test_cc139_a_forged_well_formed_row_reads_the_same_as_the_rotation_case_and_is_never_called_safe(self):
         # c2: ccd cannot tell a forged row from one left over from a rotation; both stay off and are not deleted.
         at = int(self.clock())
