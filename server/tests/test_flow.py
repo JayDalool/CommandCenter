@@ -735,7 +735,7 @@ class MessageRequests(unittest.TestCase):
             return self.daemon.task_create(self.request(message["id"]), self.lead, self.tokens["gyst"])["key"]
 
         def stalled_row():
-            rows = [r for r in self.daemon.flow_state()["inFlight"] if r["key"] == other["key"]]
+            rows = [r for p in self.daemon.flow_state()["projects"] for r in p["inFlight"] if r["key"] == other["key"]]
             self.assertEqual(len(rows), 1)
             return rows[0]
 
