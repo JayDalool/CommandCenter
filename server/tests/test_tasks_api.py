@@ -1015,6 +1015,63 @@ class PipelineApi(Automation):
                    and e["data"].get("kind") == "pipeline.unreviewed_merge"]
         self.assertEqual(flagged, [])
 
+    def test_cc152_c4_a_replacement_pr_at_another_head_and_back_never_inherits_the_old_ok(self):
+        """CC-152 review: A at H1 is approved and Jay OK'd it; B replaces A at H2; C replaces B at H1. The OK given to
+        A must not reach C, and B returning to H1 must not pass either."""
+        self.ticket("INBOX")
+        self.step("plan", {"plan": {"summary": "the feature"}}, "agent:planner")
+        self.step("start", {"branch": "SV-056-feature", "worktree": "/srv/server/worktrees/sv/SV-056"})
+        h1, h2 = "94" * 20, "95" * 20
+        a = dict(pr(94, "SV-056: the feature"), headRefName="SV-056-feature", headRefOid=h1)
+        b = dict(pr(95, "SV-056: again"), headRefName="SV-056-feature-b", headRefOid=h2)
+        c = dict(pr(96, "SV-056: and again"), headRefName="SV-056-feature-c", headRefOid=h1)
+        self.gh.data["samvision"]["prs"] = [a]
+        self.poll()
+        self.step("review", {"verdict": "APPROVE", "head": h1, "session": "review-1"}, "agent:reviewer")
+        self.daemon.pipeline.confirm("SV-056", "merge", "jay")
+        self.gh.data["samvision"]["prs"] = [b]
+        self.poll()
+        self.step("review", {"verdict": "APPROVE", "head": h2, "session": "review-2"}, "agent:reviewer")
+        self.gh.data["samvision"]["prs"] = [c]
+        self.poll()
+        r = self.step("review", {"verdict": "APPROVE", "head": h1, "session": "review-3"}, "agent:reviewer")
+        self.assertEqual(r.status_code, 200, r.text)
+        w = self.get("/api/tasks/SV-056/work").json()
+        self.assertNotIn(f"merge:{h1}", w["confirmed"])
+        self.assertEqual((w["status"], w["gate"]), ("READY_TO_MERGE", "merge"))
+        # B (same ticket, new PR) back at H1 after a review at H2 is a change of head too: no inherited OK.
+        self.daemon.pipeline.confirm("SV-056", "merge", "jay")
+        self.gh.data["samvision"]["prs"] = [b]
+        self.poll()
+        self.step("review", {"verdict": "APPROVE", "head": h2, "session": "review-4"}, "agent:reviewer")
+        self.gh.data["samvision"]["prs"] = [dict(b, headRefOid=h1)]
+        self.poll()
+        self.step("review", {"verdict": "APPROVE", "head": h1, "session": "review-5"}, "agent:reviewer")
+        w = self.get("/api/tasks/SV-056/work").json()
+        self.assertNotIn(f"merge:{h1}", w["confirmed"])
+        self.assertEqual(w["gate"], "merge")
+
+    def test_cc152_c5_a_replacement_pr_with_red_ci_holds_no_pending_merge_gate(self):
+        """CC-152 review: the gate opened for A must not stay on B when B's CI is red."""
+        self.ticket("INBOX")
+        self.step("plan", {"plan": {"summary": "the feature"}}, "agent:planner")
+        self.step("start", {"branch": "SV-056-feature", "worktree": "/srv/server/worktrees/sv/SV-056"})
+        head = "94" * 20
+        a = dict(pr(94, "SV-056: the feature"), headRefName="SV-056-feature", headRefOid=head)
+        b = dict(pr(95, "SV-056: again", ci="FAILURE"), headRefName="SV-056-feature-b", headRefOid=head)
+        self.gh.data["samvision"]["prs"] = [a]
+        self.poll()
+        r = self.step("review", {"verdict": "APPROVE", "head": head, "session": "review-1"}, "agent:reviewer")
+        self.assertEqual(r.json()["status"], "READY_TO_MERGE", r.text)
+        self.assertEqual(self.get("/api/tasks/SV-056/work").json()["gate"], "merge")
+        self.gh.data["samvision"]["prs"] = [b]
+        self.poll()
+        r = self.step("review", {"verdict": "APPROVE", "head": head, "session": "review-2"}, "agent:reviewer")
+        self.assertEqual(r.status_code, 200, r.text)
+        w = self.get("/api/tasks/SV-056/work").json()
+        self.assertEqual(w["status"], "IN_REVIEW")
+        self.assertIsNone(w["gate"])
+
     def test_a_merge_node_whose_merge_commit_is_not_an_object_still_records_who_allowed_it(self):
         """CC-117: a merged node whose mergeCommit is a string, not an object, must not raise after the ticket moved to
         VERIFYING (that left the merge with no allowedBy record): the merge is recorded, with no commit id."""
