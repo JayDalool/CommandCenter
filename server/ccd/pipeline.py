@@ -1507,6 +1507,17 @@ class Pipeline:
             cur_pr = rv0.get("pr") or (self._flow(tid)["userCheck"] or {}).get("pr")
             if cur_pr and str(pr.get("ref") or "").lower() != str(cur_pr).lower():
                 return {}, {}, []
+            # CC-112 c2: ordering guard. GitHub stamps each snapshot with updatedAt (same format, so strings compare);
+            # one older than the newest already applied for this PR is a late response and changes nothing, not even
+            # the stored read. Kept in rounds["poll"] (an existing JSON field, no migration). A node without the stamp
+            # is not ordered and is applied as before.
+            stamp, f1 = pr.get("updatedAt"), self._flow(tid)
+            seen = (f1["rounds"] or {}).get("poll") or {}
+            if isinstance(stamp, str) and stamp and str(seen.get("ref") or "").lower() == str(pr.get("ref") or "").lower() \
+                    and isinstance(seen.get("updatedAt"), str) and stamp < seen["updatedAt"]:
+                return {}, {}, []
+            if isinstance(stamp, str) and stamp and seen.get("updatedAt") != stamp:
+                self._flow_set(tid, at, rounds=dict(f1["rounds"] or {}, poll={"ref": pr.get("ref"), "updatedAt": stamp}))
             if not (rv0.get("pr") and pr.get("ref") != rv0["pr"]):
                 self._surface_store(tid, pr, at)
             status, work, events = inner(tid, t, w, at)

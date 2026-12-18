@@ -1997,6 +1997,9 @@ class Daemon(LeadChat, HqDaemon):
         # without them (or cut short) gives no list and the user check cannot assume a lower proof requirement.
         if isinstance(pr.get("files"), list):
             out.update(files=pr["files"], filesComplete=pr.get("filesComplete") is True)
+        # CC-112 c2: GitHub's own clock for this snapshot, so sync_pr can drop a response that arrives after a newer one.
+        if isinstance(pr.get("updatedAt"), str) and pr["updatedAt"]:
+            out["updatedAt"] = pr["updatedAt"]
         return out
 
     def _open_prs(self, ticket):
