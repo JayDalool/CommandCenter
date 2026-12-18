@@ -381,8 +381,8 @@ order and state, 403 for the wrong seat, 400 for a bad body):
 
 Limits (409, one line): there is no cap on how many tickets are in investigate or build at once (Jay, 2026-11-26);
 a review nobody has taken holds only its own ticket
-(CC-160): `start` and `plan` on other tickets are not refused, and the wait shows as `flow.waitingOn: "reviewer"` with
-the stage start time in `GET /api/tasks/{key}/work` and `GET /api/flow`; two rounds at most at each review stage. Children before parents: a ticket with a parent cannot
+(CC-160): `start` and `plan` on other tickets are not refused, and the wait shows as `flow.waitingOn: "reviewer"` in
+`GET /api/tasks/{key}/work` and `GET /api/flow` (the stage start time is in `work`, under `flow.stages[].at`); two rounds at most at each review stage. Children before parents: a ticket with a parent cannot
 be a parent; a parent cannot become DONE (any path, `PATCH` included) while a child is open (archived children do not
 count); a verified parent waits in VERIFYING with `waitingOn: "lead"` and the lead's `close` finishes it. Stale: a
 ticket in stages 2-6 with no pipeline step or status move for 48 hours (and not waiting on Jay) reads `stale: true`;
