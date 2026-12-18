@@ -1501,6 +1501,12 @@ class Pipeline:
             # head it is promoting. The poll node carries head and files together; a read for another PR on the
             # ticket (not the reviewed one) is not stored.
             rv0 = w["review"]
+            # CC-112 round 4: a poll result that comes late for an older PR of the ticket changes nothing. The PR the
+            # ticket names is the reviewed one, else the one its user check passed on; a result for any other PR
+            # must not replace the stored read or clear the pass or approval.
+            cur_pr = rv0.get("pr") or (self._flow(tid)["userCheck"] or {}).get("pr")
+            if cur_pr and str(pr.get("ref") or "").lower() != str(cur_pr).lower():
+                return {}, {}, []
             if not (rv0.get("pr") and pr.get("ref") != rv0["pr"]):
                 self._surface_store(tid, pr, at)
             status, work, events = inner(tid, t, w, at)

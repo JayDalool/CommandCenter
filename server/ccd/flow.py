@@ -214,7 +214,9 @@ def ui_change(pr, head):
             return None
         if change in ("RENAMED", "COPIED"):
             return True
-        if UI_PATHS.search(path) and not TEST_PATHS.match(path):
+        # CC-112 round 4: a served file is UI even under a tests path (web/app/public/tests/banner.png), the same
+        # precedence the owe rule uses, so a text-only proof cannot satisfy the proof rule for it.
+        if SERVED_PATHS.search(path) or (UI_PATHS.search(path) and not TEST_PATHS.match(path)):
             return True
     return False
 

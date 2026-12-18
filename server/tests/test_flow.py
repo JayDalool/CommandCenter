@@ -1472,6 +1472,19 @@ class UserCheck(Base):
         self.assertEqual(w["flow"]["stage"], "userCheck")
         self.assertEqual(w["handoffs"][-1]["note"], flow.NOTES["user_stale"])
 
+    def test_a_late_poll_for_an_older_pr_keeps_the_pass_and_the_stored_read(self):
+        # CC-112 round 4: a delayed result for another PR of the ticket must not drop the user check or replace the
+        # stored read of the PR the ticket names.
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        old = dict(self.pr(HEAD2), ref="JayDalool/SamVisionAI#0")
+        self.pl.sync_pr(k, old)
+        w = self.pl.work(k)
+        self.assertEqual(w["userCheck"]["result"], "pass")
+        self.assertNotEqual(((self.pl._flow(self.ts.get(k)["id"])["rounds"] or {}).get("surface") or {}).get("ref"),
+                            old["ref"])
+
     def test_a_failed_check_goes_back_to_build_and_two_block_it(self):
         k = self.approved()
         self.in_review(k)
