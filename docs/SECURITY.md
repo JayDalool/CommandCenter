@@ -86,7 +86,7 @@ settings and Jay's address live only in `~/.config/command-center/mail.env` (`MA
 unless it is a plain file, owned by ccd's user, mode 0600 or stricter. They are never copied to the repo, ccd.db,
 events, logs, alerts or `GET /api/notify`; a failure records only the step, the exception class and the SMTP code.
 The mail path reads tickets and changes none: it cannot approve, request or record a deploy. The ledger
-(`ccd.db` kv `release_mail:<project>`) keeps window, state, attempts, message id and the ticket keys each digest listed.
+(`ccd.db` kv `release_mail:<project>`) keeps window, state, attempts, message id and the ticket keys each digest listed. A record that is not a list of rows (CC-159) is unreadable: ccd never writes over it, sends nothing for that app, refuses a Slack pull, and shows one "release mail record unreadable" alert.
 
 **Pulls by Slack (CC-088).** After a digest is delivered, ccd DMs Jay one list per app (held until quiet hours end)
 of the Scheduled keys, with titles unless a client project, as one message: if the keys do not fit one Slack message it
