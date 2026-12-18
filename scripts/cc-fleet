@@ -10,6 +10,16 @@ import urllib.request
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "server"))
 
+
+def _port_ok(port):
+    return port.isascii() and port.isdigit() and 0 < int(port) < 65536
+
+
+# ccd.config int()s CCD_PORT at import and would traceback on a bad value, so check it first (CC-079 review).
+if not _port_ok(os.environ.get("CCD_PORT", "7777")):
+    print("Command Center did not answer: CCD_PORT is not a port number")
+    sys.exit(1)
+
 from ccd import config  # noqa: E402
 
 
@@ -25,9 +35,6 @@ _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedire
 
 def main():
     port = os.environ.get("CCD_PORT", "7777")
-    if not (port.isascii() and port.isdigit() and 0 < int(port) < 65536):
-        print("Command Center did not answer: CCD_PORT is not a port number")
-        return 1
     req = urllib.request.Request(f"http://127.0.0.1:{port}/api/fleet", headers={
         "Host": f"127.0.0.1:{port}", "X-CCD-Token": config.TOKEN_PATH.read_text().strip(),
         "X-CCD-Actor": os.environ.get("CCD_ACTOR", "agent:cto")})
