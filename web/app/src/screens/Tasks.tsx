@@ -126,7 +126,7 @@ export function Tasks({ embedded }: { embedded?: EmbeddedTasks } = {}) {
           onKeyDown={(e) => { if (e.key === "Escape") { (e.target as HTMLInputElement).blur(); } }} /></label>
       <span className="muted mono-xs">{rows.length} shown</span>
       {!embedded && <TaskCheckButton className="btn is-sm is-outline" />}
-      {!embedded && <span style={{ marginLeft: "auto" }} className="row muted mono-xs"><Kbd>/</Kbd> search <Kbd>j</Kbd><Kbd>k</Kbd> move
+      {!embedded && <span style={{ marginLeft: "auto" }} className="row muted mono-xs tasks-keys"><Kbd>/</Kbd> search <Kbd>j</Kbd><Kbd>k</Kbd> move
         <Kbd>Enter</Kbd> open <Kbd>⇧←→</Kbd> status <Kbd>N</Kbd> new</span>}
     </div>
     {view !== "jay" && <div className="filters" role="group" aria-label="Filters">

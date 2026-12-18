@@ -2,7 +2,7 @@
 schema = 1
 project = "gyst"
 mode = "autonomous_product"
-decisions = ["D-001", "D-005", "D-006", "D-008"]
+decisions = ["D-001", "D-005", "D-006", "D-008", "D-010"]
 learning = "contextual"
 
 [enforced]
@@ -10,6 +10,15 @@ merge = "owner"
 night = "normal"
 paused = ""
 ui_fix = "ask"
+# Approval tiers (CC-082, D-010, answer 307: Tier 1 is only tier1_exts files in existing folders). Tier 1: a fix, polish, tests or a small change outside these paths. Tier 2 (Jay's plan gate): a new screen or feature, a migration, anything customers see,
+# or a plan touching tier2_paths. Unclear = Tier 2. Must equal ccd/registry.py.
+# CC-156: off by Owner decision; the intake small-ticket floor runs only while on.
+plan_tiers = "off"
+tier2_paths = ["**/migrations/**", ".claude/**", "**/models/**", "**/schema*", "**/auth/**", "**/crypto/**", "docs/RULES.md", "docs/adr/0003-recovery-delegation.md", "docs/audit/vnext/09_SECURITY_FOUNDATION.md", "docs/audit/vnext/17A_GALAXY_PRESERVATION.md", "docs/audit/vnext/05A_PRODUCT_DECISIONS.md", "docs/audit/vnext/08A_INTEGRATION_DECISIONS.md", "docs/audit/vnext/10A_SECURITY_DECISIONS.md", "docs/audit/vnext/13A_DESIGN_DECISIONS.md"]
+tier1_exts = ["py", "ts", "tsx", "js", "jsx", "go", "sh", "md", "css"]
+# Answer 416: Tier 1 files also sit in one of these folders (or below one), never at or below tier1_not.
+tier1_folders = ["internal/handlers", "internal/xp", "internal/clock", "internal/tzdb", "web/static/js", "web/static/css", "docs"]
+tier1_not = ["docs/agents"]
 
 [target]
 plan_approval = { required_for = ["risk_high"], package = "standard" }

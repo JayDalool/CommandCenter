@@ -84,14 +84,21 @@
                                      and the flow's intake criteria plan-review user-check close;
                                      `confirm` (close an owner gate) needs Jay AND Developer Unlock
     GET   /api/flow                  the delivery flow per project: seats, tickets in flight, WIP limits
-    GET   /api/release               live per project, the weekly release window (next start) and the merge cutoff
+    GET   /api/release               live per project, the weekly release window (next start), the merge cutoff and
+                                     autoRelease, the automatic-release dry run's record (CC-081; records only)
     PUT   /api/release/window        Jay AND Developer Unlock. {weekday 0=Sunday..6, time "HH:MM"} (Winnipeg time)
     PUT   /api/release/projects/{project}  Jay AND Developer Unlock. {live: true|false}
+    PUT   /api/release/projects/{project}/policy  Jay AND Developer Unlock, commandcenter only. {on: true|false}
+                                     CC-128: Jay's standing auto-deploy policy (off by default). The 200 comes only after
+                                     its own signed audit row is committed. GET /api/release shows it as
+                                     projects.commandcenter.autoDeploy {on, auditId, invalid, reason, available};
+                                     reason is "signature-mismatch" or null (CC-139).
     GET   /api/work-mode             work mode per project: on/off, why nothing was sent, the tickets that move next
     POST  /api/budgets/week         Jay AND Developer Unlock. {weekUsd, weekTokens?, shares {app: whole %}, week? {weekday
                                      0=Sunday..6, hour 0..23, tz}}: the weekly estimated-dollar budget (US dollars, cents) and
-                                     each app's share (every app, summing to 100). Appends a budget_changes row. Holds nothing.
+                                     each app's share (every app, summing to 100). Appends a budget_changes row.
                                      GET /api/usage then carries `budgetWeek`.
+    POST  /api/budgets/release       Jay AND Developer Unlock. Add capacity to one held line for the current week.
     PUT   /api/work-mode/projects/{project}  Jay AND Developer Unlock. {on: true|false}: ccd reminds the project's
                                      idle lead of tickets it can move without Jay (ccd/workmode.py)
     POST  /api/tasks/check           Jay AND Developer Unlock. the task check: a fixed message asks the project's
@@ -175,8 +182,11 @@
                                      and asks its idle coordinator to PREPARE the deploy by the repo's runbook
                                      (steps, checks, rollback plan) and wait: Jay confirms the deploy himself in
                                      the coordinator's pane. ccd runs no deploy. 409 while the night shift runs, within
-                                     30 min of a Go Live, or while the last one is unfinished. A ticket that cannot
-                                     be approved comes back in `errors`; the others still go through.
+                                     30 min of a Go Live, while the last one is unfinished, or `Go Live is already
+                                     being sent` (one press per project at a time). 503 when the launch ID
+                                     (CommandCenter's auto-deploy records) cannot be made, or cannot be stored with
+                                     the policy on: nothing is sent. A ticket that cannot be approved comes back
+                                     in `errors`; the others still go through.
     POST  /api/tasks/{key}/answers   Jay AND Developer Unlock. answer Claude's questions; the last answer
                                      resumes the SAME task Claude session (never starts one)
     GET   /api/tasks/{key}/record    the ticket's task.md / workflow.md (Command Center storage, never a repo)
@@ -573,9 +583,10 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
     async def ack(body):
         return await daemon.act_ack(body.get("alertId"))
 
-    async def dispatch(body):
+    async def dispatch(request, body):
         return await daemon.act_dispatch(str(body.get("project", "")), body.get("taskId"),
-                                         str(body.get("verb", "")), body.get("note", ""))
+                                         str(body.get("verb", "")), body.get("note", ""),
+                                         actor=request.state.actor, over_budget_ok=body.get("overBudgetOk"))
 
     async def focus_any(body):
         if body.get("workspaceId") or body.get("tabId"):
@@ -602,7 +613,10 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
                 _note(body=body)
                 request.state.actor = actor_of(request)
                 _note(claimed=request.state.actor)
-                return _json(await fn(request, body), 201 if request.method == "POST" and fn is create_task else 200)
+                result = await fn(request, body)
+                if isinstance(result, dict) and result.get("needsApproval"):
+                    return _json(result, 409)
+                return _json(result, 201 if request.method == "POST" and fn is create_task else 200)
             except ActionError as e:
                 return _json({"ok": False, "error": e.message}, e.status)
         return handler
@@ -612,7 +626,7 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
         return daemon.task_list(project=q.get("project") or None, include_archived=q.get("archived") == "1")
 
     async def create_task(request, body):
-        return daemon.task_create(body, request.state.actor)
+        return daemon.task_create(body, request.state.actor, request.headers.get(identity_mod.HEADER))
 
     async def import_preview(request, _):
         daemon._need_tasks()
@@ -646,9 +660,17 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
         return daemon.release_set("project", body, request.state.actor, developer=dev,
                                   project=request.path_params["project"])
 
+    async def release_auto_deploy(request, body):
+        dev = gate is not None and gate.check(request.headers.get(DEV_HEADER) or "")
+        return daemon.autodeploy_set(request.path_params["project"], body, request.state.actor, developer=dev)
+
     async def budget_settings(request, body):
         dev = gate is not None and gate.check(request.headers.get(DEV_HEADER) or "")
         return daemon.budget_settings_set(body, request.state.actor, developer=dev)
+
+    async def budget_release(request, body):
+        dev = gate is not None and gate.check(request.headers.get(DEV_HEADER) or "")
+        return daemon.budget_release(body, request.state.actor, developer=dev)
 
     async def work_mode_state(request, _):
         return daemon.work_state()
@@ -708,17 +730,17 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
     async def task_check(request, body):
         dev = gate is not None and gate.check(request.headers.get(DEV_HEADER) or "")
         return await daemon.act_task_check(str(body.get("project") or ""), request.state.actor, developer=dev,
-                                           copy=bool(body.get("copy")))
+                                           copy=bool(body.get("copy")), over_budget_ok=body.get("overBudgetOk"))
 
     async def night_shift(request, body):
         dev = gate is not None and gate.check(request.headers.get(DEV_HEADER) or "")
         return await daemon.act_night_shift(str(body.get("project") or ""), request.state.actor, developer=dev,
-                                            copy=bool(body.get("copy")))
+                                            copy=bool(body.get("copy")), over_budget_ok=body.get("overBudgetOk"))
 
     async def ui_test(request, body):
         dev = gate is not None and gate.check(request.headers.get(DEV_HEADER) or "")
         return await daemon.act_ui_test(str(body.get("project") or ""), request.state.actor, developer=dev,
-                                        copy=bool(body.get("copy")))
+                                        copy=bool(body.get("copy")), over_budget_ok=body.get("overBudgetOk"))
 
     async def ui_tests_state(request, _):
         return daemon.ui_tests_state()
@@ -1195,7 +1217,9 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
                                    request.state.actor)
 
     async def chat_send(request, body):
-        return await daemon.chat_send(request.path_params["conv"], body, request.state.actor)
+        actor = request.state.actor
+        verified_jay = actor == "jay" and identity_mod.developer_session_valid(gate, request.headers.get(DEV_HEADER))
+        return await daemon.chat_send(request.path_params["conv"], body, actor, verified_jay=verified_jay)
 
     async def chat_seen(request, body):
         return daemon.chat_seen(request.path_params["conv"], body, request.state.actor)
@@ -1635,7 +1659,7 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
         Route("/api/action/answer", action(answer), methods=["POST"]),
         Route("/api/action/focus", action(focus_any), methods=["POST"]),
         Route("/api/action/ack", action(ack), methods=["POST"]),
-        Route("/api/action/dispatch", action(dispatch), methods=["POST"]),
+        Route("/api/action/dispatch", guarded(dispatch), methods=["POST"]),
         Route("/api/development", guarded(development), methods=["GET"]),
         Route("/api/tasks", guarded(list_tasks), methods=["GET"]),
         Route("/api/tasks", guarded(create_task), methods=["POST"]),
@@ -1699,9 +1723,11 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
         Route("/api/release", guarded(release_state), methods=["GET"]),
         Route("/api/release/window", guarded(release_window), methods=["PUT"]),
         Route("/api/release/projects/{project}", guarded(release_live), methods=["PUT"]),
+        Route("/api/release/projects/{project}/policy", guarded(release_auto_deploy), methods=["PUT"]),
         Route("/api/work-mode", guarded(work_mode_state), methods=["GET"]),
         Route("/api/work-mode/projects/{project}", guarded(work_mode_set), methods=["PUT"]),
         Route("/api/budgets/week", guarded(budget_settings), methods=["POST"]),
+        Route("/api/budgets/release", guarded(budget_release), methods=["POST"]),
         Route("/api/tasks/{key}/work/{op}", guarded(task_work_op), methods=["POST"]),
         Route("/api/tasks/{key}/answers", guarded(task_answers), methods=["POST"]),
         Route("/api/tasks/{key}/record", guarded(task_record), methods=["GET"]),

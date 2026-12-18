@@ -28,10 +28,14 @@ from . import chat as chat_mod
 from . import flow as flow_mod
 from . import chat as chat_mod
 from . import release as release_mod
+from . import receipts as receipts_mod
+from . import autorelease as autorelease_mod
+from . import releasemail
 from . import pipeline as pipeline_mod
 from . import workers as workers_mod
 from . import inbox as inbox_mod
 from . import audit as audit_mod
+from . import autodeploy as autodeploy_mod
 from . import identity as identity_mod
 from . import nodekeys as nodekeys_mod
 from . import broker as broker_mod
@@ -67,6 +71,7 @@ TASK_ID_RE = re.compile(rf"^(?:{registry.board_id_pattern()}-\d{{1,5}}|#\d{{1,6}
 # but only when that ticket exists; the shape alone is not enough.
 TICKET_KEY_RE = re.compile(r"^[A-Z][A-Z0-9]{1,5}-\d{1,6}$")
 # Automatic ticket transitions. Each has one deterministic trigger; nothing is inferred.
+REQUEST_PROJECTS = frozenset(("gyst", "commandcenter"))
 CREATE_FIELDS = {"description", "status", "priority", "type", "assignee", "agentRole", "parent", "branch", "labels",
                  "flags", "dueAt", "estimate"} | set(tasks_mod.FLAGS)
 DISPATCH_TRANSITIONS = {"plan": (("INBOX", "PROPOSED"), "RESEARCHING"),
@@ -133,6 +138,25 @@ GO_LIVE_TEMPLATE = (
     "<rollback target>."
 )
 
+# CC-128 review (P2): with the policy on, ccd records the CommandCenter tickets itself after the restart; a coordinator
+# who records them first leaves the policy provenance out of the record.
+GO_LIVE_AUTO_NOTE = (
+    "\nAUTOMATIC RECORDS ARE ON for this project (Jay's standing policy): after the release check, ccd records each "
+    "carried ticket's deployed result itself and tells you in one note. So on exit 0 or 3 do NOT record tickets "
+    "yourself; wait for that note. Only if the note says ccd refused or recorded nothing for a ticket, or no note "
+    "arrives within 15 minutes of the restart, record it by hand as above."
+)
+
+# CC-128 review (P1): one random launch ID per accepted Go Live press, so ccd can tell which launch this press was for.
+# It is not a secret and not a permission: the sentence that Jay confirms the deploy in the pane stays in the text above.
+GO_LIVE_LAUNCH_NOTE = (
+    "\nLAUNCH ID for this press: {launch}. It is one-time, not a secret, and not a permission to deploy: Jay still "
+    "confirms the deploy in this pane. Only after he has, pass it to the go-live command: scripts/go-live.sh "
+    "--launch-id {launch} (with the options the runbook gives), on the real run only, never with --dry-run. ccd "
+    "uses it once, within one hour, to match that release to this press; without it ccd records nothing "
+    "automatically."
+)
+
 # The per-ticket deploy gate (GateCard "Approve live deploy", WorkPanel "Approve deploy"): the same rule as Go Live.
 # The approval is a real live-deploy approval, but the message only asks Claude to PREPARE; Jay confirms the deploy
 # in the task pane. Nothing in ccd enforces that wait: it rests on this text.
@@ -182,8 +206,9 @@ MERGE_TEMPLATE = (
     "Jay approved exactly these PRs at exactly these heads. For each one, in order:\n"
     "1. Check: the ticket is still Ready to Merge (python -m ccd.pipeline_cli work <KEY>) and still eligible to "
     "merge, which its user check decides by its current route (flow.route in that output): a route with no userCheck stage needs none; on a "
-    "route that has it, the check passed at exactly the approved head with every criterion marked pass, except "
-    "that a pass recorded before criteria were marked with it counts at that head as it always did. A label that "
+    "route that has it, the check passed at exactly the approved head with every criterion marked pass, one "
+    "observation each and proof files ccd opened (CC-104); a pass recorded before proof existed has none and does "
+    "not count: it is held with proof owed, so skip it and say so. A label that "
     "puts a user check on its route (e.g. ui) makes the existing pass subject to that route's check, and a pass "
     "still eligible under the current rule stays valid (a pass from before scoping is told apart by its absent "
     "scope key); a real edit of criteria, requirements or stored size drops the approval and Jay's merge OK, and "
@@ -344,10 +369,18 @@ class Daemon(LeadChat, HqDaemon):
         self.releases = release_mod.Release(cfg.get("release_path") or STATE_DIR / "release.json")
         if self.pipeline is not None:
             self.pipeline.releases = self.releases
+            # CC-104: user-check proof files live here, one folder per project, ticket and PR head (ccd/evidence.py).
+            # None (no config) means a user check cannot pass: nothing is read from an unprepared root.
+            self.pipeline.evidence_root = cfg.get("evidence_root") or None
+        # Automatic release, slice 1 (CC-081): a dry run that only records. config auto_release is read once, here.
+        self.auto_release = autorelease_mod.AutoRelease(
+            store, self.pipeline, self.releases, self.policy, mode=autorelease_mod.mode_of(cfg)) \
+            if self.pipeline is not None else None
         # Work mode: per project, Jay's switch for reminding an idle lead of tickets it can move (ccd/workmode.py).
         self.work = workmode_mod.WorkMode(cfg.get("work_mode_path") or STATE_DIR / "work-mode.json")
         # Auto-merge (CC-025): the config switch is read once, here. `gh_cli(args) -> (code, stdout, stderr)` is the
         # only way ccd writes to GitHub; tests give it a fake. The stop file is checked before every merge.
+        self.budget_holds_on = cfg.get("budget_holds") is True
         self.auto_merge_on = cfg.get("auto_merge") is True
         if self.pipeline is not None:
             self.pipeline.auto_merge = self.auto_merge_on
@@ -384,6 +417,14 @@ class Daemon(LeadChat, HqDaemon):
         # record; none refuses a request or stops work. Identity enforcement and budget limits are Phase 2.
         has_db = getattr(tasks, "db", None) is not None
         self.audit = audit_mod.Audit(tasks.db) if has_db else None
+        # CC-128: Jay's standing auto-deploy policy (ccd/autodeploy.py). Built on first use because the developer
+        # gate that signs its enable row is attached after construction (__main__.build). Off until Jay turns it on.
+        self._autodeploy_obj = None
+        self._go_live_locks = {}        # project -> asyncio.Lock: one Go Live delivery at a time
+        self.autodeploy_paths = {}      # tests and rehearsals: journal, context, web link, repo
+        # Only the real ccd (__main__.build) reads the release journal, the launch context and git at startup; the
+        # test suite and previews never touch live deploy data (CC-128).
+        self.autodeploy_at_start = False
         self.actor_tokens = identity_mod.ActorTokens(tasks.db) if has_db else None
         meter_cfg = (cfg.get("meter") or {}) if isinstance(cfg, dict) else {}
         self.meter = meter_mod.Meter(tasks.db, roots=meter_cfg.get("roots"), attribute=self._meter_attribute) \
@@ -414,6 +455,7 @@ class Daemon(LeadChat, HqDaemon):
         self.ptys = None          # pty.PtyManager, set by __main__
         self.records_dir = None   # where task records are written; None = off (tests, previews)
         self.night = None         # nightshift.NightShift (reports + supervisor state); set by __main__
+        self.going_live = 0       # Go Live presses being sent right now, any app (CC-088: no Slack pull meanwhile)
         self.uitests = None       # uitests.UiTests (UI test runs and Jay's decisions); set by __main__
         self.notifier = None      # notify.Notifier (Slack and ntfy; off until Jay switches it on); set by __main__
         self._activity = {}       # project → when one of its tickets last changed (night-shift progress)
@@ -421,6 +463,10 @@ class Daemon(LeadChat, HqDaemon):
         self._closing = set()
         self._dirty = asyncio.Event()
         self._git_now = asyncio.Event()
+        self._receipt_diag = ""
+        self._receipt_held = {}
+        self._receipt_mark = None            # CC-140: in memory only, so every restart re-runs the pass once
+        self._live = {"build": None, "contains": {}}
         self._last_action = {}
 
         self.panes = []
@@ -464,7 +510,11 @@ class Daemon(LeadChat, HqDaemon):
         if self.notifier is not None:
             loops += self.notifier.loops()
         self._loops = [asyncio.create_task(fn(), name=fn.__name__) for fn in loops]
-        self._event("daemon", "daemon.started", f"ccd {__version__} started", data={"pid": os.getpid()})
+        prev_start = self._autodeploy_prev_start()
+        commit = self._autodeploy_commit()
+        self._event("daemon", "daemon.started", f"ccd {__version__} started",
+                    data={"pid": os.getpid(), **({"commit": commit} if commit else {})})
+        self._autodeploy_start(commit, prev_start)
         self._log_merge_policy()
         self._log_policy()
         self._ledger_start()
@@ -816,6 +866,7 @@ class Daemon(LeadChat, HqDaemon):
                 self.weekly_quiet_list()
             except Exception as e:  # noqa: BLE001 — class name only: the text of an error may carry a title (CC-085)
                 log.warning(json.dumps({"msg": "weekly quiet list failed", "error": type(e).__name__}))
+            await self.git_receipts_safe()
             self._git_now.clear()
             try:
                 await asyncio.wait_for(self._git_now.wait(), float(self.cfg["git_seconds"]))
@@ -826,6 +877,79 @@ class Daemon(LeadChat, HqDaemon):
                 last_ondemand = _now()
             except asyncio.TimeoutError:
                 pass
+
+    async def git_receipts_safe(self):
+        """CC-140: a receipt pass failure is a log line (class only) and never stops the git loop or touches the
+        release checker's verdict; the mark is not advanced, so the next tick retries."""
+        try:
+            await self.release_receipts_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            # A refresh that failed leaves the live state unknown, never the value from before the failure.
+            self._live = {"build": None, "contains": {}}
+            log.warning(json.dumps({"msg": "release receipts failed", "error": type(e).__name__}))
+
+    def _receipt_paths(self):
+        deploy = Path(os.environ.get("CCD_DEPLOY_DIR") or Path.home() / "command-center" / "deploys" / "commandcenter")
+        share = Path(os.environ.get("CCD_SHARE_DIR", Path.home() / ".local" / "share" / "command-center"))
+        # The web folder the way go-live.sh and deploy-web.sh name it (CCD_WEB_DIR), else under the share folder.
+        web = Path(os.environ["CCD_WEB_DIR"]) if os.environ.get("CCD_WEB_DIR") else share / "web"
+        repo = self.cfg.get("release_repo") or registry.root_of("commandcenter")
+        return deploy / "releases.jsonl", repo, web / "current"
+
+    async def release_receipts_once(self):
+        """CC-140: credit each Command Center ticket's merge to the first healthy Go Live build that contained it.
+        Runs in git_loop because go-live restarts ccd before the checker appends its line, so the line is never
+        there at startup. Git runs off the loop; the writes happen on it, one transaction per receipt."""
+        if self.pipeline is None or not self.cfg.get("release_receipts", True):
+            return
+        log_path, repo, current = self._receipt_paths()
+        if not repo:
+            return
+        try:
+            st = os.stat(log_path)
+            stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            stamp = None
+        merges, have, merge_id = self.pipeline.receipt_facts()
+        expected = receipts_mod.expected_path()
+        try:
+            st = os.stat(expected)
+            exp_stamp = (st.st_mtime_ns, st.st_size, st.st_ino)     # writing or fixing the file re-runs the pass (c4)
+        except OSError:
+            exp_stamp = None
+        mark = (stamp, merge_id, exp_stamp)
+        if mark != self._receipt_mark:
+            # c4: the FULL set (nothing subtracted) goes through receipts.gate(), the only path to a write.
+            res = await asyncio.to_thread(receipts_mod.compute, log_path, repo, merges, ())
+            allowed, held = await asyncio.to_thread(
+                receipts_mod.gate, res.lines, res.credits, expected, repo, have=have, unreadable=res.unreadable,
+                retry=res.retry, git=res.git, judgment=res.judgment)
+            if res.diag and res.diag != self._receipt_diag:     # a retrying pass runs every git_seconds: log it once
+                log.warning(json.dumps({"msg": "release receipts", "note": res.diag}))
+            self._receipt_diag = res.diag
+            if held and held != self._receipt_held:     # class names and counts only: no title, key or text (CC-085)
+                log.warning(json.dumps({"msg": "release receipts held", "classes": held}))
+            self._receipt_held = held
+            for c in allowed:
+                self._pipeline_result(*self.pipeline.live_release(c.key, c.sha, c.build, c.at, c.to))
+                await asyncio.sleep(0)      # a backfill of many receipts must not stop ccd answering requests
+            if not res.retry and "unreadable-input" not in held:    # git could not answer: ask again next pass
+                self._receipt_mark = mark
+        await self._refresh_live(current, repo)
+
+    async def _refresh_live(self, current, repo):
+        """What web/current serves now, cached for task_work: a runbook rollback writes no log line, so this is
+        read on every pass, after the receipts, so a receipt written in this pass is already judged."""
+        try:
+            name = Path(os.readlink(current)).name      # read once: the name and its commit come from the same link
+        except OSError:
+            name = None
+        short = receipts_mod.build_short(name)
+        shas = self.pipeline.receipt_shas()
+        contains = await asyncio.to_thread(receipts_mod.live_state, name, short, repo, shas)
+        self._live = {"build": name, "contains": contains}
 
     # ---------- host ----------
 
@@ -1107,6 +1231,17 @@ class Daemon(LeadChat, HqDaemon):
                 raise
             except Exception as e:  # noqa: BLE001 — the supervisor must never take ccd down
                 log.warning(json.dumps({"msg": "night shift tick failed", "error": repr(e)[:200]}))
+            try:
+                await self.auto_release_tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001 — the dry run must never take ccd down
+                log.warning(json.dumps({"msg": "auto-release tick failed", "error": type(e).__name__}))
+
+    async def auto_release_tick(self, now=None):
+        """CC-081: the automatic-release dry run. Records only; all of its work runs in a worker thread."""
+        if self.auto_release is not None:
+            await self.auto_release.tick([p["key"] for p in self._projects()], now)
 
     async def night_tick(self):
         """Remind each idle night-shift coordinator to continue, or end its shift (nightshift.NightShift.decide)."""
@@ -1124,6 +1259,10 @@ class Daemon(LeadChat, HqDaemon):
             status = r.get("status") if r["state"] == "ready" else None
             action = self.night.decide(key, status, self._activity.get(key))
             if action == "nudge":
+                hold = self._reminder_hold(key)
+                if hold is None or hold:
+                    self.night.skipped(key, "budget unavailable" if hold is None else "budget hold")
+                    continue
                 try:
                     agent = await self._fresh_agent(r["paneId"])
                     if agent["status"] in ("idle", "done"):   # busy or blocked now: nothing sent, nothing counted
@@ -1172,7 +1311,7 @@ class Daemon(LeadChat, HqDaemon):
             w = pl.work_row(t["id"])
             fl, _hs = pl.flow_of(key, t, w)
             out.append({"key": t["key"], "status": t["status"], "type": t.get("type"), "flags": t.get("flags") or [],
-                        "priority": t.get("priority"), "dueAt": t.get("dueAt"),
+                        "priority": t.get("priority"), "dueAt": t.get("dueAt"), "labels": t.get("labels"),
                         "number": t.get("number"), "stage": fl["stage"], "holder": fl["holder"],
                         "waitingOn": fl["waitingOn"], "stale": fl["stale"],
                         # CC-076: a build that is fixing review findings is closer to done than a fresh one.
@@ -1180,9 +1319,9 @@ class Daemon(LeadChat, HqDaemon):
                         "needsTriage": pl.needs_triage(t, w)})
         return out
 
-    def work_next(self, project, rows=None):
+    def work_next(self, project, rows=None, hold=0):
         """movable() for a project. No build lanes fill up any more (Jay, 2026-11-26), so every build is listed."""
-        return workmode_mod.movable(self.work_rows(project) if rows is None else rows)
+        return workmode_mod.movable(self.work_rows(project) if rows is None else rows, hold)
 
     async def work_tick(self, now=None):
         """Remind each idle lead of a project in work mode that tickets can move without Jay (workmode.decide)."""
@@ -1196,11 +1335,18 @@ class Daemon(LeadChat, HqDaemon):
             if self.night is not None and self.night.active(key):
                 self.work.note(key, "night shift running")
                 continue
-            if self.chat_budget_check(key):
-                self.work.note(key, "budget on hold")
+            hold = self._reminder_hold(key, now)
+            if hold is None:
+                self.work.note(key, "budget unavailable")
                 continue
             rows = self.work_rows(key)
-            nxt, tri = self.work_next(key, rows), self.work.triage_order(key, workmode_mod.triage(rows), now)
+            nxt = self.work_next(key, rows, hold)
+            if hold == 100 and not nxt:
+                self.work.note(key, "budget hold")
+                continue
+            # CC-086: only the exempt tickets may be named at 100%, including in the triage list.
+            triage_rows = [r for r in rows if workmode_mod.budget_movable(r, hold)]
+            tri = self.work.triage_order(key, workmode_mod.triage(triage_rows), now)
             # With herdr down there is no status: never a reminder.
             r = coordinators.resolution(proj, self.panes) if self.herdr_state["ok"] else {"state": "none"}
             status = r.get("status") if r["state"] == "ready" else None
@@ -1677,19 +1823,84 @@ class Daemon(LeadChat, HqDaemon):
             self.cfg.get("dispatch_projects") or ("samvision", "gauzemate"))
         return ctx
 
-    def task_create(self, body, actor="jay"):
+    def task_create(self, body, actor="jay", actor_token=None):
         ts = self._need_tasks()
         if not isinstance(body, dict):
             raise ActionError(400, "body must be an object")
+        if "fromMessage" in body:
+            return self._task_create_requested(ts, body, actor, actor_token)
         # Only ticket fields. `number` (import-only) and anything else are refused, not passed on.
         extra = set(body) - {"project", "title"} - CREATE_FIELDS
         if extra:
             raise ActionError(400, f"cannot set {', '.join(sorted(extra))} on create")
         fields = {k: v for k, v in body.items() if k in CREATE_FIELDS}
         if actor != "jay":
-            self._not_paused(str(body.get("project") or ""), "agent work")
+            project = str(body.get("project") or "")
+            self._not_paused(project, "agent work")
+            self.budget_gate("create", project, {}, actor)
         ticket, changes = self._wrap(ts.create, str(body.get("project") or ""), body.get("title"), actor, **fields)
         self._task_event("task.created", ticket, f"created · {ticket['title']}", {"status": ticket["status"]})
+        return self._with_work([ticket])[0]
+
+    def _task_create_requested(self, tasks, body, actor, actor_token):
+        if set(body) - {"project", "title", "description", "fromMessage"}:
+            raise ActionError(400, "A message request accepts only project, title, description and fromMessage.")
+        project = body.get("project")
+        if not isinstance(project, str) or project not in REQUEST_PROJECTS or registry.class_of(project) != "own":
+            raise ActionError(403, "Backlog requests are limited to owned GYST and Command Center projects.")
+        if registry.paused(project):
+            raise ActionError(403, "The requested project is paused.")
+        if actor != self.lead_actor(project):
+            raise ActionError(403, "Only this project's lead can file a message request.")
+        hit = self.actor_tokens.lookup(actor_token) if actor_token and self.actor_tokens else None
+        if not hit or hit["kind"] != "agent" or hit["actor"] != actor or hit["project"] != project:
+            raise ActionError(403, "Supply an actor token for this project's lead, scoped to this project.")
+        # The same hold that stops an agent creating any other ticket, before anything is read or written (CC-093).
+        self.budget_gate("create", project, {}, actor)
+        raw = body["fromMessage"]
+        # Reject types int() would silently coerce, such as floats and booleans.
+        if isinstance(raw, str) and re.fullmatch(r"[0-9]{1,19}", raw):
+            raw = int(raw)
+        if type(raw) is not int or not 0 < raw < chat_mod.ID_MAX:
+            raise ActionError(403, "The source must be a valid message ID.")
+        if self.chat is None:
+            raise ActionError(403, "The source message cannot be checked because Messages is unavailable.")
+        try:
+            message = self.chat.get(raw)
+        except chat_mod.ChatError:
+            raise ActionError(403, "The source message could not be found.") from None
+        if message["conversation"] != project:
+            raise ActionError(403, "The source message is in another conversation.")
+        if message["side"] != "jay" or message["author"] != "jay":
+            raise ActionError(403, "The source message was not sent by Jay.")
+        if message["via"] not in ("slack", "app"):
+            raise ActionError(403, "The source message must come from Slack or Messages.")
+        ref = message.get("ref") or ""
+        direct = chat_mod.REQUEST_SOURCE_REF
+        # Plan requirement 4 (CC-093): a thread reply ("direct-jay:<ticket>") or a Messages reply (replyTo) answers
+        # something already filed or asked, and a bare approve is an answer; none of them is a new request.
+        if ref != direct or message.get("replyTo") is not None:
+            raise ActionError(403, "The source was not a verified direct message from Jay.")
+        # Under four words is an answer ("1", "approve it"), whatever it says; the open-question rule is applied
+        # when the message arrives and stored in its ref (Daemon._may_be_request), so an old row cannot bypass it here.
+        if len(message["text"].split()) < 4:
+            raise ActionError(403, "The source is an answer, not a request. Ask Jay one multiple-choice question.")
+        source_text = message["text"].strip()
+        if not source_text:
+            raise ActionError(403, "The source message contains no request text.")
+        title, description = body.get("title"), body.get("description", "")
+        if not isinstance(title, str) or not isinstance(description, str):
+            raise ActionError(400, "Supply a title and a text description for the request.")
+        # The ticket carries the lead's summary and a reference, never a verbatim copy of the source.
+        # Letters and digits in any language count; case, spacing and punctuation do not, and the two fields are also
+        # read as one so a message split across title and description is caught (CC-093 review).
+        squash = lambda t: " ".join(re.sub(r"[\W_]+", " ", t).split()).casefold()  # noqa: E731
+        wanted = squash(source_text)
+        if any(wanted in squash(t) for t in (title, description, f"{title} {description}")):
+            raise ActionError(400, "Summarize the request without copying the source message.")
+        ticket = self._wrap(tasks.create_requested, project, title, description, actor, project, raw)
+        self._task_event("task.created", ticket, "created from a message",
+                         {"fromMessage": raw, "conversation": project})
         return self._with_work([ticket])[0]
 
     # What decides a pipeline ticket's gates and stage. On a ticket in the pipeline these move
@@ -1697,6 +1908,10 @@ class Daemon(LeadChat, HqDaemon):
     GATE_FIELDS = {"labels", "type", "flags", "archived"} | set(tasks_mod.FLAGS)
 
     def task_update(self, key, body, actor="jay", developer=False):
+        if (self.budget_holds_on and actor != "jay" and isinstance(body, dict)
+                and self.tasks is not None and self.tasks.exists(key)):
+            ticket = self.tasks.get(key)
+            self.budget_gate("edit", ticket["project"], ticket, actor, fields=body)
         if isinstance(body, dict) and self.pipeline is not None and self.tasks.exists(key):
             w = self._wrap(self.pipeline.work, key)
             owner = actor == "jay" and developer
@@ -1725,6 +1940,10 @@ class Daemon(LeadChat, HqDaemon):
         w = self._wrap(self.pipeline.work, key)
         w["session"] = self.task_session(w["key"])
         w["project"] = self.tasks.get(w["key"])["project"]
+        # CC-140: worked out by the receipt pass (git is never run on a read); None until that pass has run.
+        w["liveBuild"] = self._live["build"]
+        for r in w.get("liveReleases") or []:
+            r["liveNow"] = self._live["contains"].get(r["sha"])
         return w
 
     def _repo_entry(self, project, slug):
@@ -1772,8 +1991,13 @@ class Daemon(LeadChat, HqDaemon):
     @staticmethod
     def _pr_of(ref, pr):
         ci = model.ci_mark(pr.get("statusCheckRollup"))
-        return {"ref": ref, "head": pr.get("headRefOid") or "", "ciGreen": ci in ("✓", "–"),
-                "ciNone": ci == "–", "draft": bool(pr.get("isDraft"))}
+        out = {"ref": ref, "head": pr.get("headRefOid") or "", "ciGreen": ci in ("✓", "–"),
+               "ciNone": ci == "–", "draft": bool(pr.get("isDraft"))}
+        # CC-104 c7: the changed files read in the same poll node as the head, so they belong to that head; a poll
+        # without them (or cut short) gives no list and the user check cannot assume a lower proof requirement.
+        if isinstance(pr.get("files"), list):
+            out.update(files=pr["files"], filesComplete=pr.get("filesComplete") is True)
+        return out
 
     def _open_prs(self, ticket):
         return self._ticket_prs(ticket)
@@ -1788,12 +2012,16 @@ class Daemon(LeadChat, HqDaemon):
         self._need_tasks()
         if op not in self.PIPELINE_OPS:
             raise ActionError(404, f"unknown pipeline step {op}")
-        if actor != "jay" and self.tasks.exists(key):
-            self._not_paused(self.tasks.get(key)["project"], "agent work")
+        ticket = self.tasks.get(key) if actor != "jay" and self.tasks.exists(key) else None
+        if ticket is not None:
+            self._not_paused(ticket["project"], "agent work")
         if not isinstance(body, dict):
             raise ActionError(400, "body must be an object")
         pl = self.pipeline
         meta = {"model": body.get("model"), "session": body.get("session")}
+        # CC-086: a budget refusal must happen before metering or recording any step.
+        if ticket is not None and op in ("start", "role", "intake", "rework", "replan", "criteria"):
+            self.budget_gate(op, ticket["project"], ticket, actor, model=meta["model"], fields=body if op in ("intake", "criteria") else None)
         # CC-072: a review is metered only after Pipeline.review accepted it (below), so a refused review
         # (400/409) writes no usage row. The other steps keep their order: metering first, as before.
         if "usage" in body and op != "review":
@@ -1855,13 +2083,15 @@ class Daemon(LeadChat, HqDaemon):
                            base=body.get("base"))
         elif op == "plan-review":
             r = self._wrap(pl.plan_review, key, body.get("verdict"), actor, body.get("note"), body.get("blast"),
-                           body.get("tests"), body.get("size"), **meta)
+                           body.get("tests"), body.get("size"), tier=body.get("tier"),
+                           tier_reason=body.get("tierReason"), **meta)
         elif op == "user-check":
             t = self._wrap(self.tasks.get, key)
             if len(self._open_prs(t)) > 1:
                 raise ActionError(409, f"{t['key']} has several open PRs linked; one PR per user check")
             r = self._wrap(pl.user_check, key, body.get("result"), body.get("head"), actor, body.get("note"),
-                           body.get("criteria"), pr=self._pr_state(t), open_prs=self._open_prs(t), **meta)
+                           body.get("criteria"), pr=self._pr_state(t), open_prs=self._open_prs(t),
+                           proof=body.get("proof"), **meta)
         elif op == "close":
             r = self._wrap(pl.close, key, body.get("note"), actor)
         elif op == "deploy-plan":
@@ -1962,8 +2192,194 @@ class Daemon(LeadChat, HqDaemon):
         return {"projects": out}
 
     def release_state(self, now=None):
-        """GET /api/release: the window (with its next start), the merge cutoff, and live per project."""
-        return self.releases.public([p["key"] for p in self._projects()], _now() if now is None else now)
+        """GET /api/release: the window (with its next start), the merge cutoff, and live per project. CC-128:
+        commandcenter alone also carries `autoDeploy` (on, the enabling audit row, why it is off if its record is bad).
+        That read walks only the audit rows that are new; PUT and startup walk the full chain."""
+        keys = [p["key"] for p in self._projects()]
+        out = self.releases.public(keys, _now() if now is None else now)
+        # CC-081: the automatic release dry run's record (the kv ledger only, no file or git read).
+        out["autoRelease"] = self.auto_release.public(keys) if self.auto_release is not None else \
+            {"mode": autorelease_mod.OFF, "stopped": None, "projects": {}}
+        ad = self._autodeploy()
+        if ad is not None and autodeploy_mod.PROJECT in out["projects"]:
+            st = ad.switch.read()
+            out["projects"][autodeploy_mod.PROJECT]["autoDeploy"] = {
+                "on": st["on"], "auditId": st["auditId"], "invalid": st["invalid"], "reason": st["reason"],
+                "available": ad.switch.signer is not None}
+        return out
+
+    def _autodeploy(self):
+        """The AutoDeploy for this ccd, or None when there is no audit trail (no tasks.db)."""
+        if self._autodeploy_obj is None and self.audit is not None and self.pipeline is not None:
+            gate = getattr(self, "dev_gate", None)
+            switch = autodeploy_mod.Switch(self.audit, gate.sign if gate is not None else None,
+                                           profile_hash=getattr(self.policy, "fingerprint", None))
+            self.pipeline.auto_authority = switch.read
+            paths = self.autodeploy_paths
+            repo = paths.get("repo") or Path(__file__).resolve().parents[2]
+            self._autodeploy_obj = autodeploy_mod.AutoDeploy(
+                switch=switch, store=self.store, pipeline=self.pipeline, audit=self.audit,
+                chat=self.chat if hasattr(self, "chat") else None, releases=self.releases,
+                event=lambda kind, text, severity: self._event("tasks", kind, text, project=autodeploy_mod.PROJECT,
+                                                               severity=severity),
+                on_result=lambda t, ch, ev: self._pipeline_result(t, ch, ev, actor=autodeploy_mod.ACTOR),
+                git=paths.get("git") or autodeploy_mod.git_runner(repo),
+                journal_path=paths.get("journal") or config_mod.DEPLOY_DIR / "releases.jsonl",
+                context_path=paths.get("context") or config_mod.DEPLOY_DIR / "launch-context.json",
+                web_link=paths.get("web") or Path(os.environ.get(
+                    "CCD_SHARE_DIR", Path.home() / ".local" / "share" / "command-center")) / "web" / "current",
+                **({"ci": paths["ci"]} if "ci" in paths else {}))
+        return self._autodeploy_obj
+
+    def autodeploy_set(self, project, body, actor="jay", developer=False):
+        """PUT /api/release/projects/{project}/policy {on}: Jay with Developer Unlock, commandcenter only. The
+        switch's own audit row is committed inside Switch.turn, before this returns, so before the 200 (CC-128 F2);
+        the generic AuditTrail row written after the response never counts as authority."""
+        if actor != "jay" or not developer:
+            raise ActionError(403, "Developer Unlock required: the auto-deploy policy is Jay's")
+        if self._project(project) is None:
+            raise ActionError(404, f"unknown project {project}")
+        if project != autodeploy_mod.PROJECT:
+            raise ActionError(409, f"auto-deploy is for {autodeploy_mod.PROJECT} only")
+        if not isinstance(body, dict) or set(body) != {"on"} or not isinstance(body["on"], bool):
+            raise ActionError(400, "body must be exactly {\"on\": true or false}")
+        ad = self._autodeploy()
+        if ad is None:
+            raise ActionError(503, "auto-deploy needs the audit trail")
+        try:
+            ad.switch.turn(body["on"])
+        except autodeploy_mod.SwitchError as e:
+            raise ActionError(e.status, e.message)
+        self._event("tasks", "release.auto_deploy", f"auto-deploy is {'on' if body['on'] else 'off'}",
+                    project=autodeploy_mod.PROJECT, data={"on": body["on"]})
+        return self.release_state()
+
+    def _go_live_text(self, project, pending, launch_id=None):
+        text = GO_LIVE_TEMPLATE.format(project=project, approved=", ".join(pending) or "none")
+        if project == autodeploy_mod.PROJECT and self._auto_deploy_on():
+            text += GO_LIVE_AUTO_NOTE
+        if project == autodeploy_mod.PROJECT and launch_id:
+            text += GO_LIVE_LAUNCH_NOTE.format(launch=launch_id)
+        return text
+
+    def _issue_launch_id(self, project):
+        """A new launch ID for this Go Live press (CC-128), or None when ccd has no auto-deploy; a failure to make
+        one raises 503. Not stored
+        yet: _keep_launch_id does that once the coordinator has the text (review P1)."""
+        if project != autodeploy_mod.PROJECT:
+            return None
+        try:
+            ad = self._autodeploy()
+            return ad.issue_launch_id() if ad is not None else None
+        except Exception as e:  # noqa: BLE001
+            # A press that goes out without its ID would record nothing, and an older press's ID would look like the
+            # only one (CC-128): a storage failure, refused before anything is sent. No auto-deploy object at all
+            # (ad is None) is not a failure and still goes out as before.
+            raise ActionError(503, "Go Live could not be recorded, nothing was sent") from e
+
+    def _keep_launch_id(self, project, launch_id):
+        """Store the press's ID BEFORE the message goes out (CC-128 round 3, P1) and return the older press's record
+        (kept in memory for _restore_launch_id). If it cannot be stored the press is refused here, so no press can be
+        delivered without its ID on record and an older press never looks like the only one. Returns (the ID to
+        send, the older record). Only with the auto-deploy policy CONFIRMED off (the switch read, off, nothing invalid) a
+        store failure only drops the ID: the press still goes out and records nothing, which the press count
+        already guarantees. An unreadable or invalid switch refuses like On (503, nothing sent)."""
+        if launch_id is None or project != autodeploy_mod.PROJECT:
+            return None, None
+        try:
+            ad = self._autodeploy()
+            return (launch_id, ad.store_launch_id(launch_id)) if ad is not None else (None, None)
+        except Exception as e:  # noqa: BLE001
+            if self._policy_confirmed_off():
+                return None, None
+            raise ActionError(503, "Go Live could not be recorded, nothing was sent") from e
+
+    def _policy_confirmed_off(self):
+        """True only when the switch was READ and says off with nothing invalid. An unreadable switch (READ_ERROR, an
+        exception) or any other invalid record is not a confirmed Off (CC-128, Codex p3): the press may be On, so
+        its ID must be on record. Unlike _auto_deploy_on, where unreadable stays off."""
+        try:
+            ad = self._autodeploy()
+            if ad is None:
+                return False
+            cur = ad.switch.read()
+            return cur["on"] is False and cur["invalid"] is None
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _restore_launch_id(self, project, launch_id, prior):
+        """The delivery failed after the ID was stored: give the older press its record back. A ccd restart in
+        between loses `prior` and records nothing automatically (the safe side)."""
+        if launch_id is None or project != autodeploy_mod.PROJECT:
+            return
+        try:
+            ad = self._autodeploy()
+            if ad is not None:
+                ad.abandon_launch_id(launch_id, prior)
+        except Exception:  # noqa: BLE001 — the older press then records nothing; Jay records by hand
+            pass
+
+    def _auto_deploy_on(self):
+        try:
+            ad = self._autodeploy()
+            return bool(ad is not None and ad.switch.read()["on"])
+        except Exception:  # noqa: BLE001 — an unreadable switch is off: the manual instructions stand
+            return False
+
+    def _autodeploy_prev_start(self):
+        """(commit, at) of the last daemon.started event, read before this start's own is written."""
+        try:
+            rows = self.store.recent(limit=1, kind="daemon.started")
+        except Exception:  # noqa: BLE001
+            return (None, None)
+        if not rows:
+            return (None, None)
+        c = (rows[0].get("data") or {}).get("commit")
+        return (c if isinstance(c, str) else None, rows[0]["at"] if c else None)
+
+    def _autodeploy_commit(self):
+        if not self.autodeploy_at_start and "git" not in self.autodeploy_paths:
+            return None
+        try:
+            ad = self._autodeploy()
+            return autodeploy_mod.head_commit(ad.git) if ad is not None else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _autodeploy_start(self, commit, prev):
+        """At startup: log the effective state, take the journal cursor, and schedule the one decision. Never stops ccd."""
+        if not self.autodeploy_at_start:
+            return
+        try:
+            ad = self._autodeploy()
+            if ad is None:
+                return
+            ad.chat = self.chat if hasattr(self, "chat") else None
+            auth = ad.begin(commit, prev, _now())
+            log.info(json.dumps({"msg": "auto-deploy policy", "on": auth["on"], "invalid": auth["invalid"],
+                                 "blockers": len(ad.blockers)}))
+            if auth["on"] or auth["invalid"]:
+                self._loops.append(asyncio.create_task(self._autodeploy_task(ad), name="autodeploy_task"))
+        except Exception as e:  # noqa: BLE001
+            log.warning(json.dumps({"msg": "auto-deploy start failed", "error": repr(e)[:200]}))
+
+    async def _autodeploy_task(self, ad):
+        """One decision per process, after the checker's budget plus a margin (monotonic, so a clock jump cannot move
+        it). Git and GitHub reads run off the event loop; everything that touches tasks.db stays on it, and the writes
+        run with no await between the recheck and the ticket."""
+        try:
+            await asyncio.sleep(max(0.0, ad.deadline - ad.mono()))
+            p = ad.prepare()
+            if p.get("done"):
+                return
+            facts = await asyncio.to_thread(ad.check_external, p)
+            ad.write_records(p, facts)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 — a crash here alerts Jay; it never records anything
+            log.warning(json.dumps({"msg": "auto-deploy decision failed", "error": repr(e)[:200]}))
+            ad._notice("The automatic deploy step failed before it recorded anything for release "
+                       f"{str(ad.commit or '')[:12]}. Record its tickets by hand.", "failed")
 
     def release_set(self, what, body, actor="jay", developer=False, project=None):
         """PUT /api/release/window {weekday, time} or /api/release/projects/{project} {live}: Jay with Developer Unlock."""
@@ -2070,6 +2486,12 @@ class Daemon(LeadChat, HqDaemon):
         scope = bool(body.get("scopeChange"))
         pl = self.pipeline
         before = {q["id"]: q for q in self.task_work(key)["questions"]}
+        if via == "messages":
+            # CC-092: a Messages reply answers questions only. A task-check question cancels or keeps a ticket, and
+            # a scope change replans one; neither is decided from a chat reply.
+            scope = False
+            if any(isinstance(a, dict) and (before.get(a.get("id")) or {}).get("purpose") for a in answers):
+                raise ActionError(403, "a task-check question cannot be answered from Messages")
         if answers:
             self._pipeline_result(*self._wrap(pl.answer, key, answers, actor, via), actor=actor)
         # The task check: Jay's answer to a stale proposal. "Cancel it" cancels the ticket (and ends its
@@ -2169,18 +2591,20 @@ class Daemon(LeadChat, HqDaemon):
         why = {"lead-offline": "the lead is not running", "lead-paused": "the project is paused"}.get(d, d or "not delivered")
         return False, f"saved in Messages for the {project} lead, but {why}; it reads them when it runs", "lead"
 
-    def _slack_ticket(self, key, gate):
-        """The checks every Slack approval repeats here, whatever the notifier checked: a gate Slack may close at
-        all (notify.SLACK_GATES, fixed in code), a merge or deploy only while Jay's reply setting is "all" (changed
-        only in CommandCenter with Developer Unlock), and never a client project. Returns the ticket."""
+    def _reply_ticket(self, key, gate, via="slack"):
+        """Repeat the channel's fixed gate and project restrictions independently of the notifier."""
         from . import notify as notify_mod
-        if gate not in notify_mod.SLACK_GATES:
-            raise ActionError(403, f"a {gate} gate is approved in CommandCenter, not from Slack")
+        gates = (notify_mod.PLAN_GATES | notify_mod.LOW_RISK_GATES if via == "messages"
+                 else notify_mod.SLACK_GATES)
+        if gate not in gates:
+            raise ActionError(403, f"a {gate} gate is approved in CommandCenter")
         if gate in notify_mod.SHIP_GATES and (self.notifier is None or self.notifier.settings["replyScope"] != "all"):
             raise ActionError(403, f"a {gate} from Slack needs your Slack replies set to Everything in CommandCenter")
         t = self._wrap(self._need_tasks().get, key)
         if self.notifier is None or self.notifier.client(t["project"]):
             raise ActionError(403, "client projects are approved in CommandCenter")
+        if gate in notify_mod.PLAN_GATES and t["project"] in notify_mod.NO_PLAN_REPLY:
+            raise ActionError(403, "this project's plans are approved in CommandCenter")
         return t
 
     async def slack_confirm(self, key, gate, plan_hash=None):
@@ -2193,9 +2617,16 @@ class Daemon(LeadChat, HqDaemon):
             raise ActionError(403, "a merge from Slack goes through the Merge path, not a bare gate approval")
         if gate in notify_mod.PLAN_GATES and not plan_hash:
             raise ActionError(403, "a plan is approved from Slack only as the DM showed it")
-        self._slack_ticket(key, gate)
-        self._pipeline_result(*self._wrap(self.pipeline.confirm, key, gate, "jay", "slack",
-                                          plan_digest_seen=plan_hash if gate in notify_mod.PLAN_GATES else None),
+        return await self._confirm_reply(key, gate, "slack", plan_hash)
+
+    async def messages_confirm(self, key, gate, plan_hash=None):
+        """Close a gate matched to Jay's proven Messages send."""
+        return await self._confirm_reply(key, gate, "messages", plan_hash)
+
+    async def _confirm_reply(self, key, gate, via, plan_hash):
+        self._reply_ticket(key, gate, via)
+        self._pipeline_result(*self._wrap(self.pipeline.confirm, key, gate, "jay", via,
+                                          plan_digest_seen=plan_hash if gate == "plan" else None),
                               actor="jay")
         work = self.task_work(key)
         text = self._nudge_text(work["key"], "confirm", {"gate": gate}, work)
@@ -2211,7 +2642,7 @@ class Daemon(LeadChat, HqDaemon):
         (notify.allows: UNBLOCK_PROJECTS, or replyScope), and never a client project."""
         if op not in ("rework", "replan"):
             raise ActionError(403, f"{op} is not a Slack unblock step")
-        t = self._slack_ticket(key, "failure")
+        t = self._reply_ticket(key, "failure")
         if not self.notifier.allows("failure", t["project"]):
             raise ActionError(403, "blockers in this project are cleared in CommandCenter")
         w = self.task_work(key)
@@ -2321,13 +2752,13 @@ class Daemon(LeadChat, HqDaemon):
     async def slack_merge(self, key, head):
         """Jay's "merge" reply to a Ready-to-merge DM: exactly what the Merge button does for that one ticket, at the
         head the DM showed (act_merge refuses it if the head, the review, CI or another gate moved)."""
-        t = self._slack_ticket(key, "merge")
+        t = self._reply_ticket(key, "merge")
         return await self.act_merge(t["project"], [{"key": t["key"], "head": head}], actor="jay", via="slack")
 
     async def slack_deploy(self, key, plan_hash):
         """Jay's "deploy" reply to a deploy plan in his DM: the confirmation a Slack-approved deploy waits for. Bound to
         the plan that DM showed; the task session is told to deploy by it (SLACK_DEPLOY_GO_TEMPLATE)."""
-        t = self._slack_ticket(key, "deploy")
+        t = self._reply_ticket(key, "deploy")
         self._pipeline_result(*self._wrap(self.pipeline.deploy_go, t["key"], "jay", "slack", plan_hash), actor="jay")
         work = self.task_work(t["key"])
         delivered, reason = await self._nudge_task(work["key"], SLACK_DEPLOY_GO_TEMPLATE.format(key=work["key"]))
@@ -2464,6 +2895,8 @@ class Daemon(LeadChat, HqDaemon):
                                                       "pipeline.auto_merge_failed", "pipeline.base_changed") else "info")
         if events:
             self._record_soon(ticket["key"])
+            if any(k == "pipeline.questions" for k, _t, _d in events):
+                self._questions_to_messages(ticket)
             self._shadow_record(ticket, events)
             self._ledger_record(ticket, events)
             self._audit_system(ticket, events)
@@ -2826,6 +3259,8 @@ class Daemon(LeadChat, HqDaemon):
             return
         try:
             for kind, text, _data in events:
+                if kind == "pipeline.auto_deployed":
+                    continue      # CC-128 F5: already written inside the ticket's own transaction
                 self.audit.record(actor="system:ccd", verified=True, via="system", method="EVENT", path=str(kind),
                                   status=0, project=ticket.get("project"), ref=ticket.get("key"), summary=text,
                                   profile_hash=getattr(self.policy, "fingerprint", None))
@@ -2976,7 +3411,92 @@ class Daemon(LeadChat, HqDaemon):
         row = self.tasks.latest_budget_change("settings") if db is not None else None
         return row["body"] if row else None
 
-    def budget_week_state(self, now=None):
+    def budget_lines(self, project, now=None):
+        if not self.budget_holds_on:
+            return []
+        return [line for line in self.budget_week_state(now)["lines"]
+                if line["holdLevel"] and (line["scope"] == "account" or line["key"] == project)]
+
+    def budget_level(self, project, now=None):
+        return max((line["holdLevel"] for line in self.budget_lines(project, now)), default=0)
+
+    def _reminder_hold(self, project, now=None):
+        try:
+            return self.budget_level(project, now)
+        except Exception as e:  # CC-086: a failed read must not send a reminder or stop the loop.
+            log.warning("budget hold read failed for %s: %s", project, repr(e)[:160])
+            return None
+
+    def budget_gate(self, op, project, ticket, actor, model=None, fields=None):
+        if actor == "jay" or not self.budget_holds_on:
+            return
+        fields = fields or {}
+        # CC-086: a legacy status edit can start work without going through the pipeline.
+        starts_work = (op == "edit" and fields.get("status") in workmode_mod.STARTED
+                       and ticket.get("status") not in workmode_mod.STARTED)
+        if op in ("edit", "criteria") and not starts_work:
+            # Most edits are result steps. Read the budget only for a possible priority or exemption change.
+            if not fields.keys() & {"priority", "type", "labels", "flags", "needs_jay"}:
+                return
+        lines = self.budget_lines(project)
+        if not lines:
+            return
+        line = max(lines, key=lambda item: item["holdLevel"])
+        level = line["holdLevel"]
+        priorities = workmode_mod.PRIORITY_RANK
+        labels = fields.get("labels")
+        flags = fields.get("flags")
+        raises_priority = priorities.get(str(fields.get("priority")), 4) < priorities.get(ticket.get("priority"), 4)
+        adds_exemption = (
+            (fields.get("type") == "SECURITY" and ticket.get("type") != "SECURITY")
+            or (isinstance(labels, list) and any(isinstance(label, str) and label in workmode_mod.EXEMPT_LABELS
+                and label not in (ticket.get("labels") or ()) for label in labels))
+            or ("needs_jay" not in (ticket.get("flags") or ()) and
+                (fields.get("needs_jay") if "needs_jay" in fields else
+                 isinstance(flags, dict) and flags.get("needs_jay")))
+        )
+        # CC-086: intake requires an initial priority even for tickets already exempt from holds.
+        initial_intake = op == "intake" and ticket.get("priority") == "NO_PRIORITY"
+        if op == "create" or adds_exemption:
+            allowed = False
+        elif workmode_mod.budget_exempt(ticket) and (initial_intake or not raises_priority):
+            allowed = True
+        elif raises_priority:
+            allowed = False
+        elif level >= 95 and (starts_work or op in ("intake", "start")):
+            allowed = False
+        elif op in ("edit", "criteria") and not starts_work:
+            allowed = True
+        else:
+            allowed = workmode_mod.budget_movable(ticket, level)
+            if allowed and op == "role" and isinstance(model, str):
+                model = model.lower().strip()
+                if model.startswith("fable"):
+                    allowed = False
+                elif model.startswith("opus"):
+                    size = self.pipeline.flow_of(ticket["key"], ticket)[0]["size"]
+                    allowed = size == "risky" or "needs_jay" in (ticket.get("flags") or ())
+        if not allowed:
+            raise ActionError(409, f"Budget hold (Estimate): {line['name']} at {level}% this week. "
+                                   "Jay can release it on Budgets.")
+
+    def budget_press(self, op, project, over_budget_ok, *, lines=None):
+        if lines is None:
+            lines = self.budget_lines(project)
+        if not lines:
+            return None
+        if over_budget_ok is not True:
+            # Messages already renders period and pct; the weekly report uses spentUsd for assessed spend.
+            return {"ok": False, "needsApproval": True, "overBudget": [
+                        dict(line, period="week", assessedUsd=line["spentUsd"]) for line in lines],
+                    "error": "Estimate: this press is over the weekly budget. Agents remain held on LOW and "
+                             "MEDIUM work and night-shift reminders stay off. See Release on Budgets.",
+                    "releasePath": "#/budgets"}
+        self._event("budget", "budget.over_budget_press", f"Jay approved {op} over budget",
+                    project=project, severity="warn", data={"operation": op, "count": len(lines)})
+        return None
+
+    def budget_week_state(self, now=None, *, include_holds=True):
         """The weekly budget for /api/usage: lines with levels, the settings, who last saved them. Works with the
         onboarding groundwork off. Every dollar figure is an estimate and says so."""
         now = time.time() if now is None else now
@@ -2984,6 +3504,7 @@ class Daemon(LeadChat, HqDaemon):
         apps = self._budget_apps()
         if db is None:
             return {"enabled": False, "lines": [], "apps": [], "currency": "USD", "estimate": True,
+                    "holds": {"on": self.budget_holds_on},
                     "note": budgets_mod.ESTIMATE}
         row = self.tasks.latest_budget_change("settings")
         settings = row["body"] if row else None
@@ -2991,11 +3512,39 @@ class Daemon(LeadChat, HqDaemon):
         if settings is not None:
             # CC-064: a paused app owns no share, even if it was paused after the save (its line reads "no budget").
             settings = dict(settings, shares={a: 0 if registry.paused(a) else settings["shares"].get(a, 0) for a in apps})
-        out = budgets_mod.week_report(db, now, settings, apps, meter_at=self.meter_read_at, names=apps)
+        releases = None
+        if settings is not None and include_holds and self.budget_holds_on:
+            releases = self.tasks.budget_releases(budgets_mod.week_key(now, settings.get("week")))
+        out = budgets_mod.week_report(db, now, settings, apps, meter_at=self.meter_read_at, names=apps,
+                                      releases=releases)
+        out["holds"] = {"on": self.budget_holds_on}
+        if releases is None:
+            for line in out["lines"]:
+                line.update(holdLevel=0, release=None)
         out["apps"] = [{"key": k, "name": n, "paused": bool(registry.paused(k))} for k, n in apps.items()]
         out["defaultWeek"] = dict(budgets_mod.DEFAULT_WEEK)
         out["changedAt"], out["changedBy"] = (row["at"], row["actor"]) if row else (None, None)
         return out
+
+    def budget_release(self, body, actor="jay", developer=False):
+        if actor != "jay" or not developer:
+            raise ActionError(403, "Developer Unlock required: the budget is Jay's")
+        ts = self._need_tasks()
+        try:
+            release = budgets_mod.clean_release(body)
+        except budgets_mod.BudgetError as e:
+            raise ActionError(400, str(e))
+        now = time.time()
+        state = self.budget_week_state(now)
+        if release["week"] != (state.get("weekKey") or budgets_mod.week_key(now)):
+            raise ActionError(400, "release must name the current budget week")
+        line = next((line for line in state["lines"] if
+                     (line["scope"], line["key"]) == (release["scope"], release["key"])), None)
+        if not line or not line["holdLevel"]:
+            raise ActionError(409, "Estimate: this line has no hold to release on Budgets")
+        ts.add_budget_change(actor, "hq", "release", release)
+        self._event("budget", "budget.release", "weekly budget release saved", data=release)
+        return {"ok": True, "budgetWeek": self.budget_week_state(now)}
 
     def budget_settings_set(self, body, actor="jay", developer=False):
         """POST /api/budgets/week {weekUsd, weekTokens?, shares, week?}: Jay with Developer Unlock saves the
@@ -3033,7 +3582,7 @@ class Daemon(LeadChat, HqDaemon):
                 return posted
             for k, o in list(self._budget_owed.items()):   # what an earlier tick posted but could not write yet
                 self._budget_settle(k, o)
-            state = self.budget_week_state(now)
+            state = self.budget_week_state(now, include_holds=False)
             if state["stale"]:
                 return posted
             for line in state["lines"]:
@@ -3094,7 +3643,8 @@ class Daemon(LeadChat, HqDaemon):
         budgets = self._profile_budgets()
         return dict(self.meter.summary(days, budgets), available=True, budgetWeek=self.budget_week_state(),
                     note="Estimate at Anthropic list prices; subscription plans are not billed per token. "
-                         "Codex usage is counted in tokens only. Budgets are shown, not enforced.")
+                         "Codex usage is counted in tokens only. " +
+                         ("Weekly budget holds are on." if self.budget_holds_on else "Budgets are shown, not enforced."))
 
     def _ledger_start(self):
         """At start: Jay's policy decisions become Decision records; every open gate gets its pending Approval."""
@@ -3158,6 +3708,9 @@ class Daemon(LeadChat, HqDaemon):
         return self._with_work([ticket])[0]
 
     def task_link(self, key, body, actor="jay"):
+        provider = str(body.get("provider") or "github")
+        if provider == "messages":
+            raise ActionError(400, "Message request links are recorded only when filing the request.")
         kind = str(body.get("kind") or "pr")
         # CC-073: a kind=pr link (add or remove) decides which PR moves, reviews or merges an unpinned ticket
         # (_ticket_prs, _ticket_automation), so only the lead or Jay may write one; the lead pins with
@@ -3167,7 +3720,7 @@ class Daemon(LeadChat, HqDaemon):
         if kind == "pr" and actor not in pipeline_mod.LEADS:
             raise ActionError(403, "a PR link is the lead's or Jay's: the lead pins it "
                                    "(pipeline_cli link KEY --pr owner/repo#N)")
-        ticket, changed = self._wrap(self._need_tasks().link, key, str(body.get("provider") or "github"),
+        ticket, changed = self._wrap(self._need_tasks().link, key, provider,
                                      kind, body.get("ref"), body.get("url"),
                                      body.get("title"), actor, None, bool(body.get("remove")))
         if changed:
@@ -3310,7 +3863,7 @@ class Daemon(LeadChat, HqDaemon):
                         if fresh:
                             self._base_alert(pins[ref.lower()], ref, m.get("baseRefName"), "after_merge")  # CC-110
                             self._pipeline_result(*self.pipeline.pin_merged(
-                                pins[ref.lower()], ref, m.get("headRefOid"), (m.get("mergeCommit") or {}).get("oid")))
+                                pins[ref.lower()], ref, m.get("headRefOid"), self._commit_oid(m)))
                         continue
                     base = m.get("baseRefName")
                     if base != target:
@@ -3338,9 +3891,12 @@ class Daemon(LeadChat, HqDaemon):
                         if self.tasks.moved_by(k, "VERIFYING", why) or (
                                 self.pipeline.participating(k) and self.pipeline.merged_pr(k) == ref):
                             continue
+                        # CC-117: read the commit id before the move: a mergeCommit that is not an object raised after
+                        # the ticket was in VERIFYING, leaving that merge with no allowedBy record.
+                        sha = self._commit_oid(m)
                         self._auto(k, ("IN_REVIEW", "READY_TO_MERGE"), "VERIFYING", why)
                         if self.pipeline.participating(k):
-                            self._pipeline_result(*self.pipeline.merged(k, ref, ((m.get("mergeCommit") or {}).get("oid"))))
+                            self._pipeline_result(*self.pipeline.merged(k, ref, sha, head=m.get("headRefOid")))
                 except Exception as e:  # noqa: BLE001
                     log.warning(json.dumps({"msg": "ticket automation skipped a merge", "error": repr(e)[:200]}))
         # Repositories only a pin points at (jay-dev): pinned refs only, never key-led, independent of any project's
@@ -3365,9 +3921,15 @@ class Daemon(LeadChat, HqDaemon):
                     if ref.lower() in pins:
                         self._base_alert(pins[ref.lower()], ref, m.get("baseRefName"), "after_merge")  # CC-110
                         self._pipeline_result(*self.pipeline.pin_merged(
-                            pins[ref.lower()], ref, m.get("headRefOid"), (m.get("mergeCommit") or {}).get("oid")))
+                            pins[ref.lower()], ref, m.get("headRefOid"), self._commit_oid(m)))
                 except Exception as e:  # noqa: BLE001
                     log.warning(json.dumps({"msg": "ticket automation skipped a pinned merge", "error": repr(e)[:200]}))
+
+    @staticmethod
+    def _commit_oid(m):
+        """CC-117: the merge commit id of a polled merged node; anything that is not an object counts as no id."""
+        c = m.get("mergeCommit")
+        return c.get("oid") if isinstance(c, dict) else None
 
     def _base_alert(self, owner, pr_ref, base, stage):
         """CC-110: a delivery PR (approved or pinned) whose base is not the project branch. Called only from the GitHub
@@ -3925,7 +4487,7 @@ class Daemon(LeadChat, HqDaemon):
             raise ActionError(502, f"herdr refused: {e}")
         return name
 
-    async def act_night_shift(self, project, actor="jay", developer=False, copy=False):
+    async def act_night_shift(self, project, actor="jay", developer=False, copy=False, over_budget_ok=False):
         """Night shift: the project's idle coordinator works its open tasks under the pipeline until morning —
         plan, implement, review, merge where no gate is open, verify; never deploy (skills/night-shift/SKILL.md). Jay with
         Developer Unlock. With copy, nothing is sent: the message comes back to paste by hand."""
@@ -3938,12 +4500,15 @@ class Daemon(LeadChat, HqDaemon):
         text = night_shift_text(project)
         if copy:
             return {"ok": True, "project": project, "coordinator": None, "text": text}
+        approval = self.budget_press("night shift", project, over_budget_ok)
+        if approval:
+            return approval
         name = await self._to_coordinator(project, "night-shift", text, {})
         if self.night is not None:
             self.night.start(project)
         return {"ok": True, "project": project, "coordinator": name}
 
-    async def act_ui_test(self, project, actor="jay", developer=False, copy=False):
+    async def act_ui_test(self, project, actor="jay", developer=False, copy=False, over_budget_ok=False):
         """A UI test run, when Jay asks: the project's idle coordinator tests the UI features merged since its last
         run with Playwright, keeps the tests, and reports findings for Jay to decide (skills/ui-test/SKILL.md)."""
         if actor != "jay" or not developer:
@@ -3955,6 +4520,9 @@ class Daemon(LeadChat, HqDaemon):
         text = ui_test_text(project)
         if copy:
             return {"ok": True, "project": project, "coordinator": None, "text": text}
+        approval = self.budget_press("UI test", project, over_budget_ok)
+        if approval:
+            return approval
         name = await self._to_coordinator(project, "ui-test", text, {})
         return {"ok": True, "project": project, "coordinator": name}
 
@@ -3987,7 +4555,10 @@ class Daemon(LeadChat, HqDaemon):
                     f = self.pipeline._flow(tid)
                     uc = f.get("userCheck") or {}
                     if uc:
-                        owed = flow_mod.user_check_owed(f, head=uc.get("head"))
+                        # CC-104: the label's UI requirement counts here too, so QC agrees with the guards.
+                        tickets = getattr(self.pipeline, "ts", None)
+                        owed = flow_mod.user_check_owed(f, head=uc.get("head"),
+                                                        ui=bool(tickets and pipeline_mod.policy(tickets.get(key)).get("ui")))
                         checks[key] = {"by": uc.get("by"), "head": uc.get("head"), "owed": owed}
             shots = {}
             for key, ref in db.execute(
@@ -4172,13 +4743,17 @@ class Daemon(LeadChat, HqDaemon):
         """Why a Ready to Merge ticket's user check does not count, with the way out, or None (CC-116: the one rule,
         flow.user_check_owed, behind merge_batch, act_merge and Slack's merge)."""
         f = {"userCheck": w.get("userCheck"), "criteria": w.get("criteria"), "requirements": w.get("requirements")}
-        code = flow_mod.user_check_owed(f, tuple(w["flow"]["route"]), head=w["review"].get("head"))
+        code = flow_mod.user_check_owed(f, tuple(w["flow"]["route"]), head=w["review"].get("head"),
+                                        ui=bool(pipeline_mod.policy(t).get("ui")))
         if not code:
             return None
         way = ("the lead has no criteria to pass: it replans the ticket (pipeline_cli replan) and adds one"
                if not w.get("criteria") else
                "the lead runs rework and a new commit is checked again, or Jay moves it to In Review in HQ, or drops "
                "the label that put a user check on its route")
+        if code in ("proof", "observations"):
+            # CC-104 c8: proof owed. The row stays where it is, with its history; the way back is the one above.
+            way = "proof owed: " + way
         return f"{flow_mod.OWED[code]}; {way}"
 
     def merge_batch(self, project, keys=None):
@@ -4323,44 +4898,99 @@ class Daemon(LeadChat, HqDaemon):
                 isinstance(k, str) and re.fullmatch(r"[A-Za-z]{1,8}-\d{1,6}", k) for k in keys):
             raise ActionError(400, "keys must be the list of ticket keys the confirm box showed")
         shown = [k.upper() for k in dict.fromkeys(keys)]
+        # CC-128: the 30-minute guard only counts once a press is delivered (went_live), so two overlapping presses
+        # could both pass it and the second replace the first's launch ID. One press per project at a time; a second
+        # one is refused at once (never queued: a hung delivery must not hold later presses). No await sits between
+        # locked() and the acquire, so two presses cannot both get in.
+        lock = self._go_live_locks.setdefault(project, asyncio.Lock())
+        if lock.locked():
+            raise ActionError(409, "Go Live is already being sent")
+        async with lock:
+            return await self._go_live_locked(project, actor, shown)
+
+    async def _go_live_locked(self, project, actor, shown):
         blocked = self._go_live_blocked(project)
         if blocked:
             raise ActionError(409, blocked)
         # Approve only what Jay saw AND is still open: a gate that opened after the page loaded stays open for him.
         open_now = [a["key"] for a in self.go_live_review(project)["approves"]]
         pending = [k for k in shown if k in open_now]
-        skipped = [{"key": k, "reason": "its live-deploy gate is no longer open"} for k in shown if k not in open_now]
-        text = GO_LIVE_TEMPLATE.format(project=project, approved=", ".join(pending) or "none")
+        try:
+            pulled = releasemail.pulled(self.store, project)
+        except Exception as e:  # noqa: BLE001 — unreadable pulls: nothing approved, nothing sent (CC-128, Codex p3)
+            raise ActionError(503, "Go Live could not run: the Slack pulls could not be read, nothing was sent") from e
+        skipped = [{"key": k, "reason": releasemail.PULL_REASON if k in pulled
+                    else "its live-deploy gate is no longer open"} for k in shown if k not in open_now]
+        # CC-128 x CC-088 order: the pull checks above run first, so a press they stop stores no launch ID and
+        # replaces no older one. The ID is only made here; it is stored right before the message, below.
+        launch_id = self._issue_launch_id(project)
         self._broker("go_live.approve", project, ("Go Live: " + (", ".join(pending) or "none"))[:200])
         # The coordinator must be reachable before anything is approved: no approval without the message. Every
         # check that can refuse (409) runs before it; after it, a ticket that cannot be approved (its gate moved
         # since the page loaded) is reported in `errors` and never undoes the others.
-        name = await self._to_coordinator(project, "go-live", text, {"approved": pending})
-        approved, errors = [], []
-        for key in pending:
+        # CC-088: no Slack pull from here until went_live (ReleaseMail.pull refuses it while any press runs: a counter,
+        # so an overlapping press cannot clear another's hold), so the message's list of
+        # approved tickets stays true (Codex round 1). Nothing awaits between the check above and this line.
+        self.going_live += 1
+        try:
+            # CC-128: before the message, with the hold on, so the stored set of merged tickets is taken at the same
+            # point as before. With the policy on a store failure sends nothing (503; the finally below gives the
+            # counter back); only a CONFIRMED off sends the press without an ID (security read L3, Codex p3).
+            launch_id, prior = self._keep_launch_id(project, launch_id)
             try:
-                self._pipeline_result(*self._wrap(self.pipeline.confirm, key, "deploy", actor, "go-live"), actor=actor)
-                approved.append(key)
-            except Exception as e:  # noqa: BLE001 — one ticket must not stop the others
-                errors.append({"key": key, "error": str(e)[:160]})
-        if self.night is not None:
-            self.night.went_live(project, approved)
+                # Inside the restore: a text that cannot be built must not leave this ID replacing the older press's.
+                text = self._go_live_text(project, pending, launch_id)
+                name = await self._to_coordinator(project, "go-live", text, {"approved": pending})
+            except BaseException:
+                self._restore_launch_id(project, launch_id, prior)   # a press that failed left the earlier ID valid
+                raise
+            approved, errors = [], []
+            for key in pending:
+                # Defense in depth (tech review A4): pulls are read again right before each approval.
+                try:
+                    held = key in releasemail.pulled(self.store, project)
+                    reason = releasemail.PULL_REASON
+                except Exception:  # noqa: BLE001 — unreadable counts as pulled: not approved, its gate stays open
+                    held, reason = True, "the Slack pulls could not be read, so it was not approved"
+                if held:
+                    skipped.append({"key": key, "reason": reason})
+                    continue
+                try:
+                    self._pipeline_result(*self._wrap(self.pipeline.confirm, key, "deploy", actor, "go-live"),
+                                          actor=actor)
+                    approved.append(key)
+                except Exception as e:  # noqa: BLE001 — one ticket must not stop the others
+                    errors.append({"key": key, "error": str(e)[:160]})
+            if self.night is not None:
+                self.night.went_live(project, approved)
+        finally:
+            self.going_live -= 1
         return {"ok": True, "project": project, "coordinator": name, "approved": approved, "skipped": skipped,
                 "errors": errors}
 
     def go_live_review(self, project):
         """What Go Live would approve in `project` (tickets whose live-deploy gate is open), and what Jay should
         look at first: tickets merged into main (VERIFYING) that are not verified, or still wait for a UI review.
-        Go Live prepares the deploy of main as it is, so those ride along."""
+        Go Live prepares the deploy of main as it is, so those ride along. An item Jay pulled from the release by
+        Slack (CC-088) is never approved: it is a warning, because its code still ships until reverted."""
         out = {"approves": [], "warnings": []}
         if self.tasks is None or self.pipeline is None:
             return out
         open_ = sorted((t for t in self.tasks.list(project=project) if t["status"] not in tasks_mod.CLOSED),
                        key=lambda t: t["number"])
         marks = self.pipeline.compact(t["id"] for t in open_)
+        try:
+            pulled = releasemail.pulled(self.store, project)
+        except Exception:  # noqa: BLE001 — the HQ page must not break: approve nothing and say why
+            out["warnings"].append({"key": "Slack", "title": "Slack pulls",
+                                    "reason": "the Slack pulls could not be read: nothing can be approved until they can"})
+            return out
         for t in open_:
             m = marks.get(t["id"]) or {}
             row = {"key": t["key"], "title": CONTROL_RE.sub(" ", str(t["title"])).strip()[:100]}
+            if t["key"] in pulled:
+                out["warnings"].append(dict(row, reason=releasemail.PULL_REASON))
+                continue
             if m.get("gate") == "deploy":
                 out["approves"].append(row)
             if t["status"] == "VERIFYING":
@@ -4397,7 +5027,7 @@ class Daemon(LeadChat, HqDaemon):
                 return f"the last Go Live for {project} is unfinished: {key} is approved but not recorded deployed yet"
         return None
 
-    async def act_task_check(self, project, actor="jay", developer=False, copy=False):
+    async def act_task_check(self, project, actor="jay", developer=False, copy=False, over_budget_ok=False):
         """Ask the project's coordinator Claude to check its open tasks against the repo (TASK_CHECK_TEMPLATE).
         Jay with Developer Unlock (it types into Claude). Never into a busy or blocked coordinator. With copy,
         nothing is sent: the message comes back for Jay to paste into any Claude in that repo."""
@@ -4412,10 +5042,13 @@ class Daemon(LeadChat, HqDaemon):
             text, n = self.task_check_text(project)
             return {"ok": True, "project": project, "coordinator": None, "openTasks": n, "text": text}
         text, n = self.task_check_text(project)
+        approval = self.budget_press("task check", project, over_budget_ok)
+        if approval:
+            return approval
         name = await self._to_coordinator(project, "task-check", text, {"count": n})
         return {"ok": True, "project": project, "coordinator": name, "openTasks": n}
 
-    async def act_dispatch(self, project, task, verb, note=""):
+    async def act_dispatch(self, project, task, verb, note="", actor="jay", over_budget_ok=False):
         """Send one task to a coordinator, under the dispatch skill's rules.
 
         Coordinators only (lanes are the coordinator's call), canonical name
@@ -4440,6 +5073,14 @@ class Daemon(LeadChat, HqDaemon):
             raise ActionError(409, f"{task} belongs to another project")
         if not isinstance(note, str) or not NOTE_RE.match(note):
             raise ActionError(400, "note must be printable, one line, at most 500 characters")
+        # CC-086 R1: stopping work must remain possible during a hold for both Jay and agents.
+        if verb != "stop":
+            if actor == "jay":
+                approval = self.budget_press("dispatch", project, over_budget_ok)
+                if approval:
+                    return approval
+            else:
+                self.budget_gate("dispatch", project, self.tasks.get(task) if is_ticket else {}, actor)
         self._throttle(f"dispatch:{project}", 5.0)
         name = coordinators.canonical(proj)
         # The one resolver decides which Claude is the coordinator (a session binding, not a name).

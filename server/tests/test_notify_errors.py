@@ -250,8 +250,8 @@ class Sites1to4(Base):
                     self._socket(err, where)
                     self.assertRecorded(logs, f"{what}: {line}")
                     self.assertClean(logs)
-        # the guard sits inside the connection, so the loop itself stays up
-        self.assertEqual(self.n.status["socket"], "connected")
+        # The reply guard leaves the loop up, but this fake socket has now closed.
+        self.assertEqual(self.n.public()["status"]["socket"], "reconnecting")
 
 
 class Site5Files(Base):
@@ -387,6 +387,14 @@ class Site6SlackCodes(Base):
         with self.assertRaises(notify.SlackError) as c:
             w.post("CCC", "hi")
         self.assertEqual(str(c.exception), "chat.postMessage: failed")
+
+    def test_an_unreadable_answer_is_uncertain_because_the_post_may_have_happened(self):
+        # A JSON list is readable JSON but not an answer; Slack may have acted, so the caller must not blindly retry.
+        w, _ = web(**{"chat.postMessage": Resp(["not", "a", "dict"])})
+        with self.assertRaises(notify.SlackError) as c:
+            w.post("CCC", "hi")
+        self.assertEqual(str(c.exception), "chat.postMessage: unreadable answer")
+        self.assertTrue(c.exception.uncertain)
 
     def test_every_code_file_list_reads_is_in_the_set_and_a_post_records_the_unknown_line(self):
         self.assertTrue({"missing_scope", "not_allowed_token_type"} <= notify.SLACK_CODES)
@@ -1484,6 +1492,7 @@ FAIL_LINES = {
     ("releasemail.py", "f'{p}: {type(e).__name__}'"),
     ("releasemail.py", "f'{p}: {error}'"),
     ("releasemail.py", "f'{p}: {e.what}'"),
+    ("releasemail.py", "f'{p}: correction: {e.what}'"),
     ("releasemail.py", "error"),
     ("releasemail.py", "e.what"),
 }

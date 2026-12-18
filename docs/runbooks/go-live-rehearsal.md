@@ -20,7 +20,18 @@ clone at a **rehearsal remote** whose `main` is the commit under test (step 2).
    into it, then `ln -s /var/tmp/<name>/venv /var/tmp/<name>/clone/server/.venv` (go-live runs
    `server/.venv/bin/python` and `pip install -r`). **Never link the live `server/.venv`**: go-live would change the
    packages the live ccd runs with.
-4. **A throwaway HOME and data**: `HOME=/var/tmp/<name>/home`, `CCD_DATA_DIR=/var/tmp/<name>/data` (a copy of tasks.db).
+4. **A throwaway HOME and empty database**. Replace `<name>` with the same new rehearsal directory from steps 1–3.
+   Both subdirectories must be new. If `mkdir` fails, stop and choose a fresh rehearsal directory.
+
+   ```bash
+   rehearsal_root='/var/tmp/<name>'
+   export HOME="$rehearsal_root/home" CCD_DATA_DIR="$rehearsal_root/data"
+   mkdir -m 700 -- "$HOME" "$CCD_DATA_DIR" &&
+     (umask 077; python3 -I -c 'import sqlite3, sys; sqlite3.connect(sys.argv[1]).execute("VACUUM")' "$CCD_DATA_DIR/tasks.db")
+   ```
+
+   This creates an empty SQLite database. The rehearsal ccd initializes its schema in step 8.
+   Never copy the live `tasks.db` or its sidecar files.
 5. **Its own port**: `CCD_PORT=<not 7777>`.
 6. **Its own folders, all absolute** (empty or relative exits 2):
    - `CCD_SHARE_DIR=/var/tmp/<name>/share`

@@ -82,3 +82,20 @@ for (const [w, h] of [[820, 1180], [1024, 768]]) {
     expect(await problems(page, watch)).toEqual([]);
   });
 }
+
+// CC-135: the Classic phone rules (phone.css) are scoped away from the preview.
+test("390px: no Classic navigation button, and Classic's phone rules are not applied", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  for (const r of ["dashboard", "needs", "tasks/SV-056"]) {
+    await open(page, r);
+    await expect(page.getByRole("button", { name: /^(Open|Close) navigation$/ })).toHaveCount(0);
+    expect(await wide(page)).toBe(true);
+    await expect(page.getByRole("navigation", { name: "Tab bar" })).toBeVisible();
+  }
+  // HQ's own pages have no .ny-text, so probe the rule itself: a Needs You line keeps its one-line ellipsis here.
+  const ws = await page.evaluate(() => {
+    const e = document.createElement("span"); e.className = "ny-text trunc"; document.body.append(e);
+    const v = getComputedStyle(e).whiteSpace; e.remove(); return v;
+  });
+  expect(ws).toBe("nowrap");
+});

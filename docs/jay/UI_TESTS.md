@@ -2,9 +2,19 @@
 
 Screens Jay must check. Newest first. Delete a line when it's done.
 
+- [ ] CC-139 · Settings: after a key rotation the switch says it cannot be verified, On works · http://127.0.0.1:7777/#/settings?tab=profiles
+- [ ] CC-140 · Ticket Deployment section: build id, UTC time, no 'waiting for you' · http://127.0.0.1:7777/#/tickets
+- [ ] CC-114 · Settings > Slack: 'Your replies' shows connected or reconnecting · http://127.0.0.1:7777/#/settings
+- [ ] CC-092 · Messages: ticket questions show CommandCenter + Answer; reply (unlocked) answers them · http://127.0.0.1:7777/#/messages
+- [ ] CC-128 · Settings: Automatic deploy records row, Off by default, Unlock to switch · http://127.0.0.1:7777/#/settings?tab=profiles
+- [ ] CC-157 · Go Live dialog scrolls to Approve on a phone, long list · http://127.0.0.1:7777/#/dashboard
+- [ ] CC-088 · Go Live box: pulled item under warnings, not approved · http://127.0.0.1:7777/#/dashboard
+- [ ] CC-082 · Tiers off (CC-156): no Tier row on new tickets; Settings > Policies lists tier2_paths at 375px · http://127.0.0.1:7777/#/tickets
+- [ ] CC-135 · Classic on the iPhone: Menu opens nav; Needs You, ticket fit · http://127.0.0.1:7777/#/dashboard
 - [ ] CC-122 · QC: pass a shipped card, and fail one with a note (a fail goes to the lead once) · http://127.0.0.1:7777/#/qc
 - [ ] CC-085 · Weekly quiet-ticket list in Messages: keys and links, no titles · http://127.0.0.1:7777/#/messages
 - [ ] CC-064 · Budgets: set weekly amount, move sliders, save · http://127.0.0.1:7777/#/budgets
+- [ ] CC-086 · After the budget hold screens ship, check that a confirmed press leaves the weekly hold in place and that Release applies only to the chosen line · http://127.0.0.1:7777/#/budgets
 - [ ] CC-100 · HQ ticket page: edit criteria, Unlock past investigation · http://127.0.0.1:7777/#/tasks/CC-100
 - [ ] CC-103 · After deploy: message each lead in Messages and Slack; each answers · http://127.0.0.1:7777/#/messages
 - [ ] CC-078 · Settings > Notifications: Release email row, off; test email after mail.env · http://127.0.0.1:7777/#/settings?tab=notifications
