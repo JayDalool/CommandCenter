@@ -545,6 +545,10 @@ function Connections() {
 
 /** CC-128: what the policy does, in Jay's words. It records results after a Go Live he pressed; it deploys nothing. */
 function autoDeployHint(project: string, a: AutoDeployState): string {
+  if (a.invalid && a.reason === "signature-mismatch") {
+    // CC-139: ccd cannot tell a record left from a key rotation from a forged one, so it says both and never calls it safe.
+    return `Off. The stored switch record cannot be verified (${a.invalid}). It may be left over from a rotation of the developer key, or forged. If you did not rotate it, open Audit and look at the SWITCH rows before you press On. After a rotation you made, unlock Developer mode with the new key and press On to turn automatic records back on.`;
+  }
   if (a.invalid) return `Off: the stored record is not valid (${a.invalid}). Nothing is recorded automatically until you look at it.`;
   if (!a.available) return "Off: ccd has no developer token to sign with, so it cannot be switched on.";
   return a.on

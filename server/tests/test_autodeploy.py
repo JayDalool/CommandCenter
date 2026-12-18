@@ -65,7 +65,7 @@ class Base(unittest.TestCase):
 
 class SwitchTests(Base):
     def test_default_is_off_with_no_record(self):
-        self.assertEqual(self.switch.read(full=True), {"on": False, "auditId": None, "invalid": None})
+        self.assertEqual(self.switch.read(full=True), {"on": False, "auditId": None, "invalid": None, "reason": None})
 
     def test_on_off_on_writes_signed_rows_and_a_repeat_writes_nothing(self):
         a = self.switch.turn(True)
@@ -241,6 +241,82 @@ class SwitchTests(Base):
         self.assertFalse(self.switch.read(full=True)["on"])                  # the old token no longer reads it
         self.assertFalse(rotated.turn(False)["on"])
         self.assertTrue(rotated.turn(True)["on"])
+
+    def _count(self):
+        return self.ts.db.execute("SELECT COUNT(*) FROM audit_events WHERE method='SWITCH'").fetchone()[0]
+
+    @staticmethod
+    def _rotated():
+        return lambda msg: hmac.new(b"rotated-secret", b"ccd-sign\0" + msg.encode(), hashlib.sha256).hexdigest()
+
+    def test_cc139_one_earlier_key_row_reads_off_signature_mismatch_and_on_appends_one_linked_row(self):
+        # c1: after a rotation the switch reads off, and signing with the new token turns it on again.
+        self.switch.turn(True)
+        first = self.ts.db.execute("SELECT id, summary FROM audit_events WHERE method='SWITCH'").fetchone()
+        rotated = Switch(self.audit, self._rotated())
+        r = rotated.read(full=True)
+        self.assertEqual((r["on"], r["auditId"], r["reason"]), (False, None, "signature-mismatch"))
+        self.assertIn("wrong signature", r["invalid"])
+        self.assertEqual(self._count(), 1)                                   # reading writes nothing
+        now = rotated.turn(True)
+        self.assertEqual((now["on"], now["reason"], now["invalid"]), (True, None, None))
+        self.assertEqual(self._count(), 2)
+        row = self.ts.db.execute("SELECT summary FROM audit_events WHERE method='SWITCH' ORDER BY id DESC LIMIT 1").fetchone()[0]
+        m = autodeploy.SWITCH_RE.fullmatch(row)
+        self.assertEqual((m.group(2), m.group(4)), ("2", rotated._link(*first)))
+        self.assertEqual(rotated.read(full=True)["reason"], None)
+        self.assertEqual(self.ts.db.execute("SELECT id, summary FROM audit_events WHERE method='SWITCH' ORDER BY id").fetchone(), first)
+
+    def test_cc139_a_history_of_earlier_key_rows_reads_wrong_signature_not_out_of_order_and_on_links_to_the_newest(self):
+        # c1/c2: three rows from before a rotation. Before CC-139 the link check came first and this read "out of order".
+        for want in (True, False, True):
+            self.switch.turn(want)
+        old = self.ts.db.execute("SELECT id, summary FROM audit_events WHERE method='SWITCH' ORDER BY id").fetchall()
+        rotated = Switch(self.audit, self._rotated())
+        r = rotated.read(full=True)
+        self.assertEqual((r["on"], r["reason"]), (False, "signature-mismatch"))
+        self.assertIn("wrong signature and link", r["invalid"])
+        self.assertEqual(self._count(), 3)
+        self.assertTrue(rotated.turn(True)["on"])
+        self.assertEqual(self._count(), 4)
+        newest = self.ts.db.execute("SELECT summary FROM audit_events WHERE method='SWITCH' ORDER BY id DESC LIMIT 1").fetchone()[0]
+        m = autodeploy.SWITCH_RE.fullmatch(newest)
+        self.assertEqual((m.group(2), m.group(4)), ("4", rotated._link(*old[2])))
+        self.assertEqual(self.ts.db.execute("SELECT id, summary FROM audit_events WHERE method='SWITCH' ORDER BY id LIMIT 3").fetchall(), old)
+
+    def test_cc139_a_forged_well_formed_row_reads_the_same_as_the_rotation_case_and_is_never_called_safe(self):
+        # c2: ccd cannot tell a forged row from one left over from a rotation; both stay off and are not deleted.
+        at = int(self.clock())
+        self.audit.record(actor="jay", verified=True, via="developer", method="SWITCH", path=autodeploy.SWITCH_PATH, status=200,
+                          summary=f"auto-deploy on seq=1 at={at} prev={'0' * 64} sig={'a' * 64}")
+        r = self.switch.read(full=True)
+        self.assertEqual((r["on"], r["reason"]), (False, "signature-mismatch"))
+        self.assertNotIn("safe", r["invalid"])
+        self.assertEqual(self._count(), 1)
+
+    def test_cc139_a_replay_with_a_verifying_signature_in_the_wrong_place_stays_out_of_order_with_no_reason(self):
+        # The row's own signature verifies with this key but its link does not: a replay, definite, never a mismatch.
+        self.switch.turn(True)
+        self.switch.turn(False)
+        at = int(self.clock())
+        self.audit.record(actor="jay", verified=True, via="developer", method="SWITCH", path=autodeploy.SWITCH_PATH, status=200,
+                          summary=f"auto-deploy on seq=3 at={at} prev={autodeploy.GENESIS} "
+                                  f"sig={sign(Switch.message(3, True, 'jay', at, autodeploy.GENESIS))}")
+        r = self.switch.read(full=True)
+        self.assertEqual((r["on"], r["reason"]), (False, None))
+        self.assertIn("out of order", r["invalid"])
+
+    def test_cc139_every_other_invalid_case_has_no_reason(self):
+        self.assertIsNone(Switch(self.audit, None).read()["reason"])
+        self._plant("auto-deploy on seq=1 at=10 prev=" + "0" * 64 + " sig=" + "f" * 64, actor="x")   # wrong actor
+        self.assertEqual(Switch(self.audit, sign).read(full=True)["reason"], None)
+        self.assertEqual(Switch(None, sign).read()["reason"], None)                                 # unreadable
+        self.ts.db.execute("DROP TRIGGER IF EXISTS audit_events_no_update")
+        for (t,) in self.ts.db.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='audit_events'").fetchall():
+            self.ts.db.execute(f"DROP TRIGGER {t}")
+        self.ts.db.execute("UPDATE audit_events SET path='/edited' WHERE method='SWITCH'")
+        r = self.switch.read(full=True)
+        self.assertEqual((r["invalid"], r["reason"]), ("the audit chain is broken", None))
 
     def test_a_row_removed_from_the_middle_fails_closed(self):
         # CC-128 review L2: each row signs the previous row's signature. Taking a row out (here with the audit
@@ -1995,9 +2071,22 @@ class Flow(Base):
         self.assertEqual(len(self.chat.sent), 1)
         self.assertEqual(self.ad.prepare(), {"done": True})
 
+    def test_cc139_startup_over_a_multi_row_earlier_key_history_posts_the_notice_once_and_records_nothing(self):
+        # c2: rows from before a rotation are shown as unverified at start; nothing is deleted or written.
+        old = Switch(self.audit, lambda m: sign("earlier" + m))
+        for want in (True, False, True):
+            old.turn(want)
+        n = self.ts.db.execute("SELECT COUNT(*) FROM audit_events WHERE method='SWITCH'").fetchone()[0]
+        r = self.start()
+        self.assertEqual((r["on"], r["reason"]), (False, "signature-mismatch"))
+        self.assertEqual(len(self.chat.sent), 1)
+        self.assertIn("docs/runbooks/auto-deploy-policy.md", self.notes())
+        self.assertEqual(self.ad.prepare(), {"done": True})
+        self.assertEqual(self.ts.db.execute("SELECT COUNT(*) FROM audit_events WHERE method='SWITCH'").fetchone()[0], n)
+
     def test_a_stray_switch_row_fails_closed_and_alerts_jay_until_jay_signs_again(self):
-        # CC-128 review: a bad SWITCH row leaves the policy off with Jay told; only Jay's On (a new signed row that
-        # starts a record) brings it back, and the stray row is then history.
+        # CC-128 review: a bad SWITCH row leaves the policy off with Jay told; only Jay's On (the next signed row,
+        # linked to the newest one) brings it back, and the stray row is then history.
         self.audit.record(actor="jay", verified=True, via="developer", method="SWITCH", path="/x", status=200,
                           summary="not a switch row at all")
         r = self.start()
