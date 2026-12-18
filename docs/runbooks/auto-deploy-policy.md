@@ -8,9 +8,9 @@ merges and rolls back nothing. It is off until you turn it on. Rules and limits:
 
 1. HQ, Settings, Live projects and release day.
 2. Unlock Developer mode, then press **On** (or **Off**) on "Automatic deploy records".
-3. The row shows the state ccd read back. If it says the stored record is not valid, it stays off. Pressing On signs a
-   new record (see "A stray or invalid switch record" below); look at the audit rows with method `SWITCH` first if you
-   do not know why it is invalid.
+3. The row shows the state ccd read back. If it says the stored record is not valid, it stays off. Pressing On writes the
+   next row, linked to the newest one (see "A stray or invalid switch record" below); look at the audit rows with
+   method `SWITCH` first if you do not know why it is invalid.
 
 It reads the switch when ccd starts, so turn it on before the Go Live you want recorded, not during it.
 
@@ -39,17 +39,27 @@ writes a new, linked row and nothing is deleted. Until then record each carried 
 ## Rotate the developer token (the switch goes off)
 
 Every switch row is signed with `developer.token` (`~/.config/command-center/developer.token`, 0600). Changing the
-token makes every old row fail its signature, so the stored record is "not valid" and the policy reads **off**. That is
+token makes every old row fail its signature, so the stored record cannot be verified and the policy reads **off**. That is
 deliberate: nothing signed by the old token is believed. It also ends every Developer Unlock session.
 
 1. Rotate the token as you do for any developer.token change and restart ccd. Never paste the token into a ticket,
    chat or log.
-2. At startup ccd posts the "stored switch record is not valid" note in Messages. Automatic records stay off; record
-   each carried ticket by hand with `deployed` until step 3.
+2. At startup ccd posts the "stored switch record is not valid" note in Messages, and Settings shows "The stored switch
+   record cannot be verified". Automatic records stay off; record each carried ticket by hand with `deployed` until
+   step 3.
 3. Jay unlocks Developer mode with the new token and presses **On** (HQ, Settings, Live projects and release day). That
-   writes a new switch row signed with the new token, numbered and linked after the newest row; the old rows stay in the audit trail and
-   read as off history. Nothing is restored or deleted.
+   writes the next switch row, signed with the new token, numbered and linked after the newest row. The earlier rows
+   are kept as they are, unverified; none is edited or deleted, and no database restore is needed.
 4. Check the row shows On. It takes effect for the next ccd start, as always.
+
+## The record cannot be verified and you did not rotate the token
+
+Settings says "It may be left over from a rotation of the developer key, or forged." ccd cannot tell the two apart: the
+newest row is well formed and its signature does not verify with the current token. Do not press On yet.
+
+1. Open Audit in Settings and look at the `SWITCH` rows: who wrote them and when.
+2. Ask the lead to look at them with you. Keep recording each carried ticket by hand with `deployed` meanwhile.
+3. Once you are satisfied, press **On** as above. It writes the next linked row; the rows you looked at are kept.
 
 ## A stray or invalid switch record (fails closed)
 
@@ -58,7 +68,7 @@ row taken out of the middle), or a rotated developer.token (above). ccd fails cl
 is recorded automatically, and a note names this runbook at every start.
 
 Recovery is the same as after a rotation: Jay presses **On** with Developer Unlock, which writes the next row, signed with the current token and linked after the newest row; the
-stray or old rows are then history. **Off** over an invalid record writes a normal signed Off row, linked to the newest row, so it sticks even if the stray row is removed or the old token comes back. Over a broken audit chain Off is refused (409): the record already counts as off, the press could not be saved, and this runbook says what to do. Off over a record ccd could not read at all is refused with a 500 (it is not reported as done); try again. No audit row is ever edited or
+stray or old rows are then history (kept, never edited or deleted). **Off** over an invalid record writes a normal signed Off row, linked to the newest row, so it sticks even if the stray row is removed or the old token comes back. Over a broken audit chain Off is refused (409): the record already counts as off, the press could not be saved, and this runbook says what to do. Off over a record ccd could not read at all is refused with a 500 (it is not reported as done); try again. No audit row is ever edited or
 deleted.
 
 One case is different: if the note says the audit chain is broken, **On** is refused (409) because a new row cannot repair

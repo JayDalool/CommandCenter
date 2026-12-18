@@ -34,7 +34,7 @@ METHOD = "SWITCH"                  # a method ccd's routes never use; the HMAC i
 SWITCH_PATH = "/api/release/projects/commandcenter/policy"
 PRESS_PATH = "/api/jay/go-live"    # Jay's audited Go Live press (daemon.act_go_live, via the generic audit row)
 SWITCH_RE = re.compile(r"auto-deploy (on|off) seq=([1-9][0-9]{0,8}) at=([0-9]{1,12}) prev=([0-9a-f]{64}) sig=([0-9a-f]{64})")
-GENESIS = "0" * 64                 # the prev of a row that starts a record (the first ever, or Jay's re-sign after a rotation)
+GENESIS = "0" * 64                 # the prev of the first row ever; every later row, Jay's re-sign after a rotation included, links to the newest row (CC-139)
 SWITCH_ACTOR = "jay"
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 WEB_RE = re.compile(r"[A-Za-z0-9._-]{1,120}")
@@ -89,20 +89,22 @@ class Switch:
         return int(m.group(2)) if m else 0
 
     def read(self, full=False):
-        """{on, auditId, invalid}. `full` walks the whole audit chain (startup and PUT) so an edit to a row that was
+        """{on, auditId, invalid, reason}. `reason` is "signature-mismatch" when the newest row passes every unkeyed check
+        and its signature does not verify with the current developer.token (CC-139): a row left from before a rotation
+        and a forged row look the same to ccd, so it only says what it saw; it is None for every other case. `full` walks the whole audit chain (startup and PUT) so an edit to a row that was
         valid before is caught; GET /api/release and the per-ticket read inside a write transaction walk only what is
         new.
 
         The state comes only from the NEWEST switch row, and only if it is Jay's, signed with the current token, written
         when it says, numbered exactly one after the row immediately before it, and linked to that row's HMAC. A copy of
         an old row inserted later carries its old number and link, so it cannot match (CC-128 L2, CTO delta on c615b11)."""
-        def off(why):
-            return {"on": False, "auditId": None, "invalid": why}
+        def off(why, reason=None):
+            return {"on": False, "auditId": None, "invalid": why, "reason": reason}
         try:
             rows = self.audit.db.execute("SELECT id, actor, verified, status, summary, at FROM audit_events "
                                          "WHERE method=? ORDER BY id DESC LIMIT 2", (METHOD,)).fetchall()
             if not rows:
-                return {"on": False, "auditId": None, "invalid": None}
+                return {"on": False, "auditId": None, "invalid": None, "reason": None}
             if self.signer is None:
                 return off("ccd has no developer token to check the signature with")
             if not self.audit.verify(full=full)["ok"]:
@@ -114,13 +116,21 @@ class Switch:
                 return off(f"audit row {rid} is not a switch row Jay made")
             state, seq, at, row_prev, sig = m.group(1) == "on", int(m.group(2)), int(m.group(3)), m.group(4), m.group(5)
             want_seq, want_prev = (self.next_seq(before[4]), self._link(before[0], before[4])) if before else (1, GENESIS)
-            if seq != want_seq or not hmac.compare_digest(row_prev, want_prev):
+            if seq != want_seq:
                 return off(f"audit row {rid} is out of order")
-            if abs(float(row_at) - at) > 5:
+            # CC-139: the link is keyed with the current token, so after a rotation every old row fails it too. Checking
+            # it before the signature made a record of two or more earlier-key rows read "out of order". A row whose
+            # own signature verifies but whose link does not is a replay placed elsewhere: that stays definite.
+            link_ok = hmac.compare_digest(row_prev, want_prev)
+            sig_ok = hmac.compare_digest(sig, self.signer(self.message(seq, state, actor, at, row_prev)))
+            timely = abs(float(row_at) - at) <= 5
+            if not link_ok and (sig_ok or not timely):
+                return off(f"audit row {rid} is out of order")
+            if not timely:
                 return off(f"audit row {rid} was not written when it says")
-            if not hmac.compare_digest(sig, self.signer(self.message(seq, state, actor, at, row_prev))):
-                return off(f"audit row {rid} has a wrong signature")
-            return {"on": state, "auditId": rid if state else None, "invalid": None}
+            if not sig_ok:
+                return off(f"audit row {rid} has a wrong signature" + ("" if link_ok else " and link"), "signature-mismatch")
+            return {"on": state, "auditId": rid if state else None, "invalid": None, "reason": None}
         except Exception:  # noqa: BLE001 — an unreadable record is off
             return off(READ_ERROR)
 

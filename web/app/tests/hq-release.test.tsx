@@ -343,6 +343,42 @@ describe("Settings › Operating profiles", () => {
     expect(within(row(main2, "Automatic deploy records")).getByRole("button", { name: "On" })).toBeDisabled();
   });
 
+  it("CC-139: a signature-mismatch record says it may be a rotation or forged, never safe, and On still presses once", async () => {
+    const mk = (on: boolean, extra: Partial<AutoDeployState>): ReleaseState => {
+      const r = rel([]);
+      r.projects.commandcenter = { live: false, autoDeploy: { on, auditId: on ? 9 : null, invalid: null, available: true, ...extra } };
+      return r;
+    };
+    vi.spyOn(app.api, "release").mockResolvedValue(mk(false, { invalid: "audit row 3 has a wrong signature and link", reason: "signature-mismatch" }));
+    const set = vi.spyOn(app.api, "setAutoDeploy").mockResolvedValue(mk(true, { reason: null }));
+    load();
+    const main = await show("#/settings?tab=profiles");
+    const r = row(main, "Automatic deploy records");
+    expect(r).toHaveTextContent("wrong signature and link");
+    expect(r).toHaveTextContent("or forged");
+    expect(r).toHaveTextContent("If you did not rotate");
+    expect(r.textContent).not.toMatch(/safe/i);
+    unlock();
+    const on = within(r).getByRole("button", { name: "On" });
+    expect(on).toBeEnabled();
+    fireEvent.click(on);
+    await settle();
+    expect(set.mock.calls).toEqual([["commandcenter", true]]);
+    const after = row(main, "Automatic deploy records");
+    expect(within(after).getByRole("button", { name: "On" })).toHaveAttribute("aria-pressed", "true");
+    expect(after.textContent).not.toContain("cannot be verified");
+  });
+
+  it("CC-139: an invalid record with no reason keeps the old hint, and a body without reason is treated as none", async () => {
+    const r = rel([]);
+    r.projects.commandcenter = { live: false, autoDeploy: { on: false, auditId: null, invalid: "audit row 2 is out of order", available: true } };
+    vi.spyOn(app.api, "release").mockResolvedValue(r);
+    load();
+    const main = await show("#/settings?tab=profiles");
+    expect(row(main, "Automatic deploy records")).toHaveTextContent("the stored record is not valid (audit row 2 is out of order)");
+    expect(row(main, "Automatic deploy records").textContent).not.toContain("cannot be verified");
+  });
+
   it("CC-128: an older ccd or another project shows no automatic deploy row", async () => {
     vi.spyOn(app.api, "release").mockResolvedValue(rel(["gyst"]));
     load();
