@@ -2563,6 +2563,34 @@ class SurfaceRoute(Base):
         t, _, _ = self.approve(k, self.prf(self.DOCS, head=heads[-1]), heads[-1])
         self.assertEqual(t["status"], "READY_TO_MERGE")
 
+    def test_docs_then_app_then_a_late_docs_poll_changes_nothing(self):
+        # CC-112 c2, the review's case: with the app head named, a late poll of the docs head clears nothing.
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.DOCS, at="2026-12-18T10:00:00Z"))
+        self.pl.sync_pr(k, self.prf(self.APP, head=HEAD2, at="2026-12-18T10:05:00Z"))
+        self.assertIn("userCheck", self.route(k))
+        self.pl.sync_pr(k, self.prf(self.DOCS, at="2026-12-18T10:00:00Z"))
+        self.assertEqual(self.stored_head(k), HEAD2)
+        self.assertIn("userCheck", self.route(k))
+
+    def test_a_poll_for_another_pr_than_the_reviewed_one_changes_nothing(self):
+        # CC-112: the review.pr branch of the guard. The approval and the stored read belong to the reviewed PR.
+        k = self.small_in_review()
+        self.approve(k, self.prf(self.DOCS), HEAD)
+        other = dict(self.prf(self.APP, head=HEAD2), ref="JayDalool/SamVisionAI#0")
+        self.pl.sync_pr(k, other)
+        self.assertEqual(self.ts.get(k)["status"], "READY_TO_MERGE")
+        self.assertEqual(self.stored_head(k), HEAD)
+
+    def test_a_served_file_under_a_tests_path_blocks_the_approval_until_a_check(self):
+        # CC-112 round 4: web/app/public/tests/banner.png is served, so a small docs-labelled PR owes the check.
+        banner = [{"path": "web/app/public/tests/banner.png", "changeType": "ADDED"}]
+        k = self.small_in_review(labels=["docs"])
+        self.pl.sync_pr(k, self.prf(banner))
+        self.assertIn("userCheck", self.route(k))
+        t, _, _ = self.approve(k, self.prf(banner))
+        self.assertNotEqual(t["status"], "READY_TO_MERGE")
+
     def test_a_force_push_back_to_an_earlier_head_takes_that_heads_read(self):
         k = self.small_in_review()
         self.pl.sync_pr(k, self.prf(self.DOCS))

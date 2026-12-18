@@ -259,6 +259,6 @@ PR's complete changed-file list at the head being decided and every file is a do
 `web/`, `public/`, `static/`, `templates/`, `frontend/` or `ui/`, which are served to people) or a test. Anything else owes the check: app code, styles, assets, repo scripts outside `server/`, and the ten modules listed as USER_VISIBLE in server/ccd/flow.py (notify, leadchat, releasemail, chat, hq, daemon, autodeploy, budgets, release_check, pipeline). Other `.py` files directly in `server/`, `server/ccd/` or `server/scripts/` owe no screen check but need their tests and an independent review. A server file outside that list (a server
 change can alter what a person sees; the lead may size the ticket down, never relabel it), a rename or copy (the old
 path is not known), a list that is missing, cut short (over 100 files) or read for another head. A new head is read
-again at the next poll and drops the old check and approval. An unread list is not an exemption: the ticket shows
+again at the next poll and drops the old check and approval. A late poll response (older than the newest one applied for the PR) or one for another PR than the ticket names changes nothing: it does not replace the read and does not clear a check or an approval. An unread list is not an exemption: the ticket shows
 `flow.userCheckWhy` and the next poll retries; the lead waits for it, or puts the `ui` label on the ticket to start the
 check now. ccd stores the read in `ticket_flow.rounds.surface` (no schema change).
