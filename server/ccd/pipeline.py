@@ -926,30 +926,6 @@ class Pipeline:
                 and t["status"] == "RESEARCHING" and fl["waitingOn"] != "jay"
                 and fl["holder"] and fl["holder"]["seat"] == "investigator"]
 
-    def unseated(self, project, exclude=None, now=None):
-        """Finishing first: the project's sized tickets that have waited more than 4 hours in technical review,
-        user check or code review with nobody in that seat, oldest first, as [(key, stage)]."""
-        now = _now() if now is None else now
-        out = []
-        for t, _w, fl, _h in self.in_flight(project):
-            if t["key"] == exclude or fl["size"] is None or fl["stage"] not in flow_mod.REVIEW_STAGES:
-                continue
-            if t["status"] == "BLOCKED" or fl["holder"] or fl["waitingOn"] == "jay":
-                continue
-            since = next((s["at"] for s in fl["stages"] if s["stage"] == fl["stage"]), None)
-            if since is not None and now - since > flow_mod.UNSEATED_AFTER:
-                out.append((since, t["key"], fl["stage"]))
-        return [(k, st) for _at, k, st in sorted(out)]
-
-    LABEL = {"techReview": "technical review", "userCheck": "user check", "codeReview": "code review"}
-
-    def _finish_first(self, t, what):
-        waiting = self.unseated(t["project"], exclude=t["key"])
-        if waiting:
-            k, st = waiting[0]
-            raise TaskError(409, f"{k} has waited more than 4 hours for {self.LABEL[st]} with nobody on it; "
-                                 f"finish that before {what}")
-
     def done_worktrees(self):
         """[(key, project, branch, worktree)] of every DONE ticket that still has a recorded worktree."""
         return self.db.execute(
@@ -1175,10 +1151,6 @@ class Pipeline:
             self._need(t, ("INBOX", "PROPOSED", "RESEARCHING", "READY_TO_IMPLEMENT"), "a plan")
             pol = policy(t)
             f = self._flow(tid)
-            first = not self.db.execute("SELECT 1 FROM ticket_events WHERE ticket_id=? AND kind='pipeline.plan' LIMIT 1",
-                                        (tid,)).fetchone()
-            if first:
-                self._finish_first(t, "planning new work")
             if f["size"] in flow_mod.SIZES:
                 return self._flow_plan(tid, t, w, f, at, plan, pol, model, session)
             # A new plan needs a new approval: Jay approved the plan he saw, not this one. And a ticket
@@ -1271,7 +1243,8 @@ class Pipeline:
             if not isinstance(worktree, str) or not worktree.startswith("/") or len(worktree) > 300 \
                     or not re.match(r"^/[A-Za-z0-9._/-]+$", worktree) or "/../" in worktree + "/":
                 raise TaskError(400, "worktree must be an absolute path")
-            self._finish_first(t, "starting new work")
+            # CC-160 (Jay, Dec 18): a review nobody has taken holds only its own ticket; it shows on the board
+            # and the lead fills the seat. It used to refuse start and first plan for the whole project.
             held = self.held(t["key"])
             if held:
                 refs = ", ".join(sorted({h["ref"] for h in held}))

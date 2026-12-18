@@ -380,9 +380,9 @@ order and state, 403 for the wrong seat, 400 for a bad body):
 | `close` | `agent:coordinator`, `jay` | `{note}` (≤4000) | the closing note. On standard/risky, `verify pass` waits in VERIFYING (`flow.waitingOn: "lead"`) until it; then DONE. Also allowed on a DONE ticket |
 
 Limits (409, one line): there is no cap on how many tickets are in investigate or build at once (Jay, 2026-11-26);
-`start` and a first `plan` are refused while another
-sized ticket of the project has waited more than 4 hours in techReview, userCheck or codeReview with nobody in that seat
-(the refusal names it); two rounds at most at each review stage. Children before parents: a ticket with a parent cannot
+a review nobody has taken holds only its own ticket
+(CC-160): `start` and `plan` on other tickets are not refused, and the wait shows as `flow.waitingOn: "reviewer"` with
+the stage start time in `GET /api/tasks/{key}/work` and `GET /api/flow`; two rounds at most at each review stage. Children before parents: a ticket with a parent cannot
 be a parent; a parent cannot become DONE (any path, `PATCH` included) while a child is open (archived children do not
 count); a verified parent waits in VERIFYING with `waitingOn: "lead"` and the lead's `close` finishes it. Stale: a
 ticket in stages 2-6 with no pipeline step or status move for 48 hours (and not waiting on Jay) reads `stale: true`;
