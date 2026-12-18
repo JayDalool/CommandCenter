@@ -1404,12 +1404,22 @@ class Pipeline:
                     work.update(gate=None, gate_reason=None)
                 w = dict(w, confirmed=_no_merge(w["confirmed"]), gate=work.get("gate", w["gate"]))
                 work["confirmed"] = w["confirmed"]
-            if t["status"] == "READY_TO_MERGE" and head != w["review"]["head"]:
-                # A new head: re-decide from IN_REVIEW; a merge gate for the old head closes.
-                status = {"status": "IN_REVIEW"}
+            prev_pr = str(w["review"].get("pr") or "").lower()
+            changed = (bool(w["review"].get("head") or prev_pr)
+                       and (head != w["review"]["head"] or str((pr or {}).get("ref") or "").lower() != prev_pr))
+            if changed:
+                # CC-152: Jay's merge OK is stored by head only, and a gate opened for the old PR or head says
+                # nothing about this one. Whenever the reviewed PR or the head changes (also to a PR that sits at
+                # an old head again), drop every merge OK and the gate, and re-decide from IN_REVIEW: _ready opens a
+                # new gate, and only when CI is green, so a replacement PR with red CI holds no pending gate. The
+                # same PR at the same head (red CI turned green) keeps its OK.
+                w = dict(w, confirmed=_no_merge(w["confirmed"]))
+                work["confirmed"] = w["confirmed"]
                 if w["gate"] == "merge":
                     work.update(gate=None, gate_reason=None)
-                t = dict(t, status="IN_REVIEW")
+                if t["status"] == "READY_TO_MERGE":
+                    status = {"status": "IN_REVIEW"}
+                    t = dict(t, status="IN_REVIEW")
             st2, more, ev = self._ready(t, dict(w, gate=work.get("gate", w["gate"]),
                                                 review={"verdict": verdict, "head": head, "pr": (pr or {}).get("ref"),
                                                         "cycles": w["review"]["cycles"]}), pr)
