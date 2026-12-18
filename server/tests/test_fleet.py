@@ -132,12 +132,12 @@ class FleetTest(unittest.TestCase):
         # urllib reads the proxy variables when the opener is built, so rebuild the module under them.
         proxy = socket.socket(); proxy.bind(("127.0.0.1", 0)); proxy.listen(5); proxy.settimeout(0.3)
         addr = f"http://127.0.0.1:{proxy.getsockname()[1]}"
-        names = ("http_proxy", "HTTP_PROXY")
+        names = ("http_proxy", "HTTP_PROXY", "no_proxy", "NO_PROXY")
         saved = {n: os.environ.get(n) for n in names}
         app = FakeApp()
         try:
             for n in names:
-                os.environ[n] = addr
+                os.environ[n] = addr if n.lower() == "http_proxy" else ""
             importlib.reload(fleet)
             r = fleet.build({"samvision": self.entry(app, "sv")})
             self.assertEqual(r["answered"], ["samvision"])

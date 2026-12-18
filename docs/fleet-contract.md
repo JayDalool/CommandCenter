@@ -20,7 +20,7 @@ Registered today: SamVision `127.0.0.1:8502`, MyFamilyExpenses `127.0.0.1:3002`.
 - The app answers from a read-only transaction and returns counts only: no names, emails, ids or other fields.
   Without the token it answers 401.
 
-Anything else (extra or missing key, non-integer, too large, redirect, timeout over 3 s) counts as "did not respond".
+Anything else (extra or missing key, non-integer, too large, redirect, a read that stalls for more than 3 s) counts as "did not respond".
 
 ## GYST
 

@@ -828,16 +828,6 @@ What it does **not** hold, said plainly:
   write a stored pass without a `scope` key straight into tasks.db, and it counts as a pass written before CC-116. The
   API never writes one without it.
 
-## Fleet report (CC-079)
-
-`GET /api/fleet` lets Jay or the CTO ask how many accounts each app has. Only counts cross the wire, and the report never
-touches an app's database: `ccd/fleet.py` makes one loopback HTTP call per app to that app's own read-only counts
-endpoint (`docs/fleet-contract.md`) with a bearer token from a file Jay creates (mode 0600; a looser file is refused).
-It imports no subprocess, sqlite3 or database driver (a test asserts it), follows no redirect, reads at most 4 KB and
-accepts only the exact reply schema; an app that breaks the contract is listed as did-not-respond with a fixed phrase,
-never its reply. The route answers only `jay` and `agent:cto`; `X-CCD-Actor` is self-asserted, so that is an honesty
-guard against another agent asking by accident, not authentication.
-
 ### Bare approvals (CC-083)
 
 A top-level Slack approval uses the existing Slack member and team checks for Jay. A Messages approval uses
