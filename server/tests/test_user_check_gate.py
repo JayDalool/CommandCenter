@@ -1134,7 +1134,7 @@ class HttpGate(ApiBase):
         ready, skipped = self.daemon.merge_batch("samvision")
         self.assertEqual(([r["key"] for r in ready], [s["key"] for s in skipped]), ([], [a]))
         reason = skipped[0]["reason"]
-        self.assertIn("a PR whose files are only docs and tests needs no check", reason)
+        self.assertIn("a PR whose files are only docs, tests or server code outside the user-visible list needs no check", reason)
         self.assertNotIn("label", reason)
 
     def test_cc112_the_unpinned_poll_stores_the_read_the_gates_use(self):
