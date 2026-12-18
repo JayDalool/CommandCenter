@@ -777,7 +777,7 @@ export interface ReleaseWindow { weekday: number; time: string; tz: string; next
 /** CC-128: Jay's standing auto-deploy policy, present on commandcenter only. `on` is the effective state (a record that
  *  is not valid reads as off, and `invalid` says why); `auditId` is the signed audit row that turned it on;
  *  `available` is false when ccd has no developer gate to sign with. */
-export interface AutoDeployState { on: boolean; auditId: number | null; invalid: string | null; available: boolean }
+export interface AutoDeployState { on: boolean; auditId: number | null; invalid: string | null; reason?: "signature-mismatch" | null; available: boolean }
 export interface ReleaseState { window: ReleaseWindow; cutoff: number; projects: Record<string, { live: boolean; autoDeploy?: AutoDeployState }> }
 /** Work mode for one project (GET /api/work-mode, ccd/workmode.py), in epoch seconds. `why` is ccd's last reason for
  *  sending its idle lead nothing (or "reminded"); `next` the ticket keys a reminder would name, in its order. */

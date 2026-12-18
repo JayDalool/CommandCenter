@@ -5,7 +5,7 @@ import tempfile
 
 from unittest import mock
 
-from ccd import notify, pipeline, registry
+from ccd import autodeploy, notify, pipeline, registry
 
 from .helpers import make_proof, seen_marks, wait_sync, pr
 from .test_api import AUTH, HOST, JSON, PORT, TOKEN, ApiBase
@@ -584,7 +584,7 @@ class PipelineApi(Automation):
         url = "/api/release/projects/commandcenter/policy"
         self.assertNotIn("autoDeploy", self.get("/api/release").json()["projects"]["samvision"])
         self.assertEqual(self.get("/api/release").json()["projects"]["commandcenter"]["autoDeploy"],
-                         {"on": False, "auditId": None, "invalid": None, "available": True})
+                         {"on": False, "auditId": None, "invalid": None, "reason": None, "available": True})
         on = json.dumps({"on": True})
         self.assertEqual(self.client.put(url, content=on, headers=JSON).status_code, 403)          # no Developer Unlock
         dev = self.client.post("/api/developer/unlock", content=json.dumps({"token": self.DEV}), headers=JSON).json()
@@ -605,6 +605,54 @@ class PipelineApi(Automation):
         self.assertEqual(len(rows()), 1)                                # a repeat writes nothing
         off = self.client.put(url, content=json.dumps({"on": False}), headers=h)
         self.assertFalse(off.json()["projects"]["commandcenter"]["autoDeploy"]["on"])
+
+    def _cc139_mismatch(self):
+        """A well-formed Jay row whose signature does not verify with the current token; returns (url, headers, rows)."""
+        url = "/api/release/projects/commandcenter/policy"
+        sw = self.daemon._autodeploy().switch
+        at = int(sw.audit.clock())
+        sw.audit.record(actor="jay", verified=True, via="developer", method="SWITCH", path=url,
+                        status=200, summary=f"auto-deploy on seq=1 at={at} prev={'0' * 64} sig={'b' * 64}")
+        rows = lambda: self.daemon.tasks.db.execute("SELECT id, summary FROM audit_events WHERE method='SWITCH' ORDER BY id").fetchall()  # noqa: E731
+        auto = self.get("/api/release").json()["projects"]["commandcenter"]["autoDeploy"]
+        self.assertEqual((auto["on"], auto["reason"]), (False, "signature-mismatch"))
+        dev = self.client.post("/api/developer/unlock", content=json.dumps({"token": self.DEV}), headers=JSON).json()
+        return url, dict(JSON, **{"x-ccd-developer": dev["session"]}), rows
+
+    def test_cc139_off_over_a_signature_mismatch_record_adds_one_signed_off_row_and_on_then_adds_one_more(self):
+        """CC-139 (c1, c2): Off over a mismatch record writes exactly one signed Off row linked to the newest row and
+        reads Off with no reason; a later On adds one more; the earlier row is kept."""
+        url, h, rows = self._cc139_mismatch()
+        before = rows()
+        r = self.client.put(url, content=json.dumps({"on": False}), headers=h)
+        self.assertEqual(r.status_code, 200, r.text)
+        auto = r.json()["projects"]["commandcenter"]["autoDeploy"]
+        self.assertEqual((auto["on"], auto["reason"], auto["invalid"]), (False, None, None))
+        after = rows()
+        self.assertEqual((after[:1], len(after)), (before, 2))
+        sw = self.daemon._autodeploy().switch
+        m = autodeploy.SWITCH_RE.fullmatch(after[1][1])
+        self.assertEqual((m.group(1), m.group(2), m.group(4)), ("off", "2", sw._link(*before[0])))
+        r = self.client.put(url, content=json.dumps({"on": True}), headers=h)
+        self.assertEqual(r.status_code, 200, r.text)
+        auto = r.json()["projects"]["commandcenter"]["autoDeploy"]
+        self.assertEqual((auto["on"], auto["reason"]), (True, None))
+        self.assertEqual((len(rows()), rows()[:2]), (3, after))
+        again = self.get("/api/release").json()["projects"]["commandcenter"]["autoDeploy"]
+        self.assertEqual((again["on"], again["reason"]), (True, None))
+
+    def test_cc139_on_directly_over_a_fresh_signature_mismatch_record_adds_one_linked_row(self):
+        url, h, rows = self._cc139_mismatch()
+        before = rows()
+        r = self.client.put(url, content=json.dumps({"on": True}), headers=h)
+        self.assertEqual(r.status_code, 200, r.text)
+        auto = r.json()["projects"]["commandcenter"]["autoDeploy"]
+        self.assertEqual((auto["on"], auto["reason"]), (True, None))
+        after = rows()
+        self.assertEqual((after[:1], len(after)), (before, 2))
+        sw = self.daemon._autodeploy().switch
+        m = autodeploy.SWITCH_RE.fullmatch(after[1][1])
+        self.assertEqual((m.group(1), m.group(2), m.group(4)), ("on", "2", sw._link(*before[0])))
 
     def test_the_delivery_flow_over_http_and_the_flow_view(self):
         """Intake, technical review, user check, code review, merge, verify, the closing note; /api/flow shows it."""

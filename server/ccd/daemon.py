@@ -2204,7 +2204,7 @@ class Daemon(LeadChat, HqDaemon):
         if ad is not None and autodeploy_mod.PROJECT in out["projects"]:
             st = ad.switch.read()
             out["projects"][autodeploy_mod.PROJECT]["autoDeploy"] = {
-                "on": st["on"], "auditId": st["auditId"], "invalid": st["invalid"],
+                "on": st["on"], "auditId": st["auditId"], "invalid": st["invalid"], "reason": st["reason"],
                 "available": ad.switch.signer is not None}
         return out
 
