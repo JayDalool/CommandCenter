@@ -46,3 +46,4 @@ opens it itself. A pass recorded before proof existed does not count: run the ch
 
 - Check work you planned or built. Pass on a head other than the PR's current one.
 - Edit the code to make it pass. Use production or real customer data.
+- QA builds may create, use, stop and list only. Never run rm, rmi, volume rm, network rm or worktree remove; Jay deletes. Why: QA seats twice tripped his delete guard on Dec 19.
