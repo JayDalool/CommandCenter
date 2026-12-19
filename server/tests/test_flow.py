@@ -2103,6 +2103,56 @@ class Children(Base):
         self.assertEqual(t["status"], "DONE")
 
 
+    def test_work_in_two_prs_is_split_into_a_child_per_earlier_pr(self):
+        # CC-168: a ticket that ships in several PRs never passes a user check on part of its criteria (CC-116). The
+        # early PR belongs to a child with the criteria that PR delivers; the parent keeps the last PR and checks all.
+        parent = self.ticket()
+        self.pl.intake(parent, "standard", ["first slice works", "whole feature works"], "agent:coordinator",
+                       priority="MEDIUM")
+        child = self.ticket()
+        self.pl.intake(child, "standard", ["first slice works"], "agent:coordinator", parent=parent, priority="MEDIUM")
+        for k in (parent, child):
+            self.pl.role(k, "planner", "agent:planner", session=f"inv-{k}")
+            self.pl.plan(k, PLAN, "agent:planner", session=f"inv-{k}")
+            self.pl.plan_review(k, "APPROVE", "agent:tech-reviewer", "small", blast="one view", tests=["unit"],
+                                session=f"tr-{k}")
+        # c1: the child's check passes at PR 1's head, with only the criterion that PR delivers.
+        self.in_review(child)
+        self.passed(child, HEAD)
+        self.pl.review(child, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr=self.pr())
+        self.ts.update(child, {"status": "VERIFYING"}, "system:automation", trigger="PR merged")
+        self.pl.merged(child, self.pr()["ref"], "f" * 40)
+        # c3: at PR 2's head the parent's check needs both criteria; one of two is refused, both pass.
+        pr2 = dict(self.pr(HEAD2), ref="JayDalool/SamVisionAI#2")
+        self.in_review(parent)
+        ids = [c["id"] for c in self.pl.work(parent)["criteria"]]
+        self.assertEqual(len(ids), 2)
+        self.assertIn("pass needs every criterion", self.refused(
+            409, self.pl.user_check, parent, "pass", HEAD2, "agent:user-reviewer", "tried it", self.marks(parent)[:1],
+            pr=pr2, session="ur-2", proof=self.proof(parent, HEAD2)))
+        self.pl.user_check(parent, "pass", HEAD2, "agent:user-reviewer", "tried it", self.marks(parent), pr=pr2,
+                           session="ur-3", proof=self.proof(parent, HEAD2))
+        self.pl.review(parent, "APPROVE", HEAD2, "agent:reviewer", session="cr-2", pr=pr2)
+        # c2: the child's merged PR does not block the parent's PR; the parent waits for the child, then closes.
+        self.ts.update(parent, {"status": "VERIFYING"}, "system:automation", trigger="PR merged")
+        self.pl.merged(parent, pr2["ref"], "e" * 40)
+        t, _, _ = self.pl.verify(parent, "pass", "ok", "agent:verifier")
+        self.assertEqual(t["status"], "VERIFYING")
+        self.assertIn(child, self.refused(409, self.pl.close, parent, "all done", "agent:coordinator"))
+        self.pl.verify(child, "pass", "ok", "agent:verifier")
+        self.pl.close(child, "first slice done", "agent:coordinator")
+        t, _, _ = self.pl.close(parent, "all done", "agent:coordinator")
+        self.assertEqual(t["status"], "DONE")
+
+    def test_a_late_split_cannot_pin_a_pr_to_a_child_before_its_plan_is_accepted(self):
+        parent = self.ticket()
+        self.pl.intake(parent, "standard", ["whole feature works"], "agent:coordinator", priority="MEDIUM")
+        child = self.ticket()
+        self.pl.intake(child, "standard", ["first slice works"], "agent:coordinator", parent=parent, priority="MEDIUM")
+        self.assertIn("link needs READY_TO_IMPLEMENT", self.refused(409, self.pl.link, child, "JayDalool/SamVisionAI#1",
+                                                    "agent:coordinator"))
+
+
 class Limits(Base):
     def test_investigations_have_no_limit(self):
         # Jay, 2026-11-26: every task can run at once; a third (or fifth) investigation is never refused.

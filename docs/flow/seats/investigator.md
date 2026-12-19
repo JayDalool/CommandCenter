@@ -38,6 +38,9 @@ A ticket in RESEARCHING with a description, size, criteria and requirements. Rea
      "tests": ["route returns the table's columns", "e2e: button downloads a file"],
      "questions": []}
 
+If the work needs more than one PR, name each PR and the criteria it delivers in `approach`, so the lead splits it into
+child tickets before Build (FLOW.md, Parents and children).
+
 ## Send it back or stop when
 
 - You cannot reproduce a bug after a fair try: write `reproduced: no`, what you tried, and hand it back to the lead.
