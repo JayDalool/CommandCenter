@@ -2102,6 +2102,59 @@ class Children(Base):
         t, _, _ = self.pl.close(parent, "all done", "agent:coordinator")
         self.assertEqual(t["status"], "DONE")
 
+    # CC-166: set a parent after intake without a re-intake, which would replace the criteria.
+    def _events(self, k, kind="pipeline.parent"):
+        return self.ts.db.execute("SELECT COUNT(*) FROM ticket_events WHERE ticket_id=? AND kind=?",
+                                  (self.ts._id_of(k), kind)).fetchone()[0]
+
+    def test_parent_op_sets_parent_after_intake_and_keeps_criteria(self):
+        parent, child = self.ticket(), self.sized()
+        before = self.pl.work(child)
+        self.pl.parent(child, parent, "agent:coordinator")
+        self.assertEqual(self.ts.get(child)["parent"], parent)
+        after = self.pl.work(child)
+        self.assertEqual(after["criteria"], before["criteria"])
+        self.assertEqual((after["requirements"], after["size"]), (before["requirements"], before["size"]))
+        self.assertEqual(self.status(child), "PROPOSED")
+
+    def test_parent_op_refuses_a_bad_parent(self):
+        child, other = self.sized(), self.ticket("gyst")
+        cancelled, archived = self.ticket(), self.ticket()
+        self.ts.update(cancelled, {"status": "CANCELLED"}, "jay")
+        self.ts.update(archived, {"archived": True}, "jay")
+        nested, kid = self.ticket(), self.ticket()
+        self.ts.update(kid, {"parent": nested}, "jay")
+        closed_child = self.sized()
+        self.ts.update(closed_child, {"status": "CANCELLED"}, "jay")
+        open_parent = self.ticket()
+        busy, busy_kid = self.ticket(), self.ticket()
+        self.ts.update(busy_kid, {"parent": busy}, "jay")
+        before = self.snapshot(child)
+        for status, who, target, parent in ((400, "agent:coordinator", child, other),
+                                            (409, "agent:coordinator", child, cancelled),
+                                            (409, "agent:coordinator", child, archived),
+                                            (404, "agent:coordinator", child, "SV-9999"),
+                                            (400, "agent:coordinator", child, kid),
+                                            (400, "agent:coordinator", busy, kid),
+                                            (400, "agent:coordinator", child, ""),
+                                            (403, "agent:planner", child, open_parent),
+                                            (409, "agent:coordinator", closed_child, open_parent)):
+            self.refused(status, self.pl.parent, target, parent, who)
+        self.assertEqual(self.snapshot(child), before)
+        self.assertIsNone(self.ts.get(child)["parent"])
+        self.assertIsNone(self.ts.get(closed_child)["parent"])
+
+    def test_parent_op_writes_an_audit_event(self):
+        parent, child = self.ticket(), self.sized()
+        self.pl.parent(child, parent, "agent:coordinator")
+        ev = self.ts.db.execute("SELECT data FROM ticket_events WHERE ticket_id=? AND kind='pipeline.parent'",
+                                (self.ts._id_of(child),)).fetchone()[0]
+        self.assertEqual(json.loads(ev), {"parent": parent, "previous": None})
+        row = self.ts.db.execute("SELECT actor, field, from_value, to_value FROM ticket_events WHERE ticket_id=? "
+                                 "AND kind='parent'", (self.ts._id_of(child),)).fetchone()
+        self.assertEqual(tuple(row), ("agent:coordinator", "parent", None, parent))
+        self.pl.parent(child, parent, "agent:coordinator")
+        self.assertEqual(self._events(child), 1)
 
     def test_work_in_two_prs_is_split_into_a_child_per_earlier_pr(self):
         # CC-168: a ticket that ships in several PRs never passes a user check on part of its criteria (CC-116). The

@@ -1248,6 +1248,34 @@ class Pipeline:
             return {}, {}, [("pipeline.linked", f"pinned to {canon}", {"pr": canon, "previous": previous})]
         return self._tx(key, actor, fn)
 
+    def parent(self, key, parent, actor):
+        """CC-166: the lead sets an open ticket's parent after intake. Re-running intake to do it replaces the
+        criteria (and only works while the ticket is in INBOX or PROPOSED), and PATCH has no project or open-ticket
+        check. This touches no flow row: criteria, requirements, size and approvals stay. The two-level and loop rules
+        are TaskStore._apply's, and it writes the 'parent' audit row; this adds the pipeline.parent event."""
+        self._lead(actor, "parent")
+        if not isinstance(parent, str) or not parent.strip():
+            raise TaskError(400, "parent must be a ticket key")
+
+        def fn(tid, t, w, at):
+            ts = self.tasks
+            if t["archived"] or t["status"] in CLOSED_STATUSES:
+                raise TaskError(409, f"{t['key']} is {'archived' if t['archived'] else t['status']}; "
+                                     f"parent needs an open ticket")
+            if not ts.exists(parent):
+                raise TaskError(404, f"no ticket {parent}")
+            p = ts.get(parent)
+            if p["project"] != t["project"]:
+                raise TaskError(400, f"{p['key']} is in {p['project']}; a parent is a ticket of the same project")
+            if p["archived"] or p["status"] in CLOSED_STATUSES:
+                raise TaskError(409, f"{p['key']} is {'archived' if p['archived'] else p['status']}; "
+                                     f"a parent must be an open ticket")
+            if t["parent"] == p["key"]:
+                return {}, {}, []
+            return {"parent": p["key"]}, {}, [("pipeline.parent", f"parent set to {p['key']}",
+                                               {"parent": p["key"], "previous": t["parent"]})]
+        return self._tx(key, actor, fn)
+
     def start(self, key, branch, worktree, actor, model=None, session=None, base=None):
         def fn(tid, t, w, at):
             self._need(t, ("READY_TO_IMPLEMENT",), "start")

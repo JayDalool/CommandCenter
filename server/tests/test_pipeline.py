@@ -604,6 +604,12 @@ class Cli(unittest.TestCase):
         self.assertEqual((m, path, body, actor), ("POST", "/api/tasks/SV-087/work/link",
                                                   {"pr": "JayDalool/SamVisionAI#249"}, "agent:coordinator"))
 
+    def test_parent_sets_a_tickets_parent_as_the_lead(self):
+        self.assertEqual(pipeline_cli.build(["parent", "SV-087", "--parent", "SV-050"]),
+                         ("POST", "/api/tasks/SV-087/work/parent", {"parent": "SV-050"}, "agent:coordinator"))
+        with self.assertRaises(SystemExit):
+            pipeline_cli.build(["parent", "SV-087"])
+
     def test_plan_reads_a_json_file(self):
         f = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
         json.dump(PLAN, f)
