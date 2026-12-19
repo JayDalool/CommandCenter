@@ -53,6 +53,9 @@ PROJECTS = {
                       "root": "/srv/server/apps/samvisionai",       "github": "JayDalool/SamVisionAI",
                       # SamVision's own rule: its merges need Jay (docs/jay/MORNING.md, SV-064).
                       "pipeline": {"merge": "owner"},
+                      # Fleet report (CC-079, docs/fleet-contract.md): the app's own read-only counts endpoint.
+                      "fleet": {"url": "http://127.0.0.1:8502/api/internal/fleet/v1/accounts",
+                                "token_file": "~/.config/command-center/fleet/samvision.token"},
                       # Jay (2026-10-09): a lot of research, very careful — the night shift's careful mode.
                       "night": "careful"},
     "gauzemate":     {"name": "GauzeMate",        "prefix": "GZ",   "legacy": ("GM",),
@@ -66,7 +69,9 @@ PROJECTS = {
                       "paused": "Jay paused GauzeMate until he adds designs and files"},
     "mfe":           {"name": "MyFamilyExpenses", "prefix": "MFE",  "legacy": (),
                       "root": "/srv/server/repos/MyFamilyExpenses", "github": "JayDalool/MyFamilyExpenses",
-                      "pipeline": {"merge": "owner"}},   # Jay accepts every MFE merge (2026-10-09)
+                      "pipeline": {"merge": "owner"},    # Jay accepts every MFE merge (2026-10-09)
+                      "fleet": {"url": "http://127.0.0.1:3002/api/internal/fleet/v1/accounts",
+                                "token_file": "~/.config/command-center/fleet/mfe.token"}},
     "commandcenter": {"name": "Command Center",   "prefix": "CC",   "legacy": (),
                       "root": "/srv/server/repos/CommandCenter",    "github": "JayDalool/CommandCenter",
                       # CC-071: a CC ticket may be linked (by the lead or Jay) to a PR in these other repos.
@@ -94,7 +99,9 @@ PROJECTS = {
                           # Jay, 2026-12-12 "082 docs yes": rule and authority files under docs/ stay Jay's to approve.
                           "docs/RULES.md", "docs/adr/0003-recovery-delegation.md",
                           "docs/audit/vnext/09_SECURITY_FOUNDATION.md", "docs/audit/vnext/17A_GALAXY_PRESERVATION.md",
-                          "docs/audit/vnext/05A_PRODUCT_DECISIONS.md", "docs/audit/vnext/08A_INTEGRATION_DECISIONS.md", "docs/audit/vnext/10A_SECURITY_DECISIONS.md", "docs/audit/vnext/13A_DESIGN_DECISIONS.md")}},   # Jay accepts every GYST merge (2026-10-09)
+                          "docs/audit/vnext/05A_PRODUCT_DECISIONS.md", "docs/audit/vnext/08A_INTEGRATION_DECISIONS.md", "docs/audit/vnext/10A_SECURITY_DECISIONS.md", "docs/audit/vnext/13A_DESIGN_DECISIONS.md")},   # Jay accepts every GYST merge (2026-10-09)
+                      # One user by design: no counts endpoint; shown separately, health from its container.
+                      "fleet": {"single_user": True, "container": "gyst-lifeops"}},
     "zaylolabs":     {"name": "Zaylo Labs Website", "prefix": "ZL", "legacy": (),
                       "root": "/srv/server/repos/Zaylolabs-Web",    "github": "JayDalool/Zaylolabs-Web",
                       "pipeline": {"merge": "owner"},
@@ -120,6 +127,11 @@ PROJECTS = {
 # 204 and 218. A project without plan_tiers is untouched (SamVision, MyFamilyExpenses, GauzeMate).
 # A project overrides with a "pipeline" dict in PROJECTS above.
 PIPELINE_DEFAULTS = {"merge": "owner", "ui_review": False, "jay_first": True}
+
+
+def fleet_apps():
+    """project key → its fleet-report entry, for the projects that have one (CC-079)."""
+    return {k: dict(v["fleet"]) for k, v in PROJECTS.items() if v.get("fleet")}
 
 
 def paused(key):
