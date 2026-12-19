@@ -3919,7 +3919,7 @@ class Daemon(LeadChat, HqDaemon):
                     ref = f"{entry['slug']}#{pr['number']}"
                     if ref.lower() in pins:
                         self._base_alert(pins[ref.lower()], ref, pr.get("baseRefName"), "before_merge")  # CC-110
-                        self._pin_open(pins[ref.lower()], pr, ref, g.get("asOf"))
+                        self._pin_open(pins[ref.lower()], pr, ref, entry["asOf"])
                 except Exception as e:  # noqa: BLE001
                     log.warning(json.dumps({"msg": "ticket automation skipped a pinned PR", "error": repr(e)[:200]}))
             for m in data.get("merged") if isinstance(data.get("merged"), list) else []:

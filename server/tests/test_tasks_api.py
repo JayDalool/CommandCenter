@@ -1770,6 +1770,26 @@ class PinnedPr(Automation):
         self.sv_merged(249, head=self.H1)
         self.assertEqual(self.status(), "VERIFYING")
 
+    def test_a_pin_only_repos_stale_poll_moves_nothing_and_its_own_fresh_poll_moves_with_projects_failing(self):
+        # CC-112 c2: the pin-only loop orders by its own repo entry's asOf, not by a project's poll left over in `g`.
+        self.lane(7, "commandcenter")
+        self.pin(self.JD)
+        self.step("start", {"branch": "fix-thing", "worktree": "/srv/server/worktrees/x/CC-007"})
+        self.jd(opened=[(10, "fix-thing", self.H1)])
+        self.assertEqual(self.status("CC-007"), "IN_REVIEW")
+        self.step("review", {"verdict": "REQUEST_CHANGES", "head": self.H1, "session": "review-1"}, "agent:reviewer",
+                  "CC-007")
+        self.assertEqual(self.step("rework", {"reason": "fix"}, key="CC-007").json()["status"], "IN_PROGRESS")
+        with mock.patch("ccd.daemon._now", return_value=self.daemon.started + 1e-6):    # fetched before the first poll
+            self.jd(opened=[(10, "fix-thing", self.H2)])
+        self.assertEqual(self.status("CC-007"), "IN_PROGRESS")
+        inner = self.daemon.github_fn
+        projects = {p["key"] for p in self.daemon.cfg["projects"]}
+        self.daemon.github_fn = lambda project: ({"issues": {"error": "boom"}} if project["key"] in projects
+                                                 else inner(project))
+        self.jd(opened=[(10, "fix-thing", self.H2)])
+        self.assertEqual(self.status("CC-007"), "IN_REVIEW")
+
     def test_a_jay_dev_poll_stored_before_this_process_started_moves_nothing(self):
         self.lane(7, "commandcenter")
         self.pin(self.JD)
