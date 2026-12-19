@@ -1258,7 +1258,7 @@ class Pipeline:
             raise TaskError(400, "parent must be a ticket key")
 
         def fn(tid, t, w, at):
-            ts = self.tasks
+            ts = self.ts
             if t["archived"] or t["status"] in CLOSED_STATUSES:
                 raise TaskError(409, f"{t['key']} is {'archived' if t['archived'] else t['status']}; "
                                      f"parent needs an open ticket")
