@@ -2075,6 +2075,9 @@ class Daemon(LeadChat, HqDaemon):
         elif op == "stale":
             r = self._wrap(pl.stale, key, body.get("reason"), actor)
         elif op == "ui-review":
+            # CC-163 review 2: api.py reads a missing X-CCD-Actor as "jay", so only Developer Unlock proves Jay for off.
+            if body.get("value") == "off" and not developer:
+                raise ActionError(403, "Developer Unlock required to turn needs:ui-review off")
             r = self._wrap(pl.ui_review, key, body.get("value"), actor, body.get("session"))
         elif op == "intake":
             r = self._wrap(pl.intake, key, body.get("size"), body.get("criteria"), actor, body.get("requirements"),
