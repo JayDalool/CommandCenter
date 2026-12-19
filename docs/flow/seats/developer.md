@@ -40,6 +40,9 @@ question. Record any answer that changes the plan; never act on a chat-only answ
 The plan turns out wrong (ask for `replan` through the lead), the change grows past the plan's `affected` files by
 more than a small helper, or you would need to touch a protected path the plan did not name.
 
+If the build turns out to need a second PR, stop before opening it and tell the lead; never open a second PR on the
+same ticket. The lead splits the rest into a child ticket (FLOW.md, Parents and children).
+
 ## Never
 
 - Merge, deploy, force-push, or push to another ticket's branch.
