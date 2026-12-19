@@ -167,8 +167,8 @@ question through the existing AskUserQuestion path. File the request once Jay ha
 ## Limits that stop half-finished work
 
 - No cap on how many tickets are in Investigate or Build at once (Jay, 2026-11-26): every task can run.
-- Finishing first: no `start` and no first `plan` while another ticket in the same project has waited more than
-  4 hours in Technical review, User check or Code review with nobody in that seat. Fill that seat instead.
+- A review with nobody in the seat holds only its own ticket (CC-160): it shows on its row and on the board, and the
+  lead seats a reviewer the moment a ticket reaches review. Other tickets can still start and plan.
 - Stale: 48 hours with no recorded step in stages 2 to 6 marks the ticket stale. The lead moves it, sends it back
   or proposes cancelling it (`pipeline_cli stale`; only Jay cancels).
 - Two rounds at most per review stage: the second send-back blocks the ticket.

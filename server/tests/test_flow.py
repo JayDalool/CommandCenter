@@ -722,9 +722,9 @@ class MessageRequests(unittest.TestCase):
         self.assertEqual([(p, k, bool(t)) for p, k, t in rows], [("messages", "request", False)])
         self.assertFalse(self.tasks.get(ticket["key"])["links"][0]["title"])
 
-    def test_a_request_tickets_first_plan_waits_behind_another_tickets_unseated_review(self):
-        # CC-093 c1: another ticket's review has waited over four hours with nobody on it, so new work (the request
-        # ticket's first plan) is refused until that review has someone; the request ticket gets no shortcut.
+    def test_a_request_tickets_first_plan_is_not_held_by_another_tickets_unseated_review(self):
+        # CC-093 c1, changed by CC-160: another ticket's review nobody has taken stalls only that ticket. The request
+        # ticket's first plan is accepted at +3 h and at +5 h, and the stalled ticket still shows its wait.
         pl = self.daemon.pipeline
         other, _ = self.tasks.create("gyst", "Already in review", description="Comps table is empty for sold homes")
         pl.intake(other["key"], "standard", ["It works", "It is tested"], "agent:coordinator", priority="MEDIUM")
@@ -734,21 +734,20 @@ class MessageRequests(unittest.TestCase):
             message = self.source_message()
             return self.daemon.task_create(self.request(message["id"]), self.lead, self.tokens["gyst"])["key"]
 
+        def stalled_row():
+            rows = [r for p in self.daemon.flow_state()["projects"] for r in p["inFlight"] if r["key"] == other["key"]]
+            self.assertEqual(len(rows), 1)
+            return rows[0]
+
         young, old = filed(), filed()
-        # Younger than four hours: the same first-plan call is accepted, so the refusal below comes from the rule.
         with mock.patch.object(pipeline, "_now", return_value=pipeline._now() + 3 * 3600):
             pl.plan(young, PLAN, "agent:planner")
         with mock.patch.object(pipeline, "_now", return_value=pipeline._now() + 5 * 3600):
-            before = list(self.tasks.db.iterdump())
-            with self.assertRaises(TaskError) as caught:
-                pl.plan(old, PLAN, "agent:planner")
-            self.assertEqual(caught.exception.status, 409)
-            why = str(caught.exception.message)
-            self.assertIn(other["key"], why)
-            self.assertIn("more than 4 hours", why)
-            self.assertEqual(list(self.tasks.db.iterdump()), before)       # nothing written
-            pl.role(other["key"], "tech-reviewer", "agent:tech-reviewer", session="tr-1")   # now someone holds it
             pl.plan(old, PLAN, "agent:planner")
+        row = stalled_row()
+        self.assertEqual(row["stage"], "techReview")
+        self.assertEqual(row["waitingOn"], "reviewer")
+        self.assertIsNone(row["holder"])
 
     def test_a_four_word_request_with_nothing_open_still_files_once(self):
         import asyncio
@@ -2102,16 +2101,37 @@ class Limits(Base):
             self.pl.plan(k, PLAN, "agent:planner", session=f"i-{i}")
         self.assertEqual(self.pl.investigating("samvision"), [])                # all moved on to technical review
 
-    def test_finishing_first_holds_new_work_behind_an_unseated_review(self):
-        waiting = self.planned()
-        k = self.ticket()
-        self.pl.plan(k, PLAN, "agent:planner")                                  # an unsized ticket: ready to start
-        later = pipeline._now() + 5 * 3600
-        with mock.patch.object(pipeline, "_now", return_value=later):
-            msg = self.refused(409, self.pl.start, k, f"{k}-x", WT + k, "agent:coordinator")
-            self.assertIn(waiting, msg)
-            self.pl.role(waiting, "tech-reviewer", "agent:tech-reviewer", session="tr-1")   # someone takes the seat
-            self.assertEqual(self.pl.start(k, f"{k}-x", WT + k, "agent:coordinator")[0]["status"], "IN_PROGRESS")
+    def test_an_unseated_review_holds_only_its_own_ticket(self):
+        # CC-160: a review nobody has taken for over 4 hours stalls its own ticket, not start or first plan on the
+        # project's other tickets; the stall stays visible on its own row.
+        def a_in(stage):
+            if stage == "techReview":
+                return self.planned()
+            k = self.approved()
+            self.in_review(k)
+            if stage == "codeReview":
+                self.passed(k)
+            return k
+
+        def seen(k):
+            fl = self.pl.work(k)["flow"]
+            at = next(s["at"] for s in fl["stages"] if s["stage"] == fl["stage"])
+            return fl["stage"], fl["holder"], fl["waitingOn"], at
+
+        for stage in flow.REVIEW_STAGES:
+            with self.subTest(stage=stage):
+                a = a_in(stage)
+                b = self.sized()
+                c = self.approved()
+                before = seen(a)
+                self.assertEqual(before[0], stage)
+                self.assertEqual(before[1:3], (None, "reviewer"))
+                with mock.patch.object(pipeline, "_now", return_value=pipeline._now() + 5 * 3600):
+                    self.pl.role(b, "planner", "agent:planner", session=f"inv-{stage}")
+                    self.pl.plan(b, PLAN, "agent:planner", session=f"inv-{stage}")        # a first plan
+                    self.assertEqual(self.pl.start(c, f"{c}-x", WT + c, "agent:coordinator")[0]["status"],
+                                     "IN_PROGRESS")
+                    self.assertEqual(seen(a), before)
 
 
 class Stale(Base):
