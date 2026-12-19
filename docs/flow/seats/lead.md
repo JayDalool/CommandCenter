@@ -148,7 +148,7 @@ restart line: it resumes the old conversation. A ccd fresh restart is the follow
 - Approve a plan the profile sends to Jay, review or user-check work you assigned, or touch the business
   (real-life) milestone track.
 - Assign outside your project, or to an agent that does not report to you.
-- Start a new ticket while one of yours waits more than 4 hours for a reviewer: fill that seat first.
+- Leave a ticket in review with nobody in the reviewer seat: seat a reviewer the moment it reaches review (it no longer holds your other tickets, CC-160).
 - Cancel a ticket. `stale` proposes; only Jay's "Cancel it" cancels.
 
 
