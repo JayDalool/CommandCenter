@@ -1488,6 +1488,12 @@ class Pipeline:
         f = self._flow(tid)
         # One key per PR (lowercase ref): a poll of PR B never reads, replaces or resets PR A's last seq.
         polls = dict((f["rounds"] or {}).get("poll") or {})
+        # CC-112 c2: the first form was one record {ref, seq}. Read it as that PR's entry (it names its own PR), so a
+        # stale poll after an upgrade or restart is still refused; the next write stores the per-PR map.
+        if "seq" in polls and "ref" in polls:
+            old = polls.pop("seq"), str(polls.pop("ref") or "").lower()
+            if old[1] and isinstance(old[0], (int, float)) and not isinstance(old[0], bool):
+                polls.setdefault(old[1], old[0])
         ref = str(pr.get("ref") or "").lower()
         last = polls.get(ref)
         if isinstance(last, (int, float)) and not isinstance(last, bool) and seq <= last:

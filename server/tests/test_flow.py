@@ -2617,6 +2617,20 @@ class SurfaceRoute(Base):
         self.assertEqual(stored(), {a_ref.lower(): 6, b_ref.lower(): 9})
         self.assertFalse(Pipeline(self.ts).poll_fresh(k, node(b_ref, 9)))   # after a restart, B's own value holds
 
+    def test_a_restart_over_the_old_single_record_poll_format_still_refuses_a_stale_poll(self):
+        # CC-112 c2: rounds.poll written as {ref, seq} by the first version is read as that PR's entry.
+        k = self.small_in_review()
+        ref = self.prf(self.APP)["ref"]
+        tid = self.ts.get(k)["id"]
+        self.pl._flow_set(tid, 1.0, rounds=dict(self.pl._flow(tid)["rounds"] or {}, poll={"ref": ref, "seq": 7}))
+        pl = Pipeline(self.ts)                                              # the restart
+        self.assertFalse(pl.poll_fresh(k, self.prf(self.APP, seq=6)))
+        self.assertFalse(pl.poll_fresh(k, self.prf(self.APP, seq=7)))
+        self.assertTrue(pl.poll_fresh(k, self.prf(self.APP, seq=8)))
+        self.assertEqual(pl._flow(tid)["rounds"]["poll"], {ref.lower(): 8})  # rewritten to the per-PR map
+        other = dict(self.prf(self.APP, seq=1), ref="JayDalool/SamVisionAI#2")
+        self.assertTrue(pl.poll_fresh(k, other))
+
     def test_poll_fresh_is_strict_and_records_the_key(self):
         k = self.small_in_review()
         self.assertTrue(self.pl.poll_fresh(k, self.prf(self.APP, seq=3)))
