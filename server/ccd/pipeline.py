@@ -1480,17 +1480,20 @@ class Pipeline:
     def _poll_gate(self, tid, pr, at):
         """CC-112 c2: strict ordering of poll results. `pr["seq"]` grows with every stored GitHub result, so a node whose
         seq is not greater than the last one applied for the same PR is a late (or repeated) response and changes
-        nothing. The last applied seq lives in rounds["poll"], the ticket's existing JSON field, so it survives a
+        nothing. The last applied seq of each PR lives in rounds["poll"] ({ref: seq}), the ticket's existing JSON field, so it survives a
         restart and needs no migration. A node without a seq is not ordered and is applied as before."""
         seq = pr.get("seq")
         if not isinstance(seq, (int, float)) or isinstance(seq, bool):
             return True
         f = self._flow(tid)
-        seen = (f["rounds"] or {}).get("poll") or {}
-        if str(seen.get("ref") or "").lower() == str(pr.get("ref") or "").lower() \
-                and isinstance(seen.get("seq"), (int, float)) and seq <= seen["seq"]:
+        # One key per PR (lowercase ref): a poll of PR B never reads, replaces or resets PR A's last seq.
+        polls = dict((f["rounds"] or {}).get("poll") or {})
+        ref = str(pr.get("ref") or "").lower()
+        last = polls.get(ref)
+        if isinstance(last, (int, float)) and not isinstance(last, bool) and seq <= last:
             return False
-        self._flow_set(tid, at, rounds=dict(f["rounds"] or {}, poll={"ref": pr.get("ref"), "seq": seq}))
+        polls[ref] = seq
+        self._flow_set(tid, at, rounds=dict(f["rounds"] or {}, poll=polls))
         return True
 
     def poll_fresh(self, key, pr):

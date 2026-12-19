@@ -2599,6 +2599,24 @@ class SurfaceRoute(Base):
             self.assertEqual(self.stored_head(k), HEAD2)
             self.assertNotIn("userCheck", pl.work(k)["flow"]["route"])
 
+    def test_each_pr_keeps_its_own_seq_and_one_never_touches_the_other(self):
+        # CC-112 c2: two linked PRs. A newer poll of B, then a stale poll of A: each stored seq is its own, a rejected
+        # poll of A leaves B's value alone, and a poll of B never rejects or resets A's.
+        k = self.small_in_review()
+        a_ref, b_ref = "JayDalool/SamVisionAI#1", "JayDalool/SamVisionAI#2"
+
+        def node(ref, seq):
+            return dict(self.prf(self.APP, seq=seq), ref=ref)
+        stored = lambda: self.pl._flow(self.ts.get(k)["id"])["rounds"]["poll"]
+        self.assertTrue(self.pl.poll_fresh(k, node(a_ref, 5)))
+        self.assertTrue(self.pl.poll_fresh(k, node(b_ref, 9)))
+        self.assertEqual(stored(), {a_ref.lower(): 5, b_ref.lower(): 9})
+        self.assertFalse(self.pl.poll_fresh(k, node(a_ref, 4)))             # stale for A, though 4 < B's 9 too
+        self.assertEqual(stored(), {a_ref.lower(): 5, b_ref.lower(): 9})
+        self.assertTrue(self.pl.poll_fresh(k, node(a_ref, 6)))              # 6 < 9 would fail on one shared seq
+        self.assertEqual(stored(), {a_ref.lower(): 6, b_ref.lower(): 9})
+        self.assertFalse(Pipeline(self.ts).poll_fresh(k, node(b_ref, 9)))   # after a restart, B's own value holds
+
     def test_poll_fresh_is_strict_and_records_the_key(self):
         k = self.small_in_review()
         self.assertTrue(self.pl.poll_fresh(k, self.prf(self.APP, seq=3)))
