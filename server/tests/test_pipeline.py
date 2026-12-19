@@ -114,6 +114,14 @@ class CliBuild(unittest.TestCase):
         with self.assertRaises(SystemExit):
             pipeline_cli.build(["handoff", "CC-9", "--role", "coordinator", "--next", "x", "--next-owner", "nobody"])
 
+    def test_handoff_puts_head_in_the_body(self):
+        head = "ab" * 20
+        _m, _p, body, _a = pipeline_cli.build(["handoff", "CC-9", "--role", "implementer", "--done", "fix pushed",
+                                               "--head", head])
+        self.assertEqual(body, {"done": "fix pushed", "head": head})
+        _m, _p, body, _a = pipeline_cli.build(["handoff", "CC-9", "--role", "implementer", "--done", "x"])
+        self.assertNotIn("head", body)
+
     def test_tasks_marks_a_blocked_ticket_that_needs_triage_whatever_work_mode_says(self):
         import contextlib
         import io

@@ -26,6 +26,8 @@ required tests, and a branch and worktree from `start`.
     python -m ccd.pipeline_cli work SV-082
     python -m ccd.pipeline_cli role SV-082 --role implementer --model sonnet --session sv-082
     python -m ccd.pipeline_cli handoff SV-082 --role implementer --done "Route and button; 6 tests" --next "User check"
+    # a fix pushed before the lead's rework: name the PR head so the ticket returns to review
+    python -m ccd.pipeline_cli handoff SV-082 --role implementer --done "Fix pushed" --next "Review" --head <40-char sha>
     python -m ccd.pipeline_cli block SV-082 --role implementer --reason "…"  # only for something you cannot get past
 
 ## Questions

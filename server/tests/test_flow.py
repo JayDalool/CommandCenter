@@ -1484,6 +1484,32 @@ class UserCheck(Base):
         self.assertEqual((t["status"], self.pl.work(k)["gate"]), ("BLOCKED", "failure"))
         self.assertEqual(self.pl.work(k)["flow"]["stage"], "userCheck")
 
+    def test_a_handoff_naming_a_failed_check_head_does_not_return_it_to_review(self):
+        # CC-164: a failed check writes a rework too; a handoff may name a newer head but not the one that failed.
+        k = self.approved()
+        self.in_review(k)
+        self.pl.user_check(k, "fail", HEAD, "agent:user-reviewer", "overlaps", ["c1=fail"], pr=self.pr(),
+                           open_prs=[self.pr()], session="ur-1")
+        self.pl.handoff(k, {"done": "fixed", "head": HEAD}, "agent:implementer")
+        self.assertFalse(self.pl.new_head(k, self.pr()))
+        # the same handoff naming a head that did not fail is honoured when that head is a recorded one
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="new head")
+        self.pl.rework(k, "again", "agent:coordinator", open_prs=[self.pr(HEAD2)])
+        self.pl.handoff(k, {"done": "fixed", "head": HEAD2}, "agent:implementer")
+        self.assertTrue(self.pl.new_head(k, self.pr(HEAD2)))
+
+    def test_after_two_failed_checks_a_rework_and_a_handoff_at_the_last_failed_head_stays_in_build(self):
+        k = self.approved()
+        self.in_review(k)
+        self.pl.user_check(k, "fail", HEAD, "agent:user-reviewer", "overlaps", ["c1=fail"], pr=self.pr(),
+                           open_prs=[self.pr()], session="ur-1")
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="new head")
+        t, _, _ = self.pl.user_check(k, "fail", HEAD2, "agent:user-reviewer", "still", pr=self.pr(HEAD2), session="ur-1")
+        self.assertEqual(t["status"], "BLOCKED")
+        self.pl.rework(k, "try again", "agent:coordinator", open_prs=[self.pr(HEAD2)])
+        self.pl.handoff(k, {"done": "fixed", "head": HEAD2}, "agent:implementer")
+        self.assertFalse(self.pl.new_head(k, self.pr(HEAD2)))
+
     def test_a_route_without_a_user_check_refuses_one(self):
         k = self.sized("small")
         self.in_review(k)
