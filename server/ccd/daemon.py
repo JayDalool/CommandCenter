@@ -1932,7 +1932,7 @@ class Daemon(LeadChat, HqDaemon):
     # ---------- the ticket pipeline (plans/TICKET-PIPELINE-V1.md) ----------
 
     PIPELINE_OPS = ("plan", "start", "review", "verify", "confirm", "handoff", "block", "role", "finding",
-                    "ask", "replan", "rework", "evidence", "writer", "deploy-request", "deployed", "stale",
+                    "ask", "replan", "rework", "evidence", "writer", "deploy-request", "deployed", "stale", "ui-review",
                     "intake", "criteria", "plan-review", "user-check", "close", "deploy-plan", "reply", "link")
 
     def task_work(self, key):
@@ -2074,6 +2074,11 @@ class Daemon(LeadChat, HqDaemon):
             r = self._wrap(pl.writer, key, body.get("owner"), actor, body.get("checkpoint"))
         elif op == "stale":
             r = self._wrap(pl.stale, key, body.get("reason"), actor)
+        elif op == "ui-review":
+            # CC-163 review 2: api.py reads a missing X-CCD-Actor as "jay", so only Developer Unlock proves Jay for off.
+            if body.get("value") == "off" and not developer:
+                raise ActionError(403, "Developer Unlock required to turn needs:ui-review off")
+            r = self._wrap(pl.ui_review, key, body.get("value"), actor, body.get("session"))
         elif op == "intake":
             r = self._wrap(pl.intake, key, body.get("size"), body.get("criteria"), actor, body.get("requirements"),
                            body.get("parent"), body.get("priority"), body.get("due"))

@@ -183,9 +183,9 @@ def build(argv):
     p.add_argument("op", choices=("work", "plan", "start", "review", "verify", "handoff", "block", "role", "finding",
                                   "ask", "replan", "rework", "evidence", "writer", "deploy-request", "deployed", "stale",
                                   "tasks", "add", "intake", "criteria", "plan-review", "user-check", "close",
-                                  "deploy-plan", "reply", "link"))
+                                  "deploy-plan", "reply", "link", "ui-review"))
     p.add_argument("key")
-    p.add_argument("decision", nargs="?", help="plan-review: APPROVE or SEND_BACK; user-check: pass or fail")
+    p.add_argument("decision", nargs="?", help="plan-review: APPROVE or SEND_BACK; user-check: pass or fail; ui-review: on or off")
     p.add_argument("--role", choices=ROLES)
     p.add_argument("--model")
     p.add_argument("--session")
@@ -237,7 +237,7 @@ def build(argv):
     p.add_argument("--tier-reason", help="plan-review: why this tier (required for Tier 1)")
     p.add_argument("--test", action="append")
     a = p.parse_args(argv)
-    if a.decision is not None and a.op not in ("plan-review", "user-check"):
+    if a.decision is not None and a.op not in ("plan-review", "user-check", "ui-review"):
         p.error(f"unexpected argument {a.decision}")
     if not a.role:
         a.role = DEFAULT_ROLE.get(a.op)
@@ -245,6 +245,8 @@ def build(argv):
     from_message = a.from_message is not None
     if from_message and a.op != "add":
         p.error("--from-message is only for add")
+    if a.op == "ui-review" and a.decision not in ("on", "off"):
+        p.error("ui-review needs on or off")
     if a.op not in ("work", "tasks") and not a.role and not from_message:
         p.error("--role is required: every write is recorded as agent:<role>")
     meta = {k: v for k, v in (("model", a.model), ("session", a.session)) if v}
@@ -273,6 +275,7 @@ def build(argv):
         "deploy-plan": lambda: {"summary": a.summary},
         "reply": lambda: {"text": a.text},
         "stale": lambda: {"reason": a.reason},
+        "ui-review": lambda: {"value": a.decision, **meta},
         "intake": lambda: {"size": a.size, "criteria": a.criterion or [], "requirements": a.requirement or [],
                            **({"parent": a.parent} if a.parent else {}),
                            **{k: v for k, v in (("priority", a.priority), ("due", a.due)) if v}},

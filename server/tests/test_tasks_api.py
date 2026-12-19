@@ -493,6 +493,24 @@ class PipelineApi(Automation):
         h = dict(JSON, **{"x-ccd-actor": actor}, **(headers or {}))
         return self.client.post(f"/api/tasks/{self.key}/work/{op}", content=json.dumps(body), headers=h)
 
+    def test_ui_review_off_needs_developer_unlock_and_on_needs_only_the_lead(self):
+        self.ticket("IN_PROGRESS")
+        self.assertEqual(self.step("ui-review", {"value": "on", "session": "lead-1"}).status_code, 200)
+        self.assertEqual(self.step("ui-review", {"value": "on"}, "agent:implementer").status_code, 403)
+        flags = lambda: self.tickets.get("SV-056")["flags"]
+        events = lambda: len([e for e in self.get("/api/activity?limit=200").json()["events"]
+                              if e["data"].get("kind") == "pipeline.ui_review_set"])
+        before = events()
+        for actor in ("jay", "agent:coordinator"):
+            r = self.step("ui-review", {"value": "off"}, actor)
+            self.assertEqual(r.status_code, 403, r.text)
+        self.assertIn("needs_ui_review", flags())
+        self.assertEqual(events(), before)
+        sid = self.client.post("/api/developer/unlock", content=json.dumps({"token": self.DEV}), headers=JSON).json()["session"]
+        r = self.step("ui-review", {"value": "off"}, "jay", {"x-ccd-developer": sid})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertNotIn("needs_ui_review", flags())
+
     def test_a_ticket_travels_plan_to_done_and_every_step_is_attributed(self):
         self.ticket("INBOX")
         plan = {"summary": "the feature", "tests": ["unit"]}
