@@ -48,6 +48,11 @@ class FakeGh:
         return [c for c in self.calls if c[:3] == ["gh", "pr", verb]]
 
 
+# CC-112: the changed files ccd read with the PR head; only a complete docs-and-tests list exempts a small ticket from
+# the user check, so a ticket these tests mean to be mergeable carries one.
+DOCS_ONLY = {"files": [{"path": "docs/API.md", "changeType": "MODIFIED"}], "filesComplete": True}
+
+
 def size_ticket(pl, key, size):
     """Size a ticket as the lead's intake would have (its flow row), whatever stage it is in now."""
     if size is not None:
@@ -107,7 +112,7 @@ class Base(unittest.IsolatedAsyncioTestCase):
         self.tickets.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger=f"PR #{number} is open")
         self.tickets.link(k, "github", "pr", ref, None, "x", "system:automation")
         pl.review(k, "APPROVE", head, "agent:reviewer", session="review-1",
-                  pr={"ref": ref, "head": head, "ciGreen": True, "ciNone": True, "draft": False})
+                  pr=dict(DOCS_ONLY, ref=ref, head=head, ciGreen=True, ciNone=True, draft=False))
         if cache:
             if not (d.gh.get(project) or {}).get("data"):
                 d.gh[project] = {"data": {"prs": []}, "asOf": 1, "error": None}
@@ -265,6 +270,18 @@ class Skips(Base):
         self.assertEqual((w["gate"], self.tickets.get(k)["status"]), ("merge", "READY_TO_MERGE"))
         self.assertIn("ui label", w["gateReason"])
         self.assertIn("pipeline.auto_merge_held", self.kinds(k))
+
+    async def test_cc112_app_files_read_while_gh_view_runs_hold_the_merge(self):
+        # The ticket was approved on a docs-only read; a poll then reads app code at the same head. The late guard
+        # sees the route owe a user check and ccd merges nothing.
+        k = self.ready()
+        pl = self.daemon.pipeline
+        app = {"files": [{"path": "web/app/src/App.tsx", "changeType": "MODIFIED"}], "filesComplete": True}
+        self.gh.on_view = lambda: pl.sync_pr(k, dict(app, ref=REF, head=HEAD, ciGreen=True, draft=False))
+        await self.daemon._auto_merge()
+        self.assertEqual(self.gh.of("merge"), [])
+        self.assertIn("pipeline.auto_merge_held", self.kinds(k))
+        self.assertIn("user check", pl.work(k)["gateReason"])
 
     async def test_a_needs_jay_flag_set_while_gh_view_runs_holds_the_merge(self):
         k = self.ready()
@@ -430,7 +447,7 @@ class Holds(Base):
         self.tickets.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="PR #7 new head")
         pl.db.execute("UPDATE ticket_work SET gate=NULL WHERE ticket_id=(SELECT id FROM tickets WHERE key=?)", (k,))
         pl.review(k, "APPROVE", new, "agent:reviewer", session="review-2",
-                  pr={"ref": f"{REPO}#7", "head": new, "ciGreen": True, "ciNone": True, "draft": False})
+                  pr=dict(DOCS_ONLY, ref=f"{REPO}#7", head=new, ciGreen=True, ciNone=True, draft=False))
         self.daemon.gh["commandcenter"]["data"]["prs"][0]["headRefOid"] = new
         self.gh.pr = view(headRefOid=new)
         self.gh.merge = (0, "", "")
@@ -520,7 +537,7 @@ class Texts(Base):
 class Gates(Base):
     """Tickets that were READY_TO_MERGE with no gate (approved under the old rules) get their merge gate on the poll."""
     def prstate(self, head=HEAD):
-        return {"ref": f"{REPO}#7", "head": head, "ciGreen": True, "ciNone": True, "draft": False}
+        return dict(DOCS_ONLY, ref=f"{REPO}#7", head=head, ciGreen=True, ciNone=True, draft=False)
 
     def ungate(self, k):
         self.tickets.db.execute("UPDATE ticket_work SET gate=NULL, gate_reason=NULL WHERE ticket_id="

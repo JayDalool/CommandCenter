@@ -162,6 +162,9 @@ def policy(ticket, project_key=None):
         "merge": merge,
         "ui": "needs_ui_review" in flags or ticket.get("type") == "DESIGN" or "ui" in labels,
         "deploy": "needs_deploy" in flags,
+        # CC-112: what ccd read of the PR's changed files (flow.surface_read), for flow.route. Only the ticket's own
+        # stored read counts; a ticket dict without one owes the check, as a ticket the poll has not read yet does.
+        "surface": ticket.get("userSurface"),
         # CC-082: the project has approval tiers (the technical reviewer records Tier 1 or 2). Read by plan_review
         # and the Work panel; never changes a gate by itself.
         "tiers": bool(registry.pipeline_of(project_key or ticket.get("project")).get("plan_tiers")),
@@ -554,6 +557,11 @@ class Pipeline:
             self.db.execute(f"UPDATE ticket_flow SET {', '.join(f'{c}=?' for c in cols)}, updated_at=? WHERE ticket_id=?",
                             (*vals, at, tid))
 
+    def _pol(self, t, f):
+        """policy(t) with the surface read stored in this transaction's own flow row, so a read written a moment ago
+        by the poll decides the same step (the ticket dict `t` was fetched before it)."""
+        return policy(dict(t, userSurface=(f.get("rounds") or {}).get("surface")))
+
     def _events(self, tid):
         return self.db.execute("SELECT at, actor, kind, field, from_value, to_value, data FROM ticket_events "
                                "WHERE ticket_id=? ORDER BY id", (tid,)).fetchall()
@@ -573,7 +581,7 @@ class Pipeline:
             w = self.work_row(tid)
         f = self._flow(tid)
         kids = self._children(tid)
-        return flow_mod.view(t, w, f, self._events(tid), policy(t), len(kids["open"]), now)
+        return flow_mod.view(t, w, f, self._events(tid), self._pol(t, f), len(kids["open"]), now)
 
     def work_row(self, tid):
         """The work row with open questions counted (what flow.view reads), or the empty one."""
@@ -714,8 +722,8 @@ class Pipeline:
                                          "openQuestions": 0})
                 m.update(planState=plan_state, blocked=json.loads(blocked) if blocked else None,
                          handoff=json.loads(handoff) if handoff else None)
-            for tid, size, review_due, user_check, criteria, requirements in self.db.execute(
-                    f"SELECT ticket_id, size, review_due, user_check, criteria, requirements FROM ticket_flow "
+            for tid, size, review_due, user_check, criteria, requirements, rounds in self.db.execute(
+                    f"SELECT ticket_id, size, review_due, user_check, criteria, requirements, rounds FROM ticket_flow "
                     f"WHERE ticket_id IN ({marks})", chunk) if self._has_flow() else ():
                 m = out.setdefault(tid, {"gate": None, "gateReason": None, "deploy": None, "verification": None,
                                          "openQuestions": 0})
@@ -724,7 +732,8 @@ class Pipeline:
                 m["flowRow"] = {"size": size, "reviewDue": review_due,
                                 "userCheck": json.loads(user_check) if user_check else None,
                                 "criteria": json.loads(criteria) if criteria else [],
-                                "requirements": json.loads(requirements) if requirements else []}
+                                "requirements": json.loads(requirements) if requirements else [],
+                                "surface": (json.loads(rounds) if rounds else {}).get("surface")}
             for tid, last in self.db.execute(
                     f"SELECT ticket_id, MAX(at) FROM ticket_events WHERE ticket_id IN ({marks}) AND kind != ? AND "
                     f"(kind LIKE 'pipeline.%' OR field = 'status') GROUP BY ticket_id", (*chunk, flow_mod.STALE_KIND)):
@@ -736,7 +745,7 @@ class Pipeline:
     def list_marks(t, m, now=None):
         """{size, stage, route, stale} for one row of GET /api/tasks, from compact()'s marks."""
         f = m.get("flowRow") or {}
-        pol = policy(t)
+        pol = policy(dict(t, userSurface=f.get("surface")))
         rt = flow_mod.route(f.get("size"), pol)
         w = {"gate": m.get("gate"), "blocked": m.get("blocked"), "planState": m.get("planState")}
         stage = flow_mod.current(t, w, f, rt)
@@ -1049,7 +1058,8 @@ class Pipeline:
                                     ("merge gate", w["gate"] == "merge")) if on]
             t = self.ts.get(key)
             data = {"scope": True, "changed": changed, "from": status,
-                    "userCheck": "userCheck" in flow_mod.route(f["size"], policy(t))}
+                    "userCheck": "userCheck" in flow_mod.route(f["size"], self._pol(t, f),
+                                                                head=w["review"].get("head"))}
             return self._drop(tid, w, f, at, status, True,
                               f"scope changed ({', '.join(changed)}): {', '.join(gone)} dropped; a new user check "
                               f"and code review are needed", data)
@@ -1102,13 +1112,23 @@ class Pipeline:
     def _owed(self, tid, t, head=None, pin=None):
         """user_check_owed for this ticket on its own route, or None."""
         f = self._flow(tid)
-        pol = policy(t)
-        return flow_mod.user_check_owed(f, flow_mod.route(f["size"], pol), head=head, pin=pin, ui=bool(pol.get("ui")))
+        pol = self._pol(t, f)
+        return flow_mod.user_check_owed(f, flow_mod.route(f["size"], pol, head=head), head=head, pin=pin,
+                                        ui=bool(pol.get("ui")))
 
     OWED_WAY = {
         "READY_TO_MERGE": "the lead runs rework and a new commit is checked and reviewed again, or Jay moves it to "
                           "In Review in HQ for a user check, or drops the label that put a user check on its route",
+        # CC-112: a ticket that owes the check because of its PR's files has no label to drop; dropping one would do
+        # nothing. Its ways out are a user check, or a PR whose files are only docs, tests or server code outside the user-visible list.
+        "FILES": "the lead runs rework and a new commit is checked and reviewed again (a PR whose files are only docs, tests or server code outside the user-visible list needs no check), or Jay moves it to In Review in HQ for a user check",
     }
+
+    @classmethod
+    def way_out(cls, pol):
+        """The way out of a user check that does not count, for a Ready to Merge ticket: the label step only when a
+        label (or flag, or DESIGN type) is what put the check on its route."""
+        return cls.OWED_WAY["READY_TO_MERGE" if (pol or {}).get("ui") else "FILES"]
 
     def owed_text(self, tid, t, code):
         """One sentence for a refusal because the user check does not count, naming the way out for a Ready to Merge
@@ -1122,7 +1142,7 @@ class Pipeline:
         if not f["criteria"]:
             return f"{out}, and {t['key']} has no acceptance criteria to pass: the lead replans it (pipeline_cli replan) and adds one"
         if t["status"] == "READY_TO_MERGE":
-            return f"{out}; the way out: {self.OWED_WAY['READY_TO_MERGE']}"
+            return f"{out}; the way out: {self.way_out(self._pol(t, f))}"
         return out
 
     @staticmethod
@@ -1334,9 +1354,14 @@ class Pipeline:
             if actor == "agent:implementer" or session in own:
                 raise TaskError(409, "the implementer cannot review its own work; a fresh reviewer must")
             if verdict == "APPROVE":
+                # CC-112: the files the caller read with this head decide whether the route owes a check; a read
+                # for another head is never stored here.
+                if pr and pr.get("head") == head:
+                    self._surface_store(tid, pr, at)
                 f = self._flow(tid)
-                rt = flow_mod.route(f["size"], policy(t))
-                ui = bool(policy(t).get("ui"))
+                pol = self._pol(t, f)
+                rt = flow_mod.route(f["size"], pol, head=head)
+                ui = bool(pol.get("ui"))
                 code = flow_mod.user_check_owed(f, rt, head=head, ui=ui)
                 if code in ("none", "head"):
                     raise TaskError(409, f"{t['key']} has not passed its user check at {head[:7]}; "
@@ -1431,10 +1456,78 @@ class Pipeline:
             events.append(("pipeline.gate_opened", "merge gate", {"gate": "merge"}))
         return {"status": "READY_TO_MERGE"}, work, events
 
-    def sync_pr(self, key, pr):
+    def _surface_store(self, tid, pr, at):
+        """Keep ccd's read of the PR's changed files with the ticket (rounds.surface, no schema change), written only
+        when it differs so an ordinary poll adds no row."""
+        rec = flow_mod.surface_read(pr)
+        if rec is None:
+            return
+        f = self._flow(tid)
+        cur = (f["rounds"] or {}).get("surface")
+        # The files of one head never change, so a later poll that could not read them (cut short, or a node without
+        # a list) must not undo a complete read of the same head and PR; only a new head starts over.
+        if rec.get("unread") and isinstance(cur, dict) and not cur.get("unread") \
+                and (cur.get("head"), cur.get("ref")) == (rec["head"], rec["ref"]):
+            return
+        # The newest read wins here only for a force-push back to an earlier head, or a poll node without a seq
+        # stamp (sync_pr drops a stamped late response before this point, CC-112 c2). A read for another head owes the
+        # check (surface_owed(read, head) is asked for the exact head decided), so a wrong-head read never lets a PR
+        # through; the next poll reads the current head and repairs it. (Remembering earlier heads left the ticket
+        # stuck on a stale read.)
+        if cur != rec:
+            self._flow_set(tid, at, rounds=dict(f["rounds"], surface=rec))
+
+    def _poll_gate(self, tid, pr, at):
+        """CC-112 c2: strict ordering of poll results. `pr["seq"]` grows with every stored GitHub result, so a node whose
+        seq is not greater than the last one applied for the same PR is a late (or repeated) response and changes
+        nothing. The last applied seq of each PR lives in rounds["poll"] ({ref: seq}), the ticket's existing JSON field, so it survives a
+        restart and needs no migration. A node without a seq is not ordered and is applied as before."""
+        seq = pr.get("seq")
+        if not isinstance(seq, (int, float)) or isinstance(seq, bool):
+            return True
+        f = self._flow(tid)
+        # One key per PR (lowercase ref): a poll of PR B never reads, replaces or resets PR A's last seq.
+        polls = dict((f["rounds"] or {}).get("poll") or {})
+        # CC-112 c2: the first form was one record {ref, seq}. Read it as that PR's entry (it names its own PR), so a
+        # stale poll after an upgrade or restart is still refused; the next write stores the per-PR map.
+        if "seq" in polls and "ref" in polls:
+            old = polls.pop("seq"), str(polls.pop("ref") or "").lower()
+            if old[1] and isinstance(old[0], (int, float)) and not isinstance(old[0], bool):
+                polls.setdefault(old[1], old[0])
+        ref = str(pr.get("ref") or "").lower()
+        last = polls.get(ref)
+        if isinstance(last, (int, float)) and not isinstance(last, bool) and seq <= last:
+            return False
+        polls[ref] = seq
+        self._flow_set(tid, at, rounds=dict(f["rounds"] or {}, poll=polls))
+        return True
+
+    def poll_fresh(self, key, pr):
+        """True when this poll node is newer than the last one applied for the PR (and records it). The daemon asks
+        before it moves a ticket to review, so a stale node cannot do what sync_pr's own check would have refused."""
+        out = []
+        self._tx(key, "system:automation", lambda tid, t, w, at: (out.append(self._poll_gate(tid, pr, at)), ({}, {}, []))[1])
+        return out[0]
+
+    def sync_pr(self, key, pr, ordered=False):
         """ccd's GitHub poll, per linked PR: promote a covered approval, or invalidate a stale one. A user check that
-        passed on another head of the same PR is cleared: the new commits are checked again."""
+        passed on another head of the same PR is cleared: the new commits are checked again. `ordered`: the caller ran
+        poll_fresh for this node already (CC-112 c2)."""
         def fn(tid, t, w, at):
+            # CC-112: the surface read comes first, so this poll's promotion below is decided on the files of the
+            # head it is promoting. The poll node carries head and files together; a read for another PR on the
+            # ticket (not the reviewed one) is not stored.
+            rv0 = w["review"]
+            # CC-112 round 4: a poll result that comes late for an older PR of the ticket changes nothing. The PR the
+            # ticket names is the reviewed one, else the one its user check passed on; a result for any other PR
+            # must not replace the stored read or clear the pass or approval.
+            cur_pr = rv0.get("pr") or (self._flow(tid)["userCheck"] or {}).get("pr")
+            if cur_pr and str(pr.get("ref") or "").lower() != str(cur_pr).lower():
+                return {}, {}, []
+            if not ordered and not self._poll_gate(tid, pr, at):
+                return {}, {}, []
+            if not (rv0.get("pr") and pr.get("ref") != rv0["pr"]):
+                self._surface_store(tid, pr, at)
             status, work, events = inner(tid, t, w, at)
             f = self._flow(tid)
             uc = f["userCheck"] or {}
@@ -2997,8 +3090,10 @@ class Pipeline:
             self._need(t, ("IN_REVIEW",), "a user check")
             self._one_pr(tid, t, pr, head)
             self._post_merge_guard(t, w, pr)
+            if pr and pr.get("head") == head:
+                self._surface_store(tid, pr, at)       # CC-112, as in review()
             f = self._flow(tid)
-            if "userCheck" not in flow_mod.route(f["size"], policy(t)):
+            if "userCheck" not in flow_mod.route(f["size"], self._pol(t, f), head=head):
                 raise TaskError(409, f"{t['key']}'s route has no user check")
             if not pr or not pr.get("head"):
                 raise TaskError(409, f"{t['key']} has no open PR ccd can see; one PR per user check (if its PR is "
