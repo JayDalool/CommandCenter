@@ -2545,11 +2545,44 @@ class SurfaceRoute(Base):
 
     def test_a_late_older_head_response_does_not_demote_an_approval_or_clear_a_pass(self):
         k = self.small_in_review()
-        self.pl.sync_pr(k, self.prf(self.DOCS, head=HEAD2, at="2026-12-18T10:05:00Z"))
-        self.approve(k, self.prf(self.DOCS, head=HEAD2), HEAD2)
+        self.pl.sync_pr(k, self.prf(self.APP, head=HEAD2, at="2026-12-18T10:05:00Z"))
+        self.pl.user_check(k, "pass", HEAD2, "agent:user-reviewer", "tried both", self.marks(k),
+                           pr=self.prf(self.APP, head=HEAD2), session="ur-1", proof=self.proof(k, HEAD2, True))
+        self.approve(k, self.prf(self.APP, head=HEAD2), HEAD2)
+        self.assertEqual(self.ts.get(k)["status"], "READY_TO_MERGE")
+        check = self.pl.work(k)["userCheck"]
+        self.assertEqual((check["result"], check["head"]), ("pass", HEAD2))
         self.pl.sync_pr(k, self.prf(self.DOCS, head=HEAD, at="2026-12-18T10:00:00Z"))
         self.assertEqual(self.ts.get(k)["status"], "READY_TO_MERGE")
+        self.assertEqual(self.pl.work(k)["userCheck"], check)
         self.assertEqual(self.stored_head(k), HEAD2)
+
+    def test_a_newer_an_equal_and_a_missing_stamp_each_still_apply(self):
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.DOCS, at="2026-12-18T10:00:00Z"))
+        self.pl.sync_pr(k, self.prf(self.APP, head=HEAD2, at="2026-12-18T10:05:00Z"))      # newer
+        self.assertEqual(self.stored_head(k), HEAD2)
+        self.pl.sync_pr(k, self.prf(self.DOCS, head=HEAD, at="2026-12-18T10:05:00Z"))      # equal
+        self.assertEqual(self.stored_head(k), HEAD)
+        self.pl.sync_pr(k, self.prf(self.APP, head=HEAD2))                                  # no stamp
+        self.assertEqual(self.stored_head(k), HEAD2)
+
+    def test_the_daemon_poll_node_carries_updated_at_so_a_late_response_is_dropped(self):
+        # CC-112 c2: through the real _pr_of; without its updatedAt line the guard never sees a stamp.
+        from ccd.daemon import Daemon
+        ref = self.prf(self.APP)["ref"]
+
+        def node(head, stamp, files):
+            raw = {"headRefOid": head, "updatedAt": stamp, "statusCheckRollup": [], "isDraft": False,
+                   "files": files, "filesComplete": True}
+            return Daemon._pr_of(ref, raw)
+        new = node(HEAD2, "2026-12-18T10:05:00Z", self.APP)
+        self.assertEqual(new["updatedAt"], "2026-12-18T10:05:00Z")
+        k = self.small_in_review()
+        self.pl.sync_pr(k, new)
+        self.pl.sync_pr(k, node(HEAD, "2026-12-18T10:00:00Z", self.DOCS))
+        self.assertEqual(self.stored_head(k), HEAD2)
+        self.assertIn("userCheck", self.route(k))
 
     def test_a_head_eight_commits_back_arriving_late_changes_nothing(self):
         k = self.small_in_review()
