@@ -2237,6 +2237,22 @@ class Pipeline:
             raise TaskError(400, "say why that option is recommended (why, at most 300 characters)")
         return {"index": idx, "why": why}
 
+    def ui_review(self, key, value, actor, session=None):
+        """CC-163: the lead turns the needs:ui-review label on or off for a ticket (GYST-269 needs it before its screen
+        work). Only the lead or Jay; any other seat is refused with the reason. The flag change is audited by the
+        task store; the extra event keeps the seat and session, which that row does not hold."""
+        self._lead(actor, "setting needs:ui-review")
+        if value not in ("on", "off"):
+            raise TaskError(400, "value is on or off")
+        sess = _text(session, 100, "session", multiline=False) or "unknown"
+
+        def fn(tid, t, w, at):
+            self._open(t, "needs:ui-review")
+            return {"needs_ui_review": value == "on"}, {}, [
+                ("pipeline.ui_review_set", f"needs:ui-review {value}",
+                 {"value": value, "seat": actor, "session": sess})]
+        return self._tx(key, actor, fn)
+
     def stale(self, key, reason, actor):
         """The task check: Claude thinks this task is no longer needed. Jay gets one question — Cancel it or
         Keep it — and only his answer changes anything (daemon.task_answers cancels on "Cancel it")."""

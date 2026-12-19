@@ -606,3 +606,33 @@ class Cli(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UiReviewLabel(Base):
+    """CC-163: only the lead sets needs:ui-review, and each set leaves an audit row with seat and session."""
+
+    def events(self, key):
+        return self.pl.db.execute(
+            "SELECT actor, data FROM ticket_events e JOIN tickets t ON t.id=e.ticket_id "
+            "WHERE t.key=? AND e.kind='pipeline.ui_review_set'", (key,)).fetchall()
+
+    def test_the_lead_sets_it_and_the_audit_row_names_value_seat_and_session(self):
+        key = self.ticket()
+        t, _, _ = self.pl.ui_review(key, "on", "agent:coordinator", "lead-1")
+        self.assertIn("needs_ui_review", t["flags"])
+        (actor, data), = self.events(key)
+        self.assertEqual(actor, "agent:coordinator")
+        self.assertEqual(json.loads(data), {"value": "on", "seat": "agent:coordinator", "session": "lead-1"})
+        t, _, _ = self.pl.ui_review(key, "off", "agent:coordinator")
+        self.assertNotIn("needs_ui_review", t["flags"])
+        self.assertEqual(json.loads(self.events(key)[1][1])["session"], "unknown")
+
+    def test_another_seat_is_refused_and_nothing_is_written(self):
+        key = self.ticket()
+        for seat in ("agent:implementer", "agent:reviewer", "agent:planner"):
+            with self.subTest(seat=seat), self.assertRaises(TaskError) as exc:
+                self.pl.ui_review(key, "on", seat, "s")
+            self.assertEqual(exc.exception.status, 403)
+            self.assertIn("lead", str(exc.exception))
+        self.assertEqual(self.events(key), [])
+        self.assertNotIn("needs_ui_review", self.ts.get(key)["flags"])
