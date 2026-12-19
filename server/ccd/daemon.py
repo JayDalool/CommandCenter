@@ -1933,7 +1933,7 @@ class Daemon(LeadChat, HqDaemon):
 
     PIPELINE_OPS = ("plan", "start", "review", "verify", "confirm", "handoff", "block", "role", "finding",
                     "ask", "replan", "rework", "evidence", "writer", "deploy-request", "deployed", "stale",
-                    "intake", "criteria", "plan-review", "user-check", "close", "deploy-plan", "reply", "link")
+                    "intake", "criteria", "plan-review", "user-check", "close", "deploy-plan", "reply", "link", "parent")
 
     def task_work(self, key):
         self._need_tasks()
@@ -2030,6 +2030,8 @@ class Daemon(LeadChat, HqDaemon):
             r = self._wrap(pl.plan, key, body.get("plan"), actor, **meta)
         elif op == "link":
             r = self._wrap(pl.link, key, body.get("pr"), actor)
+        elif op == "parent":
+            r = self._wrap(pl.parent, key, body.get("parent"), actor)
         elif op == "start":
             proj = self.tasks.get(key)["project"] if self.tasks.exists(key) else None
             base = next((p.get("branch") for p in self.cfg["projects"] if p["key"] == proj), None)
