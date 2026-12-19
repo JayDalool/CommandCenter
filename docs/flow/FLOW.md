@@ -176,6 +176,9 @@ question through the existing AskUserQuestion path. File the request once Jay ha
   the child with `link CHILD --pr owner/repo#N`, then `start` on the PR's own branch. Checks and approvals recorded on
   the parent for that PR do not carry over: the child gets its own. After the move the lead runs `rework` on the
   parent so it goes back to Build for its last PR; until then the parent has no open PR and can show as stale.
+  If the parent already holds the pin on that PR, `link CHILD` is refused ("pinned to <parent>"): one PR belongs to one
+  open ticket and there is no unpin. The parent's pin is replaced only by pinning the parent to another PR, and a
+  ticket that is closed or archived no longer owns its pin.
 
 ## Limits that stop half-finished work
 

@@ -2151,6 +2151,16 @@ class Children(Base):
         self.pl.intake(child, "standard", ["first slice works"], "agent:coordinator", parent=parent, priority="MEDIUM")
         self.assertIn("link needs READY_TO_IMPLEMENT", self.refused(409, self.pl.link, child, "JayDalool/SamVisionAI#1",
                                                     "agent:coordinator"))
+        # Once the child's plan is accepted the PR pins to it, and the parent can no longer take the same PR.
+        for k in (parent, child):
+            self.pl.role(k, "planner", "agent:planner", session=f"inv-{k}")
+            self.pl.plan(k, PLAN, "agent:planner", session=f"inv-{k}")
+            self.pl.plan_review(k, "APPROVE", "agent:tech-reviewer", "small", blast="one view", tests=["unit"],
+                                session=f"tr-{k}")
+        self.pl.link(child, "JayDalool/SamVisionAI#1", "agent:coordinator")
+        self.assertEqual(self.pl.pins()["jaydalool/samvisionai#1"], child)
+        self.assertIn(f"pinned to {child}", self.refused(409, self.pl.link, parent, "JayDalool/SamVisionAI#1",
+                                                         "agent:coordinator"))
 
 
 class Limits(Base):
