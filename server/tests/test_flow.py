@@ -2588,8 +2588,8 @@ class SurfaceRoute(Base):
         k = self.small_in_review(labels=["docs"])
         self.pl.sync_pr(k, self.prf(banner))
         self.assertIn("userCheck", self.route(k))
-        t, _, _ = self.approve(k, self.prf(banner))
-        self.assertNotEqual(t["status"], "READY_TO_MERGE")
+        msg = self.refused(409, self.approve, k, self.prf(banner))
+        self.assertIn("user check", msg)
 
     def test_a_force_push_back_to_an_earlier_head_takes_that_heads_read(self):
         k = self.small_in_review()
