@@ -2618,10 +2618,11 @@ class SurfaceRoute(Base):
     def test_a_poll_for_another_pr_than_the_passed_one_leaves_the_read_and_the_pass_alone(self):
         # CC-112: the cur_pr guard with no review yet: the user check names PR #1, so a poll of #0 changes nothing.
         k = self.small_in_review()
-        self.pl.sync_pr(k, self.pr())
-        self.passed(k)
+        self.pl.sync_pr(k, self.prf(self.APP))
+        self.pl.user_check(k, "pass", HEAD, "agent:user-reviewer", "tried both", self.marks(k),
+                           pr=self.prf(self.APP), session="ur-1", proof=self.proof(k, HEAD, True))
         read, check = self.ts.get(k)["userSurface"], self.pl.work(k)["userCheck"]
-        self.pl.sync_pr(k, dict(self.pr(HEAD2), ref="JayDalool/SamVisionAI#0"))
+        self.pl.sync_pr(k, dict(self.prf(self.DOCS, head=HEAD2), ref="JayDalool/SamVisionAI#0"))
         self.assertEqual(self.ts.get(k)["userSurface"], read)
         self.assertEqual(self.pl.work(k)["userCheck"], check)
 
