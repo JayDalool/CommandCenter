@@ -2109,13 +2109,13 @@ class Children(Base):
 
     def test_parent_op_sets_parent_after_intake_and_keeps_criteria(self):
         parent, child = self.ticket(), self.sized()
-        before = self.pl.work(child)
+        before, status0 = self.pl.work(child), self.status(child)
         self.pl.parent(child, parent, "agent:coordinator")
         self.assertEqual(self.ts.get(child)["parent"], parent)
         after = self.pl.work(child)
         self.assertEqual(after["criteria"], before["criteria"])
         self.assertEqual((after["requirements"], after["size"]), (before["requirements"], before["size"]))
-        self.assertEqual(self.status(child), "PROPOSED")
+        self.assertEqual(self.status(child), status0)
 
     def test_parent_op_refuses_a_bad_parent(self):
         child, other = self.sized(), self.ticket("gyst")
@@ -2129,7 +2129,10 @@ class Children(Base):
         open_parent = self.ticket()
         busy, busy_kid = self.ticket(), self.ticket()
         self.ts.update(busy_kid, {"parent": busy}, "jay")
-        before = self.snapshot(child)
+        def snap():
+            return json.dumps([self.pl.work(child), self._events(child, "parent"), self._events(child)],
+                              sort_keys=True, default=str)
+        before = snap()
         for status, who, target, parent in ((400, "agent:coordinator", child, other),
                                             (409, "agent:coordinator", child, cancelled),
                                             (409, "agent:coordinator", child, archived),
@@ -2140,7 +2143,7 @@ class Children(Base):
                                             (403, "agent:planner", child, open_parent),
                                             (409, "agent:coordinator", closed_child, open_parent)):
             self.refused(status, self.pl.parent, target, parent, who)
-        self.assertEqual(self.snapshot(child), before)
+        self.assertEqual(snap(), before)
         self.assertIsNone(self.ts.get(child)["parent"])
         self.assertIsNone(self.ts.get(closed_child)["parent"])
 
