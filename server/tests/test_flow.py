@@ -2138,7 +2138,7 @@ class Children(Base):
                                             (409, "agent:coordinator", child, archived),
                                             (404, "agent:coordinator", child, "SV-9999"),
                                             (400, "agent:coordinator", child, kid),
-                                            (400, "agent:coordinator", busy, kid),
+                                            (400, "agent:coordinator", busy, open_parent),
                                             (400, "agent:coordinator", child, ""),
                                             (403, "agent:planner", child, open_parent),
                                             (409, "agent:coordinator", closed_child, open_parent)):
