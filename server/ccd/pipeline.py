@@ -1486,10 +1486,11 @@ class Pipeline:
         if rec.get("unread") and isinstance(cur, dict) and not cur.get("unread") \
                 and (cur.get("head"), cur.get("ref")) == (rec["head"], rec["ref"]):
             return
-        # The newest read wins, even when it is for an older head (a late response, or a force-push back to an earlier
-        # head). That can only delay: every promotion and approval asks surface_owed(read, head) for the exact head it
-        # decides, and a read for another head owes the check, so a wrong-head read never lets a PR through. The next
-        # poll reads the current head and repairs it. (Remembering earlier heads left the ticket stuck on a stale read.)
+        # The newest read wins here only for a force-push back to an earlier head, or a poll node without an updatedAt
+        # stamp (sync_pr drops a stamped late response before this point, CC-112 c2). A read for another head owes the
+        # check (surface_owed(read, head) is asked for the exact head decided), so a wrong-head read never lets a PR
+        # through; the next poll reads the current head and repairs it. (Remembering earlier heads left the ticket
+        # stuck on a stale read.)
         if cur != rec:
             self._flow_set(tid, at, rounds=dict(f["rounds"], surface=rec))
 

@@ -2615,6 +2615,16 @@ class SurfaceRoute(Base):
         self.assertEqual(self.ts.get(k)["status"], "READY_TO_MERGE")
         self.assertEqual(self.stored_head(k), HEAD)
 
+    def test_a_poll_for_another_pr_than_the_passed_one_leaves_the_read_and_the_pass_alone(self):
+        # CC-112: the cur_pr guard with no review yet: the user check names PR #1, so a poll of #0 changes nothing.
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.pr())
+        self.passed(k)
+        read, check = self.ts.get(k)["userSurface"], self.pl.work(k)["userCheck"]
+        self.pl.sync_pr(k, dict(self.pr(HEAD2), ref="JayDalool/SamVisionAI#0"))
+        self.assertEqual(self.ts.get(k)["userSurface"], read)
+        self.assertEqual(self.pl.work(k)["userCheck"], check)
+
     def test_a_served_file_under_a_tests_path_blocks_the_approval_until_a_check(self):
         # CC-112 round 4: web/app/public/tests/banner.png is served, so a small docs-labelled PR owes the check.
         banner = [{"path": "web/app/public/tests/banner.png", "changeType": "ADDED"}]
