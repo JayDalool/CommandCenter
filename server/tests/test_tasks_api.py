@@ -815,6 +815,76 @@ class PipelineApi(Automation):
             self.poll()
             self.assertEqual(self.status(), "IN_PROGRESS")
 
+    def blocked_rework_at(self, a, b):
+        """CC-164: reviewed at a, BLOCKED, the fix b pushed and polled while blocked, then the lead's rework: ccd
+        records b as already seen, so no poll alone returns the ticket to review."""
+        self.to_review_at(a)
+        self.step("review", {"verdict": "REQUEST_CHANGES", "head": a, "session": "review-1"}, "agent:reviewer")
+        self.step("block", {"reason": "waiting on a decision"})
+        self.at_head(b)
+        self.poll()
+        r = self.step("rework", {"reason": "fix it"})
+        self.assertEqual(r.json()["status"], "IN_PROGRESS", r.text)
+        for _ in range(2):
+            self.poll()
+            self.assertEqual(self.status(), "IN_PROGRESS")
+
+    def handoff(self, head):
+        return self.step("handoff", {"done": "fix pushed", "next": "review", "head": head}, "agent:implementer")
+
+    def test_a_handoff_at_the_pr_head_returns_a_reworked_ticket_to_review(self):
+        a, b = "94" * 20, "95" * 20
+        self.blocked_rework_at(a, b)
+        self.assertEqual(self.handoff(b).status_code, 200)
+        self.poll()
+        self.assertEqual(self.status(), "IN_REVIEW")
+        self.assertIn(b[:7], self.tickets.last_status_event(self.key)["trigger"])
+        r = self.step("review", {"verdict": "REQUEST_CHANGES", "head": b, "session": "review-2"}, "agent:reviewer")
+        self.assertEqual(r.status_code, 200, r.text)               # c2: the board takes a review at that head
+        self.step("rework", {"reason": "again"})
+        self.assertEqual(self.status(), "IN_PROGRESS")
+
+    def test_a_stale_handoff_head_does_not_move_a_reworked_ticket(self):
+        a, b = "94" * 20, "95" * 20
+        self.blocked_rework_at(a, b)
+        for stale in (a, "96" * 20):
+            self.assertEqual(self.handoff(stale).status_code, 200)
+            self.poll()
+            self.assertEqual(self.status(), "IN_PROGRESS")
+        self.handoff(b)                                             # the latest handoff counts
+        self.poll()
+        self.assertEqual(self.status(), "IN_REVIEW")
+
+    def test_a_handoff_before_the_rework_does_not_count(self):
+        a, b = "94" * 20, "95" * 20
+        self.to_review_at(a)
+        self.step("review", {"verdict": "REQUEST_CHANGES", "head": a, "session": "review-1"}, "agent:reviewer")
+        self.step("block", {"reason": "waiting on a decision"})
+        self.at_head(b)
+        self.poll()
+        self.handoff(b)
+        self.step("rework", {"reason": "fix it"})
+        for _ in range(2):
+            self.poll()
+            self.assertEqual(self.status(), "IN_PROGRESS")
+
+    def test_a_handoff_head_must_be_the_full_lowercase_sha_and_a_bad_one_writes_nothing(self):
+        self.to_review_at("94" * 20)
+        work = lambda: self.get(f"/api/tasks/{self.key}/work").json()
+        before = work()["handoff"]
+        for bad in ("abc1234", "G" * 40, "AB" * 20, 7):
+            r = self.handoff(bad)
+            self.assertEqual(r.status_code, 400, (bad, r.text))
+        self.assertEqual(work()["handoff"], before)
+        r = self.step("handoff", {"head": "94" * 20}, "agent:implementer")
+        self.assertEqual(r.status_code, 400, r.text)                # a head alone is not a handoff
+        self.assertEqual(self.handoff("94" * 20).status_code, 200)
+        data = self.tickets.db.execute(
+            "SELECT e.data FROM ticket_events e JOIN tickets t ON t.id=e.ticket_id WHERE t.key=? AND e.kind="
+            "'pipeline.handoff' ORDER BY e.id DESC LIMIT 1", (self.key,)).fetchone()[0]
+        self.assertEqual(json.loads(data), {"head": "94" * 20})
+        self.assertEqual(work()["handoff"]["head"], "94" * 20)
+
     def test_a_replacement_pr_returns_a_reworked_ticket_to_review(self):
         a = "94" * 20
         self.to_review_at(a)
@@ -1941,6 +2011,22 @@ class PinnedPr(Automation):
         self.assertEqual(self.status(), "IN_PROGRESS")
         self.assertEqual(self.pin("JayDalool/SamVisionAI#300").status_code, 200)
         self.sv_open((300, "SV-087-follow-up", self.H2, "SV-087: follow-up"))
+        self.assertEqual(self.status(), "IN_REVIEW")
+
+    def test_a_handoff_at_the_pinned_prs_head_returns_a_reworked_pinned_ticket_to_review(self):
+        # CC-164: the pinned poll path (_pin_open) takes the same handoff head as the key-led one.
+        self.started(87)
+        self.sv_open((249, self.NATIVE, self.H1, "SV-118 x"))
+        self.assertEqual(self.status(), "IN_REVIEW")
+        self.step("review", {"verdict": "REQUEST_CHANGES", "head": self.H1, "session": "review-1"}, "agent:reviewer")
+        self.step("block", {"reason": "waiting on a decision"})
+        self.sv_open((249, self.NATIVE, self.H2, "SV-118 x"))
+        self.assertEqual(self.step("rework", {"reason": "fix it"}).json()["status"], "IN_PROGRESS")
+        self.sv_open((249, self.NATIVE, self.H2, "SV-118 x"))
+        self.assertEqual(self.status(), "IN_PROGRESS")
+        r = self.step("handoff", {"done": "fix pushed", "head": self.H2}, "agent:implementer")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.sv_open((249, self.NATIVE, self.H2, "SV-118 x"))
         self.assertEqual(self.status(), "IN_REVIEW")
 
     def test_the_pin_matches_the_polled_slug_in_any_case(self):

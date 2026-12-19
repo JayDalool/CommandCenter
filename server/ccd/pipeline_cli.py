@@ -256,7 +256,8 @@ def build(argv):
                            "findings": _json_file(a.findings_file) if a.findings_file else [], **meta},
         "verify": lambda: {"result": a.result, "evidence": a.evidence, **meta},
         "handoff": lambda: {**{k: getattr(a, k) for k in ("done", "decisions", "next", "blockers") if getattr(a, k)},
-                            **({"owner": a.next_owner} if a.next_owner else {})},
+                            **({"owner": a.next_owner} if a.next_owner else {}),
+                            **({"head": a.head} if a.head else {})},
         "block": lambda: {"reason": a.reason, **{k: getattr(a, k) for k in ("what", "why", "action", "impact", "technical")
                                                    if getattr(a, k)},
                           **({"owner": a.next_owner} if a.next_owner else {})},
