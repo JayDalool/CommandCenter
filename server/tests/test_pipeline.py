@@ -604,10 +604,6 @@ class Cli(unittest.TestCase):
         self.assertEqual((body["plan"]["summary"], body["model"]), (PLAN["summary"], "opus"))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class UiReviewLabel(Base):
     """CC-163: only the lead sets needs:ui-review, and each set leaves an audit row with seat and session."""
 
@@ -623,9 +619,40 @@ class UiReviewLabel(Base):
         (actor, data), = self.events(key)
         self.assertEqual(actor, "agent:coordinator")
         self.assertEqual(json.loads(data), {"value": "on", "seat": "agent:coordinator", "session": "lead-1"})
-        t, _, _ = self.pl.ui_review(key, "off", "agent:coordinator")
+        t, _, _ = self.pl.ui_review(key, "off", "jay")
         self.assertNotIn("needs_ui_review", t["flags"])
         self.assertEqual(json.loads(self.events(key)[1][1])["session"], "unknown")
+
+    def test_the_lead_cannot_turn_it_off_and_the_flag_stays(self):
+        key = self.ticket()
+        self.pl.ui_review(key, "on", "agent:coordinator", "lead-1")
+        with self.assertRaises(TaskError) as exc:
+            self.pl.ui_review(key, "off", "agent:coordinator", "lead-1")
+        self.assertEqual(exc.exception.status, 403)
+        self.assertIn("flags", self.ts.get(key))
+        self.assertIn("needs_ui_review", self.ts.get(key)["flags"])
+        self.assertEqual(len(self.events(key)), 1)
+
+    def test_a_bad_value_is_400_and_a_closed_ticket_is_409(self):
+        key = self.ticket()
+        with self.assertRaises(TaskError) as exc:
+            self.pl.ui_review(key, "maybe", "agent:coordinator")
+        self.assertEqual(exc.exception.status, 400)
+        self.ts.update(key, {"status": "CANCELLED"}, "jay")
+        with self.assertRaises(TaskError) as exc:
+            self.pl.ui_review(key, "on", "agent:coordinator")
+        self.assertEqual(exc.exception.status, 409)
+        self.assertEqual(self.events(key), [])
+
+    def test_the_cli_builds_the_request_and_requires_on_or_off(self):
+        from ccd import pipeline_cli
+        self.assertEqual(
+            pipeline_cli.build(["ui-review", "SV-1", "on", "--role", "coordinator", "--session", "lead-1"]),
+            ("POST", "/api/tasks/SV-1/work/ui-review", {"value": "on", "session": "lead-1"}, "agent:coordinator"))
+        for argv in (["ui-review", "SV-1", "--role", "coordinator"],
+                     ["ui-review", "SV-1", "maybe", "--role", "coordinator"]):
+            with self.assertRaises(SystemExit):
+                pipeline_cli.build(argv)
 
     def test_another_seat_is_refused_and_nothing_is_written(self):
         key = self.ticket()
@@ -636,3 +663,7 @@ class UiReviewLabel(Base):
             self.assertIn("lead", str(exc.exception))
         self.assertEqual(self.events(key), [])
         self.assertNotIn("needs_ui_review", self.ts.get(key)["flags"])
+
+
+if __name__ == "__main__":
+    unittest.main()

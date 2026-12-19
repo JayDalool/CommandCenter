@@ -2239,11 +2239,15 @@ class Pipeline:
 
     def ui_review(self, key, value, actor, session=None):
         """CC-163: the lead turns the needs:ui-review label on or off for a ticket (GYST-269 needs it before its screen
-        work). Only the lead or Jay; any other seat is refused with the reason. The flag change is audited by the
+        work). Only the lead (on) or Jay (on and off); any other seat is refused with the reason. The flag change is audited by the
         task store; the extra event keeps the seat and session, which that row does not hold."""
         self._lead(actor, "setting needs:ui-review")
         if value not in ("on", "off"):
             raise TaskError(400, "value is on or off")
+        # Review of CC-163: turning it off drops a gate, and flags on a ticket in the pipeline are Jay's
+        # (daemon.update locks them), so the lead may only add the label.
+        if value == "off" and actor != "jay":
+            raise TaskError(403, "only Jay turns needs:ui-review off; the lead can only turn it on")
         sess = _text(session, 100, "session", multiline=False) or "unknown"
 
         def fn(tid, t, w, at):

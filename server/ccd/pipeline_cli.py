@@ -245,6 +245,8 @@ def build(argv):
     from_message = a.from_message is not None
     if from_message and a.op != "add":
         p.error("--from-message is only for add")
+    if a.op == "ui-review" and a.decision not in ("on", "off"):
+        p.error("ui-review needs on or off")
     if a.op not in ("work", "tasks") and not a.role and not from_message:
         p.error("--role is required: every write is recorded as agent:<role>")
     meta = {k: v for k, v in (("model", a.model), ("session", a.session)) if v}
@@ -273,7 +275,7 @@ def build(argv):
         "deploy-plan": lambda: {"summary": a.summary},
         "reply": lambda: {"text": a.text},
         "stale": lambda: {"reason": a.reason},
-        "ui-review": lambda: {"value": a.decision or "on", **meta},
+        "ui-review": lambda: {"value": a.decision, **meta},
         "intake": lambda: {"size": a.size, "criteria": a.criterion or [], "requirements": a.requirement or [],
                            **({"parent": a.parent} if a.parent else {}),
                            **{k: v for k, v in (("priority", a.priority), ("due", a.due)) if v}},
