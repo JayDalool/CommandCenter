@@ -768,6 +768,21 @@ class PipelineApi(Automation):
                 r = self.step("review", {"verdict": "APPROVE", "head": b, "session": "review-2"}, "agent:reviewer")
                 self.assertEqual((r.status_code, r.json()["status"]), (200, "READY_TO_MERGE"), r.text)
 
+    def test_a_stale_poll_of_a_reworked_ticket_does_not_reach_review(self):
+        # CC-112 c2: the ordering check runs before the move to review, so a response fetched before the one already
+        # applied cannot send a reworked ticket back to review on its own.
+        a, b = "94" * 20, "95" * 20
+        self.to_review_at(a)
+        self.step("review", {"verdict": "REQUEST_CHANGES", "head": a, "session": "review-1"}, "agent:reviewer")
+        self.step("rework", {"reason": "fix the findings"}, "agent:coordinator")
+        self.assertEqual(self.status(), "IN_PROGRESS")
+        self.at_head(b)
+        with mock.patch("ccd.daemon._now", return_value=1.0):     # fetched long before the poll applied above
+            self.poll()
+        self.assertEqual(self.status(), "IN_PROGRESS")
+        self.poll()                                               # a current response moves it as before
+        self.assertEqual(self.status(), "IN_REVIEW")
+
     def test_rework_from_blocked_is_not_undone_by_the_next_poll(self):
         a = "94" * 20
         self.to_review_at(a)

@@ -1469,7 +1469,7 @@ class Pipeline:
         if rec.get("unread") and isinstance(cur, dict) and not cur.get("unread") \
                 and (cur.get("head"), cur.get("ref")) == (rec["head"], rec["ref"]):
             return
-        # The newest read wins here only for a force-push back to an earlier head, or a poll node without an updatedAt
+        # The newest read wins here only for a force-push back to an earlier head, or a poll node without a seq
         # stamp (sync_pr drops a stamped late response before this point, CC-112 c2). A read for another head owes the
         # check (surface_owed(read, head) is asked for the exact head decided), so a wrong-head read never lets a PR
         # through; the next poll reads the current head and repairs it. (Remembering earlier heads left the ticket
@@ -1477,9 +1477,33 @@ class Pipeline:
         if cur != rec:
             self._flow_set(tid, at, rounds=dict(f["rounds"], surface=rec))
 
-    def sync_pr(self, key, pr):
+    def _poll_gate(self, tid, pr, at):
+        """CC-112 c2: strict ordering of poll results. `pr["seq"]` grows with every stored GitHub result, so a node whose
+        seq is not greater than the last one applied for the same PR is a late (or repeated) response and changes
+        nothing. The last applied seq lives in rounds["poll"], the ticket's existing JSON field, so it survives a
+        restart and needs no migration. A node without a seq is not ordered and is applied as before."""
+        seq = pr.get("seq")
+        if not isinstance(seq, (int, float)) or isinstance(seq, bool):
+            return True
+        f = self._flow(tid)
+        seen = (f["rounds"] or {}).get("poll") or {}
+        if str(seen.get("ref") or "").lower() == str(pr.get("ref") or "").lower() \
+                and isinstance(seen.get("seq"), (int, float)) and seq <= seen["seq"]:
+            return False
+        self._flow_set(tid, at, rounds=dict(f["rounds"] or {}, poll={"ref": pr.get("ref"), "seq": seq}))
+        return True
+
+    def poll_fresh(self, key, pr):
+        """True when this poll node is newer than the last one applied for the PR (and records it). The daemon asks
+        before it moves a ticket to review, so a stale node cannot do what sync_pr's own check would have refused."""
+        out = []
+        self._tx(key, "system:automation", lambda tid, t, w, at: (out.append(self._poll_gate(tid, pr, at)), ({}, {}, []))[1])
+        return out[0]
+
+    def sync_pr(self, key, pr, ordered=False):
         """ccd's GitHub poll, per linked PR: promote a covered approval, or invalidate a stale one. A user check that
-        passed on another head of the same PR is cleared: the new commits are checked again."""
+        passed on another head of the same PR is cleared: the new commits are checked again. `ordered`: the caller ran
+        poll_fresh for this node already (CC-112 c2)."""
         def fn(tid, t, w, at):
             # CC-112: the surface read comes first, so this poll's promotion below is decided on the files of the
             # head it is promoting. The poll node carries head and files together; a read for another PR on the
@@ -1491,17 +1515,8 @@ class Pipeline:
             cur_pr = rv0.get("pr") or (self._flow(tid)["userCheck"] or {}).get("pr")
             if cur_pr and str(pr.get("ref") or "").lower() != str(cur_pr).lower():
                 return {}, {}, []
-            # CC-112 c2: ordering guard. GitHub stamps each snapshot with updatedAt (same format, so strings compare);
-            # one older than the newest already applied for this PR is a late response and changes nothing, not even
-            # the stored read. Kept in rounds["poll"] (an existing JSON field, no migration). A node without the stamp
-            # is not ordered and is applied as before.
-            stamp, f1 = pr.get("updatedAt"), self._flow(tid)
-            seen = (f1["rounds"] or {}).get("poll") or {}
-            if isinstance(stamp, str) and stamp and str(seen.get("ref") or "").lower() == str(pr.get("ref") or "").lower() \
-                    and isinstance(seen.get("updatedAt"), str) and stamp < seen["updatedAt"]:
+            if not ordered and not self._poll_gate(tid, pr, at):
                 return {}, {}, []
-            if isinstance(stamp, str) and stamp and seen.get("updatedAt") != stamp:
-                self._flow_set(tid, at, rounds=dict(f1["rounds"] or {}, poll={"ref": pr.get("ref"), "updatedAt": stamp}))
             if not (rv0.get("pr") and pr.get("ref") != rv0["pr"]):
                 self._surface_store(tid, pr, at)
             status, work, events = inner(tid, t, w, at)

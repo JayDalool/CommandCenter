@@ -2411,11 +2411,11 @@ class SurfaceRoute(Base):
     APP = [{"path": "web/app/src/App.tsx", "changeType": "MODIFIED"}]
     DOCS = [{"path": "docs/API.md", "changeType": "MODIFIED"}, {"path": "server/tests/test_x.py", "changeType": "ADDED"}]
 
-    def prf(self, files, head=HEAD, complete=True, at=None):
+    def prf(self, files, head=HEAD, complete=True, seq=None):
         out = {"ref": "JayDalool/SamVisionAI#1", "head": head, "ciGreen": True, "draft": False, "files": files,
                "filesComplete": complete}
-        if at:      # GitHub's updatedAt for this snapshot; a late response carries an older one
-            out["updatedAt"] = at
+        if seq is not None:     # the poll's order key; a late response carries a smaller one
+            out["seq"] = seq
         return out
 
     def small_in_review(self, **fields):
@@ -2553,10 +2553,10 @@ class SurfaceRoute(Base):
     def test_a_late_read_of_an_older_head_changes_nothing(self):
         # CC-112 c2: a stale response for an older head has no effect: not stored, no delay, no stage change.
         k = self.small_in_review()
-        self.pl.sync_pr(k, self.prf(self.APP, at="2026-12-18T10:00:00Z"))
-        self.pl.sync_pr(k, self.prf(self.DOCS, head=HEAD2, at="2026-12-18T10:05:00Z"))
+        self.pl.sync_pr(k, self.prf(self.APP, seq=1))
+        self.pl.sync_pr(k, self.prf(self.DOCS, head=HEAD2, seq=6))
         before = (self.pl.work(k)["flow"]["stage"], self.stored_head(k), self.route(k))
-        self.pl.sync_pr(k, self.prf(self.APP, at="2026-12-18T10:00:00Z"))   # the late response for the first head
+        self.pl.sync_pr(k, self.prf(self.APP, seq=1))   # the late response for the first head
         self.assertEqual((self.pl.work(k)["flow"]["stage"], self.stored_head(k), self.route(k)), before)
         self.assertEqual(self.stored_head(k), HEAD2)
         self.assertNotIn("userCheck", self.route(k))
@@ -2565,42 +2565,62 @@ class SurfaceRoute(Base):
 
     def test_a_late_older_head_response_does_not_demote_an_approval_or_clear_a_pass(self):
         k = self.small_in_review()
-        self.pl.sync_pr(k, self.prf(self.APP, head=HEAD2, at="2026-12-18T10:05:00Z"))
+        self.pl.sync_pr(k, self.prf(self.APP, head=HEAD2, seq=6))
         self.pl.user_check(k, "pass", HEAD2, "agent:user-reviewer", "tried both", self.marks(k),
                            pr=self.prf(self.APP, head=HEAD2), session="ur-1", proof=self.proof(k, HEAD2, True))
         self.approve(k, self.prf(self.APP, head=HEAD2), HEAD2)
         self.assertEqual(self.ts.get(k)["status"], "READY_TO_MERGE")
         check = self.pl.work(k)["userCheck"]
         self.assertEqual((check["result"], check["head"]), ("pass", HEAD2))
-        self.pl.sync_pr(k, self.prf(self.DOCS, head=HEAD, at="2026-12-18T10:00:00Z"))
+        self.pl.sync_pr(k, self.prf(self.DOCS, head=HEAD, seq=1))
         self.assertEqual(self.ts.get(k)["status"], "READY_TO_MERGE")
         self.assertEqual(self.pl.work(k)["userCheck"], check)
         self.assertEqual(self.stored_head(k), HEAD2)
 
-    def test_a_newer_an_equal_and_a_missing_stamp_each_still_apply(self):
+    def test_a_newer_and_a_missing_seq_apply_and_an_equal_one_does_not(self):
         k = self.small_in_review()
-        self.pl.sync_pr(k, self.prf(self.DOCS, at="2026-12-18T10:00:00Z"))
-        self.pl.sync_pr(k, self.prf(self.APP, head=HEAD2, at="2026-12-18T10:05:00Z"))      # newer
+        self.pl.sync_pr(k, self.prf(self.DOCS, seq=1))
+        self.pl.sync_pr(k, self.prf(self.APP, head=HEAD2, seq=6))      # newer
         self.assertEqual(self.stored_head(k), HEAD2)
-        self.pl.sync_pr(k, self.prf(self.DOCS, head=HEAD, at="2026-12-18T10:05:00Z"))      # equal
+        self.pl.sync_pr(k, self.prf(self.DOCS, head=HEAD, seq=6))      # equal: strict order, not applied
+        self.assertEqual(self.stored_head(k), HEAD2)
+        self.pl.sync_pr(k, self.prf(self.DOCS, head=HEAD))             # no seq: not ordered, applied
         self.assertEqual(self.stored_head(k), HEAD)
-        self.pl.sync_pr(k, self.prf(self.APP, head=HEAD2))                                  # no stamp
-        self.assertEqual(self.stored_head(k), HEAD2)
 
-    def test_the_daemon_poll_node_carries_updated_at_so_a_late_response_is_dropped(self):
-        # CC-112 c2: through the real _pr_of; without its updatedAt line the guard never sees a stamp.
+    def test_an_equal_seq_older_head_does_not_overwrite_the_newer_route_also_after_a_restart(self):
+        # CC-112 c2: a tie must not let an older head win (it voided approvals); the key lives in the ticket's own
+        # JSON, so a new Pipeline over the same store (a restart) still refuses it.
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.DOCS, head=HEAD2, seq=5))
+        self.approve(k, self.prf(self.DOCS, head=HEAD2, seq=5), HEAD2)
+        for pl in (self.pl, Pipeline(self.ts)):
+            pl.sync_pr(k, self.prf(self.APP, head=HEAD, seq=5))
+            self.assertEqual(self.ts.get(k)["status"], "READY_TO_MERGE")
+            self.assertEqual(self.stored_head(k), HEAD2)
+            self.assertNotIn("userCheck", pl.work(k)["flow"]["route"])
+
+    def test_poll_fresh_is_strict_and_records_the_key(self):
+        k = self.small_in_review()
+        self.assertTrue(self.pl.poll_fresh(k, self.prf(self.APP, seq=3)))
+        self.assertFalse(self.pl.poll_fresh(k, self.prf(self.APP, seq=3)))
+        self.assertFalse(self.pl.poll_fresh(k, self.prf(self.APP, seq=2)))
+        self.assertTrue(self.pl.poll_fresh(k, self.prf(self.APP, seq=4)))
+        self.assertTrue(self.pl.poll_fresh(k, self.prf(self.APP)))      # a node with no seq is not ordered
+
+    def test_the_daemon_poll_node_carries_seq_so_a_late_response_is_dropped(self):
+        # CC-112 c2: through the real _pr_of; without its seq lines the guard never sees an order key.
         from ccd.daemon import Daemon
         ref = self.prf(self.APP)["ref"]
 
-        def node(head, stamp, files):
-            raw = {"headRefOid": head, "updatedAt": stamp, "statusCheckRollup": [], "isDraft": False,
-                   "files": files, "filesComplete": True}
-            return Daemon._pr_of(ref, raw)
-        new = node(HEAD2, "2026-12-18T10:05:00Z", self.APP)
-        self.assertEqual(new["updatedAt"], "2026-12-18T10:05:00Z")
+        def node(head, seq, files):
+            raw = {"headRefOid": head, "statusCheckRollup": [], "isDraft": False, "files": files, "filesComplete": True}
+            return Daemon._pr_of(ref, raw, seq)
+        new = node(HEAD2, 6.5, self.APP)
+        self.assertEqual(new["seq"], 6.5)
+        self.assertNotIn("seq", node(HEAD2, None, self.APP))
         k = self.small_in_review()
         self.pl.sync_pr(k, new)
-        self.pl.sync_pr(k, node(HEAD, "2026-12-18T10:00:00Z", self.DOCS))
+        self.pl.sync_pr(k, node(HEAD, 1.5, self.DOCS))
         self.assertEqual(self.stored_head(k), HEAD2)
         self.assertIn("userCheck", self.route(k))
 
@@ -2608,10 +2628,10 @@ class SurfaceRoute(Base):
         k = self.small_in_review()
         heads = [f"{i:x}" * 40 for i in range(1, 9)]
         for n, h in enumerate(heads):
-            self.pl.sync_pr(k, self.prf(self.APP, head=h, at=f"2026-12-18T10:0{n}:00Z"))
-        self.pl.sync_pr(k, self.prf(self.APP, head=heads[0], at="2026-12-18T10:00:00Z"))
+            self.pl.sync_pr(k, self.prf(self.APP, head=h, seq=n + 1))
+        self.pl.sync_pr(k, self.prf(self.APP, head=heads[0], seq=1))
         self.assertEqual(self.stored_head(k), heads[-1])
-        self.pl.sync_pr(k, self.prf(self.DOCS, head=heads[-1], at="2026-12-18T10:09:00Z"))
+        self.pl.sync_pr(k, self.prf(self.DOCS, head=heads[-1], seq=10))
         self.assertNotIn("userCheck", self.route(k))
         t, _, _ = self.approve(k, self.prf(self.DOCS, head=heads[-1]), heads[-1])
         self.assertEqual(t["status"], "READY_TO_MERGE")
@@ -2619,10 +2639,10 @@ class SurfaceRoute(Base):
     def test_docs_then_app_then_a_late_docs_poll_changes_nothing(self):
         # CC-112 c2, the review's case: with the app head named, a late poll of the docs head clears nothing.
         k = self.small_in_review()
-        self.pl.sync_pr(k, self.prf(self.DOCS, at="2026-12-18T10:00:00Z"))
-        self.pl.sync_pr(k, self.prf(self.APP, head=HEAD2, at="2026-12-18T10:05:00Z"))
+        self.pl.sync_pr(k, self.prf(self.DOCS, seq=1))
+        self.pl.sync_pr(k, self.prf(self.APP, head=HEAD2, seq=6))
         self.assertIn("userCheck", self.route(k))
-        self.pl.sync_pr(k, self.prf(self.DOCS, at="2026-12-18T10:00:00Z"))
+        self.pl.sync_pr(k, self.prf(self.DOCS, seq=1))
         self.assertEqual(self.stored_head(k), HEAD2)
         self.assertIn("userCheck", self.route(k))
 
