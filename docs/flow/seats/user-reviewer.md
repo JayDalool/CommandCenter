@@ -42,7 +42,11 @@ after your pass clears it, and so does a change of the criteria, requirements or
 copies your file into ccd's private evidence folder for this ticket and head (it never creates the folder); ccd then
 opens it itself. A pass recorded before proof existed does not count: run the check again with proof.
 
+A criterion that only a later PR can meet is not yours to pass or fail: do not record a check, tell the lead the
+ticket needs a child ticket per PR (FLOW.md, Parents and children). Check only this ticket's own criteria.
+
 ## Never
 
 - Check work you planned or built. Pass on a head other than the PR's current one.
 - Edit the code to make it pass. Use production or real customer data.
+- QA builds may create, use, stop and list only. Never run rm, rmi, volume rm, network rm or worktree remove; Jay deletes. Why: QA seats twice tripped his delete guard on Dec 19.

@@ -851,6 +851,26 @@ class Pipeline:
         prs = json.loads(r[0] or "{}").get("prs") or []
         return {(p.get("ref"), p.get("head")) for p in prs if isinstance(p, dict)}
 
+    def _handoff_names(self, key, head):
+        """CC-164: True when the latest pipeline.handoff after the latest pipeline.rework names exactly `head`, and
+        `head` is not the head of the latest failed user check (a failed check also writes a rework, and a handoff
+        must not send the head that just failed back to review)."""
+        if not isinstance(head, str) or not SHA_RE.match(head):
+            return False
+        k = str(key).upper()
+        rw = self.db.execute("SELECT e.id FROM ticket_events e JOIN tickets t ON t.id=e.ticket_id "
+                             "WHERE t.key=? AND e.kind='pipeline.rework' ORDER BY e.id DESC LIMIT 1", (k,)).fetchone()
+        ho = self.db.execute("SELECT e.id, e.data FROM ticket_events e JOIN tickets t ON t.id=e.ticket_id "
+                             "WHERE t.key=? AND e.kind='pipeline.handoff' ORDER BY e.id DESC LIMIT 1", (k,)).fetchone()
+        if not rw or not ho or ho[0] < rw[0] or json.loads(ho[1] or "{}").get("head") != head:
+            return False
+        for (d,) in self.db.execute("SELECT e.data FROM ticket_events e JOIN tickets t ON t.id=e.ticket_id "
+                                    "WHERE t.key=? AND e.kind='pipeline.user_checked' ORDER BY e.id DESC", (k,)):
+            d = json.loads(d or "{}")
+            if d.get("result") == "fail":
+                return d.get("head") != head
+        return True
+
     def _pin_of(self, tid):
         r = self.db.execute("SELECT data FROM ticket_events WHERE ticket_id=? AND kind='pipeline.linked' "
                             "ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
@@ -890,7 +910,11 @@ class Pipeline:
         not an open PR recorded when the ticket was last sent back to implementation. Only such a head or
         PR sends a reworked ticket back to IN_REVIEW. (As in sync_pr, an unrecorded review PR matches any PR.)"""
         if (pr.get("ref"), pr.get("head")) in (self.rework_prs(key) or ()):
-            return False
+            # CC-164: rework records the heads ccd had polled as already seen, so a fix pushed before the rework
+            # (a BLOCKED ticket) could never return to review. A handoff after the latest rework that names exactly
+            # this head says it is the fix; the ordering is by event id, not clock time.
+            if not self._handoff_names(key, pr.get("head")):
+                return False
         r = self.db.execute("SELECT review_head, review_pr FROM ticket_work w JOIN tickets t ON t.id=w.ticket_id "
                             "WHERE t.key=?", (str(key).upper(),)).fetchone()
         if not r or not r[0]:
@@ -1222,6 +1246,34 @@ class Pipeline:
                                 "created_by) VALUES (?,?,?,?,?,?,?,?)",
                                 (tid, "github", "pr", canon, github.pr_ref_url(canon), "", at, actor))
             return {}, {}, [("pipeline.linked", f"pinned to {canon}", {"pr": canon, "previous": previous})]
+        return self._tx(key, actor, fn)
+
+    def parent(self, key, parent, actor):
+        """CC-166: the lead sets an open ticket's parent after intake. Re-running intake to do it replaces the
+        criteria (and only works while the ticket is in INBOX or PROPOSED), and PATCH has no project or open-ticket
+        check. This touches no flow row: criteria, requirements, size and approvals stay. The two-level and loop rules
+        are TaskStore._apply's, and it writes the 'parent' audit row; this adds the pipeline.parent event."""
+        self._lead(actor, "parent")
+        if not isinstance(parent, str) or not parent.strip():
+            raise TaskError(400, "parent must be a ticket key")
+
+        def fn(tid, t, w, at):
+            ts = self.ts
+            if t["archived"] or t["status"] in CLOSED_STATUSES:
+                raise TaskError(409, f"{t['key']} is {'archived' if t['archived'] else t['status']}; "
+                                     f"parent needs an open ticket")
+            if not ts.exists(parent):
+                raise TaskError(404, f"no ticket {parent}")
+            p = ts.get(parent)
+            if p["project"] != t["project"]:
+                raise TaskError(400, f"{p['key']} is in {p['project']}; a parent is a ticket of the same project")
+            if p["archived"] or p["status"] in CLOSED_STATUSES:
+                raise TaskError(409, f"{p['key']} is {'archived' if p['archived'] else p['status']}; "
+                                     f"a parent must be an open ticket")
+            if t["parent"] == p["key"]:
+                return {}, {}, []
+            return {"parent": p["key"]}, {}, [("pipeline.parent", f"parent set to {p['key']}",
+                                               {"parent": p["key"], "previous": t["parent"]})]
         return self._tx(key, actor, fn)
 
     def start(self, key, branch, worktree, actor, model=None, session=None, base=None):
@@ -2089,8 +2141,16 @@ class Pipeline:
         owner = clean_owner(body.get("owner"))
         if owner:
             h["owner"] = owner      # who takes `next`; with it a blocked ticket no longer needs triage
+        # CC-164: the PR head this handoff is about, so a reworked ticket whose fix is already pushed can return to
+        # review (new_head). Checked after the text rule: a head alone is not a handoff.
+        head = body.get("head")
+        if head is not None:
+            if not isinstance(head, str) or not SHA_RE.match(head):
+                raise TaskError(400, "head must be the full 40-character lowercase PR head commit SHA")
+            h["head"] = head
         return self._tx(key, actor, lambda tid, t, w, at: ({}, {"handoff": dict(h, at=at, by=actor)},
-                                                          [("pipeline.handoff", "handoff updated", {})]))
+                                                          [("pipeline.handoff", "handoff updated",
+                                                            {"head": head} if head else {})]))
 
     EXPLAIN = ("what", "why", "action", "impact", "technical")
 

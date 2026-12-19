@@ -114,6 +114,14 @@ class CliBuild(unittest.TestCase):
         with self.assertRaises(SystemExit):
             pipeline_cli.build(["handoff", "CC-9", "--role", "coordinator", "--next", "x", "--next-owner", "nobody"])
 
+    def test_handoff_puts_head_in_the_body(self):
+        head = "ab" * 20
+        _m, _p, body, _a = pipeline_cli.build(["handoff", "CC-9", "--role", "implementer", "--done", "fix pushed",
+                                               "--head", head])
+        self.assertEqual(body, {"done": "fix pushed", "head": head})
+        _m, _p, body, _a = pipeline_cli.build(["handoff", "CC-9", "--role", "implementer", "--done", "x"])
+        self.assertNotIn("head", body)
+
     def test_tasks_marks_a_blocked_ticket_that_needs_triage_whatever_work_mode_says(self):
         import contextlib
         import io
@@ -595,6 +603,12 @@ class Cli(unittest.TestCase):
         m, path, body, actor = pipeline_cli.build(["link", "SV-087", "--pr", "JayDalool/SamVisionAI#249"])
         self.assertEqual((m, path, body, actor), ("POST", "/api/tasks/SV-087/work/link",
                                                   {"pr": "JayDalool/SamVisionAI#249"}, "agent:coordinator"))
+
+    def test_parent_sets_a_tickets_parent_as_the_lead(self):
+        self.assertEqual(pipeline_cli.build(["parent", "SV-087", "--parent", "SV-050"]),
+                         ("POST", "/api/tasks/SV-087/work/parent", {"parent": "SV-050"}, "agent:coordinator"))
+        with self.assertRaises(SystemExit):
+            pipeline_cli.build(["parent", "SV-087"])
 
     def test_plan_reads_a_json_file(self):
         f = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
