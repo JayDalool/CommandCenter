@@ -73,6 +73,9 @@ or merges the ticket; every other PR for it, key-led included, is ignored.
 ## Split multi-PR work at plan time (CC-075)
 
 - Work that needs several PRs is split into child tickets when it is planned, not after the first merge. The parent keeps the last slice.
+- Steps in order, at plan time: `add` the child; `intake CHILD --parent KEY --criterion ...` with the criteria its PR delivers; `criteria KEY` to drop them from the parent while it is still in investigation. The parent keeps the last PR and the criteria only the whole can show. Never ask for a partial pass on the parent (CC-168).
+- Late split, a PR already open on the parent: Jay edits the parent's criteria; you `add` and `intake` the child; the child is planned and reviewed; then `link CHILD --pr owner/repo#N` and `start` on the PR's own branch; then `rework` the parent so it returns to Build for its last PR. Checks recorded on the parent for that PR do not carry over.
+- If a user reviewer tells you a criterion belongs to a later PR, split by the steps above.
 - After a ticket's reviewed PR merges, a review or user check on another PR of that ticket returns 409. Open a new ticket with `intake --parent <KEY>` (a child uses its parent's key).
 - The one exception is a fix after a failed verification of that merge, which stays on the same ticket. It ends when a later verification passes, or when a later reviewed fix merges and becomes the new anchor.
 

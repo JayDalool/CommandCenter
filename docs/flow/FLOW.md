@@ -163,6 +163,22 @@ question through the existing AskUserQuestion path. File the request once Jay ha
   parent keeps the last slice. Once a ticket's reviewed PR has merged, a review or user check on any other PR of that
   ticket is refused with 409 that names the merged PR and the `intake --parent` route. A fix after that merge is a new
   ticket, never a rework of the parent. The one exception: a fix after a failed verification of the anchor stays on the same ticket. The exception ends when a later verification passes, or when a later reviewed fix merges and becomes the anchor. A stray unreviewed merge does not change which PR was reviewed.
+- **Criteria split between children and parent (CC-168).** A ticket delivered in several PRs is a parent with one child
+  per earlier PR. Each child carries, word for word, the criteria its PR delivers, and has its own plan, user check,
+  code review and merge at its own PR head. The parent keeps the last PR and the criteria only the finished whole can
+  show; its user check at the final head marks every parent criterion. A user check never passes part of a ticket's
+  criteria (CC-116), so an early PR is checked through its child, never by a partial pass on the parent. The parent
+  reaches DONE only after every child has closed. ccd does not tie a child's criteria to the parent's, so the whole
+  check is only as good as the parent's own criteria. Each child pays its own investigation and reviews.
+- **Late split (a PR is already open on the parent).** In order: Jay edits the parent's criteria (past investigation
+  only he can); the lead files the child with `add`, then `intake CHILD --parent KEY` with the criteria that PR
+  delivers; the child is planned and its plan reviewed (`link` is refused before that); the lead pins the open PR to
+  the child with `link CHILD --pr owner/repo#N`, then `start` on the PR's own branch. Checks and approvals recorded on
+  the parent for that PR do not carry over: the child gets its own. After the move the lead runs `rework` on the
+  parent so it goes back to Build for its last PR; until then the parent has no open PR and can show as stale.
+  If the parent already holds the pin on that PR, `link CHILD` is refused ("pinned to <parent>"): one PR belongs to one
+  open ticket and there is no unpin. The parent's pin is replaced only by pinning the parent to another PR, and a
+  ticket that is closed or archived no longer owns its pin.
 
 ## Limits that stop half-finished work
 
