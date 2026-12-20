@@ -431,7 +431,7 @@ class LeadChat:
         return [l["number"] for l in self.tasks.get(key)["links"] if l["kind"] == "pr" and l.get("number")]
 
     async def deliver_to_lead(self, conversation, text, *, via="slack", ref=None, author="jay", verified_jay=False,
-                              top_level=False):
+                              top_level=False, slack_verified=False):
         """Jay's words for a lead from somewhere other than HQ (Slack). Stored and delivered like an HQ message;
         never starts a lead (that needs Jay's press and budget check in HQ). Returns {ok, message, delivery}."""
         from .daemon import ActionError

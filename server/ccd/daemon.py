@@ -3621,7 +3621,8 @@ class Daemon(LeadChat, HqDaemon):
             msg = self.chat.get(mid)
         except chat_mod.ChatError:
             raise ActionError(403, "cite Jay's own message in the CTO conversation") from None
-        if msg["conversation"] != chat_mod.CTO or msg["ref"] is not None:
+        if msg["conversation"] != chat_mod.CTO or msg["ref"] not in (None, chat_mod.REQUEST_SOURCE_REF):
+            # CC-093 marks Jay's own proven top-level words as a direct request; any other ref is a relay.
             raise ActionError(403, "cite Jay's own unrelayed message in the CTO conversation")
         proof = self.chat.proof(mid)
         if msg["side"] != "jay" or msg["author"] != "jay" or not proof \
