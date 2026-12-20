@@ -1259,6 +1259,9 @@ class Pipeline:
 
         def fn(tid, t, w, at):
             ts = self.ts
+            # CC-169: same refusal as link; the CC-166 security review found parent skipped it.
+            if registry.paused(t["project"]):
+                raise TaskError(409, f"{t['project']} is paused; nothing is pinned there, not even by Jay")
             if t["archived"] or t["status"] in CLOSED_STATUSES:
                 raise TaskError(409, f"{t['key']} is {'archived' if t['archived'] else t['status']}; "
                                      f"parent needs an open ticket")

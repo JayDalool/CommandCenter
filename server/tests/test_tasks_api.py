@@ -1707,6 +1707,25 @@ class PinnedPr(Automation):
         self.tickets.update(self.key, {"status": "IN_REVIEW"}, "jay")
         self.assertEqual(self.pin("JayDalool/SamVisionAI#250").status_code, 409)   # only before review
 
+    def test_parent_goes_through_the_daemon_lead_only_and_refuses_a_paused_project(self):
+        """CC-169: the parent op over the daemon route: the lead succeeds, another seat gets 403, and a paused
+        project is refused (409) like link, with nothing written."""
+        self.lane()
+        self.tickets.create("samvision", "the parent", number=90, status="INBOX")
+        r = self.step("parent", {"parent": "SV-090"}, "agent:implementer")
+        self.assertEqual(r.status_code, 403, r.text)
+        self.assertIsNone(self.tickets.get(self.key)["parent"])
+        r = self.step("parent", {"parent": "SV-090"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self.tickets.get(self.key)["parent"], "SV-090")
+        self.tickets.create("gauzemate", "paused child", number=1, status="INBOX")
+        self.tickets.create("gauzemate", "paused parent", number=2, status="INBOX")
+        r = self.step("parent", {"parent": "GZ-002"}, key="GZ-001", actor="jay")
+        self.assertEqual(r.status_code, 409, r.text)
+        self.assertIn("paused", r.text)
+        self.assertIsNone(self.tickets.get("GZ-001")["parent"])
+        self.assertEqual(self.events("pipeline.parent", "GZ-001"), [])
+
     def test_P2_a_plain_row_in_another_case_does_not_break_the_pin_or_double_the_row(self):
         self.lane()
         self.tickets.link(self.key, "github", "pr", "jaydalool/samvisionai#249", None, "x", "agent:implementer")
