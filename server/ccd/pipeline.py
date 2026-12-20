@@ -3265,7 +3265,7 @@ class Pipeline:
             if result == "pass":
                 self._flow_set(tid, at, criteria=crit, user_check=check)
                 return {}, work, [("pipeline.user_checked", f"user check passed at {head[:7]}",
-                                   {"result": "pass", "head": head})]
+                                   {"result": "pass", "head": head, "from": t["status"]})]
             rounds = dict(f["rounds"])
             rounds["userCheck"] = int(rounds.get("userCheck") or 0) + 1
             self._flow_set(tid, at, criteria=crit, user_check=check, rounds=rounds)

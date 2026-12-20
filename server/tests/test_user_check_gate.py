@@ -907,6 +907,81 @@ class ReadyTicketWaitingForItsCheck(UiLabelDeadEnd):
         self.ts.update(k, {"labels": []}, "jay")
         self.assertIn("needs IN_REVIEW", self.refused(409, self.passed, k))
 
+    def test_cc161_a_pass_at_ready_to_merge_is_a_merge_event_not_an_advance_to_code_review(self):
+        k = self.small_ready()
+        self.passed(k)
+        hs = self.pl.work(k)["handoffs"]
+        self.assertNotEqual(hs[-1]["to"], "codeReviewer", hs[-1])
+        self.assertEqual((hs[-1]["stage"], hs[-1]["note"]), ("merge", "User check passed"))
+        self.assertEqual(self.stage(k), "merge")
+
+    def test_cc161_a_pass_on_another_head_than_the_approved_one_never_opens_the_merge(self):
+        k = self.small_ready()
+        self.passed(k, HEAD2)                      # the PR moved on; the approval is for HEAD
+        self.assertFalse(self.merge_ok(k))
+        self.poll(k, HEAD2)
+        s = self.state(k)
+        self.assertNotEqual(s["gate"], "merge")
+        self.assertFalse(self.merge_ok(k))
+        self.assertNotEqual((s["status"], s["verdict"]), ("READY_TO_MERGE", "APPROVE"))
+        self.refused(409, self.pl.confirm, k, "merge", "jay")
+
+    def test_cc161_a_scope_edit_after_the_pass_at_ready_to_merge_drops_check_approval_and_ok(self):
+        k = self.small_ready()
+        self.passed(k)
+        self.pl.define(k, "jay", developer=True, criteria=["Five comps show", "Sold dates are USED"])
+        s = self.state(k)
+        self.assertEqual(s["status"], "IN_REVIEW")
+        self.assertIsNone(s["check"])
+        self.assertIsNone(s["verdict"])
+        self.assertFalse(self.merge_ok(k))
+
+    def test_cc161_a_design_reviewer_records_the_owed_check_at_ready_to_merge(self):
+        k = self.small_ready()
+        self.pl.user_check(k, "pass", HEAD, "agent:design-reviewer", "tried both", self.marks(k), pr=self.pr(),
+                           session="dr-1", proof=self.proof(k, HEAD, True))
+        self.assertEqual(self.status(k), "READY_TO_MERGE")
+        self.assertEqual(self.pl.work(k)["userCheck"]["by"], "agent:design-reviewer")
+
+    def test_cc161_the_proof_owed_text_no_longer_says_once_in_review(self):
+        k = self.small_ready()
+        t = self.ts.get(k)
+        for code in ("proof", "observations"):
+            msg = self.pl.owed_text(self.ts._id_of(k), t, code)
+            self.assertNotIn("once the ticket is in In Review", msg)
+            self.assertIn("proof", msg)
+
+    def test_cc161_a_poll_never_promotes_an_approved_screen_ticket_without_a_check(self):
+        k = self.small_in_review()
+        docs = self.pr_files("docs/API.md")
+        red = dict(docs, ciGreen=False)
+        self.pl.sync_pr(k, red)
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr=red)
+        self.assertEqual(self.status(k), "IN_REVIEW")
+        self.ts.update(k, {"labels": ["ui"]}, "jay")
+        self.pl.sync_pr(k, docs)
+        self.assertEqual(self.status(k), "IN_REVIEW")
+        self.assertFalse(self.kinds(k, "pipeline.ready_to_merge"))
+
+    def test_cc161_a_second_failed_check_at_ready_to_merge_is_blocked(self):
+        k = self.small_ready()
+        marks = {c["id"]: "fail" for c in self.pl.work(k)["criteria"]}
+        self.pl.user_check(k, "fail", HEAD, "agent:user-reviewer", "broken", marks, pr=self.pr(), session="ur-1")
+        self.assertEqual(self.status(k), "IN_PROGRESS")
+        self.ts.update(k, {"status": "READY_TO_MERGE"}, "jay")
+        self.pl.user_check(k, "fail", HEAD, "agent:user-reviewer", "still broken", marks, pr=self.pr(),
+                           session="ur-1")
+        self.assertEqual(self.status(k), "BLOCKED")
+
+    def test_cc161_the_next_green_poll_after_the_pass_opens_the_merge_gate(self):
+        k = self.small_ready()
+        self.assertFalse(self.merge_ok(k))
+        self.passed(k)
+        self.poll(k)
+        self.assertEqual(self.pl.work(k)["gate"], "merge")
+        self.pl.confirm(k, "merge", "jay")
+        self.assertTrue(self.merge_ok(k))
+
 
 class LateMerge(Gate):
     """Condition 3 at the pipeline: a merge seen after a spent-approval drop is never stuck."""
