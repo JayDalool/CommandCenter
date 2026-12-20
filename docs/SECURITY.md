@@ -143,10 +143,10 @@ The command is `gh pr merge N --repo <registry repo> --merge --match-head-commit
 `--auto`, `--squash` or `--delete-branch`, and GitHub refuses it if the head changed. ccd uses the `gh` login of the
 user it runs as; no token is read, stored or logged by ccd. Everything else (and any failure) opens a merge gate for
 Jay. Audit: security events `merge.policy` (state at startup) and `merge.auto` (each merge, hold or failure), ticket
-events `pipeline.auto_merged / auto_merge_held / auto_merge_failed` (actor `system:auto-merge`). Agents never merge.
+events `pipeline.auto_merged / auto_merge_held / auto_merge_failed` (actor `system:auto-merge`). Agents never merge without Jay's own "merge it" for that PR and head.
 
 How strong that is, plainly: agents run as the same user as Jay, so they can write `config.json` and the state
-folder, and their `gh` is logged in as Jay. "Agents never merge" and "Jay switches it on" are written rules plus
+folder, and their `gh` is logged in as Jay. "Agents never merge without Jay's merge it" and "Jay switches it on" are written rules plus
 review, not technical blocks; ccd reads `auto_merge` only at start, so a config edit does nothing until ccd is
 restarted. The reviewer's "fresh review" is self-reported: ccd checks the recorded APPROVE, its session name and
 the exact head, not who really read the diff. Details and the missing separation (a second GitHub identity or

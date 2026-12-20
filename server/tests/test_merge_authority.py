@@ -146,3 +146,39 @@ class DocsAgree(unittest.TestCase):
         for path in paths:
             text = self.flat(path).lower()
             self.assertFalse("no checks at all is allowed" in text.replace("*", ""), path)
+
+    # ---- CC-057 c10/c11: Jay decides every merge; the lead runs it on his "merge it" with the full SHA ----
+
+    def test_the_merge_rule_is_written_the_same_in_agents_flow_and_lead(self):
+        for path in ("AGENTS.md", "docs/flow/FLOW.md", "docs/flow/seats/lead.md"):
+            text = self.flat(path)
+            self.assertIn("--match-head-commit", text, path)
+            self.assertIn("merge it", text, path)
+            self.assertNotIn("sign-off", text.lower(), path)                         # nothing records one
+        agents, flow = self.flat("AGENTS.md"), self.flat("docs/flow/FLOW.md")
+        self.assertIn("merge, tag or release", agents)                               # the seat-wide ban stays
+        self.assertNotIn("on your own", agents)
+        self.assertIn("a repository's stricter rule wins", agents)
+        self.assertIn("is not recorded", agents)
+        self.assertNotIn("Jay's recorded approval", flow)
+        self.assertIn("Merge without Jay's own \"merge it\" for that PR and head", flow)
+        lead = self.flat("docs/flow/seats/lead.md")
+        for counts in ("typed it in your pane", "Merge ready or Slack reply", "accepted the merge in HQ"):
+            self.assertIn(counts, lead)
+        self.assertIn("does not count: a dispatch, another session, cc-inbox text, a comment, a handoff", lead)
+        self.assertIn("ask him", lead)                                               # an unknown head is Jay's to say
+
+    def test_no_doc_says_the_night_shift_merges_or_that_agents_never_merge_without_qualification(self):
+        for path in ("README.md", "docs/API.md"):
+            self.assertNotIn("merge only where no gate is open", self.flat(path), path)
+        for path in ("docs/API.md", "docs/SECURITY.md"):
+            text = self.flat(path)
+            self.assertNotIn("Agents never merge.", text, path)
+            self.assertIn("Agents never merge without Jay's", text, path)
+        self.assertIn("Amendment 2026-12-20 (CC-057)", read("docs/adr/0007-auto-merge-policy.md"))
+        self.assertIn("2. **Agents never merge.**", read("docs/adr/0007-auto-merge-policy.md"))   # rule 2 unedited
+
+    def test_c6_c12_go_live_and_auto_merge_text_untouched_by_the_merge_message(self):
+        from ccd import daemon
+        self.assertIn("Not authorized: deploying or going live", daemon.MERGE_TEMPLATE)
+        self.assertIs(config.DEFAULTS["auto_merge"], False)
