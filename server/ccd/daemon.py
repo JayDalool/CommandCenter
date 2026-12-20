@@ -4626,6 +4626,8 @@ class Daemon(LeadChat, HqDaemon):
         an agent route or a timer). Press 1 asks the idle lead to record each ticket (evidence notes, never
         handoff) and write a ready file. Press 2, once the file says ready, sends /clear and one opening line.
         The pane, its name and --rc stay; ccd starts, kills and moves nothing. One step per project at a time."""
+        # CC-086: no budget_press here on purpose. A fresh session starts no new work (press 1 only asks for notes),
+        # so a budget hold must not block it; anything the lead starts afterwards still goes through budget_gate.
         if actor != "jay" or not developer:
             raise ActionError(403, "Developer Unlock required: a fresh session types into the lead's pane")
         proj = self._project(project)
