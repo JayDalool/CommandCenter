@@ -218,7 +218,8 @@ CUSTOMIZE = "chat:write.customize"     # the scope Slack needs before a bot may 
 TICKETS_MAX = 500
 NEED_LABEL = {"plan": "Plan needs approval", "merge": "Ready to merge", "ui": "UI review", "deploy": "Deploy approval",
               "failure": "Blocked", "questions": "Questions", "task": "Your task", "ci": "Main checks failing",
-              "blocked": "Agent waiting", "flag": "Needs you"}
+              "blocked": "Agent waiting", "flag": "Needs you",
+              "reset": "Lead reset due", "reset_blocked": "Lead reset blocked"}
 
 
 class ChannelList(dict):

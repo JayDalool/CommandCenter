@@ -594,6 +594,18 @@ granted, no agent started, no proposed policy enforced. `ccd/onboarding.py` and 
   (`docs/runbooks/tasks-db-v10-rollback.md`). A drill report made with `--redact` names no path, host or user and
   never holds row contents; `--clean` deletes the copies of the data after the run.
 
+## Lead reset alerts (CC-077; off by default)
+
+`lead_reset_alerts` (config, read at start). ccd saves that a project lead's `/clear` is due and tells Jay; it types
+and sends **nothing** into a pane, adds no herdr method (`ALLOWED_METHODS` unchanged) and no route. The only pane
+access is `agent.read` of the lead's last 40 lines, answered with one yes or no (empty input line). To measure the
+lead's context ccd reads the tail (last 256 KiB) of `~/.claude/projects/<folder>/<session id>.jsonl` for **integers**
+(token counts) and stats that file and `<session id>/subagents/*.jsonl` for modification times. The session id must
+be a UUID; every folder on the way and the file are opened with `O_NOFOLLOW`, so a symlink is refused (a symlinked
+subagents folder counts as "running", never followed). No transcript or pane text is logged, stored, saved in an
+event, served by the API, sent to Slack or typed into a pane. Saved records: ticket events `lead.reset_due`,
+`_blocked`, `_superseded`, `_cleared` (guard names, session id, token count) and `ccd.db` kv `leadreset:*`.
+
 ## Messages (Jay's answers C1-C8, 2026-11-12)
 
 Jay talks to the CTO and each project lead in HQ's Messages (docs/API.md, Messages).

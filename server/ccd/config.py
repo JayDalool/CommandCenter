@@ -75,6 +75,12 @@ DEFAULTS = {
     # restarts, approves and rolls back nothing, whatever the value. Off until Jay sets it.
     "auto_release": "off",
     "budget_holds": False,
+    # CC-077: alert-only lead reset (ccd/leadreset.py). On: ccd saves "reset due" and tells Jay and the lead once when
+    # a ticket reached DONE with its notes saved, or the lead's context reached lead_context_reset_tokens (Jay,
+    # 2026-12-20: 200k), and the lead is idle with an empty input line. Jay types /clear; ccd types nothing. Off until
+    # Jay sets it true; read at start.
+    "lead_reset_alerts": False,
+    "lead_context_reset_tokens": 200000,
     # Onboarding groundwork (ccd/onboarding.py; D-024 proposed): agent registration records, drafts, validation,
     # read-only APIs and the shadow budget report. Off until Jay sets it true; read at start. Records only: it grants
     # nothing, issues no credential and starts no agent.

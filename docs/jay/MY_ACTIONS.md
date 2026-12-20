@@ -2,6 +2,7 @@
 
 Steps only Jay can do. Newest first. Delete a line when it's done.
 
+- [ ] CC-077 · After merge, set `"lead_reset_alerts": true` in ccd's config.json and restart ccd to turn the lead reset alert on · README.md
 - [ ] CC-079 · Create 0600 token files ~/.config/command-center/fleet/{samvision,mfe}.token · docs/fleet-contract.md
 - [ ] CC-114 · After Go Live: send a new test DM, reply in its thread, see the acknowledgment · docs/runbooks/slack-and-ntfy.md
 - [ ] CC-093 · Issue scoped GYST and Command Center lead tokens · docs/API.md

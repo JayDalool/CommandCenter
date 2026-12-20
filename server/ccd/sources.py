@@ -304,7 +304,7 @@ def snapshot_body(data):
 # `agents` entries the agent name and Claude session id; a pane in both lists
 # gets the union, agent values last because that list is the live record.
 _CARRY = ("agent_status", "cwd", "foreground_cwd", "label", "terminal_title_stripped",
-          "tab_id", "workspace_id", "agent", "name", "agent_session")
+          "tab_id", "workspace_id", "agent", "name", "agent_session", "state_change_seq")
 
 
 def panes_from(snapshot):
@@ -342,6 +342,9 @@ def panes_from(snapshot):
             "workspace": ws_label.get(r.get("workspace_id"), ""),
             "tab_id": r.get("tab_id") or "",
             "session_id": session.get("value") or "",
+            # CC-077: herdr bumps it on every state change; the lead reset reads "quiet" from it.
+            "state_change_seq": r.get("state_change_seq") if isinstance(r.get("state_change_seq"), int)
+            and not isinstance(r.get("state_change_seq"), bool) else None,
         })
     out.sort(key=lambda p: p["pane_id"])
     return out
