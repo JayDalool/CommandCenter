@@ -786,6 +786,21 @@ class PipelineApi(Automation):
                 r = self.step("review", {"verdict": "APPROVE", "head": b, "session": "review-2"}, "agent:reviewer")
                 self.assertEqual((r.status_code, r.json()["status"]), (200, "READY_TO_MERGE"), r.text)
 
+    def test_a_stale_poll_of_a_reworked_ticket_does_not_reach_review(self):
+        # CC-112 c2: the ordering check runs before the move to review, so a response fetched before the one already
+        # applied cannot send a reworked ticket back to review on its own.
+        a, b = "94" * 20, "95" * 20
+        self.to_review_at(a)
+        self.step("review", {"verdict": "REQUEST_CHANGES", "head": a, "session": "review-1"}, "agent:reviewer")
+        self.step("rework", {"reason": "fix the findings"}, "agent:coordinator")
+        self.assertEqual(self.status(), "IN_PROGRESS")
+        self.at_head(b)
+        with mock.patch("ccd.daemon._now", return_value=1.0):     # fetched long before the poll applied above
+            self.poll()
+        self.assertEqual(self.status(), "IN_PROGRESS")
+        self.poll()                                               # a current response moves it as before
+        self.assertEqual(self.status(), "IN_REVIEW")
+
     def test_rework_from_blocked_is_not_undone_by_the_next_poll(self):
         a = "94" * 20
         self.to_review_at(a)
@@ -1861,6 +1876,26 @@ class PinnedPr(Automation):
         self.daemon.started = self.daemon.started - 3600
         self.sv_merged(249, head=self.H1)
         self.assertEqual(self.status(), "VERIFYING")
+
+    def test_a_pin_only_repos_stale_poll_moves_nothing_and_its_own_fresh_poll_moves_with_projects_failing(self):
+        # CC-112 c2: the pin-only loop orders by its own repo entry's asOf, not by a project's poll left over in `g`.
+        self.lane(7, "commandcenter")
+        self.pin(self.JD)
+        self.step("start", {"branch": "fix-thing", "worktree": "/srv/server/worktrees/x/CC-007"})
+        self.jd(opened=[(10, "fix-thing", self.H1)])
+        self.assertEqual(self.status("CC-007"), "IN_REVIEW")
+        self.step("review", {"verdict": "REQUEST_CHANGES", "head": self.H1, "session": "review-1"}, "agent:reviewer",
+                  "CC-007")
+        self.assertEqual(self.step("rework", {"reason": "fix"}, key="CC-007").json()["status"], "IN_PROGRESS")
+        with mock.patch("ccd.daemon._now", return_value=self.daemon.started + 1e-6):    # fetched before the first poll
+            self.jd(opened=[(10, "fix-thing", self.H2)])
+        self.assertEqual(self.status("CC-007"), "IN_PROGRESS")
+        inner = self.daemon.github_fn
+        projects = {p["key"] for p in self.daemon.cfg["projects"]}
+        self.daemon.github_fn = lambda project: ({"issues": {"error": "boom"}} if project["key"] in projects
+                                                 else inner(project))
+        self.jd(opened=[(10, "fix-thing", self.H2)])
+        self.assertEqual(self.status("CC-007"), "IN_REVIEW")
 
     def test_a_jay_dev_poll_stored_before_this_process_started_moves_nothing(self):
         self.lane(7, "commandcenter")

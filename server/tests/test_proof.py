@@ -484,6 +484,12 @@ class UiChange(unittest.TestCase):
             with self.subTest(path):
                 self.assertIs(flow.ui_change(self.pr([self.f(path)]), HEAD), True)
 
+    def test_a_served_file_under_a_tests_path_is_ui(self):
+        # CC-112 round 4: served paths win over test-like paths for the proof rule, as they do for the owe rule.
+        for path in ("web/app/public/tests/banner.png", "public/live.test.js", "static/e2e/x.png"):
+            with self.subTest(path):
+                self.assertIs(flow.ui_change(self.pr([self.f(path)]), HEAD), True)
+
     def test_tests_and_server_files_are_not_ui(self):
         for path in ("server/tests/test_x.py", "web/app/e2e/home.spec.ts", "docs/x.md", "server/ccd/flow.py",
                      "web/app/src/App.test.tsx"):

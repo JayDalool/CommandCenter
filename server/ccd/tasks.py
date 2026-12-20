@@ -1219,6 +1219,15 @@ class TaskStore:
             "ORDER BY id", (tid,))]
         pr = next((l for l in reversed(t["links"]) if l["kind"] == "pr"), None)
         t["prNumber"], t["prUrl"] = (pr["number"], pr["url"]) if pr else (None, None)
+        # CC-112: ccd's stored read of the PR's changed files (pipeline._surface_store), so pipeline.policy(ticket)
+        # gives every caller, merge_policy included, the same route. None before any poll has read the PR.
+        t["userSurface"] = None
+        if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ticket_flow'").fetchone():
+            r = self.db.execute("SELECT rounds FROM ticket_flow WHERE ticket_id=?", (tid,)).fetchone()
+            try:
+                t["userSurface"] = (json.loads(r[0]) if r and r[0] else {}).get("surface")
+            except (ValueError, AttributeError):
+                t["userSurface"] = None
         rel = {"blocks": [], "blocked_by": [], "related": [], "duplicates": [], "duplicated_by": []}
         for s, d, kind, k_s, k_d, t_s, t_d, st_s, st_d in self.db.execute(
                 "SELECT r.src_id, r.dst_id, r.kind, a.key, b.key, a.title, b.title, a.status, b.status "

@@ -793,8 +793,9 @@ class Intake(Base):
         self.assertEqual([c["id"] for c in w["criteria"]], ["c1", "c2"])
         self.assertEqual({c["state"] for c in w["criteria"]}, {"open"})
         st = {x["stage"]: x["state"] for x in w["flow"]["stages"]}
+        # CC-112: until ccd has read the PR's files and found only docs and tests, a small ticket owes the check.
         self.assertEqual((st["investigate"], st["techReview"], st["userCheck"], st["intake"]),
-                         ("skipped", "skipped", "skipped", "done"))
+                         ("skipped", "skipped", "todo", "done"))
         # small starts with no plan at all
         self.assertEqual(self.pl.start(s, f"{s}-x", WT + s, "agent:coordinator")[0]["status"], "IN_PROGRESS")
         k = self.sized("standard")
@@ -1469,6 +1470,19 @@ class UserCheck(Base):
         self.assertIsNone(w["userCheck"])
         self.assertEqual(w["flow"]["stage"], "userCheck")
         self.assertEqual(w["handoffs"][-1]["note"], flow.NOTES["user_stale"])
+
+    def test_a_late_poll_for_an_older_pr_keeps_the_pass_and_the_stored_read(self):
+        # CC-112 round 4: a delayed result for another PR of the ticket must not drop the user check or replace the
+        # stored read of the PR the ticket names.
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        old = dict(self.pr(HEAD2), ref="JayDalool/SamVisionAI#0")
+        self.pl.sync_pr(k, old)
+        w = self.pl.work(k)
+        self.assertEqual(w["userCheck"]["result"], "pass")
+        self.assertNotEqual(((self.pl._flow(self.ts.get(k)["id"])["rounds"] or {}).get("surface") or {}).get("ref"),
+                            old["ref"])
 
     def test_a_failed_check_goes_back_to_build_and_two_block_it(self):
         k = self.approved()
@@ -2531,3 +2545,343 @@ class BaseChangedAlert(Base):
         self.pl.base_changed(k, self.B, "feature/x", "main", "before_merge")
         self.assertEqual(self.pl.merged_pr(k), None, "an alert records no merge")
         self.assertTrue(self.pl.approved_at_head(k, HEAD, self.B), "the approval itself is unchanged")
+
+
+class SurfaceRoute(Base):
+    """CC-112: a small ticket owes a user check by the files of its PR at the exact head; a docs, tests or chore label
+    never exempts it, and a file list ccd could not read never exempts it either."""
+    APP = [{"path": "web/app/src/App.tsx", "changeType": "MODIFIED"}]
+    DOCS = [{"path": "docs/API.md", "changeType": "MODIFIED"}, {"path": "server/tests/test_x.py", "changeType": "ADDED"}]
+
+    def prf(self, files, head=HEAD, complete=True, seq=None):
+        out = {"ref": "JayDalool/SamVisionAI#1", "head": head, "ciGreen": True, "draft": False, "files": files,
+               "filesComplete": complete}
+        if seq is not None:     # the poll's order key; a late response carries a smaller one
+            out["seq"] = seq
+        return out
+
+    def small_in_review(self, **fields):
+        k = self.sized("small", **fields)
+        self.in_review(k)
+        return k
+
+    def approve(self, k, pr, head=HEAD):
+        return self.pl.review(k, "APPROVE", head, "agent:reviewer", session="cr-1", pr=pr)
+
+    def route(self, k):
+        return self.pl.work(k)["flow"]["route"]
+
+    def test_app_files_owe_a_check_whatever_the_label(self):
+        for labels in (["docs"], ["tests"], ["chore"], []):
+            with self.subTest(labels=labels):
+                k = self.small_in_review(labels=labels)
+                self.pl.sync_pr(k, self.prf(self.APP))
+                self.assertIn("userCheck", self.route(k))
+                self.assertIn("has not passed its user check", self.refused(409, self.approve, k, self.prf(self.APP)))
+
+    def test_a_mixed_pr_a_renamed_ui_file_and_a_deleted_ui_asset_owe_a_check(self):
+        for files in (self.DOCS + self.APP,
+                      [{"path": "docs/moved.md", "changeType": "RENAMED"}],
+                      [{"path": "web/app/public/logo.svg", "changeType": "DELETED"}],
+                      [{"path": "server/ccd/notify.py", "changeType": "MODIFIED"}]):
+            with self.subTest(files=files):
+                k = self.small_in_review(labels=["docs"])
+                self.refused(409, self.approve, k, self.prf(files))
+                self.assertIn("userCheck", self.route(k))
+
+    def test_a_complete_docs_and_tests_pr_follows_the_small_route(self):
+        k = self.small_in_review()
+        t, _, _ = self.approve(k, self.prf(self.DOCS))
+        self.assertEqual(t["status"], "READY_TO_MERGE")
+        self.assertNotIn("userCheck", self.route(k))
+
+    def test_an_explicit_ui_flag_still_owes_the_check_on_a_docs_only_pr(self):
+        k = self.small_in_review(labels=["ui"])
+        self.refused(409, self.approve, k, self.prf(self.DOCS))
+
+    def test_a_missing_or_partial_list_never_exempts(self):
+        for pr in (self.prf(self.DOCS, complete=False), self.prf([]), {k: v for k, v in self.prf(self.DOCS).items()
+                                                                       if k not in ("files", "filesComplete")}):
+            with self.subTest(pr=pr):
+                k = self.small_in_review()
+                self.refused(409, self.approve, k, pr)
+                self.pl.sync_pr(k, pr)      # a refused review writes nothing; the poll stores the read and its reason
+                self.assertIn("userCheck", self.route(k))
+                self.assertIn("complete list", self.pl.work(k)["flow"]["userCheckWhy"])
+
+    def test_a_later_poll_without_files_keeps_the_read_of_the_same_head(self):
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.DOCS))
+        self.pl.sync_pr(k, self.prf(self.DOCS, complete=False))
+        self.assertNotIn("userCheck", self.route(k))
+
+    def test_a_new_head_that_adds_app_files_reroutes_and_drops_the_approval(self):
+        k = self.small_in_review()
+        self.approve(k, self.prf(self.DOCS))
+        self.assertEqual(self.status(k), "READY_TO_MERGE")
+        self.pl.sync_pr(k, self.prf(self.APP, head=HEAD2))
+        w = self.pl.work(k)
+        self.assertEqual((self.status(k), w["review"]["verdict"]), ("IN_REVIEW", None))
+        self.assertIn("userCheck", w["flow"]["route"])
+        self.assertEqual(w["flow"]["stage"], "userCheck")
+
+    def test_a_stale_response_for_the_old_head_does_not_exempt_the_new_one(self):
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.DOCS))
+        self.pl.sync_pr(k, self.prf(self.APP, head=HEAD2))
+        # the review of HEAD2 names the old docs-only read of HEAD: the route is decided for HEAD2
+        self.refused(409, self.approve, k, self.prf(self.APP, head=HEAD2), HEAD2)
+
+    def test_the_user_reviewer_records_the_check_and_then_the_review_approves(self):
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.APP))
+        self.assertEqual(self.pl.work(k)["flow"]["stage"], "userCheck")
+        self.pl.user_check(k, "pass", HEAD, "agent:user-reviewer", "tried it", self.marks(k), pr=self.prf(self.APP),
+                           session="ur-1", proof=self.proof(k, HEAD, True))
+        t, _, _ = self.approve(k, self.prf(self.APP))
+        self.assertEqual(t["status"], "READY_TO_MERGE")
+
+    def test_a_ready_ticket_whose_head_owes_a_check_is_held_by_the_merge_rule(self):
+        k = self.small_in_review()
+        self.approve(k, self.prf(self.DOCS))
+        # the same head read again as app code (a corrected list): the ticket now owes, and the guards say so
+        tid = self.ts._id_of(k)
+        self.pl._flow_set(tid, 1.0, rounds={"surface": flow.surface_read(self.prf(self.APP))})
+        self.assertEqual(self.pl._owed(tid, self.ts.get(k), head=HEAD), "none")
+
+    def test_the_shown_route_agrees_with_what_the_user_check_accepts_after_changes_are_requested(self):
+        # Review finding 1: view() used the old review head, so a new docs-only head still showed a user check that
+        # user_check then refused.
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.APP))
+        self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", session="cr-1", pr=self.prf(self.APP))
+        self.pl.sync_pr(k, self.prf(self.DOCS, head=HEAD2))
+        w = self.pl.work(k)
+        self.assertEqual(w["review"]["head"], HEAD)
+        self.assertNotIn("userCheck", w["flow"]["route"])
+        self.assertNotEqual(w["flow"]["stage"], "userCheck")
+        self.assertIn("route has no user check", self.refused(
+            409, self.pl.user_check, k, "pass", HEAD2, "agent:user-reviewer", "tried it", self.marks(k),
+            pr=self.prf(self.DOCS, head=HEAD2), session="ur-1", proof=self.proof(k, HEAD2)))
+        t, _, _ = self.approve(k, self.prf(self.DOCS, head=HEAD2), HEAD2)
+        self.assertEqual(t["status"], "READY_TO_MERGE")
+
+    def test_prose_served_to_people_is_not_a_doc(self):
+        for path in ("web/app/public/guide.md", "web/README.md", "static/help.rst", "web/app/src/notes.md",
+                     "docs/web/page.html", "docs/app.js"):
+            rec = flow.surface_read(self.prf([{"path": path, "changeType": "MODIFIED"}]))
+            self.assertTrue(rec["owed"], path)
+        for path in ("docs/API.md", "README.md", "server/ccd/notes.md", "docs/adr/0001-x.md"):
+            self.assertFalse(flow.surface_read(self.prf([{"path": path, "changeType": "MODIFIED"}]))["owed"], path)
+
+    def test_served_files_server_modules_and_docs_scripts_owe_a_check(self):
+        for path in ("web/app/public/tests/banner.png", "web/app/public/live.test.js", "docs/cli.py", "docs/serve.sh",
+                     "server/ccd/budgets.py", "server/ccd/release_check.py", "server/ccd/pipeline.py",
+                     "server/ccd/notify.py", "server/ccd/leadchat.py", "server/ccd/releasemail.py", "server/ccd/chat.py",
+                     "server/ccd/hq.py", "server/ccd/daemon.py", "server/ccd/autodeploy.py",
+                     "server/ccd/skills/x.py", "server/requirements.txt"):
+            rec = flow.surface_read(self.prf([{"path": path, "changeType": "MODIFIED"}]))
+            self.assertTrue(rec["owed"], path)
+        # Owner decision, "correct before merging": server code that shows nothing to a person owes no screen check.
+        for path in ("web/app/src/x.test.tsx", "web/app/e2e/flow.spec.ts", "server/tests/test_x.py", "tests/a_test.py",
+                     "server/ccd/test_mode.py", "server/ccd/flow.py", "server/ccd/api.py",
+                     "server/scripts/x.py", "server/x.py"):
+            rec = flow.surface_read(self.prf([{"path": path, "changeType": "MODIFIED"}]))
+            self.assertFalse(rec["owed"], path)
+
+    def stored_head(self, k):
+        return self.ts.get(k)["userSurface"]["head"]
+
+    def test_a_late_read_of_an_older_head_changes_nothing(self):
+        # CC-112 c2: a stale response for an older head has no effect: not stored, no delay, no stage change.
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.APP, seq=1))
+        self.pl.sync_pr(k, self.prf(self.DOCS, head=HEAD2, seq=6))
+        before = (self.pl.work(k)["flow"]["stage"], self.stored_head(k), self.route(k))
+        self.pl.sync_pr(k, self.prf(self.APP, seq=1))   # the late response for the first head
+        self.assertEqual((self.pl.work(k)["flow"]["stage"], self.stored_head(k), self.route(k)), before)
+        self.assertEqual(self.stored_head(k), HEAD2)
+        self.assertNotIn("userCheck", self.route(k))
+        t, _, _ = self.approve(k, self.prf(self.DOCS, head=HEAD2), HEAD2)
+        self.assertEqual(t["status"], "READY_TO_MERGE")
+
+    def test_a_late_older_head_response_does_not_demote_an_approval_or_clear_a_pass(self):
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.APP, head=HEAD2, seq=6))
+        self.pl.user_check(k, "pass", HEAD2, "agent:user-reviewer", "tried both", self.marks(k),
+                           pr=self.prf(self.APP, head=HEAD2), session="ur-1", proof=self.proof(k, HEAD2, True))
+        self.approve(k, self.prf(self.APP, head=HEAD2), HEAD2)
+        self.assertEqual(self.ts.get(k)["status"], "READY_TO_MERGE")
+        check = self.pl.work(k)["userCheck"]
+        self.assertEqual((check["result"], check["head"]), ("pass", HEAD2))
+        self.pl.sync_pr(k, self.prf(self.DOCS, head=HEAD, seq=1))
+        self.assertEqual(self.ts.get(k)["status"], "READY_TO_MERGE")
+        self.assertEqual(self.pl.work(k)["userCheck"], check)
+        self.assertEqual(self.stored_head(k), HEAD2)
+
+    def test_a_newer_and_a_missing_seq_apply_and_an_equal_one_does_not(self):
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.DOCS, seq=1))
+        self.pl.sync_pr(k, self.prf(self.APP, head=HEAD2, seq=6))      # newer
+        self.assertEqual(self.stored_head(k), HEAD2)
+        self.pl.sync_pr(k, self.prf(self.DOCS, head=HEAD, seq=6))      # equal: strict order, not applied
+        self.assertEqual(self.stored_head(k), HEAD2)
+        self.pl.sync_pr(k, self.prf(self.DOCS, head=HEAD))             # no seq: not ordered, applied
+        self.assertEqual(self.stored_head(k), HEAD)
+
+    def test_an_equal_seq_older_head_does_not_overwrite_the_newer_route_also_after_a_restart(self):
+        # CC-112 c2: a tie must not let an older head win (it voided approvals); the key lives in the ticket's own
+        # JSON, so a new Pipeline over the same store (a restart) still refuses it.
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.DOCS, head=HEAD2, seq=5))
+        self.approve(k, self.prf(self.DOCS, head=HEAD2, seq=5), HEAD2)
+        for pl in (self.pl, Pipeline(self.ts)):
+            pl.sync_pr(k, self.prf(self.APP, head=HEAD, seq=5))
+            self.assertEqual(self.ts.get(k)["status"], "READY_TO_MERGE")
+            self.assertEqual(self.stored_head(k), HEAD2)
+            self.assertNotIn("userCheck", pl.work(k)["flow"]["route"])
+
+    def test_each_pr_keeps_its_own_seq_and_one_never_touches_the_other(self):
+        # CC-112 c2: two linked PRs. A newer poll of B, then a stale poll of A: each stored seq is its own, a rejected
+        # poll of A leaves B's value alone, and a poll of B never rejects or resets A's.
+        k = self.small_in_review()
+        a_ref, b_ref = "JayDalool/SamVisionAI#1", "JayDalool/SamVisionAI#2"
+
+        def node(ref, seq):
+            return dict(self.prf(self.APP, seq=seq), ref=ref)
+        stored = lambda: self.pl._flow(self.ts.get(k)["id"])["rounds"]["poll"]
+        self.assertTrue(self.pl.poll_fresh(k, node(a_ref, 5)))
+        self.assertTrue(self.pl.poll_fresh(k, node(b_ref, 9)))
+        self.assertEqual(stored(), {a_ref.lower(): 5, b_ref.lower(): 9})
+        self.assertFalse(self.pl.poll_fresh(k, node(a_ref, 4)))             # stale for A, though 4 < B's 9 too
+        self.assertEqual(stored(), {a_ref.lower(): 5, b_ref.lower(): 9})
+        self.assertTrue(self.pl.poll_fresh(k, node(a_ref, 6)))              # 6 < 9 would fail on one shared seq
+        self.assertEqual(stored(), {a_ref.lower(): 6, b_ref.lower(): 9})
+        self.assertFalse(Pipeline(self.ts).poll_fresh(k, node(b_ref, 9)))   # after a restart, B's own value holds
+
+    def test_a_restart_over_the_old_single_record_poll_format_still_refuses_a_stale_poll(self):
+        # CC-112 c2: rounds.poll written as {ref, seq} by the first version is read as that PR's entry.
+        k = self.small_in_review()
+        ref = self.prf(self.APP)["ref"]
+        tid = self.ts.get(k)["id"]
+        self.pl._flow_set(tid, 1.0, rounds=dict(self.pl._flow(tid)["rounds"] or {}, poll={"ref": ref, "seq": 7}))
+        pl = Pipeline(self.ts)                                              # the restart
+        self.assertFalse(pl.poll_fresh(k, self.prf(self.APP, seq=6)))
+        self.assertFalse(pl.poll_fresh(k, self.prf(self.APP, seq=7)))
+        self.assertTrue(pl.poll_fresh(k, self.prf(self.APP, seq=8)))
+        self.assertEqual(pl._flow(tid)["rounds"]["poll"], {ref.lower(): 8})  # rewritten to the per-PR map
+        other = dict(self.prf(self.APP, seq=1), ref="JayDalool/SamVisionAI#2")
+        self.assertTrue(pl.poll_fresh(k, other))
+
+    def test_poll_fresh_is_strict_and_records_the_key(self):
+        k = self.small_in_review()
+        self.assertTrue(self.pl.poll_fresh(k, self.prf(self.APP, seq=3)))
+        self.assertFalse(self.pl.poll_fresh(k, self.prf(self.APP, seq=3)))
+        self.assertFalse(self.pl.poll_fresh(k, self.prf(self.APP, seq=2)))
+        self.assertTrue(self.pl.poll_fresh(k, self.prf(self.APP, seq=4)))
+        self.assertTrue(self.pl.poll_fresh(k, self.prf(self.APP)))      # a node with no seq is not ordered
+
+    def test_the_daemon_poll_node_carries_seq_so_a_late_response_is_dropped(self):
+        # CC-112 c2: through the real _pr_of; without its seq lines the guard never sees an order key.
+        from ccd.daemon import Daemon
+        ref = self.prf(self.APP)["ref"]
+
+        def node(head, seq, files):
+            raw = {"headRefOid": head, "statusCheckRollup": [], "isDraft": False, "files": files, "filesComplete": True}
+            return Daemon._pr_of(ref, raw, seq)
+        new = node(HEAD2, 6.5, self.APP)
+        self.assertEqual(new["seq"], 6.5)
+        self.assertNotIn("seq", node(HEAD2, None, self.APP))
+        k = self.small_in_review()
+        self.pl.sync_pr(k, new)
+        self.pl.sync_pr(k, node(HEAD, 1.5, self.DOCS))
+        self.assertEqual(self.stored_head(k), HEAD2)
+        self.assertIn("userCheck", self.route(k))
+
+    def test_a_head_eight_commits_back_arriving_late_changes_nothing(self):
+        k = self.small_in_review()
+        heads = [f"{i:x}" * 40 for i in range(1, 9)]
+        for n, h in enumerate(heads):
+            self.pl.sync_pr(k, self.prf(self.APP, head=h, seq=n + 1))
+        self.pl.sync_pr(k, self.prf(self.APP, head=heads[0], seq=1))
+        self.assertEqual(self.stored_head(k), heads[-1])
+        self.pl.sync_pr(k, self.prf(self.DOCS, head=heads[-1], seq=10))
+        self.assertNotIn("userCheck", self.route(k))
+        t, _, _ = self.approve(k, self.prf(self.DOCS, head=heads[-1]), heads[-1])
+        self.assertEqual(t["status"], "READY_TO_MERGE")
+
+    def test_docs_then_app_then_a_late_docs_poll_changes_nothing(self):
+        # CC-112 c2, the review's case: with the app head named, a late poll of the docs head clears nothing.
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.DOCS, seq=1))
+        self.pl.sync_pr(k, self.prf(self.APP, head=HEAD2, seq=6))
+        self.assertIn("userCheck", self.route(k))
+        self.pl.sync_pr(k, self.prf(self.DOCS, seq=1))
+        self.assertEqual(self.stored_head(k), HEAD2)
+        self.assertIn("userCheck", self.route(k))
+
+    def test_a_poll_for_another_pr_than_the_reviewed_one_changes_nothing(self):
+        # CC-112: the review.pr branch of the guard. The approval and the stored read belong to the reviewed PR.
+        k = self.small_in_review()
+        self.approve(k, self.prf(self.DOCS), HEAD)
+        other = dict(self.prf(self.APP, head=HEAD2), ref="JayDalool/SamVisionAI#0")
+        self.pl.sync_pr(k, other)
+        self.assertEqual(self.ts.get(k)["status"], "READY_TO_MERGE")
+        self.assertEqual(self.stored_head(k), HEAD)
+
+    def test_a_poll_for_another_pr_than_the_passed_one_leaves_the_read_and_the_pass_alone(self):
+        # CC-112: the cur_pr guard with no review yet: the user check names PR #1, so a poll of #0 changes nothing.
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.APP))
+        self.pl.user_check(k, "pass", HEAD, "agent:user-reviewer", "tried both", self.marks(k),
+                           pr=self.prf(self.APP), session="ur-1", proof=self.proof(k, HEAD, True))
+        read, check = self.ts.get(k)["userSurface"], self.pl.work(k)["userCheck"]
+        self.pl.sync_pr(k, dict(self.prf(self.DOCS, head=HEAD2), ref="JayDalool/SamVisionAI#0"))
+        self.assertEqual(self.ts.get(k)["userSurface"], read)
+        self.assertEqual(self.pl.work(k)["userCheck"], check)
+
+    def test_a_served_file_under_a_tests_path_blocks_the_approval_until_a_check(self):
+        # CC-112 round 4: web/app/public/tests/banner.png is served, so a small docs-labelled PR owes the check.
+        banner = [{"path": "web/app/public/tests/banner.png", "changeType": "ADDED"}]
+        k = self.small_in_review(labels=["docs"])
+        self.pl.sync_pr(k, self.prf(banner))
+        self.assertIn("userCheck", self.route(k))
+        msg = self.refused(409, self.approve, k, self.prf(banner))
+        self.assertIn("user check", msg)
+
+    def test_a_force_push_back_to_an_earlier_head_takes_that_heads_read(self):
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.DOCS))
+        self.pl.sync_pr(k, self.prf(self.APP, head=HEAD2))
+        self.assertIn("userCheck", self.route(k))
+        self.pl.sync_pr(k, self.prf(self.DOCS))             # the branch is force-pushed back to the first head
+        self.assertEqual(self.stored_head(k), HEAD)
+        self.assertNotIn("userCheck", self.route(k))
+        t, _, _ = self.approve(k, self.prf(self.DOCS))
+        self.assertEqual(t["status"], "READY_TO_MERGE")
+
+    def test_the_merge_gate_confirm_refuses_a_ready_ticket_whose_files_owe_a_check(self):
+        k = self.small_in_review()
+        self.approve(k, self.prf(self.DOCS))
+        self.assertEqual((self.status(k), self.pl.work(k)["gate"]), ("READY_TO_MERGE", "merge"))
+        self.pl.sync_pr(k, self.prf(self.APP))              # the same head read again as app code
+        msg = self.refused(409, self.pl.confirm, k, "merge", "jay")
+        self.assertIn("cannot be approved for merge", msg)
+        self.assertIn("a user check", msg)
+        self.assertNotIn("label", msg, "a files-owed ticket has no label to drop")
+        self.assertNotIn(f"merge:{HEAD}", self.pl.work(k)["confirmed"])
+
+    def test_a_label_owed_ticket_still_names_the_label_way_out(self):
+        k = self.small_in_review(labels=["ui"])
+        self.assertIn("drops the label", pipeline.Pipeline.way_out(pipeline.policy(self.ts.get(k))))
+
+    def test_a_recorded_merge_is_not_reopened_by_a_later_read_of_its_head(self):
+        k = self.small_in_review()
+        t, _, _ = self.approve(k, self.prf(self.DOCS))
+        ref = self.prf(self.DOCS)["ref"]
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="PR #1 merged")
+        self.pl.merged(k, ref, "f" * 40)
+        self.assertEqual((self.status(k), self.pl.merged_pr(k)), ("VERIFYING", ref))
+        self.pl.sync_pr(k, self.prf(self.APP))
+        w = self.pl.work(k)
+        self.assertEqual((self.status(k), self.pl.merged_pr(k), w["review"]["verdict"]), ("VERIFYING", ref, "APPROVE"))

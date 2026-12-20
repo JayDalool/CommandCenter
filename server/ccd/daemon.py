@@ -1989,7 +1989,7 @@ class Daemon(LeadChat, HqDaemon):
         return out
 
     @staticmethod
-    def _pr_of(ref, pr):
+    def _pr_of(ref, pr, seq=None):
         ci = model.ci_mark(pr.get("statusCheckRollup"))
         out = {"ref": ref, "head": pr.get("headRefOid") or "", "ciGreen": ci in ("✓", "–"),
                "ciNone": ci == "–", "draft": bool(pr.get("isDraft"))}
@@ -1997,6 +1997,11 @@ class Daemon(LeadChat, HqDaemon):
         # without them (or cut short) gives no list and the user check cannot assume a lower proof requirement.
         if isinstance(pr.get("files"), list):
             out.update(files=pr["files"], filesComplete=pr.get("filesComplete") is True)
+        # CC-112 c2: the poll's own order. `seq` is when ccd stored the GitHub result this node came from (a float
+        # that only grows, kept with the ticket so it survives a restart); sync_pr and poll_fresh drop a node that is
+        # not newer than the last one applied for the PR. A timestamp GitHub puts on the PR can tie, so it is not used.
+        if isinstance(seq, (int, float)) and not isinstance(seq, bool):
+            out["seq"] = seq
         return out
 
     def _open_prs(self, ticket):
@@ -3809,7 +3814,7 @@ class Daemon(LeadChat, HqDaemon):
                     if ref.lower() in pins:
                         if fresh:
                             self._base_alert(pins[ref.lower()], ref, pr.get("baseRefName"), "before_merge")  # CC-110
-                            self._pin_open(pins[ref.lower()], pr, ref)
+                            self._pin_open(pins[ref.lower()], pr, ref, g.get("asOf"))
                         continue
                     keys = [k for k in self.tasks.pr_keys(pr.get("title", ""), pr.get("headRefName", "")) if mine(k)
                             and k not in pinned]
@@ -3820,8 +3825,8 @@ class Daemon(LeadChat, HqDaemon):
                     # What the pipeline needs to tie a recorded review to this PR's current head.
                     # "–" (no checks configured) counts as ready, as for GitHub approvals above, but the
                     # pipeline says "no CI checks" for it, never "green" (ciNone).
-                    pr_state = {"ref": ref, "head": pr.get("headRefOid") or "", "ciGreen": ci in ("✓", "–"),
-                                "ciNone": ci == "–", "draft": bool(pr.get("isDraft"))}
+                    # CC-112: with the changed files too (as _pin_open does), so the board and the gates read one route.
+                    pr_state = self._pr_of(ref, pr, g.get("asOf"))
                     for k in keys:
                         if not self.tasks.has_link(k, "github", "pr", ref):
                             t, _ = self.tasks.link(k, "github", "pr", ref, github.pr_ref_url(ref), pr.get("title"),
@@ -3831,6 +3836,8 @@ class Daemon(LeadChat, HqDaemon):
                             if fresh and self.pipeline.participating(k) and self.pipeline.approved_at_head(k, pr_state["head"], ref):
                                 self._base_alert(k, ref, pr["baseRefName"], "before_merge")  # CC-110
                             continue  # linked for context; a stacked PR is not this ticket's delivery
+                        if self.pipeline.participating(k) and not self.pipeline.poll_fresh(k, pr_state):
+                            continue  # CC-112 c2: a stale poll result moves nothing, the move to review included
                         t = self.tasks.get(k)
                         if not t["branch"] and pr.get("headRefName"):
                             t, ch = self.tasks.update(k, {"branch": pr["headRefName"]}, "system:automation",
@@ -3851,7 +3858,7 @@ class Daemon(LeadChat, HqDaemon):
                             self._auto(k, frm, "IN_REVIEW", why)
                         if self.pipeline.participating(k):
                             # A pipeline ticket: only its recorded review, tied to this PR's head, decides.
-                            self._pipeline_result(*self.pipeline.sync_pr(k, pr_state))
+                            self._pipeline_result(*self.pipeline.sync_pr(k, pr_state, ordered=True))
                         elif ready:
                             self._auto(k, ("IN_REVIEW",), "READY_TO_MERGE",
                                        f"PR #{n} approved, {'no CI checks' if ci == '–' else 'checks green'}, not draft")
@@ -3919,7 +3926,7 @@ class Daemon(LeadChat, HqDaemon):
                     ref = f"{entry['slug']}#{pr['number']}"
                     if ref.lower() in pins:
                         self._base_alert(pins[ref.lower()], ref, pr.get("baseRefName"), "before_merge")  # CC-110
-                        self._pin_open(pins[ref.lower()], pr, ref)
+                        self._pin_open(pins[ref.lower()], pr, ref, entry["asOf"])
                 except Exception as e:  # noqa: BLE001
                     log.warning(json.dumps({"msg": "ticket automation skipped a pinned PR", "error": repr(e)[:200]}))
             for m in data.get("merged") if isinstance(data.get("merged"), list) else []:
@@ -3948,11 +3955,11 @@ class Daemon(LeadChat, HqDaemon):
             return
         self._pipeline_result(*self.pipeline.base_changed(owner, pr_ref, base, target, stage))
 
-    def _pin_open(self, owner, pr, ref):
+    def _pin_open(self, owner, pr, ref, seq=None):
         """CC-071: a pinned PR is open: its owner reaches review on the PR's first or a new head, and its recorded
         review is tied to the head (sync_pr), exactly as for a key-led PR but with the pin's own spelling of the ref."""
         pin = self.pipeline.pin_of(owner)
-        st = dict(self._pr_of(pin or ref, pr))
+        st = dict(self._pr_of(pin or ref, pr, seq))
         if not pin or not self.tasks.exists(owner):
             return
         if pr.get("baseRefName") and pr["baseRefName"] != ((self._project(self.tasks.get(owner)["project"]) or {}).get("branch") or "main"):
@@ -3961,13 +3968,16 @@ class Daemon(LeadChat, HqDaemon):
         # head and move the pinned ticket to review.
         if not st["head"]:
             return
+        # CC-112 c2: the ordering check comes before anything this poll writes, new_head's move to review included.
+        if not self.pipeline.poll_fresh(owner, st):
+            return
         if self.pipeline.new_head(owner, st):
             sha = st["head"][:7]
             why = (f"PR #{pr['number']} new head {sha} after rework" if self.pipeline.rework_prs(owner) is not None
                    else f"PR #{pr['number']} new head {sha}" if self.pipeline.review_head(owner)
                    else f"PR #{pr['number']} is open")
             self._auto(owner, ("IN_PROGRESS",), "IN_REVIEW", why)
-        self._pipeline_result(*self.pipeline.sync_pr(owner, st))
+        self._pipeline_result(*self.pipeline.sync_pr(owner, st, ordered=True))
 
     # ---------- auto-merge (CC-025, docs/adr/0007-auto-merge-policy.md) ----------
 
@@ -4754,10 +4764,10 @@ class Daemon(LeadChat, HqDaemon):
                                         ui=bool(pipeline_mod.policy(t).get("ui")))
         if not code:
             return None
-        way = ("the lead has no criteria to pass: it replans the ticket (pipeline_cli replan) and adds one"
-               if not w.get("criteria") else
-               "the lead runs rework and a new commit is checked again, or Jay moves it to In Review in HQ, or drops "
-               "the label that put a user check on its route")
+        if not w.get("criteria"):
+            way = "the lead has no criteria to pass: it replans the ticket (pipeline_cli replan) and adds one"
+        else:
+            way = pipeline_mod.Pipeline.way_out(pipeline_mod.policy(t))     # one place for the advice (CC-112)
         if code in ("proof", "observations"):
             # CC-104 c8: proof owed. The row stays where it is, with its history; the way back is the one above.
             way = "proof owed: " + way
