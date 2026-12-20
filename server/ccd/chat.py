@@ -36,6 +36,8 @@ PENDING_TTL = 24 * 3600     # an uploaded file not attached to a message within 
 FILES_PER_MESSAGE = 10
 PENDING_MAX = 20            # uploaded but not yet sent, per conversation and side
 ID_MAX = 2 ** 62
+# CC-093: a server-set ref distinguishes a proven direct send from a relay or an unverified app write.
+REQUEST_SOURCE_REF = "direct-jay"
 # The extension a saved file gets for its type: a name never says .bat, .hta or .html for bytes read as a PDF or image.
 EXTENSIONS = {"image/png": (".png",), "image/jpeg": (".jpg", ".jpeg"), "image/gif": (".gif",), "image/webp": (".webp",),
               "application/pdf": (".pdf",), "text/markdown": (".md", ".markdown"), "text/plain": (".txt",)}
@@ -160,18 +162,36 @@ class Chat:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
+        self._migrate()
         self.sweep_orphans()
+
+    def _migrate(self):
+        # CC-083: serialize concurrent opens and commit the proof column with its version.
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            if self.db.execute("PRAGMA user_version").fetchone()[0] < 1:
+                if not any(r[1] == "proven" for r in self.db.execute("PRAGMA table_info(messages)")):
+                    self.db.execute("ALTER TABLE messages ADD COLUMN proven INTEGER NOT NULL DEFAULT 0")
+                self.db.execute("PRAGMA user_version=1")
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+
+    @staticmethod
+    def is_proven(msg):
+        return msg["side"] == "jay" and (msg["via"] == "slack" or msg.get("proven") == 1)
 
     def close(self):
         self.db.close()
 
     # ---------- messages ----------
 
-    _MCOLS = "id, conversation, side, author, text, via, ref, reply_to, at, seen_at"
+    _MCOLS = "id, conversation, side, author, text, via, ref, reply_to, at, seen_at, proven"
 
     def _msg(self, r, files):
         return {"id": r[0], "conversation": r[1], "side": r[2], "author": r[3], "text": r[4], "via": r[5],
-                "ref": r[6], "replyTo": r[7], "at": r[8], "seenAt": r[9], "files": files.get(r[0], [])}
+                "ref": r[6], "replyTo": r[7], "at": r[8], "seenAt": r[9], "proven": r[10], "files": files.get(r[0], [])}
 
     def _files_for(self, ids):
         out = {}
@@ -198,13 +218,14 @@ class Chat:
         row = self.db.execute("SELECT proof FROM jay_proofs WHERE message_id=?", (mid,)).fetchone()
         return row[0] if row else None
 
-    def add(self, conversation, side, author, text, *, via="app", ref=None, reply_to=None, file_ids=(), proof=None):
+    def add(self, conversation, side, author, text, *, via="app", ref=None, reply_to=None, file_ids=(), proven=False, seen=False, proof=None):
         """Store one message, attaching files this side uploaded to this conversation and not yet sent."""
         file_ids = list(dict.fromkeys(file_ids or ()))
         if len(file_ids) > FILES_PER_MESSAGE:
             raise ChatError(400, f"at most {FILES_PER_MESSAGE} files per message")
         text = check_text(text, required=not file_ids)
-        if proof is not None and (conversation != CTO or side != "jay" or author != "jay" or ref is not None
+        if proof is not None and (conversation != CTO or side != "jay" or author != "jay"
+                                  or (ref is not None and ref != REQUEST_SOURCE_REF)   # CC-093 mark is Jay's own words
                                   or {"app": "developer", "slack": "slack"}.get(via) != proof):
             raise ChatError(400, "proof must belong to Jay's own CTO message")
         if ref is not None and (not isinstance(ref, str) or len(ref) > 120):
@@ -222,9 +243,10 @@ class Chat:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             at = self.clock()
-            cur = self.db.execute("INSERT INTO messages(conversation, side, author, text, via, ref, reply_to, at) "
-                                  "VALUES (?,?,?,?,?,?,?,?)",
-                                  (conversation, side, author, text, via, ref, reply_to, at))
+            cur = self.db.execute("INSERT INTO messages(conversation, side, author, text, via, ref, reply_to, at, "
+                                  "seen_at, proven) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                                  (conversation, side, author, text, via, ref, reply_to, at, at if seen else None,
+                                   int(side == "jay" and proven)))
             mid = cur.lastrowid
             if proof is not None:
                 self.db.execute("INSERT INTO jay_proofs(message_id, proof, at) VALUES (?,?,?)", (mid, proof, at))
@@ -244,6 +266,10 @@ class Chat:
         list is its own once-a-week stamp (a row, so a failed write is no stamp and a restart cannot resend it)."""
         return self.db.execute("SELECT MAX(at) FROM messages WHERE ref=? AND author=? AND side='lead'",
                                (ref, author)).fetchone()[0]
+
+    def last_lead_at(self, conversation):
+        return self.db.execute("SELECT MAX(at) FROM messages WHERE conversation=? AND side='lead' AND author!='ccd'",
+                               (conversation,)).fetchone()[0]
 
     def history(self, conversation, before=None, limit=50):
         limit = max(1, min(int(limit), LIST_MAX))

@@ -26,6 +26,8 @@ required tests, and a branch and worktree from `start`.
     python -m ccd.pipeline_cli work SV-082
     python -m ccd.pipeline_cli role SV-082 --role implementer --model sonnet --session sv-082
     python -m ccd.pipeline_cli handoff SV-082 --role implementer --done "Route and button; 6 tests" --next "User check"
+    # a fix pushed before the lead's rework: name the PR head so the ticket returns to review
+    python -m ccd.pipeline_cli handoff SV-082 --role implementer --done "Fix pushed" --next "Review" --head <40-char sha>
     python -m ccd.pipeline_cli block SV-082 --role implementer --reason "…"  # only for something you cannot get past
 
 ## Questions
@@ -37,6 +39,9 @@ question. Record any answer that changes the plan; never act on a chat-only answ
 
 The plan turns out wrong (ask for `replan` through the lead), the change grows past the plan's `affected` files by
 more than a small helper, or you would need to touch a protected path the plan did not name.
+
+If the build turns out to need a second PR, stop before opening it and tell the lead; never open a second PR on the
+same ticket. The lead splits the rest into a child ticket (FLOW.md, Parents and children).
 
 ## Never
 

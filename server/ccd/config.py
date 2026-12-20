@@ -31,6 +31,9 @@ ATTACH_DIR = SHARE_DIR / "attachments"
 CHAT_FILES_DIR = SHARE_DIR / "chat-files"
 LOGO_DIR = SHARE_DIR / "project-logos"
 LAUNCHER_DIR = Path(os.environ.get("CCD_LAUNCHER_DIR", SHARE_DIR / "launcher"))
+# CC-128: where go-live.sh leaves the release journal and its launch context (CCD_DEPLOY_DIR as in go-live.sh), and
+# the folder holding the live UI release link. ccd only reads them.
+DEPLOY_DIR = Path(os.environ.get("CCD_DEPLOY_DIR", Path.home() / "command-center" / "deploys" / "commandcenter"))
 HERDR_SOCKET = Path(os.environ.get("CCD_HERDR_SOCKET", Path.home() / ".config" / "herdr" / "herdr.sock"))
 
 # While this file exists ccd's auto-merge does nothing (CC-025). Checked right before every merge.
@@ -61,9 +64,16 @@ DEFAULTS = {
     # Remove a DONE ticket's clean, fully pushed worktree after ccd's git poll (ccd/worktree_cleanup.py).
     # false = never remove anything.
     "worktree_cleanup": True,
+    # CC-140: credit each merged ticket to the first healthy Go Live build (ccd/receipts.py). Tests turn it off
+    # (helpers.cfg) so no test opens the live releases.jsonl.
+    "release_receipts": True,
     # ccd may merge low-risk reviewed PRs itself (CC-025). Off until Jay sets it true; read at start.
     # A project must also say pipeline merge "low-risk" in ccd/registry.py.
     "auto_merge": False,
+    # Automatic release, slice 1 (CC-081, ccd/autorelease.py): "off" or "dry_run", read at start. Only the exact
+    # string "dry_run" records what a release window would ship; "on" and anything else read as off. It deploys,
+    # restarts, approves and rolls back nothing, whatever the value. Off until Jay sets it.
+    "auto_release": "off",
     "budget_holds": False,
     # Onboarding groundwork (ccd/onboarding.py; D-024 proposed): agent registration records, drafts, validation,
     # read-only APIs and the shadow budget report. Off until Jay sets it true; read at start. Records only: it grants

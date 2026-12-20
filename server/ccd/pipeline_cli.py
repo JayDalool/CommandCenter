@@ -3,6 +3,7 @@
     python -m ccd.pipeline_cli work     SV-056
     python -m ccd.pipeline_cli plan     SV-056 --role planner  --plan-file plan.json
     python -m ccd.pipeline_cli link     SV-087 --pr JayDalool/SamVisionAI#249     (lead: pin the ticket to its one PR)
+    python -m ccd.pipeline_cli parent   SV-088 --parent SV-087     (lead: set an open ticket's parent after intake)
     python -m ccd.pipeline_cli start    SV-056 --role coordinator --branch SV-056-x --worktree /srv/…/SV-056
     python -m ccd.pipeline_cli review   SV-056 --role reviewer --session <fresh reviewer session> --verdict APPROVE --head <sha> [--findings-file f.json]
     python -m ccd.pipeline_cli verify   SV-056 --role verifier --result pass --evidence "…"
@@ -32,7 +33,7 @@ The delivery flow (docs/flow/FLOW.md). Each line runs as the seat named in brack
     python -m ccd.pipeline_cli criteria    SV-056 --criterion "…" [--criterion …] [--requirement …] [--size risky]  [lead]
     python -m ccd.pipeline_cli criteria    SV-056 --priority URGENT --due 2026-11-18     (any stage while open)  [lead]
     python -m ccd.pipeline_cli plan-review SV-056 APPROVE|SEND_BACK --session <fresh> --note "…" [--blast "…" …] \
-                                           [--test "…"] [--size risky]                                       [tech-reviewer]
+                                           [--test "…"] [--size risky] [--tier 1|2|unsure --tier-reason "…"] [tech-reviewer]
     python -m ccd.pipeline_cli user-check  SV-056 pass|fail --head <sha> --session <fresh> --note "…" \
                                            --criterion "c1=pass:what you did and saw" [--criterion c2=fail …] \
                                            --proof desktop=a-1280.png --proof phone=a-375.png [--proof out.txt]
@@ -54,6 +55,7 @@ that is not KEY-<slug> needs the pin. The actor is self-asserted.
 Intake needs a priority (URGENT, HIGH, MEDIUM or LOW) unless the ticket already has one; without --due the ticket is
 due 2, 5 or 10 days from today for small, standard or risky.
     python -m ccd.pipeline_cli add      samvision --role coordinator --title "…" --note "plans/x.md:12" [--label night-finding]
+    python -m ccd.pipeline_cli add      gyst --from-message 42 --title "…" --note "Summarized request"
 
 The task check: `stale` asks Jay "Cancel it / Keep it" (only his answer cancels anything); `add` puts a
 missing task in the project's Inbox.
@@ -82,7 +84,7 @@ ROLES = ("coordinator", "planner", "implementer", "reviewer", "verifier", "tech-
          "design-reviewer")
 # The flow's steps run as their seat when no --role is given.
 OWNERS = ("lead", "investigator", "tech-reviewer", "developer", "user-reviewer", "code-reviewer", "verifier", "jay")
-DEFAULT_ROLE = {"link": "coordinator", "intake": "coordinator", "criteria": "coordinator", "close": "coordinator",
+DEFAULT_ROLE = {"link": "coordinator", "parent": "coordinator", "intake": "coordinator", "criteria": "coordinator", "close": "coordinator",
                 "plan-review": "tech-reviewer", "user-check": "user-reviewer"}
 
 
@@ -182,9 +184,9 @@ def build(argv):
     p.add_argument("op", choices=("work", "plan", "start", "review", "verify", "handoff", "block", "role", "finding",
                                   "ask", "replan", "rework", "evidence", "writer", "deploy-request", "deployed", "stale",
                                   "tasks", "add", "intake", "criteria", "plan-review", "user-check", "close",
-                                  "deploy-plan", "reply", "link"))
+                                  "deploy-plan", "reply", "link", "parent", "ui-review"))
     p.add_argument("key")
-    p.add_argument("decision", nargs="?", help="plan-review: APPROVE or SEND_BACK; user-check: pass or fail")
+    p.add_argument("decision", nargs="?", help="plan-review: APPROVE or SEND_BACK; user-check: pass or fail; ui-review: on or off")
     p.add_argument("--role", choices=ROLES)
     p.add_argument("--model")
     p.add_argument("--session")
@@ -217,6 +219,7 @@ def build(argv):
     for f in ("why", "action", "impact", "technical"):
         p.add_argument(f"--{f}")
     p.add_argument("--title")
+    p.add_argument("--from-message", type=int, metavar="ID", help="add: file a Jay Slack or Messages request")
     p.add_argument("--label", choices=("task-check", "night-finding", "ui-finding"), default="task-check")
     p.add_argument("--scope", choices=("in", "out"), default="in")
     p.add_argument("--source", choices=("review", "owner", "verifier"), default="review")
@@ -231,25 +234,36 @@ def build(argv):
     p.add_argument("--requirement", action="append")
     p.add_argument("--parent")
     p.add_argument("--blast", action="append")
+    p.add_argument("--tier", choices=("1", "2", "unsure"), help="plan-review on GYST and Command Center: the approval tier")
+    p.add_argument("--tier-reason", help="plan-review: why this tier (required for Tier 1)")
     p.add_argument("--test", action="append")
     a = p.parse_args(argv)
-    if a.decision is not None and a.op not in ("plan-review", "user-check"):
+    if a.op == "parent" and not a.parent:
+        p.error("parent needs --parent KEY")
+    if a.decision is not None and a.op not in ("plan-review", "user-check", "ui-review"):
         p.error(f"unexpected argument {a.decision}")
     if not a.role:
         a.role = DEFAULT_ROLE.get(a.op)
     key = urllib.parse.quote(a.key, safe="")
-    if a.op not in ("work", "tasks") and not a.role:
+    from_message = a.from_message is not None
+    if from_message and a.op != "add":
+        p.error("--from-message is only for add")
+    if a.op == "ui-review" and a.decision not in ("on", "off"):
+        p.error("ui-review needs on or off")
+    if a.op not in ("work", "tasks") and not a.role and not from_message:
         p.error("--role is required: every write is recorded as agent:<role>")
     meta = {k: v for k, v in (("model", a.model), ("session", a.session)) if v}
     body = {
         "plan": lambda: {"plan": _json_file(a.plan_file) if a.plan_file else None, **meta},
         "start": lambda: {"branch": a.branch, "worktree": a.worktree, **meta},
         "link": lambda: {"pr": a.pr},
+        "parent": lambda: {"parent": a.parent},
         "review": lambda: {"verdict": a.verdict, "head": a.head,
                            "findings": _json_file(a.findings_file) if a.findings_file else [], **meta},
         "verify": lambda: {"result": a.result, "evidence": a.evidence, **meta},
         "handoff": lambda: {**{k: getattr(a, k) for k in ("done", "decisions", "next", "blockers") if getattr(a, k)},
-                            **({"owner": a.next_owner} if a.next_owner else {})},
+                            **({"owner": a.next_owner} if a.next_owner else {}),
+                            **({"head": a.head} if a.head else {})},
         "block": lambda: {"reason": a.reason, **{k: getattr(a, k) for k in ("what", "why", "action", "impact", "technical")
                                                    if getattr(a, k)},
                           **({"owner": a.next_owner} if a.next_owner else {})},
@@ -266,6 +280,7 @@ def build(argv):
         "deploy-plan": lambda: {"summary": a.summary},
         "reply": lambda: {"text": a.text},
         "stale": lambda: {"reason": a.reason},
+        "ui-review": lambda: {"value": a.decision, **meta},
         "intake": lambda: {"size": a.size, "criteria": a.criterion or [], "requirements": a.requirement or [],
                            **({"parent": a.parent} if a.parent else {}),
                            **{k: v for k, v in (("priority", a.priority), ("due", a.due)) if v}},
@@ -275,7 +290,8 @@ def build(argv):
         "plan-review": lambda: {"verdict": a.decision or a.verdict, "note": a.note,
                                 # CC-055: --blast repeats; the ticket keeps one text, so a single value is unchanged.
                                 "blast": "; ".join(a.blast) if a.blast else None,
-                                "tests": a.test or [], **({"size": a.size} if a.size else {}), **meta},
+                                "tests": a.test or [], **({"size": a.size} if a.size else {}),
+                                **{k: v for k, v in (("tier", a.tier), ("tierReason", a.tier_reason)) if v}, **meta},
         "user-check": lambda: {"result": a.decision or a.result, "head": a.head, "note": a.note,
                                "criteria": a.criterion or [], **meta,
                                **({"proof": _proofs(p, a)} if a.proof else {})},
@@ -288,6 +304,12 @@ def build(argv):
     if a.op == "add":
         if not a.title:
             p.error("--title is required")
+        if from_message:
+            project = a.key.lower()
+            if a.from_message <= 0:
+                p.error("--from-message must be a positive message ID")
+            return "POST", "/api/tasks", {"project": project, "title": a.title, "description": a.note or "",
+                                          "fromMessage": a.from_message}, f"agent:lead-{project}"
         by = {"night-finding": "the night shift", "ui-finding": "a UI test run"}.get(a.label, "the task check")
         desc = f"Added by {by}. Evidence / source: {a.note}" if a.note else f"Added by {by}."
         return "POST", "/api/tasks", {"project": a.key, "title": a.title, "description": desc,

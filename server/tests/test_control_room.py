@@ -636,8 +636,12 @@ class ControlRoomApi(PipelineApi):
                 {"answers": [{"id": q["id"], "answer": "XLSX"}]}), headers=dict(JSON, **self.dev())).json()
             self.assertEqual((out["complete"], out["delivered"], out["deliveredTo"]), (True, True, "lead"), out)
             msgs = self.daemon.chat.history("samvision")
-            self.assertEqual(len(msgs), 1)
-            self.assertEqual((msgs[0]["side"], msgs[0]["ref"], msgs[0]["via"]), ("jay", "SV-056", "app"))
+            # CC-092: ccd first posts the ticket's question message in Messages (side lead, ref questions:SV-056); Jay's
+            # answer is the message after it.
+            self.assertEqual(len(msgs), 2)
+            self.assertEqual((msgs[0]["side"], msgs[0]["ref"]), ("lead", "questions:SV-056"))
+            self.assertEqual((msgs[1]["side"], msgs[1]["ref"], msgs[1]["via"]), ("jay", "SV-056", "app"))
+            msgs = msgs[1:]
             self.assertIn("1. XLSX", msgs[0]["text"])
             self.assertNotIn("Format?", msgs[0]["text"])                           # agent text never as Jay's words
             self.assertIn("pipeline_cli work SV-056", msgs[0]["text"])

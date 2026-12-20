@@ -80,6 +80,701 @@ class Base(unittest.TestCase):
         return e.exception.message
 
 
+class MessageRequests(unittest.TestCase):
+    def setUp(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from ccd.chat import Chat
+        from ccd.daemon import Daemon
+        from ccd.store import Store
+
+        from .helpers import cfg
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        projects = [{"key": "gyst", "name": "GYST", "prefix": "GYST"},
+                    {"key": "commandcenter", "name": "Command Center", "prefix": "CC"}]
+        self.tasks = TaskStore(":memory:", projects)
+        self.addCleanup(self.tasks.close)
+        self.store = Store(":memory:")
+        self.addCleanup(self.store.close)
+        self.daemon = Daemon(cfg(), self.store, None, tasks=self.tasks, policy={})
+        self.daemon.chat = Chat(root / "messages.db", root / "blobs", max_bytes=1024)
+        self.addCleanup(self.daemon.chat.close)
+        self.source = "Please implement the synthetic request with private scratch details."
+        self.lead = self.daemon.lead_actor("gyst")
+        self.tokens = {project: self.daemon.actor_tokens.issue(self.daemon.lead_actor(project), "jay",
+                                                              project=project)["token"]
+                       for project in ("gyst", "commandcenter")}
+        self.daemon._chat_deliver = mock.AsyncMock(return_value="queued")
+
+    def source_message(self, project="gyst", via="app"):
+        import asyncio
+
+        if via == "slack":
+            result = asyncio.run(self.daemon.deliver_to_lead(project, self.source, verified_jay=True,
+                                                                  top_level=True))
+        else:
+            result = asyncio.run(self.daemon.chat_send(project, {"text": self.source}, "jay", verified_jay=True))
+        return result["message"]
+
+    def request(self, mid, project="gyst"):
+        return {"project": project, "title": "Add synthetic backlog item",
+                "description": "Track the requested example.", "fromMessage": mid}
+
+    def refused(self, status, fn, *args):
+        from ccd.daemon import ActionError
+
+        with self.assertRaises(ActionError) as caught:
+            fn(*args)
+        self.assertEqual(caught.exception.status, status)
+        self.assertNotIn(self.source, str(caught.exception.message))
+        return caught.exception.message
+
+    def test_one_inbox_ticket_and_provenance_for_each_jay_source(self):
+        for project, via in (("gyst", "slack"), ("commandcenter", "app")):
+            with self.subTest(via=via):
+                message = self.source_message(project, via)
+                body = self.request(message["id"], project)
+                actor = self.daemon.lead_actor(project)
+                ticket = self.daemon.task_create(body, actor, self.tokens[project])
+                self.assertEqual((ticket["project"], ticket["status"]), (project, "INBOX"))
+                self.assertEqual([(link["provider"], link["kind"], link["ref"]) for link in ticket["links"]],
+                                 [("messages", "request", f"{project}:{message['id']}")])
+                before = list(self.tasks.db.iterdump())
+                msg = self.refused(409, self.daemon.task_create, body, actor, self.tokens[project])
+                self.assertIn(ticket["key"], msg)
+                self.assertEqual(list(self.tasks.db.iterdump()), before)
+                events = [event for event in self.store.since(0) if event["ref"] == ticket["key"]]
+                self.assertEqual([event["kind"] for event in events], ["task.created"])
+                self.assertEqual(events[0]["data"], {"fromMessage": message["id"], "conversation": project})
+                self.assertNotIn(self.source, json.dumps([ticket, events]))
+
+    def test_request_link_failure_rolls_back_ticket_and_counter(self):
+        before = list(self.tasks.db.iterdump())
+        audit = self.tasks._audit
+
+        def fail_link_audit(tid, actor, kind, *args, **kwargs):
+            if kind == "linked":
+                raise TaskError(400, "link audit failed")
+            return audit(tid, actor, kind, *args, **kwargs)
+
+        with mock.patch.object(self.tasks, "_audit", side_effect=fail_link_audit):
+            with self.assertRaises(TaskError):
+                self.tasks.create_requested("gyst", "Synthetic request", "", self.lead, "gyst", 1)
+        self.assertEqual(list(self.tasks.db.iterdump()), before)
+        ticket = self.tasks.create_requested("gyst", "Synthetic request", "", self.lead, "gyst", 1)
+        with self.assertRaises(TaskError) as caught:
+            self.tasks.create_requested("gyst", "Synthetic request", "", self.lead, "gyst", 1)
+        self.assertEqual(caught.exception.status, 409)
+        self.assertIn(ticket["key"], caught.exception.message)
+
+    def test_wrong_lead_paused_project_and_invalid_source_never_create(self):
+        good = self.source_message(via="slack")
+        wrong = self.source_message("commandcenter")
+        reply = self.daemon.chat.add("gyst", "lead", self.lead, self.source, via="cli")
+        non_app = self.daemon.chat.add("gyst", "jay", "jay", self.source, via="cli")
+        before = list(self.tasks.db.iterdump())
+        self.refused(403, self.daemon.task_create, self.request(good["id"]), "agent:lead-commandcenter",
+                     self.tokens["commandcenter"])
+        for mid in (wrong["id"], reply["id"], non_app["id"], 999, True, 1.5):
+            self.refused(403, self.daemon.task_create, self.request(mid), self.lead, self.tokens["gyst"])
+        self.refused(400, self.daemon.task_create, dict(self.request(good["id"]), priority="LOW"), self.lead, self.tokens["gyst"])
+        self.refused(400, self.daemon.task_create, dict(self.request(good["id"]), description=self.source), self.lead,
+                     self.tokens["gyst"])
+        with mock.patch("ccd.daemon.registry.paused", return_value="paused for the test"):
+            self.refused(403, self.daemon.task_create, self.request(good["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(list(self.tasks.db.iterdump()), before)
+        self.assertFalse(any(e["kind"] == "task.created" for e in self.store.since(0)))
+
+    def test_thread_replies_reply_to_rows_and_bare_approves_never_file(self):
+        import asyncio
+
+        lead_row = self.daemon.chat.add("gyst", "lead", self.lead, "Question for Jay", via="cli")
+        thread = asyncio.run(self.daemon.deliver_to_lead("gyst", self.source, ref="GYST-9", verified_jay=True))["message"]
+        reply = asyncio.run(self.daemon.chat_send("gyst", {"text": self.source, "replyTo": lead_row["id"]}, "jay",
+                                                  verified_jay=True))["message"]
+        approve = asyncio.run(self.daemon.chat_send("gyst", {"text": "approve"}, "jay", verified_jay=True))["message"]
+        before = list(self.tasks.db.iterdump())
+        for message in (thread, reply, approve):
+            self.refused(403, self.daemon.task_create, self.request(message["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(list(self.tasks.db.iterdump()), before)
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_supplied_token_must_prove_the_matching_scoped_lead(self):
+        message = self.source_message()
+        body = self.request(message["id"])
+        valid = {"kind": "agent", "actor": self.lead, "project": "gyst"}
+        for hit in (None, dict(valid, project="commandcenter"), dict(valid, actor="agent:lead-commandcenter"),
+                    dict(valid, project=None), dict(valid, kind="svc")):
+            with self.subTest(hit=hit), mock.patch.object(self.daemon.actor_tokens, "lookup", return_value=hit):
+                self.refused(403, self.daemon.task_create, body, self.lead, "synthetic-token")
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+        with mock.patch.object(self.daemon.actor_tokens, "lookup", return_value=valid) as lookup:
+            ticket = self.daemon.task_create(body, self.lead, "synthetic-token")
+        lookup.assert_called_once_with("synthetic-token")
+        self.assertEqual(ticket["status"], "INBOX")
+
+    def test_generic_link_cannot_add_or_remove_message_provenance(self):
+        message = self.source_message()
+        ticket = self.daemon.task_create(self.request(message["id"]), self.lead, self.tokens["gyst"])
+        before = list(self.tasks.db.iterdump())
+        for remove in (False, True):
+            self.refused(400, self.daemon.task_link, ticket["key"],
+                         {"provider": "messages", "kind": "request", "ref": f"gyst:{message['id']}", "remove": remove},
+                         "jay")
+        self.assertEqual(list(self.tasks.db.iterdump()), before)
+
+    def test_missing_lead_actor_token_returns_403(self):
+        msg = self.source_message()
+        self.refused(403, self.daemon.task_create, self.request(msg["id"]), self.lead)
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_ccd_answer_relays_are_not_direct_jay_requests(self):
+        import asyncio
+
+        for via in ("slack", "app"):
+            with self.subTest(via=via):
+                asyncio.run(self.daemon._answers_to_lead({"key": "GYST-1"}, "gyst",
+                    [{"batch": 1, "answer": self.source}], 1, False, via))
+                message = self.daemon.chat.history("gyst", limit=1)[0]
+                self.assertEqual((message["side"], message["author"], message["via"]), ("jay", "jay", via))
+                self.refused(403, self.daemon.task_create, self.request(message["id"]), self.lead,
+                             self.tokens["gyst"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_tokenless_app_message_cannot_supply_its_own_provenance(self):
+        import asyncio
+
+        from ccd.chat import REQUEST_SOURCE_REF
+
+        out = asyncio.run(self.daemon.chat_send("gyst", {"text": self.source, "ref": REQUEST_SOURCE_REF}, "jay"))
+        self.assertEqual(out["message"]["via"], "app")
+        self.assertIsNone(out["message"]["ref"])
+        self.refused(403, self.daemon.task_create, self.request(out["message"]["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_repeat_names_the_original_ticket_even_after_archive(self):
+        message = self.source_message()
+        body = self.request(message["id"])
+        actor_token = self.tokens["gyst"]
+        ticket = self.daemon.task_create(body, self.lead, actor_token)
+        self.tasks.update(ticket["key"], {"archived": True})
+        before = list(self.tasks.db.iterdump())
+        self.assertIn(ticket["key"], self.refused(409, self.daemon.task_create, body, self.lead, actor_token))
+        self.assertEqual(list(self.tasks.db.iterdump()), before)
+
+    def test_task_store_link_reserves_message_provenance(self):
+        ticket, _ = self.tasks.create("gyst", "Synthetic existing ticket")
+        before = list(self.tasks.db.iterdump())
+        for remove in (False, True):
+            with self.assertRaises(TaskError) as caught:
+                self.tasks.link(ticket["key"], "messages", "request", "gyst:7", remove=remove)
+            self.assertEqual(caught.exception.status, 400)
+        self.assertEqual(list(self.tasks.db.iterdump()), before)
+
+    def test_filed_request_enters_workmode_as_intake_and_yields_to_started_work(self):
+        message = self.source_message()
+        ticket = self.daemon.task_create(self.request(message["id"]), self.lead, self.tokens["gyst"])
+        ready = self.daemon.work_next("gyst")
+        self.assertEqual([(row["key"], row["stage"]) for row in ready], [(ticket["key"], "intake")])
+        started, _ = self.tasks.create("gyst", "Started ticket", status="IN_PROGRESS")
+        self.assertEqual([row["key"] for row in self.daemon.work_next("gyst")], [started["key"]])
+        self.assertEqual(self.tasks.get(ticket["key"])["status"], "INBOX")
+
+    def ask_for_clarification(self):
+        import asyncio
+
+        self.daemon.herdr_state["ok"] = True
+        self.daemon.panes = [{"pane_id": "wE:p2", "session_id": "lead-session", "agent": "claude", "live": True}]
+        questions = [{"question": "Which view should change?", "header": "View", "multiSelect": False,
+                      "options": [{"label": "Overview", "description": ""}, {"label": "Details", "description": ""}]}]
+        with mock.patch.object(self.daemon, "_lead_conversation", return_value="gyst"):
+            return asyncio.run(self.daemon.ask_from_session_async({"sessionId": "lead-session", "questions": questions}))
+
+    def test_ask_hook_sends_one_multiple_choice_question_instead_of_a_ticket(self):
+        result = self.ask_for_clarification()
+        self.assertEqual((result["routed"], result["conversation"]), ("lead", "gyst"))
+        messages = self.daemon.chat.history("gyst")
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0]["side"], "lead")
+        for text in ("Which view should change?", "Overview", "Details"):
+            self.assertIn(text, messages[0]["text"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_notify_relays_the_clarification_once_without_filing_a_ticket(self):
+        import asyncio
+
+        from ccd.notify import Notifier
+
+        self.ask_for_clarification()
+        notifier = Notifier(self.daemon, {})
+        notifier.post = mock.AsyncMock(return_value="slack-ts")
+        notifier.channel_id = mock.AsyncMock(return_value="C_GYST")
+        notifier.dm_id = mock.AsyncMock(return_value="D_JAY")
+        event, = [item for item in self.store.since(0) if item["kind"] == "chat.reply"]
+        asyncio.run(notifier.on_event(event))
+        notifier.post.assert_awaited_once()
+        body = notifier.post.await_args.args[1]
+        for text in ("Which view should change?", "Overview", "Details"):
+            self.assertIn(text, body)
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_only_jays_verified_slack_event_marks_direct_request_provenance(self):
+        import asyncio
+
+        from ccd.notify import Notifier
+
+        cfg = {"notify": {"slack": {"jay_member_id": "U_JAY", "channels": {"gyst": "gyst"}}}}
+        notifier = Notifier(self.daemon, cfg)
+        notifier.settings["slack"] = True
+        notifier._ids = {"gyst": "C_GYST"}
+        notifier._dm = "D_JAY"
+        notifier._reply = mock.AsyncMock()
+        notifier.clock = lambda: 10.0   # CC-093: the fixtures' small ts values must be fresh
+        event = {"type": "message", "channel": "C_GYST", "text": self.source, "ts": "1.0"}
+        self.assertIsNone(asyncio.run(notifier.on_slack({"event": dict(event, user="U_OTHER")})))
+        self.assertEqual(self.daemon.chat.history("gyst"), [])
+        routed = asyncio.run(notifier.on_slack({"event": dict(event, user="U_JAY")}))
+        msg = self.daemon.chat.get(routed["message_id"])
+        self.assertEqual(msg["via"], "slack")
+        ticket = self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(ticket["status"], "INBOX")
+
+    def slack_notifier(self):
+        from ccd.notify import Notifier
+
+        cfg = {"notify": {"slack": {"jay_member_id": "U_JAY", "channels": {"gyst": "gyst"}}}}
+        notifier = Notifier(self.daemon, cfg)
+        notifier.settings["slack"] = True
+        notifier._ids = {"gyst": "C_GYST"}
+        notifier._dm = "D_JAY"
+        notifier._reply = mock.AsyncMock()
+        notifier.clock = lambda: 10.0   # CC-093: the fixtures' small ts values must be fresh
+        return notifier
+
+    def slack_message(self, notifier, text=None, channel="C_GYST", **extra):
+        import asyncio
+
+        event = {"type": "message", "channel": channel, "user": "U_JAY", "text": text or self.source, **extra}
+        return asyncio.run(notifier.on_slack({"event": event}))
+
+    def file_from(self, routed):
+        return self.daemon.task_create(self.request(routed["message_id"]), self.lead, self.tokens["gyst"])
+
+    def test_slack_reply_inside_a_thread_never_files_even_when_the_thread_is_unmatched(self):
+        # CC-093 review: the thread was not matched, so the reply was stored as a top-level direct request.
+        notifier = self.slack_notifier()
+        top = self.slack_message(notifier, ts="1.0")
+        reply = self.slack_message(notifier, ts="2.0", thread_ts="1.0")
+        self.assertEqual(self.daemon.chat.get(reply["message_id"])["via"], "slack")
+        self.refused(403, self.daemon.task_create, self.request(reply["message_id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+        self.assertEqual(self.file_from(top)["status"], "INBOX")
+        self.assertEqual(len(self.tasks.list(project="gyst")), 1)
+
+    def test_slack_thread_parent_is_top_level_but_a_broadcast_reply_is_dropped_or_refused(self):
+        notifier = self.slack_notifier()
+        parent = self.slack_message(notifier, ts="5.0", thread_ts="5.0")
+        self.assertEqual(self.file_from(parent)["status"], "INBOX")
+        # A thread reply also shown in the channel carries thread_ts of its parent, and Slack's thread_broadcast subtype.
+        self.assertIsNone(self.slack_message(notifier, ts="6.0", thread_ts="5.0", subtype="thread_broadcast"))
+        broadcast = self.slack_message(notifier, ts="7.0", thread_ts="5.0", client_msg_id="x")
+        self.refused(403, self.daemon.task_create, self.request(broadcast["message_id"]), self.lead,
+                     self.tokens["gyst"])
+        self.assertEqual(len(self.tasks.list(project="gyst")), 1)
+
+    def test_slack_dm_never_files_a_project_ticket(self):
+        notifier = self.slack_notifier()
+        routed = self.slack_message(notifier, channel="D_JAY", ts="1.0")
+        self.refused(403, self.daemon.task_create, self.request(routed["message_id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_messages_top_level_files_one_ticket_and_a_reply_or_an_unstored_value_does_not(self):
+        import asyncio
+
+        top = self.source_message()
+        lead_row = self.daemon.chat.add("gyst", "lead", self.lead, "Question for Jay", via="cli")
+        reply = asyncio.run(self.daemon.chat_send("gyst", {"text": self.source, "replyTo": lead_row["id"]}, "jay",
+                                                  verified_jay=True))["message"]
+        # An older row, stored before this value existed, has no ref at all.
+        old = self.daemon.chat.add("gyst", "jay", "jay", self.source, via="slack")
+        self.refused(403, self.daemon.task_create, self.request(reply["id"]), self.lead, self.tokens["gyst"])
+        self.refused(403, self.daemon.task_create, self.request(old["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(self.daemon.task_create(self.request(top["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+        self.assertEqual(len(self.tasks.list(project="gyst")), 1)
+
+    def test_a_short_answer_never_files_with_or_without_an_open_question(self):
+        import asyncio
+
+        for text in ("1", "approve it", "do it", "sounds good", "go ahead", "yes please"):
+            with self.subTest(text=text):
+                msg = asyncio.run(self.daemon.chat_send("gyst", {"text": text}, "jay", verified_jay=True))["message"]
+                self.refused(403, self.daemon.task_create, self.request(msg["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def send_with(self, needs, text, project="gyst"):
+        import asyncio
+
+        with mock.patch.object(self.daemon, "state", return_value={"needs": needs}):
+            return asyncio.run(self.daemon.chat_send(project, {"text": text}, "jay", verified_jay=True))["message"]
+
+    def test_a_clear_request_files_once_while_a_gate_a_task_and_an_action_are_open(self):
+        needs = [{"project": "gyst", "kind": "gate", "ref": "GYST-7", "gate": "plan"},
+                 {"project": "gyst", "kind": "ticket", "ref": "GYST-8"},
+                 {"project": "gyst", "kind": "action", "ref": "pane-1"}]
+        msg = self.send_with(needs, self.source)
+        self.assertEqual(self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+        self.assertEqual(len(self.tasks.list(project="gyst")), 1)
+
+    def test_a_request_is_refused_while_a_question_is_open_in_its_project_only(self):
+        needs = [{"project": "gyst", "kind": "questions", "ref": "GYST-1"}]
+        held = self.send_with(needs, self.source)
+        other = self.send_with(needs, self.source, "commandcenter")
+        self.refused(403, self.daemon.task_create, self.request(held["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(self.daemon.task_create(self.request(other["id"], "commandcenter"),
+                                                 self.daemon.lead_actor("commandcenter"),
+                                                 self.tokens["commandcenter"])["status"], "INBOX")
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def board(self, project):
+        """Needs built by the functions that build the live board: tasks.needs() for a flagged ticket with a linked
+        PR, and model.derive() for the project's My actions need. No hand-written fields."""
+        import tempfile
+        from pathlib import Path
+
+        from ccd import model
+
+        from .helpers import PROJECTS, cfg
+
+        ticket, _ = self.tasks.create(project, "Needs Jay with a pull request")
+        self.tasks.update(ticket["key"], {"flags": {"needs_jay": True}})
+        self.tasks.link(ticket["key"], "github", "pr", "JayDalool/CommandCenter#210")
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "docs" / "jay").mkdir(parents=True)
+        (root / "docs" / "jay" / "MY_ACTIONS.md").write_text("- [ ] a step only Jay can do\n")
+        c = cfg()
+        for p in c["projects"]:
+            p["path"] = str(root) if p["key"] == "gyst" else "/nonexistent"
+        empty = {"issues": [], "prs": [], "merged": [], "closed": [], "ci": []}
+        snap = model.derive(c, {p["key"]: empty for p in PROJECTS}, [], {}, {}, {p["key"]: [] for p in PROJECTS}, {})
+        needs = snap["needs"] + self.tasks.needs()
+        self.assertIn("actions", [n["ref"] for n in needs])
+        self.assertIn(ticket["key"], [n["ref"] for n in needs])
+        return ticket["key"], needs
+
+    def test_a_request_naming_an_open_items_key_in_any_letter_case_is_refused(self):
+        key, needs = self.board("gyst")
+        for text in (f"approve the plan for {key}", f"please approve the plan for {key.lower()} now"):
+            with self.subTest(text=text):
+                msg = self.send_with(needs, text)
+                self.refused(403, self.daemon.task_create, self.request(msg["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(len(self.tasks.list(project="gyst")), 1)    # only the board's own ticket
+
+    def test_a_key_without_its_leading_zeros_names_the_same_open_item(self):
+        # A padded key (GYST-001) is written GYST-1 in speech; the review found that form filing a new ticket.
+        key, needs = self.board("gyst")
+        prefix, number = key.rsplit("-", 1)
+        for text in (f"please approve the plan for {prefix.lower()}-{int(number)} now",
+                     f"please approve the plan for {prefix}-000{int(number)} now"):
+            with self.subTest(text=text):
+                msg = self.send_with([dict(n, ref=f"{prefix}-{int(number):03d}") if n["ref"] == key else n
+                                      for n in needs], text)
+                self.refused(403, self.daemon.task_create, self.request(msg["id"]), self.lead, self.tokens["gyst"])
+        near = self.send_with(needs, f"please approve the plan for {prefix}-{int(number) + 10} now")
+        self.assertEqual(self.daemon.task_create(self.request(near["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+
+    def test_the_actions_board_label_is_not_a_name_so_an_actions_page_request_files(self):
+        _, needs = self.board("gyst")
+        msg = self.send_with(needs, "add a filter to the actions page")
+        self.assertEqual(self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+
+    def test_a_request_naming_the_pr_linked_to_an_open_ticket_is_refused_whole_number_only(self):
+        _, needs = self.board("gyst")
+        for text in ("please merge PR 210 for me now", "please merge #210 for me now", "check the PR 210 link please",
+                     "see https://github.com/JayDalool/CommandCenter/pull/210 and merge"):
+            with self.subTest(text=text):
+                msg = self.send_with(needs, text)
+                self.refused(403, self.daemon.task_create, self.request(msg["id"]), self.lead, self.tokens["gyst"])
+        near = self.send_with(needs, "please fix the bug in #21 for me")
+        self.assertEqual(self.daemon.task_create(self.request(near["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+
+    def test_a_request_naming_a_ticket_with_nothing_open_still_files(self):
+        needs = [{"project": "gyst", "kind": "gate", "ref": "GYST-210"}]
+        msg = self.send_with(needs, "add a hint like the one in GYST-21")
+        self.assertEqual(self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+
+    def test_an_unreadable_state_refuses(self):
+        import asyncio
+
+        with mock.patch.object(self.daemon, "state", side_effect=RuntimeError("down")):
+            msg = asyncio.run(self.daemon.chat_send("gyst", {"text": self.source}, "jay", verified_jay=True))["message"]
+        self.refused(403, self.daemon.task_create, self.request(msg["id"]), self.lead, self.tokens["gyst"])
+
+    def test_picks_and_approves_are_answers_however_many_words_they_have(self):
+        for text in ("1, 2 and 3", "1 2 3 4", "approve   ", "Answer: 2 3 1 2"):
+            with self.subTest(text=text):
+                msg = self.send_with([], text)
+                self.refused(403, self.daemon.task_create, self.request(msg["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_a_question_mark_in_the_leads_last_message_holds_the_next_message_on_slack_and_messages(self):
+        import asyncio
+
+        self.daemon.chat.add("gyst", "lead", self.lead, "Which view should change?", via="cli")
+        notifier = self.slack_notifier()
+        slack = self.slack_message(notifier, "2, and include the archived ones too", ts="1.0")
+        # Slack's message is now the last row and Jay's own, so the lead asks again before the Messages one.
+        self.daemon.chat.add("gyst", "lead", self.lead, "Which view should change?", via="cli")
+        app = asyncio.run(self.daemon.chat_send("gyst", {"text": "the overview, and include the archived ones"},
+                                                "jay", verified_jay=True))["message"]
+        self.refused(403, self.daemon.task_create, self.request(slack["message_id"]), self.lead, self.tokens["gyst"])
+        self.refused(403, self.daemon.task_create, self.request(app["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_a_clear_request_after_a_lead_statement_without_a_question_files_once(self):
+        self.daemon.chat.add("gyst", "lead", self.lead, "The export job finished and nothing else is queued.", via="cli")
+        msg = self.send_with([], "Please add a weekly export of the reading list")
+        self.assertEqual(self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+        self.assertEqual(len(self.tasks.list(project="gyst")), 1)
+
+    def test_one_open_need_of_any_other_kind_still_lets_a_clear_request_file(self):
+        needs = [{"project": "gyst", "kind": "merge", "ref": "#7", "text": "merge", "url": None}]
+        msg = self.send_with(needs, "Please add a weekly export of the reading list")
+        self.assertEqual(self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+
+    def test_a_budget_hold_stops_an_agent_from_filing_a_request_and_writes_nothing(self):
+        message = self.source_message()
+        before = list(self.tasks.db.iterdump())
+        self.daemon.budget_holds_on = True
+        with mock.patch.object(self.daemon, "budget_lines", return_value=[{"holdLevel": 80, "name": "All apps"}]):
+            self.refused(409, self.daemon.task_create, self.request(message["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(list(self.tasks.db.iterdump()), before)
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+        # With the hold switched off the same request files.
+        self.daemon.budget_holds_on = False
+        self.assertEqual(self.daemon.task_create(self.request(message["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+
+    def test_the_copy_check_ignores_punctuation_and_looks_across_both_fields(self):
+        message = self.source_message()
+        source = self.source                      # "Please implement the synthetic request with private scratch details."
+        words = source.rstrip(".").split()
+        cases = {"final period removed": {"title": source.rstrip(".")},
+                 "quoted": {"description": f'Jay said "{source}"'},
+                 "split over both fields": {"title": " ".join(words[:3]), "description": " ".join(words[3:])},
+                 "punctuation swapped": {"description": source.replace(" ", ", ")}}
+        for name, fields in cases.items():
+            with self.subTest(name):
+                body = dict(self.request(message["id"]), **fields)
+                self.refused(400, self.daemon.task_create, body, self.lead, self.tokens["gyst"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+        # A real summary files.
+        fresh = self.source_message()
+        self.assertEqual(self.daemon.task_create(self.request(fresh["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+
+    def test_a_non_latin_message_is_compared_by_its_letters(self):
+        text = "Пожалуйста, добавьте еженедельный экспорт списка чтения"
+        msg = self.daemon.chat.add("gyst", "jay", "jay", text, via="app", ref="direct-jay")
+        body = dict(self.request(msg["id"]), description=text.rstrip(".").upper().replace(",", ""))
+        self.refused(400, self.daemon.task_create, body, self.lead, self.tokens["gyst"])
+        self.assertEqual(self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+
+    def test_two_creates_on_separate_connections_give_one_ticket_one_link_and_one_409(self):
+        import os
+        import threading
+        from pathlib import Path
+
+        path = os.path.join(self.enterContext(tempfile.TemporaryDirectory()), "tasks.db")
+        projects = [{"key": "gyst", "name": "GYST", "prefix": "GYST"}]
+        stores = [TaskStore(path, projects), TaskStore(path, projects)]
+        for st in stores:
+            self.addCleanup(st.close)
+        gate, outcomes = threading.Barrier(2), []
+
+        def file_one(store):
+            gate.wait()
+            try:
+                outcomes.append(("ok", store.create_requested("gyst", "A summary", "More", self.lead, "gyst", 5)["key"]))
+            except TaskError as e:
+                outcomes.append((e.status, str(e.message)))
+
+        threads = [threading.Thread(target=file_one, args=(st,)) for st in stores]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sorted(str(o[0]) for o in outcomes), ["409", "ok"])
+        self.assertEqual(stores[0].db.execute("SELECT COUNT(*) FROM tickets").fetchone()[0], 1)
+        self.assertEqual(stores[0].db.execute("SELECT COUNT(*) FROM ticket_links WHERE provider='messages'").fetchone()[0], 1)
+
+    def test_only_the_known_callers_deliver_to_the_lead_and_only_slack_marks_a_verified_request(self):
+        import re
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parent.parent / "ccd"
+        callers, verified = {}, set()
+        for f in sorted(root.glob("*.py")):
+            for line in f.read_text().splitlines():
+                code = line.split("#", 1)[0]
+                if "deliver_to_lead" in code and not re.search(r"\bdef deliver_to_lead\b", code) and \
+                        ("deliver_to_lead(" in code or '"deliver_to_lead"' in code):
+                    callers[f.name] = callers.get(f.name, 0) + 1
+                if "verified_jay=True" in code:
+                    verified.add(f.name)
+        # A new caller must be read for the request rule (CC-093) before this list grows.
+        self.assertEqual(callers, {"api.py": 1, "daemon.py": 1, "notify.py": 1})
+        self.assertEqual(verified, {"notify.py"})
+
+    def test_pull_request_wording_names_the_pr_of_an_open_ticket(self):
+        _, needs = self.board("gyst")
+        msg = self.send_with(needs, "please look at pull request 210 for me")
+        self.refused(403, self.daemon.task_create, self.request(msg["id"]), self.lead, self.tokens["gyst"])
+
+    def test_no_error_body_event_or_ticket_field_carries_the_message_text(self):
+        import asyncio
+
+        private = "zebra-quartz-meridian"
+        text = f"Please add the {private} export for the reading list"
+        msg = self.daemon.chat.add("gyst", "jay", "jay", text, via="app", ref="direct-jay")
+        reply = self.daemon.chat.add("gyst", "jay", "jay", text, via="app", ref=None)
+        bodies = []
+        for fn, body, status in ((self.daemon.task_create, dict(self.request(msg["id"]), description=text), 400),
+                                 (self.daemon.task_create, self.request(reply["id"]), 403)):
+            with self.assertRaises(Exception) as caught:
+                fn(body, self.lead, self.tokens["gyst"])
+            self.assertEqual(caught.exception.status, status)
+            bodies.append(str(caught.exception.message))
+        ticket = self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])
+        with self.assertRaises(Exception) as dup:
+            self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])
+        self.assertEqual(dup.exception.status, 409)
+        bodies.append(str(dup.exception.message))
+        events = json.dumps([e for e in self.store.since(0) if str(e.get("kind", "")).startswith("task.")], default=str)
+        everything = " ".join(bodies) + events + json.dumps(ticket, default=str)
+        self.assertNotIn(private, everything)
+
+    def test_a_request_ticket_has_the_same_policy_flow_and_gates_as_a_plain_create(self):
+        from ccd import pipeline
+
+        message = self.source_message()
+        filed = self.daemon.task_create(self.request(message["id"]), self.lead, self.tokens["gyst"])
+        plain, _ = self.tasks.create("gyst", "Add synthetic backlog item", "agent:lead-gyst",
+                                     description="Track the requested example.")
+
+        def shape(key):
+            ticket = self.tasks.get(key)
+            work = self.daemon.pipeline.work(key)
+            return ({f: ticket[f] for f in ("status", "type", "priority", "assignee", "labels", "flags", "archived")},
+                    pipeline.policy(ticket), work["stage"], work["size"], work["gate"])
+
+        self.assertEqual(shape(filed["key"]), shape(plain["key"]))
+
+    def test_a_refused_pipeline_cli_add_prints_ccds_reason_and_exits_1(self):
+        import contextlib
+        import io
+
+        from ccd.daemon import ActionError
+
+        def through_ccd(method, path, body=None, actor=None, **kw):
+            try:
+                return 0, self.daemon.task_create(body, actor, self.tokens["gyst"])
+            except ActionError as e:
+                return 1, {"error": e.message}
+
+        err = io.StringIO()
+        with mock.patch.object(pipeline_cli, "call", through_ccd), contextlib.redirect_stderr(err):
+            code = pipeline_cli.main(["add", "gyst", "--from-message", "999", "--title", "A request",
+                                      "--note", "Summary"])
+        self.assertEqual(code, 1)
+        self.assertEqual(err.getvalue().strip(), "refused: The source message could not be found.")
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_samvision_mfe_gauzemate_and_an_empty_text_request_are_refused(self):
+        message = self.source_message()
+        for project in ("samvision", "mfe", "gauzemate"):
+            with self.subTest(project=project):
+                # The allow-list's own text: a wrong token or source would also be a 403.
+                why = self.refused(403, self.daemon.task_create, self.request(message["id"], project),
+                                   self.daemon.lead_actor(project), self.tokens["gyst"])
+                self.assertIn("Backlog requests are limited", why)
+        # An empty message cannot be stored, so it has no id to file from; the store refuses it first.
+        from ccd.chat import ChatError
+
+        with self.assertRaises(ChatError):
+            self.daemon.chat.add("gyst", "jay", "jay", "   ", via="app", ref="direct-jay")
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_the_message_link_carries_no_title(self):
+        message = self.source_message()
+        ticket = self.daemon.task_create(self.request(message["id"]), self.lead, self.tokens["gyst"])
+        rows = self.tasks.db.execute("SELECT provider, kind, title FROM ticket_links").fetchall()
+        self.assertEqual([(p, k, bool(t)) for p, k, t in rows], [("messages", "request", False)])
+        self.assertFalse(self.tasks.get(ticket["key"])["links"][0]["title"])
+
+    def test_a_request_tickets_first_plan_is_not_held_by_another_tickets_unseated_review(self):
+        # CC-093 c1, changed by CC-160: another ticket's review nobody has taken stalls only that ticket. The request
+        # ticket's first plan is accepted at +3 h and at +5 h, and the stalled ticket still shows its wait.
+        pl = self.daemon.pipeline
+        other, _ = self.tasks.create("gyst", "Already in review", description="Comps table is empty for sold homes")
+        pl.intake(other["key"], "standard", ["It works", "It is tested"], "agent:coordinator", priority="MEDIUM")
+        pl.role(other["key"], "planner", "agent:planner", session="inv-1")
+        pl.plan(other["key"], PLAN, "agent:planner", session="inv-1")      # now waiting for technical review
+        def filed():
+            message = self.source_message()
+            return self.daemon.task_create(self.request(message["id"]), self.lead, self.tokens["gyst"])["key"]
+
+        def stalled_row():
+            rows = [r for p in self.daemon.flow_state()["projects"] for r in p["inFlight"] if r["key"] == other["key"]]
+            self.assertEqual(len(rows), 1)
+            return rows[0]
+
+        young, old = filed(), filed()
+        with mock.patch.object(pipeline, "_now", return_value=pipeline._now() + 3 * 3600):
+            pl.plan(young, PLAN, "agent:planner")
+        with mock.patch.object(pipeline, "_now", return_value=pipeline._now() + 5 * 3600):
+            pl.plan(old, PLAN, "agent:planner")
+        row = stalled_row()
+        self.assertEqual(row["stage"], "techReview")
+        self.assertEqual(row["waitingOn"], "reviewer")
+        self.assertIsNone(row["holder"])
+
+    def test_a_four_word_request_with_nothing_open_still_files_once(self):
+        import asyncio
+
+        msg = asyncio.run(self.daemon.chat_send("gyst", {"text": "add a dark mode"}, "jay", verified_jay=True))["message"]
+        self.assertEqual(self.daemon.task_create(self.request(msg["id"]), self.lead, self.tokens["gyst"])["status"],
+                         "INBOX")
+        self.assertEqual(len(self.tasks.list(project="gyst")), 1)
+
+    def test_copy_check_ignores_case_and_extra_spaces(self):
+        message = self.source_message()
+        for body in ({"description": self.source.upper()},
+                     {"title": "  ".join(self.source.split()).replace(" ", "   ")},
+                     {"description": "See: " + self.source.lower()}):
+            with self.subTest(body=body):
+                self.refused(400, self.daemon.task_create, dict(self.request(message["id"]), **body), self.lead,
+                             self.tokens["gyst"])
+        self.assertEqual(self.tasks.list(project="gyst"), [])
+
+    def test_cli_builds_a_project_lead_request_without_accessing_ccd(self):
+        self.assertEqual(pipeline_cli.build(["add", "gyst", "--from-message", "42", "--title", "A request",
+                                             "--note", "Short summary"]),
+                         ("POST", "/api/tasks", {"project": "gyst", "title": "A request",
+                                                 "description": "Short summary", "fromMessage": 42},
+                          "agent:lead-gyst"))
+
+
 class Intake(Base):
     def test_intake_needs_a_description_a_size_and_a_criterion(self):
         k = self.ticket(description="")
@@ -98,8 +793,9 @@ class Intake(Base):
         self.assertEqual([c["id"] for c in w["criteria"]], ["c1", "c2"])
         self.assertEqual({c["state"] for c in w["criteria"]}, {"open"})
         st = {x["stage"]: x["state"] for x in w["flow"]["stages"]}
+        # CC-112: until ccd has read the PR's files and found only docs and tests, a small ticket owes the check.
         self.assertEqual((st["investigate"], st["techReview"], st["userCheck"], st["intake"]),
-                         ("skipped", "skipped", "skipped", "done"))
+                         ("skipped", "skipped", "todo", "done"))
         # small starts with no plan at all
         self.assertEqual(self.pl.start(s, f"{s}-x", WT + s, "agent:coordinator")[0]["status"], "IN_PROGRESS")
         k = self.sized("standard")
@@ -775,6 +1471,19 @@ class UserCheck(Base):
         self.assertEqual(w["flow"]["stage"], "userCheck")
         self.assertEqual(w["handoffs"][-1]["note"], flow.NOTES["user_stale"])
 
+    def test_a_late_poll_for_an_older_pr_keeps_the_pass_and_the_stored_read(self):
+        # CC-112 round 4: a delayed result for another PR of the ticket must not drop the user check or replace the
+        # stored read of the PR the ticket names.
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        old = dict(self.pr(HEAD2), ref="JayDalool/SamVisionAI#0")
+        self.pl.sync_pr(k, old)
+        w = self.pl.work(k)
+        self.assertEqual(w["userCheck"]["result"], "pass")
+        self.assertNotEqual(((self.pl._flow(self.ts.get(k)["id"])["rounds"] or {}).get("surface") or {}).get("ref"),
+                            old["ref"])
+
     def test_a_failed_check_goes_back_to_build_and_two_block_it(self):
         k = self.approved()
         self.in_review(k)
@@ -788,6 +1497,32 @@ class UserCheck(Base):
                                      session="ur-1")
         self.assertEqual((t["status"], self.pl.work(k)["gate"]), ("BLOCKED", "failure"))
         self.assertEqual(self.pl.work(k)["flow"]["stage"], "userCheck")
+
+    def test_a_handoff_naming_a_failed_check_head_does_not_return_it_to_review(self):
+        # CC-164: a failed check writes a rework too; a handoff may name a newer head but not the one that failed.
+        k = self.approved()
+        self.in_review(k)
+        self.pl.user_check(k, "fail", HEAD, "agent:user-reviewer", "overlaps", ["c1=fail"], pr=self.pr(),
+                           open_prs=[self.pr()], session="ur-1")
+        self.pl.handoff(k, {"done": "fixed", "head": HEAD}, "agent:implementer")
+        self.assertFalse(self.pl.new_head(k, self.pr()))
+        # the same handoff naming a head that did not fail is honoured when that head is a recorded one
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="new head")
+        self.pl.rework(k, "again", "agent:coordinator", open_prs=[self.pr(HEAD2)])
+        self.pl.handoff(k, {"done": "fixed", "head": HEAD2}, "agent:implementer")
+        self.assertTrue(self.pl.new_head(k, self.pr(HEAD2)))
+
+    def test_after_two_failed_checks_a_rework_and_a_handoff_at_the_last_failed_head_stays_in_build(self):
+        k = self.approved()
+        self.in_review(k)
+        self.pl.user_check(k, "fail", HEAD, "agent:user-reviewer", "overlaps", ["c1=fail"], pr=self.pr(),
+                           open_prs=[self.pr()], session="ur-1")
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="new head")
+        t, _, _ = self.pl.user_check(k, "fail", HEAD2, "agent:user-reviewer", "still", pr=self.pr(HEAD2), session="ur-1")
+        self.assertEqual(t["status"], "BLOCKED")
+        self.pl.rework(k, "try again", "agent:coordinator", open_prs=[self.pr(HEAD2)])
+        self.pl.handoff(k, {"done": "fixed", "head": HEAD2}, "agent:implementer")
+        self.assertFalse(self.pl.new_head(k, self.pr(HEAD2)))
 
     def test_a_route_without_a_user_check_refuses_one(self):
         k = self.sized("small")
@@ -994,6 +1729,308 @@ class ReviewedMerge(Base):
         self.assertNotIn(f"intake --parent {child}", msg)
 
 
+class AllowedBy(Base):
+    """CC-117: every recorded merge says who allowed it (`allowedBy`) and the head that merged. A merge nobody
+    allowed, or one whose head GitHub did not give, is flagged once per (ticket, PR, head). Record only: no gate,
+    status or merge decision changes."""
+    A = "JayDalool/SamVisionAI#1"
+    B = "JayDalool/SamVisionAI#2"
+    SHA = "f" * 40
+
+    def prb(self, head):
+        return dict(self.pr(head), ref=self.B)
+
+    def ready(self, confirm=True, head=HEAD, pr=None):
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k, head)
+        self.pl.review(k, "APPROVE", head, "agent:reviewer", session="cr-1", pr=pr or self.pr(head))
+        if confirm:
+            self.pl.confirm(k, "merge", "jay")
+        return k
+
+    def kinds(self, k, kind):
+        return [json.loads(d or "{}") for (d,) in self.pl.db.execute(
+            "SELECT data FROM ticket_events WHERE ticket_id=? AND kind=? ORDER BY id", (self.ts._id_of(k), kind))]
+
+    def flags(self, k):
+        return self.kinds(k, "pipeline.unreviewed_merge")
+
+    def flag_text(self, k):
+        return [e["trigger"] for e in self.ts.get(k)["timeline"] if e["kind"] == "pipeline.unreviewed_merge"]
+
+    def move(self, k):
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="PR merged")
+
+    def merge(self, k, ref=None, head=HEAD):
+        self.move(k)
+        return self.pl.merged(k, ref or self.A, self.SHA, head=head)
+
+    def row(self, k):
+        return self.pl._row(self.ts._id_of(k))["merge"]
+
+    def pinned(self, k, ref, head, sha=None):
+        with mock.patch.object(self.pl, "_pin_of", return_value=ref), \
+                mock.patch.object(self.pl, "pins", return_value={ref.lower(): k}):
+            return self.pl.pin_merged(k, ref, head, sha or self.SHA)
+
+    def assertRecorded(self, k, allowed, head=HEAD):
+        row, ev = self.row(k), self.kinds(k, "pipeline.merged")[-1]
+        self.assertEqual((row["head"], row["allowedBy"]), (head, allowed))
+        self.assertEqual((ev["head"], ev["allowedBy"]), (head, allowed))
+
+    # T1
+    def test_t1_jay_ok_for_this_pr_and_head_is_jay_ui_and_not_flagged(self):
+        k = self.ready()
+        (c,) = [e for e in self.kinds(k, "pipeline.gate_confirmed") if e["gate"] == "merge"]
+        self.assertEqual((c["pr"], c["head"]), (self.A, HEAD))
+        self.merge(k)
+        self.assertRecorded(k, "jay:ui")
+        self.assertEqual(self.flags(k), [])
+
+    def test_t1_a_slack_confirm_is_jay_slack(self):
+        k = self.ready(confirm=False)
+        self.pl.confirm(k, "merge", "jay", via="slack")
+        self.merge(k)
+        self.assertRecorded(k, "jay:slack")
+        self.assertEqual(self.flags(k), [])
+
+    # T-J1: only Jay's live OK is missing; the review (J2) and the stamped confirm (J3) both still match
+    def test_a_dropped_jay_ok_with_the_same_pr_re_approved_at_the_same_head_records_nobody(self):
+        k = self.ready()
+        self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", [{"summary": "fix", "category": "code"}],
+                       session="cr-2", pr=self.pr(HEAD))
+        self.assertNotIn(f"merge:{HEAD}", self.pl.work(k)["confirmed"])
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="rework")
+        self.passed(k, HEAD)
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-3", pr=self.pr(HEAD))
+        self.merge(k)
+        self.assertRecorded(k, "nobody")
+        self.assertEqual(len(self.flags(k)), 1)
+
+    # T2
+    def test_t2_ccd_low_risk_merge_is_not_flagged_and_another_pr_or_head_is_nobody(self):
+        k = self.ready(confirm=False)
+        self.pl.auto_merged(k, HEAD, self.A, "green")
+        self.merge(k)
+        self.assertRecorded(k, "ccd:low-risk")
+        self.assertEqual(self.flags(k), [])
+        for pr_ref, auto_head in ((self.B, HEAD), (self.A, HEAD2)):
+            with self.subTest(pr=pr_ref, head=auto_head):
+                k2 = self.ready(confirm=False)
+                self.pl.auto_merged(k2, auto_head, pr_ref, "green")
+                self.merge(k2)
+                self.assertRecorded(k2, "nobody")
+                self.assertEqual(len(self.flags(k2)), 1)
+
+    # T4
+    def test_t4_a_review_switched_to_another_pr_at_one_head_is_nobody(self):
+        k = self.ready()
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-2", pr=self.prb(HEAD))
+        self.merge(k, self.B)
+        self.assertRecorded(k, "nobody")
+        self.assertEqual(len(self.flags(k)), 1)
+
+    # T5
+    def test_t5_a_confirm_without_a_pr_head_stamp_is_nobody_never_jay(self):
+        # A confirm written before CC-117: merge:<head> is live and the event carries only gate and via. (The audit
+        # trail is append-only, so the old shape is built, not edited.)
+        k = self.ready(confirm=False)
+        tid = self.ts._id_of(k)
+        self.pl.db.execute("UPDATE ticket_work SET confirmed=? WHERE ticket_id=?", (json.dumps([f"merge:{HEAD}"]), tid))
+        self.pl.db.execute("INSERT INTO ticket_events (ticket_id, at, actor, kind, data) VALUES (?, 1.0, 'jay', "
+                           "'pipeline.gate_confirmed', ?)", (tid, json.dumps({"gate": "merge", "via": "ui"})))
+        self.merge(k)
+        self.assertRecorded(k, "nobody")
+        self.assertEqual(len(self.flags(k)), 1)
+        self.assertIn("with no recorded Jay OK for that PR at that head", json.dumps(self.ts.get(k)["timeline"]))
+
+    def test_t5_an_unstamped_confirm_plus_a_stamped_one_for_the_head_is_jay(self):
+        k = self.ready()
+        tid = self.ts._id_of(k)
+        self.pl.db.execute("INSERT INTO ticket_events (ticket_id, at, actor, kind, data) VALUES (?, 1.0, 'jay', "
+                           "'pipeline.gate_confirmed', ?)", (tid, json.dumps({"gate": "merge", "via": "ui"})))
+        self.merge(k)
+        self.assertRecorded(k, "jay:ui")
+        self.assertEqual(self.flags(k), [])
+
+    # T6
+    def test_t6_approved_without_jays_ok_is_nobody_flagged_once(self):
+        k = self.ready(confirm=False)
+        self.merge(k)
+        self.assertRecorded(k, "nobody")
+        (f,) = self.flags(k)
+        self.assertTrue(f["reviewed"])
+        self.pl.merged(k, self.A, self.SHA, head=HEAD)
+        self.assertEqual(len(self.flags(k)), 1)
+
+    # T7
+    def test_t7_jays_ok_for_another_head_is_nobody(self):
+        k = self.ready()
+        self.merge(k, head=HEAD2)
+        self.assertRecorded(k, "nobody", HEAD2)
+        self.assertEqual(len(self.flags(k)), 1)
+
+    # T8
+    def test_t8_no_usable_head_is_unknown_and_flagged(self):
+        for head in (None, "xyz"):
+            with self.subTest(head=head):
+                k = self.ready()
+                self.move(k)
+                self.pl.merged(k, self.A, self.SHA, head=head)
+                row = self.row(k)
+                self.assertEqual((row["head"], row["allowedBy"]), (None, "unknown"))
+                self.assertEqual(len(self.flags(k)), 1)
+                self.assertIn("no head from GitHub", json.dumps(self.ts.get(k)["timeline"]))
+        k = self.approved()
+        self.in_review(k)
+        self.move(k)
+        self.pl.merged(k, self.A, self.SHA)
+        (f,) = self.flag_text(k)
+        self.assertIn("without a recorded approval", f)
+        self.assertIn("no head from GitHub", f)
+        self.assertEqual(len(self.flags(k)), 1)
+
+    # T9
+    def test_t9_a_non_moving_pin_replay_flags_once(self):
+        k = self.approved()
+        self.pl.start(k, f"{k}-x", WT + k, "agent:coordinator")
+        self.pinned(k, self.A, HEAD)
+        self.pinned(k, self.A, HEAD)
+        self.assertEqual(len(self.flags(k)), 1)
+        self.assertEqual(self.status(k), "IN_PROGRESS")
+
+    # T10
+    def test_t10_a_different_case_merged_call_writes_no_second_merge(self):
+        k = self.ready(confirm=False)
+        self.move(k)
+        self.pl.merged(k, "Owner/Repo#5", self.SHA, head=HEAD)
+        n_flags = len(self.flags(k))
+        t, work, events = self.pl.merged(k, "owner/repo#5", self.SHA, head=HEAD.upper())
+        self.assertEqual((work, events), ([], []))
+        self.assertEqual(len(self.kinds(k, "pipeline.merged")), 1)
+        self.assertEqual(self.row(k)["pr"], "Owner/Repo#5")
+        self.assertEqual(len(self.flags(k)), n_flags)
+
+    def test_t10_a_pinned_ref_in_another_case_flags_once(self):
+        k = self.approved()
+        self.pl.start(k, f"{k}-x", WT + k, "agent:coordinator")
+        self.pinned(k, self.A, HEAD)
+        # The PR reference differs in case, the head does not (an upper-case head would fail SHA_RE before the dedup).
+        self.pinned(k, self.A.upper(), HEAD)
+        self.assertEqual(len(self.flags(k)), 1)
+
+    # T11
+    def test_t11_another_head_gets_its_own_flag(self):
+        k = self.approved()
+        self.pl.start(k, f"{k}-x", WT + k, "agent:coordinator")
+        self.pinned(k, self.A, HEAD2)
+        self.pinned(k, self.A, HEAD)
+        self.assertEqual([f["head"] for f in self.flags(k)], [HEAD2, HEAD])
+
+    # T12
+    def test_t12_non_moving_then_moving_at_one_pair_keeps_the_first_flag(self):
+        k = self.approved()
+        self.in_review(k)
+        self.pinned(k, self.A, HEAD)                    # no review yet: not moving
+        self.assertEqual(len(self.flags(k)), 1)
+        first = self.flag_text(k)
+        self.passed(k)
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr=self.pr())
+        self.pinned(k, self.A, HEAD)                    # now moving, and nobody OK'd it
+        self.assertEqual(self.status(k), "VERIFYING")
+        self.assertEqual(self.flag_text(k), first)
+        self.assertRecorded(k, "nobody")
+
+    # T13
+    def test_t13_a_pinned_flag_then_an_ordinary_merge_of_the_same_pair_flags_once(self):
+        k = self.approved()
+        self.pl.start(k, f"{k}-x", WT + k, "agent:coordinator")
+        self.pinned(k, self.A, HEAD)
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="PR open")
+        self.move(k)
+        self.pl.merged(k, self.A.lower(), self.SHA, head=HEAD)
+        self.assertEqual(self.row(k)["pr"], self.A.lower())
+        self.assertEqual(len(self.flags(k)), 1)
+
+    # T14
+    def test_t14_a_pinned_moving_merge_with_jays_ok_is_jay_without_a_flag(self):
+        k = self.ready()
+        self.pinned(k, self.A, HEAD)
+        self.assertEqual(self.status(k), "VERIFYING")
+        self.assertRecorded(k, "jay:ui")
+        self.assertEqual(self.flags(k), [])
+
+    def test_t14_a_pinned_moving_merge_without_it_is_nobody_flagged_once_and_a_replay_adds_nothing(self):
+        k = self.ready(confirm=False)
+        self.pinned(k, self.A, HEAD)
+        self.assertEqual(self.status(k), "VERIFYING")
+        self.assertRecorded(k, "nobody")
+        (f,) = self.flags(k)
+        self.assertEqual((f["pr"], f["head"], f["allowedBy"], f["reviewed"]), (self.A, HEAD, "nobody", True))
+        self.assertIn(f"{self.A} merged at {HEAD[:7]} with no recorded Jay OK for that PR at that head",
+                      json.dumps(self.ts.get(k)["timeline"]))
+        self.pinned(k, self.A, HEAD)
+        self.assertEqual((len(self.flags(k)), len(self.kinds(k, "pipeline.merged"))), (1, 1))
+
+    # T16
+    def test_t16_an_evidence_note_cannot_stand_in_for_jays_ok(self):
+        k = self.ready(confirm=False)
+        self.pl.evidence(k, "note", "recovery-merge", "recovery merge by lead", "agent:coordinator")
+        self.merge(k)
+        self.assertRecorded(k, "nobody")
+        self.assertEqual(len(self.flags(k)), 1)
+
+    # T17
+    def test_t17_order_parity_and_no_other_change(self):
+        k = self.ready(confirm=False)
+        tid = self.ts._id_of(k)
+        last = self.pl.db.execute("SELECT MAX(id) FROM ticket_events WHERE ticket_id=?", (tid,)).fetchone()[0]
+        self.move(k)
+        self.pl.merged(k, self.A, self.SHA, head=HEAD)
+        after = [r[0] for r in self.pl.db.execute(
+            "SELECT kind FROM ticket_events WHERE ticket_id=? AND id>? AND kind LIKE 'pipeline.%'", (tid, last))]
+        self.assertEqual(after, ["pipeline.merged", "pipeline.unreviewed_merge"])
+        self.assertEqual(self.status(k), "VERIFYING")
+        self.assertIsNone(self.pl.work(k)["gate"])
+        self.assertFalse([e for e in self.ts.get(k)["timeline"] if e["kind"] == "security"])
+        self.assertRecorded(k, "nobody")
+
+    # T18
+    def test_t18_an_invalid_pinned_head_writes_nothing(self):
+        k = self.ready(confirm=False)
+        before = self.pl.db.execute("SELECT COUNT(*) FROM ticket_events").fetchone()[0]
+        for head in ("main", HEAD[:39], None):
+            self.pinned(k, self.A, head)
+        self.assertEqual(self.pl.db.execute("SELECT COUNT(*) FROM ticket_events").fetchone()[0], before)
+        self.assertEqual(self.status(k), "READY_TO_MERGE")
+
+    # T19
+    def test_t19_confirm_still_refuses_and_only_the_merge_gate_gets_the_stamp(self):
+        k = self.ready(confirm=False)
+        self.refused(403, self.pl.confirm, k, "merge", "agent:coordinator")
+        self.assertEqual(self.kinds(k, "pipeline.gate_confirmed"), [])
+        # A failure gate confirmed by Jay (a gate that really writes gate_confirmed) carries no pr or head.
+        k2 = self.approved()
+        self.pl.block(k2, "stuck", "agent:coordinator")
+        self.pl.confirm(k2, "failure", "jay")
+        stamped = self.kinds(k2, "pipeline.gate_confirmed")
+        self.assertEqual([e["gate"] for e in stamped], ["failure"])
+        for e in stamped:
+            self.assertNotIn("pr", e)
+            self.assertNotIn("head", e)
+        k3 = self.approved()
+        self.refused(409, self.pl.confirm, k3, "merge", "jay")      # no open merge gate: nothing is stamped
+        self.assertEqual(self.kinds(k3, "pipeline.gate_confirmed"), [])
+        # The owed case: the merge gate is open but the user check no longer counts; refused, nothing written.
+        k4 = self.ready(confirm=False)
+        self.pl._flow_set(self.ts._id_of(k4), 1.0, criteria=[])
+        self.assertEqual(self.pl.work(k4)["gate"], "merge")
+        self.assertIn("cannot be approved for merge", self.refused(409, self.pl.confirm, k4, "merge", "jay"))
+        self.assertEqual(self.kinds(k4, "pipeline.gate_confirmed"), [])
+        self.assertNotIn(f"merge:{HEAD}", self.pl.work(k4)["confirmed"])
+
+
 class Closing(Base):
     def verified(self, k):
         self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="PR merged")
@@ -1079,6 +2116,122 @@ class Children(Base):
         t, _, _ = self.pl.close(parent, "all done", "agent:coordinator")
         self.assertEqual(t["status"], "DONE")
 
+    # CC-166: set a parent after intake without a re-intake, which would replace the criteria.
+    def _events(self, k, kind="pipeline.parent"):
+        return self.ts.db.execute("SELECT COUNT(*) FROM ticket_events WHERE ticket_id=? AND kind=?",
+                                  (self.ts._id_of(k), kind)).fetchone()[0]
+
+    def test_parent_op_sets_parent_after_intake_and_keeps_criteria(self):
+        parent, child = self.ticket(), self.sized()
+        before, status0 = self.pl.work(child), self.status(child)
+        self.pl.parent(child, parent, "agent:coordinator")
+        self.assertEqual(self.ts.get(child)["parent"], parent)
+        after = self.pl.work(child)
+        self.assertEqual(after["criteria"], before["criteria"])
+        self.assertEqual((after["requirements"], after["size"]), (before["requirements"], before["size"]))
+        self.assertEqual(self.status(child), status0)
+
+    def test_parent_op_refuses_a_bad_parent(self):
+        child, other = self.sized(), self.ticket("gyst")
+        cancelled, archived = self.ticket(), self.ticket()
+        self.ts.update(cancelled, {"status": "CANCELLED"}, "jay")
+        self.ts.update(archived, {"archived": True}, "jay")
+        nested, kid = self.ticket(), self.ticket()
+        self.ts.update(kid, {"parent": nested}, "jay")
+        closed_child = self.sized()
+        self.ts.update(closed_child, {"status": "CANCELLED"}, "jay")
+        open_parent = self.ticket()
+        busy, busy_kid = self.ticket(), self.ticket()
+        self.ts.update(busy_kid, {"parent": busy}, "jay")
+        def snap():
+            return json.dumps([self.pl.work(child), self._events(child, "parent"), self._events(child)],
+                              sort_keys=True, default=str)
+        before = snap()
+        for status, who, target, parent in ((400, "agent:coordinator", child, other),
+                                            (409, "agent:coordinator", child, cancelled),
+                                            (409, "agent:coordinator", child, archived),
+                                            (404, "agent:coordinator", child, "SV-9999"),
+                                            (400, "agent:coordinator", child, kid),
+                                            (400, "agent:coordinator", busy, open_parent),
+                                            (400, "agent:coordinator", child, ""),
+                                            (403, "agent:planner", child, open_parent),
+                                            (409, "agent:coordinator", closed_child, open_parent)):
+            self.refused(status, self.pl.parent, target, parent, who)
+        self.assertEqual(snap(), before)
+        self.assertIsNone(self.ts.get(child)["parent"])
+        self.assertIsNone(self.ts.get(closed_child)["parent"])
+
+    def test_parent_op_writes_an_audit_event(self):
+        parent, child = self.ticket(), self.sized()
+        self.pl.parent(child, parent, "agent:coordinator")
+        ev = self.ts.db.execute("SELECT data FROM ticket_events WHERE ticket_id=? AND kind='pipeline.parent'",
+                                (self.ts._id_of(child),)).fetchone()[0]
+        self.assertEqual(json.loads(ev), {"parent": parent, "previous": None})
+        row = self.ts.db.execute("SELECT actor, field, from_value, to_value FROM ticket_events WHERE ticket_id=? "
+                                 "AND kind='parent'", (self.ts._id_of(child),)).fetchone()
+        self.assertEqual(tuple(row), ("agent:coordinator", "parent", None, parent))
+        self.pl.parent(child, parent, "agent:coordinator")
+        self.assertEqual(self._events(child), 1)
+
+    def test_work_in_two_prs_is_split_into_a_child_per_earlier_pr(self):
+        # CC-168: a ticket that ships in several PRs never passes a user check on part of its criteria (CC-116). The
+        # early PR belongs to a child with the criteria that PR delivers; the parent keeps the last PR and checks all.
+        parent = self.ticket()
+        self.pl.intake(parent, "standard", ["first slice works", "whole feature works"], "agent:coordinator",
+                       priority="MEDIUM")
+        child = self.ticket()
+        self.pl.intake(child, "standard", ["first slice works"], "agent:coordinator", parent=parent, priority="MEDIUM")
+        for k in (parent, child):
+            self.pl.role(k, "planner", "agent:planner", session=f"inv-{k}")
+            self.pl.plan(k, PLAN, "agent:planner", session=f"inv-{k}")
+            self.pl.plan_review(k, "APPROVE", "agent:tech-reviewer", "small", blast="one view", tests=["unit"],
+                                session=f"tr-{k}")
+        # c1: the child's check passes at PR 1's head, with only the criterion that PR delivers.
+        self.in_review(child)
+        self.passed(child, HEAD)
+        self.pl.review(child, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr=self.pr())
+        self.ts.update(child, {"status": "VERIFYING"}, "system:automation", trigger="PR merged")
+        self.pl.merged(child, self.pr()["ref"], "f" * 40)
+        # c3: at PR 2's head the parent's check needs both criteria; one of two is refused, both pass.
+        pr2 = dict(self.pr(HEAD2), ref="JayDalool/SamVisionAI#2")
+        self.in_review(parent)
+        ids = [c["id"] for c in self.pl.work(parent)["criteria"]]
+        self.assertEqual(len(ids), 2)
+        self.assertIn("pass needs every criterion", self.refused(
+            409, self.pl.user_check, parent, "pass", HEAD2, "agent:user-reviewer", "tried it", self.marks(parent)[:1],
+            pr=pr2, session="ur-2", proof=self.proof(parent, HEAD2)))
+        self.pl.user_check(parent, "pass", HEAD2, "agent:user-reviewer", "tried it", self.marks(parent), pr=pr2,
+                           session="ur-3", proof=self.proof(parent, HEAD2))
+        self.pl.review(parent, "APPROVE", HEAD2, "agent:reviewer", session="cr-2", pr=pr2)
+        # c2: the child's merged PR does not block the parent's PR; the parent waits for the child, then closes.
+        self.ts.update(parent, {"status": "VERIFYING"}, "system:automation", trigger="PR merged")
+        self.pl.merged(parent, pr2["ref"], "e" * 40)
+        t, _, _ = self.pl.verify(parent, "pass", "ok", "agent:verifier")
+        self.assertEqual(t["status"], "VERIFYING")
+        self.assertIn(child, self.refused(409, self.pl.close, parent, "all done", "agent:coordinator"))
+        self.pl.verify(child, "pass", "ok", "agent:verifier")
+        self.pl.close(child, "first slice done", "agent:coordinator")
+        t, _, _ = self.pl.close(parent, "all done", "agent:coordinator")
+        self.assertEqual(t["status"], "DONE")
+
+    def test_a_late_split_cannot_pin_a_pr_to_a_child_before_its_plan_is_accepted(self):
+        parent = self.ticket()
+        self.pl.intake(parent, "standard", ["whole feature works"], "agent:coordinator", priority="MEDIUM")
+        child = self.ticket()
+        self.pl.intake(child, "standard", ["first slice works"], "agent:coordinator", parent=parent, priority="MEDIUM")
+        self.assertIn("link needs READY_TO_IMPLEMENT", self.refused(409, self.pl.link, child, "JayDalool/SamVisionAI#1",
+                                                    "agent:coordinator"))
+        # Once the child's plan is accepted the PR pins to it, and the parent can no longer take the same PR.
+        for k in (parent, child):
+            self.pl.role(k, "planner", "agent:planner", session=f"inv-{k}")
+            self.pl.plan(k, PLAN, "agent:planner", session=f"inv-{k}")
+            self.pl.plan_review(k, "APPROVE", "agent:tech-reviewer", "small", blast="one view", tests=["unit"],
+                                session=f"tr-{k}")
+        self.pl.link(child, "JayDalool/SamVisionAI#1", "agent:coordinator")
+        self.assertEqual(self.pl.pins()["jaydalool/samvisionai#1"], child)
+        self.assertIn(f"pinned to {child}", self.refused(409, self.pl.link, parent, "JayDalool/SamVisionAI#1",
+                                                         "agent:coordinator"))
+
 
 class Limits(Base):
     def test_investigations_have_no_limit(self):
@@ -1090,16 +2243,37 @@ class Limits(Base):
             self.pl.plan(k, PLAN, "agent:planner", session=f"i-{i}")
         self.assertEqual(self.pl.investigating("samvision"), [])                # all moved on to technical review
 
-    def test_finishing_first_holds_new_work_behind_an_unseated_review(self):
-        waiting = self.planned()
-        k = self.ticket()
-        self.pl.plan(k, PLAN, "agent:planner")                                  # an unsized ticket: ready to start
-        later = pipeline._now() + 5 * 3600
-        with mock.patch.object(pipeline, "_now", return_value=later):
-            msg = self.refused(409, self.pl.start, k, f"{k}-x", WT + k, "agent:coordinator")
-            self.assertIn(waiting, msg)
-            self.pl.role(waiting, "tech-reviewer", "agent:tech-reviewer", session="tr-1")   # someone takes the seat
-            self.assertEqual(self.pl.start(k, f"{k}-x", WT + k, "agent:coordinator")[0]["status"], "IN_PROGRESS")
+    def test_an_unseated_review_holds_only_its_own_ticket(self):
+        # CC-160: a review nobody has taken for over 4 hours stalls its own ticket, not start or first plan on the
+        # project's other tickets; the stall stays visible on its own row.
+        def a_in(stage):
+            if stage == "techReview":
+                return self.planned()
+            k = self.approved()
+            self.in_review(k)
+            if stage == "codeReview":
+                self.passed(k)
+            return k
+
+        def seen(k):
+            fl = self.pl.work(k)["flow"]
+            at = next(s["at"] for s in fl["stages"] if s["stage"] == fl["stage"])
+            return fl["stage"], fl["holder"], fl["waitingOn"], at
+
+        for stage in flow.REVIEW_STAGES:
+            with self.subTest(stage=stage):
+                a = a_in(stage)
+                b = self.sized()
+                c = self.approved()
+                before = seen(a)
+                self.assertEqual(before[0], stage)
+                self.assertEqual(before[1:3], (None, "reviewer"))
+                with mock.patch.object(pipeline, "_now", return_value=pipeline._now() + 5 * 3600):
+                    self.pl.role(b, "planner", "agent:planner", session=f"inv-{stage}")
+                    self.pl.plan(b, PLAN, "agent:planner", session=f"inv-{stage}")        # a first plan
+                    self.assertEqual(self.pl.start(c, f"{c}-x", WT + c, "agent:coordinator")[0]["status"],
+                                     "IN_PROGRESS")
+                    self.assertEqual(seen(a), before)
 
 
 class Stale(Base):
@@ -1371,3 +2545,343 @@ class BaseChangedAlert(Base):
         self.pl.base_changed(k, self.B, "feature/x", "main", "before_merge")
         self.assertEqual(self.pl.merged_pr(k), None, "an alert records no merge")
         self.assertTrue(self.pl.approved_at_head(k, HEAD, self.B), "the approval itself is unchanged")
+
+
+class SurfaceRoute(Base):
+    """CC-112: a small ticket owes a user check by the files of its PR at the exact head; a docs, tests or chore label
+    never exempts it, and a file list ccd could not read never exempts it either."""
+    APP = [{"path": "web/app/src/App.tsx", "changeType": "MODIFIED"}]
+    DOCS = [{"path": "docs/API.md", "changeType": "MODIFIED"}, {"path": "server/tests/test_x.py", "changeType": "ADDED"}]
+
+    def prf(self, files, head=HEAD, complete=True, seq=None):
+        out = {"ref": "JayDalool/SamVisionAI#1", "head": head, "ciGreen": True, "draft": False, "files": files,
+               "filesComplete": complete}
+        if seq is not None:     # the poll's order key; a late response carries a smaller one
+            out["seq"] = seq
+        return out
+
+    def small_in_review(self, **fields):
+        k = self.sized("small", **fields)
+        self.in_review(k)
+        return k
+
+    def approve(self, k, pr, head=HEAD):
+        return self.pl.review(k, "APPROVE", head, "agent:reviewer", session="cr-1", pr=pr)
+
+    def route(self, k):
+        return self.pl.work(k)["flow"]["route"]
+
+    def test_app_files_owe_a_check_whatever_the_label(self):
+        for labels in (["docs"], ["tests"], ["chore"], []):
+            with self.subTest(labels=labels):
+                k = self.small_in_review(labels=labels)
+                self.pl.sync_pr(k, self.prf(self.APP))
+                self.assertIn("userCheck", self.route(k))
+                self.assertIn("has not passed its user check", self.refused(409, self.approve, k, self.prf(self.APP)))
+
+    def test_a_mixed_pr_a_renamed_ui_file_and_a_deleted_ui_asset_owe_a_check(self):
+        for files in (self.DOCS + self.APP,
+                      [{"path": "docs/moved.md", "changeType": "RENAMED"}],
+                      [{"path": "web/app/public/logo.svg", "changeType": "DELETED"}],
+                      [{"path": "server/ccd/notify.py", "changeType": "MODIFIED"}]):
+            with self.subTest(files=files):
+                k = self.small_in_review(labels=["docs"])
+                self.refused(409, self.approve, k, self.prf(files))
+                self.assertIn("userCheck", self.route(k))
+
+    def test_a_complete_docs_and_tests_pr_follows_the_small_route(self):
+        k = self.small_in_review()
+        t, _, _ = self.approve(k, self.prf(self.DOCS))
+        self.assertEqual(t["status"], "READY_TO_MERGE")
+        self.assertNotIn("userCheck", self.route(k))
+
+    def test_an_explicit_ui_flag_still_owes_the_check_on_a_docs_only_pr(self):
+        k = self.small_in_review(labels=["ui"])
+        self.refused(409, self.approve, k, self.prf(self.DOCS))
+
+    def test_a_missing_or_partial_list_never_exempts(self):
+        for pr in (self.prf(self.DOCS, complete=False), self.prf([]), {k: v for k, v in self.prf(self.DOCS).items()
+                                                                       if k not in ("files", "filesComplete")}):
+            with self.subTest(pr=pr):
+                k = self.small_in_review()
+                self.refused(409, self.approve, k, pr)
+                self.pl.sync_pr(k, pr)      # a refused review writes nothing; the poll stores the read and its reason
+                self.assertIn("userCheck", self.route(k))
+                self.assertIn("complete list", self.pl.work(k)["flow"]["userCheckWhy"])
+
+    def test_a_later_poll_without_files_keeps_the_read_of_the_same_head(self):
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.DOCS))
+        self.pl.sync_pr(k, self.prf(self.DOCS, complete=False))
+        self.assertNotIn("userCheck", self.route(k))
+
+    def test_a_new_head_that_adds_app_files_reroutes_and_drops_the_approval(self):
+        k = self.small_in_review()
+        self.approve(k, self.prf(self.DOCS))
+        self.assertEqual(self.status(k), "READY_TO_MERGE")
+        self.pl.sync_pr(k, self.prf(self.APP, head=HEAD2))
+        w = self.pl.work(k)
+        self.assertEqual((self.status(k), w["review"]["verdict"]), ("IN_REVIEW", None))
+        self.assertIn("userCheck", w["flow"]["route"])
+        self.assertEqual(w["flow"]["stage"], "userCheck")
+
+    def test_a_stale_response_for_the_old_head_does_not_exempt_the_new_one(self):
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.DOCS))
+        self.pl.sync_pr(k, self.prf(self.APP, head=HEAD2))
+        # the review of HEAD2 names the old docs-only read of HEAD: the route is decided for HEAD2
+        self.refused(409, self.approve, k, self.prf(self.APP, head=HEAD2), HEAD2)
+
+    def test_the_user_reviewer_records_the_check_and_then_the_review_approves(self):
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.APP))
+        self.assertEqual(self.pl.work(k)["flow"]["stage"], "userCheck")
+        self.pl.user_check(k, "pass", HEAD, "agent:user-reviewer", "tried it", self.marks(k), pr=self.prf(self.APP),
+                           session="ur-1", proof=self.proof(k, HEAD, True))
+        t, _, _ = self.approve(k, self.prf(self.APP))
+        self.assertEqual(t["status"], "READY_TO_MERGE")
+
+    def test_a_ready_ticket_whose_head_owes_a_check_is_held_by_the_merge_rule(self):
+        k = self.small_in_review()
+        self.approve(k, self.prf(self.DOCS))
+        # the same head read again as app code (a corrected list): the ticket now owes, and the guards say so
+        tid = self.ts._id_of(k)
+        self.pl._flow_set(tid, 1.0, rounds={"surface": flow.surface_read(self.prf(self.APP))})
+        self.assertEqual(self.pl._owed(tid, self.ts.get(k), head=HEAD), "none")
+
+    def test_the_shown_route_agrees_with_what_the_user_check_accepts_after_changes_are_requested(self):
+        # Review finding 1: view() used the old review head, so a new docs-only head still showed a user check that
+        # user_check then refused.
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.APP))
+        self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", session="cr-1", pr=self.prf(self.APP))
+        self.pl.sync_pr(k, self.prf(self.DOCS, head=HEAD2))
+        w = self.pl.work(k)
+        self.assertEqual(w["review"]["head"], HEAD)
+        self.assertNotIn("userCheck", w["flow"]["route"])
+        self.assertNotEqual(w["flow"]["stage"], "userCheck")
+        self.assertIn("route has no user check", self.refused(
+            409, self.pl.user_check, k, "pass", HEAD2, "agent:user-reviewer", "tried it", self.marks(k),
+            pr=self.prf(self.DOCS, head=HEAD2), session="ur-1", proof=self.proof(k, HEAD2)))
+        t, _, _ = self.approve(k, self.prf(self.DOCS, head=HEAD2), HEAD2)
+        self.assertEqual(t["status"], "READY_TO_MERGE")
+
+    def test_prose_served_to_people_is_not_a_doc(self):
+        for path in ("web/app/public/guide.md", "web/README.md", "static/help.rst", "web/app/src/notes.md",
+                     "docs/web/page.html", "docs/app.js"):
+            rec = flow.surface_read(self.prf([{"path": path, "changeType": "MODIFIED"}]))
+            self.assertTrue(rec["owed"], path)
+        for path in ("docs/API.md", "README.md", "server/ccd/notes.md", "docs/adr/0001-x.md"):
+            self.assertFalse(flow.surface_read(self.prf([{"path": path, "changeType": "MODIFIED"}]))["owed"], path)
+
+    def test_served_files_server_modules_and_docs_scripts_owe_a_check(self):
+        for path in ("web/app/public/tests/banner.png", "web/app/public/live.test.js", "docs/cli.py", "docs/serve.sh",
+                     "server/ccd/budgets.py", "server/ccd/release_check.py", "server/ccd/pipeline.py",
+                     "server/ccd/notify.py", "server/ccd/leadchat.py", "server/ccd/releasemail.py", "server/ccd/chat.py",
+                     "server/ccd/hq.py", "server/ccd/daemon.py", "server/ccd/autodeploy.py",
+                     "server/ccd/skills/x.py", "server/requirements.txt"):
+            rec = flow.surface_read(self.prf([{"path": path, "changeType": "MODIFIED"}]))
+            self.assertTrue(rec["owed"], path)
+        # Owner decision, "correct before merging": server code that shows nothing to a person owes no screen check.
+        for path in ("web/app/src/x.test.tsx", "web/app/e2e/flow.spec.ts", "server/tests/test_x.py", "tests/a_test.py",
+                     "server/ccd/test_mode.py", "server/ccd/flow.py", "server/ccd/api.py",
+                     "server/scripts/x.py", "server/x.py"):
+            rec = flow.surface_read(self.prf([{"path": path, "changeType": "MODIFIED"}]))
+            self.assertFalse(rec["owed"], path)
+
+    def stored_head(self, k):
+        return self.ts.get(k)["userSurface"]["head"]
+
+    def test_a_late_read_of_an_older_head_changes_nothing(self):
+        # CC-112 c2: a stale response for an older head has no effect: not stored, no delay, no stage change.
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.APP, seq=1))
+        self.pl.sync_pr(k, self.prf(self.DOCS, head=HEAD2, seq=6))
+        before = (self.pl.work(k)["flow"]["stage"], self.stored_head(k), self.route(k))
+        self.pl.sync_pr(k, self.prf(self.APP, seq=1))   # the late response for the first head
+        self.assertEqual((self.pl.work(k)["flow"]["stage"], self.stored_head(k), self.route(k)), before)
+        self.assertEqual(self.stored_head(k), HEAD2)
+        self.assertNotIn("userCheck", self.route(k))
+        t, _, _ = self.approve(k, self.prf(self.DOCS, head=HEAD2), HEAD2)
+        self.assertEqual(t["status"], "READY_TO_MERGE")
+
+    def test_a_late_older_head_response_does_not_demote_an_approval_or_clear_a_pass(self):
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.APP, head=HEAD2, seq=6))
+        self.pl.user_check(k, "pass", HEAD2, "agent:user-reviewer", "tried both", self.marks(k),
+                           pr=self.prf(self.APP, head=HEAD2), session="ur-1", proof=self.proof(k, HEAD2, True))
+        self.approve(k, self.prf(self.APP, head=HEAD2), HEAD2)
+        self.assertEqual(self.ts.get(k)["status"], "READY_TO_MERGE")
+        check = self.pl.work(k)["userCheck"]
+        self.assertEqual((check["result"], check["head"]), ("pass", HEAD2))
+        self.pl.sync_pr(k, self.prf(self.DOCS, head=HEAD, seq=1))
+        self.assertEqual(self.ts.get(k)["status"], "READY_TO_MERGE")
+        self.assertEqual(self.pl.work(k)["userCheck"], check)
+        self.assertEqual(self.stored_head(k), HEAD2)
+
+    def test_a_newer_and_a_missing_seq_apply_and_an_equal_one_does_not(self):
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.DOCS, seq=1))
+        self.pl.sync_pr(k, self.prf(self.APP, head=HEAD2, seq=6))      # newer
+        self.assertEqual(self.stored_head(k), HEAD2)
+        self.pl.sync_pr(k, self.prf(self.DOCS, head=HEAD, seq=6))      # equal: strict order, not applied
+        self.assertEqual(self.stored_head(k), HEAD2)
+        self.pl.sync_pr(k, self.prf(self.DOCS, head=HEAD))             # no seq: not ordered, applied
+        self.assertEqual(self.stored_head(k), HEAD)
+
+    def test_an_equal_seq_older_head_does_not_overwrite_the_newer_route_also_after_a_restart(self):
+        # CC-112 c2: a tie must not let an older head win (it voided approvals); the key lives in the ticket's own
+        # JSON, so a new Pipeline over the same store (a restart) still refuses it.
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.DOCS, head=HEAD2, seq=5))
+        self.approve(k, self.prf(self.DOCS, head=HEAD2, seq=5), HEAD2)
+        for pl in (self.pl, Pipeline(self.ts)):
+            pl.sync_pr(k, self.prf(self.APP, head=HEAD, seq=5))
+            self.assertEqual(self.ts.get(k)["status"], "READY_TO_MERGE")
+            self.assertEqual(self.stored_head(k), HEAD2)
+            self.assertNotIn("userCheck", pl.work(k)["flow"]["route"])
+
+    def test_each_pr_keeps_its_own_seq_and_one_never_touches_the_other(self):
+        # CC-112 c2: two linked PRs. A newer poll of B, then a stale poll of A: each stored seq is its own, a rejected
+        # poll of A leaves B's value alone, and a poll of B never rejects or resets A's.
+        k = self.small_in_review()
+        a_ref, b_ref = "JayDalool/SamVisionAI#1", "JayDalool/SamVisionAI#2"
+
+        def node(ref, seq):
+            return dict(self.prf(self.APP, seq=seq), ref=ref)
+        stored = lambda: self.pl._flow(self.ts.get(k)["id"])["rounds"]["poll"]
+        self.assertTrue(self.pl.poll_fresh(k, node(a_ref, 5)))
+        self.assertTrue(self.pl.poll_fresh(k, node(b_ref, 9)))
+        self.assertEqual(stored(), {a_ref.lower(): 5, b_ref.lower(): 9})
+        self.assertFalse(self.pl.poll_fresh(k, node(a_ref, 4)))             # stale for A, though 4 < B's 9 too
+        self.assertEqual(stored(), {a_ref.lower(): 5, b_ref.lower(): 9})
+        self.assertTrue(self.pl.poll_fresh(k, node(a_ref, 6)))              # 6 < 9 would fail on one shared seq
+        self.assertEqual(stored(), {a_ref.lower(): 6, b_ref.lower(): 9})
+        self.assertFalse(Pipeline(self.ts).poll_fresh(k, node(b_ref, 9)))   # after a restart, B's own value holds
+
+    def test_a_restart_over_the_old_single_record_poll_format_still_refuses_a_stale_poll(self):
+        # CC-112 c2: rounds.poll written as {ref, seq} by the first version is read as that PR's entry.
+        k = self.small_in_review()
+        ref = self.prf(self.APP)["ref"]
+        tid = self.ts.get(k)["id"]
+        self.pl._flow_set(tid, 1.0, rounds=dict(self.pl._flow(tid)["rounds"] or {}, poll={"ref": ref, "seq": 7}))
+        pl = Pipeline(self.ts)                                              # the restart
+        self.assertFalse(pl.poll_fresh(k, self.prf(self.APP, seq=6)))
+        self.assertFalse(pl.poll_fresh(k, self.prf(self.APP, seq=7)))
+        self.assertTrue(pl.poll_fresh(k, self.prf(self.APP, seq=8)))
+        self.assertEqual(pl._flow(tid)["rounds"]["poll"], {ref.lower(): 8})  # rewritten to the per-PR map
+        other = dict(self.prf(self.APP, seq=1), ref="JayDalool/SamVisionAI#2")
+        self.assertTrue(pl.poll_fresh(k, other))
+
+    def test_poll_fresh_is_strict_and_records_the_key(self):
+        k = self.small_in_review()
+        self.assertTrue(self.pl.poll_fresh(k, self.prf(self.APP, seq=3)))
+        self.assertFalse(self.pl.poll_fresh(k, self.prf(self.APP, seq=3)))
+        self.assertFalse(self.pl.poll_fresh(k, self.prf(self.APP, seq=2)))
+        self.assertTrue(self.pl.poll_fresh(k, self.prf(self.APP, seq=4)))
+        self.assertTrue(self.pl.poll_fresh(k, self.prf(self.APP)))      # a node with no seq is not ordered
+
+    def test_the_daemon_poll_node_carries_seq_so_a_late_response_is_dropped(self):
+        # CC-112 c2: through the real _pr_of; without its seq lines the guard never sees an order key.
+        from ccd.daemon import Daemon
+        ref = self.prf(self.APP)["ref"]
+
+        def node(head, seq, files):
+            raw = {"headRefOid": head, "statusCheckRollup": [], "isDraft": False, "files": files, "filesComplete": True}
+            return Daemon._pr_of(ref, raw, seq)
+        new = node(HEAD2, 6.5, self.APP)
+        self.assertEqual(new["seq"], 6.5)
+        self.assertNotIn("seq", node(HEAD2, None, self.APP))
+        k = self.small_in_review()
+        self.pl.sync_pr(k, new)
+        self.pl.sync_pr(k, node(HEAD, 1.5, self.DOCS))
+        self.assertEqual(self.stored_head(k), HEAD2)
+        self.assertIn("userCheck", self.route(k))
+
+    def test_a_head_eight_commits_back_arriving_late_changes_nothing(self):
+        k = self.small_in_review()
+        heads = [f"{i:x}" * 40 for i in range(1, 9)]
+        for n, h in enumerate(heads):
+            self.pl.sync_pr(k, self.prf(self.APP, head=h, seq=n + 1))
+        self.pl.sync_pr(k, self.prf(self.APP, head=heads[0], seq=1))
+        self.assertEqual(self.stored_head(k), heads[-1])
+        self.pl.sync_pr(k, self.prf(self.DOCS, head=heads[-1], seq=10))
+        self.assertNotIn("userCheck", self.route(k))
+        t, _, _ = self.approve(k, self.prf(self.DOCS, head=heads[-1]), heads[-1])
+        self.assertEqual(t["status"], "READY_TO_MERGE")
+
+    def test_docs_then_app_then_a_late_docs_poll_changes_nothing(self):
+        # CC-112 c2, the review's case: with the app head named, a late poll of the docs head clears nothing.
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.DOCS, seq=1))
+        self.pl.sync_pr(k, self.prf(self.APP, head=HEAD2, seq=6))
+        self.assertIn("userCheck", self.route(k))
+        self.pl.sync_pr(k, self.prf(self.DOCS, seq=1))
+        self.assertEqual(self.stored_head(k), HEAD2)
+        self.assertIn("userCheck", self.route(k))
+
+    def test_a_poll_for_another_pr_than_the_reviewed_one_changes_nothing(self):
+        # CC-112: the review.pr branch of the guard. The approval and the stored read belong to the reviewed PR.
+        k = self.small_in_review()
+        self.approve(k, self.prf(self.DOCS), HEAD)
+        other = dict(self.prf(self.APP, head=HEAD2), ref="JayDalool/SamVisionAI#0")
+        self.pl.sync_pr(k, other)
+        self.assertEqual(self.ts.get(k)["status"], "READY_TO_MERGE")
+        self.assertEqual(self.stored_head(k), HEAD)
+
+    def test_a_poll_for_another_pr_than_the_passed_one_leaves_the_read_and_the_pass_alone(self):
+        # CC-112: the cur_pr guard with no review yet: the user check names PR #1, so a poll of #0 changes nothing.
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.APP))
+        self.pl.user_check(k, "pass", HEAD, "agent:user-reviewer", "tried both", self.marks(k),
+                           pr=self.prf(self.APP), session="ur-1", proof=self.proof(k, HEAD, True))
+        read, check = self.ts.get(k)["userSurface"], self.pl.work(k)["userCheck"]
+        self.pl.sync_pr(k, dict(self.prf(self.DOCS, head=HEAD2), ref="JayDalool/SamVisionAI#0"))
+        self.assertEqual(self.ts.get(k)["userSurface"], read)
+        self.assertEqual(self.pl.work(k)["userCheck"], check)
+
+    def test_a_served_file_under_a_tests_path_blocks_the_approval_until_a_check(self):
+        # CC-112 round 4: web/app/public/tests/banner.png is served, so a small docs-labelled PR owes the check.
+        banner = [{"path": "web/app/public/tests/banner.png", "changeType": "ADDED"}]
+        k = self.small_in_review(labels=["docs"])
+        self.pl.sync_pr(k, self.prf(banner))
+        self.assertIn("userCheck", self.route(k))
+        msg = self.refused(409, self.approve, k, self.prf(banner))
+        self.assertIn("user check", msg)
+
+    def test_a_force_push_back_to_an_earlier_head_takes_that_heads_read(self):
+        k = self.small_in_review()
+        self.pl.sync_pr(k, self.prf(self.DOCS))
+        self.pl.sync_pr(k, self.prf(self.APP, head=HEAD2))
+        self.assertIn("userCheck", self.route(k))
+        self.pl.sync_pr(k, self.prf(self.DOCS))             # the branch is force-pushed back to the first head
+        self.assertEqual(self.stored_head(k), HEAD)
+        self.assertNotIn("userCheck", self.route(k))
+        t, _, _ = self.approve(k, self.prf(self.DOCS))
+        self.assertEqual(t["status"], "READY_TO_MERGE")
+
+    def test_the_merge_gate_confirm_refuses_a_ready_ticket_whose_files_owe_a_check(self):
+        k = self.small_in_review()
+        self.approve(k, self.prf(self.DOCS))
+        self.assertEqual((self.status(k), self.pl.work(k)["gate"]), ("READY_TO_MERGE", "merge"))
+        self.pl.sync_pr(k, self.prf(self.APP))              # the same head read again as app code
+        msg = self.refused(409, self.pl.confirm, k, "merge", "jay")
+        self.assertIn("cannot be approved for merge", msg)
+        self.assertIn("a user check", msg)
+        self.assertNotIn("label", msg, "a files-owed ticket has no label to drop")
+        self.assertNotIn(f"merge:{HEAD}", self.pl.work(k)["confirmed"])
+
+    def test_a_label_owed_ticket_still_names_the_label_way_out(self):
+        k = self.small_in_review(labels=["ui"])
+        self.assertIn("drops the label", pipeline.Pipeline.way_out(pipeline.policy(self.ts.get(k))))
+
+    def test_a_recorded_merge_is_not_reopened_by_a_later_read_of_its_head(self):
+        k = self.small_in_review()
+        t, _, _ = self.approve(k, self.prf(self.DOCS))
+        ref = self.prf(self.DOCS)["ref"]
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="PR #1 merged")
+        self.pl.merged(k, ref, "f" * 40)
+        self.assertEqual((self.status(k), self.pl.merged_pr(k)), ("VERIFYING", ref))
+        self.pl.sync_pr(k, self.prf(self.APP))
+        w = self.pl.work(k)
+        self.assertEqual((self.status(k), self.pl.merged_pr(k), w["review"]["verdict"]), ("VERIFYING", ref, "APPROVE"))

@@ -3,6 +3,14 @@
 Screens Jay must check. Newest first. Delete a line when it's done.
 
 - [ ] CC-087 · Budgets: Recent changes names the CTO's cited message, opens the CTO conversation and shows the moved shares on desktop and phone · http://127.0.0.1:7777/#/budgets
+- [ ] CC-139 · Settings: after a key rotation the switch says it cannot be verified, On works · http://127.0.0.1:7777/#/settings?tab=profiles
+- [ ] CC-140 · Ticket Deployment section: build id, UTC time, no 'waiting for you' · http://127.0.0.1:7777/#/tickets
+- [ ] CC-114 · Settings > Slack: 'Your replies' shows connected or reconnecting · http://127.0.0.1:7777/#/settings
+- [ ] CC-092 · Messages: ticket questions show CommandCenter + Answer; reply (unlocked) answers them · http://127.0.0.1:7777/#/messages
+- [ ] CC-128 · Settings: Automatic deploy records row, Off by default, Unlock to switch · http://127.0.0.1:7777/#/settings?tab=profiles
+- [ ] CC-157 · Go Live dialog scrolls to Approve on a phone, long list · http://127.0.0.1:7777/#/dashboard
+- [ ] CC-088 · Go Live box: pulled item under warnings, not approved · http://127.0.0.1:7777/#/dashboard
+- [ ] CC-082 · Tiers off (CC-156): no Tier row on new tickets; Settings > Policies lists tier2_paths at 375px · http://127.0.0.1:7777/#/tickets
 - [ ] CC-135 · Classic on the iPhone: Menu opens nav; Needs You, ticket fit · http://127.0.0.1:7777/#/dashboard
 - [ ] CC-122 · QC: pass a shipped card, and fail one with a note (a fail goes to the lead once) · http://127.0.0.1:7777/#/qc
 - [ ] CC-085 · Weekly quiet-ticket list in Messages: keys and links, no titles · http://127.0.0.1:7777/#/messages

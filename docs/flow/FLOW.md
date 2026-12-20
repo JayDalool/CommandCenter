@@ -62,7 +62,7 @@ The lead sets the size at intake. The technical reviewer may raise it. Only Jay 
 
 | Size | For | Route |
 |---|---|---|
-| small | wording, a setting, a one-file fix with a test, or a bundle of small related items (see the bundle rule below) | Intake, Build, Code review, Merge, Release, Done. User check too when the ticket is a UI ticket (`ui` label, needs-ui-review flag or DESIGN type) |
+| small | wording, a setting, a one-file fix with a test, or a bundle of small related items (see the bundle rule below) | Intake, Build, Code review, Merge, Release, Done. User check too when the ticket is a UI ticket (`ui` label, needs-ui-review flag or DESIGN type) or when its PR's files at the exact head are anything but docs, tests and server code outside the user-visible list (CC-112) |
 | standard | a feature or a bug across several files | all nine |
 | risky | security, sign-in, money, data migration, licensed or personal data, a redesign clients notice | all nine, plus Jay approves the plan after Technical review and approves the release |
 
@@ -73,6 +73,38 @@ was typed. The route decides which stages run; a skipped stage is refused by ccd
 **Bundle exception (Jay to confirm).** Related small requests in one area may be one ticket with several criteria and
 stay small only when every item would be small alone, all are in one area, none touches a protected or sensitive path,
 and the whole change is at most 3 files plus their tests. Otherwise the bundle is standard.
+
+## Approval tiers (GYST and Command Center)
+
+On GYST and Command Center the technical reviewer records a tier with its reason on every APPROVE (`--tier 1|2|unsure
+--tier-reason "…"`; D-010), but only while `plan_tiers` is on. CC-156: it is off now (Jay, "tiers off for now"); with it off,
+only a risky plan opens Jay's plan gate and ccd rejects `--tier` with a 400. The tier decides only whether Jay approves the plan first.
+
+- **Tier 2** opens Jay's plan gate and nothing else: a new screen or feature, a database migration, anything customers
+  see, the D-007 rails (`autonomy.py`, `broker.py`, `security.py`, `profiles.py`, `merge_policy.py`, `policy/**`, agent
+  permissions: `.claude/**`, every dot-path and agent files such as `AGENTS.md` and `CLAUDE.md`), `.github/**` (CI) and, on
+  GYST, the D-005 data, auth and crypto paths (`**/models/**`, `**/schema*`, `**/auth/**`, `**/crypto/**`). The path list is
+  `tier2_paths` in `ccd/registry.py` and the profile's `[enforced]`.
+- **Tier 1 is an explicit list** (answers 307 and 416). ccd refuses it unless every entry of the plan's `affected` list, read exactly
+  as the investigator sent it, is `<folder>/<name>.<ext>`: `ext` is on `tier1_exts` (py, ts, tsx, js, jsx, go, sh, md,
+  css), the folder is one of `tier1_folders`, or below one, less `tier1_not` (whole path parts: `docs-x/` is not `docs/`), exists at origin's default branch (read with git; unreadable is Tier 2), and it is not a migrations
+  folder or a `tier2_paths` match. Command Center's folders: `server/tests`, `web/app/src`, `web/app/tests`,
+  `web/app/e2e`, `docs`, less `docs/flow`; no `server/ccd` folder is named. GYST's: `internal/handlers`, `internal/xp`,
+  `internal/clock`, `internal/tzdb`, `web/static/js`, `web/static/css`, `docs`, less `docs/agents`. A file at the root or in
+  any other folder (`server/ccd`, `scripts`, `launcher`, `internal/db`, `internal/authlimit`, `cmd/passwordhash`,
+  `scripts/ops`) is Tier 2. Anything else is Tier 2: a blank, non-string, padded, comma-separated, glob, `..`,
+  backslash, leading `/` or `~`, trailing `/` or noted entry (a `(comment)` too), a folder name with a dot used as a file
+  (`internal/v1.2`), an empty list, or a plan recorded before ccd kept the raw entries. ccd also refuses Tier 1 when the
+  ticket's type or labels (feature, new-screen, customer-facing, migration, auth, privacy; `_` and `-` are the same) already
+  make it Tier 2 (the same floor that bars `small`: a reviewer can raise a tier, never lower it below), and when the plan
+  needed Jay before (a re-plan stays Tier 2).
+- **Tier 1** is a fix, polish, tests or a small change in such files. It goes straight to Build. Jay still merges those PRs.
+- **Small tickets are Tier 1** while `plan_tiers` is on (off since CC-156: no tier, no Tier row). They skip technical review, so no tier is recorded; the Work panel shows "Tier: 1 · small ticket".
+  A small ticket must exclude every Tier 2 trigger (the bundle rule already keeps protected paths out).
+- **Unclear is Tier 2.** An APPROVE without a tier, or with `unsure`, is recorded as Tier 2.
+- A tier never lowers a size and never closes a gate that size, labels, flags or type open; Tier 2 changes no size and adds
+  no release approval or deploy gate. No review stage is removed: every route keeps code review, and standard and risky
+  keep the user check. Every merge and deploy stays with Jay (auto-merge stays off until CC-080 ships).
 
 ## Models and usage
 
@@ -113,6 +145,13 @@ rounds.
 
 Never put secrets, tokens, customer data, licensed data or pasted terminal output in a ticket.
 
+## Requests from Slack and Messages
+
+For GYST and Command Center, the project lead can file a clear request from Jay in the project's conversation as an
+Inbox ticket using `pipeline_cli add --from-message`. Use a short summary of the request. The ticket is linked to the
+source message, and a repeated filing names the existing ticket. For an unclear request, ask one multiple-choice
+question through the existing AskUserQuestion path. File the request once Jay has clarified it.
+
 ## Parents and children
 
 - Two levels only: a parent and its children. A child cannot have children.
@@ -124,12 +163,28 @@ Never put secrets, tokens, customer data, licensed data or pasted terminal outpu
   parent keeps the last slice. Once a ticket's reviewed PR has merged, a review or user check on any other PR of that
   ticket is refused with 409 that names the merged PR and the `intake --parent` route. A fix after that merge is a new
   ticket, never a rework of the parent. The one exception: a fix after a failed verification of the anchor stays on the same ticket. The exception ends when a later verification passes, or when a later reviewed fix merges and becomes the anchor. A stray unreviewed merge does not change which PR was reviewed.
+- **Criteria split between children and parent (CC-168).** A ticket delivered in several PRs is a parent with one child
+  per earlier PR. Each child carries, word for word, the criteria its PR delivers, and has its own plan, user check,
+  code review and merge at its own PR head. The parent keeps the last PR and the criteria only the finished whole can
+  show; its user check at the final head marks every parent criterion. A user check never passes part of a ticket's
+  criteria (CC-116), so an early PR is checked through its child, never by a partial pass on the parent. The parent
+  reaches DONE only after every child has closed. ccd does not tie a child's criteria to the parent's, so the whole
+  check is only as good as the parent's own criteria. Each child pays its own investigation and reviews.
+- **Late split (a PR is already open on the parent).** In order: Jay edits the parent's criteria (past investigation
+  only he can); the lead files the child with `add`, then `intake CHILD --parent KEY` with the criteria that PR
+  delivers; the child is planned and its plan reviewed (`link` is refused before that); the lead pins the open PR to
+  the child with `link CHILD --pr owner/repo#N`, then `start` on the PR's own branch. Checks and approvals recorded on
+  the parent for that PR do not carry over: the child gets its own. After the move the lead runs `rework` on the
+  parent so it goes back to Build for its last PR; until then the parent has no open PR and can show as stale.
+  If the parent already holds the pin on that PR, `link CHILD` is refused ("pinned to <parent>"): one PR belongs to one
+  open ticket and there is no unpin. The parent's pin is replaced only by pinning the parent to another PR, and a
+  ticket that is closed or archived no longer owns its pin.
 
 ## Limits that stop half-finished work
 
 - No cap on how many tickets are in Investigate or Build at once (Jay, 2026-11-26): every task can run.
-- Finishing first: no `start` and no first `plan` while another ticket in the same project has waited more than
-  4 hours in Technical review, User check or Code review with nobody in that seat. Fill that seat instead.
+- A review with nobody in the seat holds only its own ticket (CC-160): it shows on its row and on the board, and the
+  lead seats a reviewer the moment a ticket reaches review. Other tickets can still start and plan.
 - Stale: 48 hours with no recorded step in stages 2 to 6 marks the ticket stale. The lead moves it, sends it back
   or proposes cancelling it (`pipeline_cli stale`; only Jay cancels).
 - Two rounds at most per review stage: the second send-back blocks the ticket.
@@ -164,12 +219,26 @@ multiple-choice question with 2 or 3 options, one recommended with a one-line wh
 (`pipeline_cli ask … --option … --recommend N --why "…"`). Jay always also gets "Something else" and "Talk it
 through". Asking does not end your session; the answer comes back to it, or to the lead when it has ended.
 
+A lead acts on the recorded gate decision in the ticket. If Jay writes “approve” in Slack or Messages,
+the lead checks the gate record before proceeding. CommandCenter never records a bare approval. "approve KEY" records only an eligible
+decision shown to Jay and lists the open gates when it needs him to choose. SamVision and MFE plan approvals
+are recorded on the original ticket through CommandCenter.
+
 ## Releases
 
 Each project is **Live** or **Not live**; only Jay changes it. Not live: no release window, no banner. Live: one release
 a week, Wednesday 10 p.m. America/Winnipeg; merged after noon on release day waits a week; a risky urgent fix needs
 Jay's approval to go outside the window. Who runs a deploy does not change: nothing deploys automatically, and a live deploy always waits for Jay. No app is
 live today.
+
+**Auto-deploy policy (CC-128, CommandCenter only, off until Jay turns it on in HQ).** It does not deploy: it changes who
+writes the record. After a Go Live Jay pressed and `scripts/go-live.sh` ran, ccd records `deployed` pass (release check
+healthy) or fail on each CommandCenter ticket that release carried, as `system:auto-deploy`, naming the policy and the
+release. No per-ticket approval is asked. The lead gets one Messages note per release (the verifier is not messaged); the verifier then verifies
+as usual, and the verification evidence carries the policy and release. If ccd could not prove the release (no launch
+context, a branch release, a restart in the check window, main moved on a pass, CI not green) it records nothing and
+alerts Jay: record each ticket by hand with `deployed`. Other projects, GYST included, are unchanged. Details and limits:
+[docs/SECURITY.md](../SECURITY.md).
 
 ## Never, in any seat
 
@@ -198,3 +267,14 @@ First record yourself in your seat: `python -m ccd.pipeline_cli role KEY --role 
 --session <your session>`. All commands run from `server/` on jay-server. Every write is
 recorded as `agent:<role>`. A refused step prints one line saying why and exits 1: read it and do what it says,
 never retry the same command unchanged.
+
+## Small tickets and the user check by files (CC-112)
+
+A `docs`, `tests` or `chore` label never exempts a PR. A small ticket skips the user check only when ccd has read the
+PR's complete changed-file list at the head being decided and every file is a document (`*.md` or `*.rst` anywhere outside the folders below, or a prose file (`*.md`, `*.rst`, `*.txt`, `*.adoc`) under `docs/`; none of them under
+`web/`, `public/`, `static/`, `templates/`, `frontend/` or `ui/`, which are served to people) or a test. Anything else owes the check: app code, styles, assets, repo scripts outside `server/`, and the ten modules listed as USER_VISIBLE in server/ccd/flow.py (notify, leadchat, releasemail, chat, hq, daemon, autodeploy, budgets, release_check, pipeline). Other `.py` files directly in `server/`, `server/ccd/` or `server/scripts/` owe no screen check but need their tests and an independent review. A server file outside that list (a server
+change can alter what a person sees; the lead may size the ticket down, never relabel it), a rename or copy (the old
+path is not known), a list that is missing, cut short (over 100 files) or read for another head. A new head is read
+again at the next poll and drops the old check and approval. A late poll response (not strictly newer than the last one applied for the PR) or one for another PR than the ticket names changes nothing: it does not replace the read and does not clear a check or an approval. An unread list is not an exemption: the ticket shows
+`flow.userCheckWhy` and the next poll retries; the lead waits for it, or puts the `ui` label on the ticket to start the
+check now. ccd stores the read in `ticket_flow.rounds.surface` (no schema change).

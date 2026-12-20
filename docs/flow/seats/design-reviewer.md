@@ -29,3 +29,4 @@ user check as design-reviewer it needs the same two views, whatever the labels s
 
 - Change a client-visible flow, or approve one, without the plan approval the project profile requires.
 - Push code. Pass or fail criteria: the user-reviewer records the result.
+- QA builds may create, use, stop and list only. Never run rm, rmi, volume rm, network rm or worktree remove; Jay deletes. Why: QA seats twice tripped his delete guard on Dec 19.

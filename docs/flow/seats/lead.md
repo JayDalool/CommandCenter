@@ -33,6 +33,7 @@ At the end: the closing note.
         --requirement "The Offers table layout does not change" [--parent SV-080]   # (flow PR)
     python -m ccd.pipeline_cli criteria SV-071 --role coordinator --priority medium --due 2026-11-21   # any stage
     python -m ccd.pipeline_cli link SV-087 --role coordinator --pr JayDalool/SamVisionAI#249   # pin the ticket to its one PR
+    python -m ccd.pipeline_cli parent SV-088 --role coordinator --parent SV-087   # set an already-intaken ticket's parent (open, same project; criteria untouched)
     python -m ccd.pipeline_cli start SV-082 --role coordinator --branch SV-082-csv --worktree /srv/…/SV-082
     python -m ccd.pipeline_cli handoff SV-082 --role coordinator --done "…" --next "…"
     python -m ccd.pipeline_cli ask SV-082 --role coordinator --question "Export which columns?" \
@@ -73,6 +74,9 @@ or merges the ticket; every other PR for it, key-led included, is ignored.
 ## Split multi-PR work at plan time (CC-075)
 
 - Work that needs several PRs is split into child tickets when it is planned, not after the first merge. The parent keeps the last slice.
+- Steps in order, at plan time: `add` the child; `intake CHILD --parent KEY --criterion ...` with the criteria its PR delivers; `criteria KEY` to drop them from the parent while it is still in investigation. The parent keeps the last PR and the criteria only the whole can show. Never ask for a partial pass on the parent (CC-168).
+- Late split, a PR already open on the parent: Jay edits the parent's criteria; you `add` and `intake` the child (for a ticket that is already past intake, `parent CHILD --parent PARENT` sets the parent without touching its criteria); the child is planned and reviewed; then `link CHILD --pr owner/repo#N` and `start` on the PR's own branch; then `rework` the parent so it returns to Build for its last PR. Checks recorded on the parent for that PR do not carry over.
+- If a user reviewer tells you a criterion belongs to a later PR, split by the steps above.
 - After a ticket's reviewed PR merges, a review or user check on another PR of that ticket returns 409. Open a new ticket with `intake --parent <KEY>` (a child uses its parent's key).
 - The one exception is a fix after a failed verification of that merge, which stays on the same ticket. It ends when a later verification passes, or when a later reviewed fix merges and becomes the new anchor.
 
@@ -106,7 +110,8 @@ command the classifier refused so that an agent can run it.
 Small only when a single person could check it in a minute and it touches one file plus its test. A bundle of small
 related items is also small (Jay to confirm) when every item would be small alone, all are in one area, none touches a
 protected or sensitive path, and it changes at most 3 files plus their tests; otherwise standard. When unsure,
-standard. Anything in the risky list in FLOW.md is risky; do not argue it down.
+standard. Anything in the risky list in FLOW.md is risky; do not argue it down. While `plan_tiers` is on (off since CC-156, when this rule does not run), on GYST and Command Center a ticket with
+a Tier 2 trigger (FLOW.md, Approval tiers) is never small: size it standard or risky so the technical reviewer records its tier.
 
 ## Models
 
@@ -147,5 +152,19 @@ restart line: it resumes the old conversation. A ccd fresh restart is the follow
 - Approve a plan the profile sends to Jay, review or user-check work you assigned, or touch the business
   (real-life) milestone track.
 - Assign outside your project, or to an agent that does not report to you.
-- Start a new ticket while one of yours waits more than 4 hours for a reviewer: fill that seat first.
+- Leave a ticket in review with nobody in the reviewer seat: seat a reviewer the moment it reaches review (it no longer holds your other tickets, CC-160).
 - Cancel a ticket. `stale` proposes; only Jay's "Cancel it" cancels.
+
+
+When Jay writes “approve KEY” in Slack or Messages, check the ticket for a recorded gate decision before advancing. A bare “approve” only asks which ticket; ask Jay which one.
+If the gate remains open, direct Jay to its decision thread or CommandCenter. SamVision and MFE plans use
+CommandCenter.
+
+## File a request from Jay
+
+For a clear GYST or Command Center request in the project's Slack or Messages conversation, use
+`python -m ccd.pipeline_cli add PROJECT --from-message ID --title "Short title" --note "Request summary"`.
+Use the Messages ID, and summarize Jay's request in your own words. A repeat returns the existing key.
+If Jay's message could be an answer to something you asked, ask one multiple-choice question and do not file.
+For an unclear request, ask one multiple-choice question through AskUserQuestion and wait for Jay's answer
+before filing.

@@ -18,7 +18,8 @@ a ticket live in pipeline.py, as before; there is no second status set.
 Routes by size. A ticket nobody has sized yet ("Not sized") keeps the steps it had before the flow existed: no
 technical review, no user check. Sizing it (intake, or the `criteria` op) puts it on its route.
 
-    small     intake > build > codeReview > merge > release > done      (+ userCheck when policy().ui)
+    small     intake > build > codeReview > merge > release > done      (+ userCheck when policy().ui, or when the
+                                                                         PR's changed files are not all docs, tests or server code outside the user-visible list, CC-112)
     standard  all nine
     risky     all nine; Jay approves the plan after techReview and approves the release
 """
@@ -42,7 +43,6 @@ SEAT_OF_ROLE = {r: s for s, r in ROLE_OF.items()}
 REVIEW_STAGES = ("techReview", "userCheck", "codeReview")
 WORK_STAGES = ("investigate", "techReview", "build", "userCheck", "codeReview")     # stages 2-6: these go stale
 STALE_AFTER = 48 * 3600
-UNSEATED_AFTER = 4 * 3600         # finishing first: a review nobody has taken for this long holds new work
 MAX_CRITERIA = 20
 MAX_REQUIREMENTS = 20
 STALE_KIND = "pipeline.flow_stale"
@@ -70,15 +70,95 @@ def shown_size(size, pol):
     return size if size in SIZES else None
 
 
-def route(size, pol):
-    """The stages this ticket goes through, in order. `size` is the stored size (None = not sized)."""
+def route(size, pol, head=None):
+    """The stages this ticket goes through, in order. `size` is the stored size (None = not sized). `head` is the PR
+    head the caller is deciding for (approval, readiness, merge); a surface read at another head never exempts it."""
     if size not in SIZES:       # not sized: today's steps (a risky-by-policy ticket still has its plan gate)
         return LEGACY_ROUTE
     eff = effective_size(size, pol)
     if eff == "small":
-        out = ["intake", "build"] + (["userCheck"] if pol.get("ui") else []) + ["codeReview", "merge", "release", "done"]
+        check = bool(pol.get("ui")) or surface_owed(pol.get("surface"), head)
+        out = ["intake", "build"] + (["userCheck"] if check else []) + ["codeReview", "merge", "release", "done"]
         return tuple(out)
     return STAGES
+
+
+# CC-112: a label (docs, tests, chore) says nothing about what a PR changes, so a small ticket is exempt from the user
+# check only when ccd has read the PR's complete changed-file list at the head being decided and every file is a doc,
+# a test, or server code that shows nothing to a person. A missing, partial or older-head list, a rename or copy (the
+# old path is unknown), a served file and any other file owe the check. Cheaper to over-ask a person than to merge an
+# unseen change to the app.
+DOC_FILES = re.compile(r"\.(md|rst)$", re.IGNORECASE)
+DOC_DIRS = re.compile(r"^docs?/", re.IGNORECASE)
+# Prose only: a script or page under docs/ (docs/cli.py, docs/serve.sh) is code, not a doc.
+DOC_PROSE = re.compile(r"\.(md|rst|txt|adoc)$", re.IGNORECASE)
+# Files a browser is served as-is, even when they sit in a tests directory or are named like a test.
+SERVED_PATHS = re.compile(r"(^|/)(public|static|templates)/", re.IGNORECASE)
+# Server code: a .py file directly in server/, server/ccd/ or server/scripts/. It owes no screen check unless USER_VISIBLE
+# names it. Repo scripts outside server/ are not matched here and owe the check.
+SERVER_CODE = re.compile(r"^server/(ccd|scripts)/[^/]+\.py$|^server/[^/]+\.py$", re.IGNORECASE)
+# Each module writes text a person reads outside the web screens: notify (Slack and ntfy posts), leadchat (Messages
+# replies), releasemail (release emails), chat (the Messages thread the screens show), hq (HQ data a screen renders),
+# daemon (posts to Messages through chat.add), autodeploy (posts the release-record notice through chat.add), budgets
+# (the budget alert text posted to Messages), release_check (the "Release check FAILED" message posted to Messages),
+# pipeline (the deploy-plan DM text; any change to pipeline.py therefore owes a user check). api.py is
+# not listed: its JSON is read only by web/**, which already owes the check, and a change to api.py alone shows no text.
+USER_VISIBLE = re.compile(r"^server/ccd/(notify|leadchat|releasemail|chat|hq|daemon|autodeploy|budgets|release_check|pipeline)\.py$",
+                          re.IGNORECASE)
+# Test files for the exemption: a test directory or a test suffix. A bare test_*.py is not enough (server/ccd/test_mode.py
+# is a server module).
+SURFACE_TESTS = re.compile(r"^(tests?/.*|.*/tests?/.*|.*/e2e/.*|.*\.(test|spec)\.[jt]sx?|.*_test\.(py|go))$")
+
+
+def surface_read(pr):
+    """What ccd read of one PR's changed files, to store with the ticket: {head, ref, owed, why}. `owed` is False only
+    for a complete list of docs, tests and server code outside the user-visible list at that head."""
+    pr = pr or {}
+    head, files = pr.get("head"), pr.get("files")
+    rec = {"head": head, "ref": pr.get("ref"), "owed": True}
+    if not head:
+        return None
+    if not isinstance(files, list) or not files or pr.get("filesComplete") is not True:
+        rec["why"] = "ccd has not read a complete list of the PR's changed files at this head"
+        rec["unread"] = True
+        return rec
+    for x in files:
+        path, change = (x.get("path"), x.get("changeType")) if isinstance(x, dict) else (x, None)
+        if not isinstance(path, str) or not path:
+            rec["why"] = "a changed file has no readable path"
+            return rec
+        if change in ("RENAMED", "COPIED"):
+            rec["why"] = f"{path} was renamed or copied and its old path is unknown"
+            return rec
+        # A served file is UI before any test or doc rule (web/app/public/tests/banner.png, public/live.test.js).
+        if SERVED_PATHS.search(path):
+            rec["why"] = f"{path} is served to people"
+            return rec
+        if SURFACE_TESTS.match(path):
+            continue
+        # A .md under web/ is content, not a doc; under docs/ only prose counts, not a script or a page.
+        if not UI_PATHS.search(path) and (DOC_FILES.search(path) or (DOC_DIRS.match(path) and DOC_PROSE.search(path))):
+            continue
+        # Server code that writes nothing a person reads owes no screen check: it needs its functional tests and an
+        # independent review. Output a person reads is declared in USER_VISIBLE.
+        if SERVER_CODE.match(path) and not USER_VISIBLE.search(path):
+            continue
+        if USER_VISIBLE.search(path):
+            rec["why"] = f"{path} writes text a person reads (a declared user-visible server module)"
+            return rec
+        rec["why"] = f"{path} is not a doc or a test"
+        return rec
+    rec["owed"] = False
+    rec["why"] = "every changed file is a doc, a test or server code that shows nothing to a person"
+    return rec
+
+
+def surface_owed(surface, head=None):
+    """True when the stored surface read does not exempt the PR at `head`. No record, a malformed one, an `owed` that
+    is not exactly False, or a read for another head all owe the check."""
+    if not isinstance(surface, dict) or surface.get("owed") is not False or not surface.get("head"):
+        return True
+    return head is not None and surface.get("head") != head
 
 
 def scope_parts(f):
@@ -133,7 +213,9 @@ def ui_change(pr, head):
             return None
         if change in ("RENAMED", "COPIED"):
             return True
-        if UI_PATHS.search(path) and not TEST_PATHS.match(path):
+        # CC-112 round 4: a served file is UI even under a tests path (web/app/public/tests/banner.png), the same
+        # precedence the owe rule uses, so a text-only proof cannot satisfy the proof rule for it.
+        if SERVED_PATHS.search(path) or (UI_PATHS.search(path) and not TEST_PATHS.match(path)):
             return True
     return False
 
@@ -394,6 +476,8 @@ def view(t, w, f, events, pol, open_children=0, now=None):
     """The `flow` object of GET /api/tasks/{key}/work, and the `handoffs` list."""
     now = _now() if now is None else now
     f = f or {}
+    # CC-112: the route for the head of the stored file read, as list_marks shows it, so the stage shown here is the one
+    # user_check accepts after a new head was polled (a review head from an older commit must not decide it).
     rt = route(f.get("size"), pol)
     hs, entered, left = handoffs(events, rt, t.get("createdAt"))
     cur = current(t, w, f, rt)
@@ -452,6 +536,9 @@ def view(t, w, f, events, pol, open_children=0, now=None):
     out = {"size": shown_size(f.get("size"), pol), "stage": cur, "stages": stages, "holder": hold, "next": nxt,
            "waitingOn": waiting, "rounds": rounds, "idleSince": idle, "stale": stale,
            "route": list(rt), "openChildren": open_children}
+    sf = pol.get("surface")
+    if isinstance(sf, dict) and sf.get("why") and "userCheck" in rt and not pol.get("ui"):
+        out["userCheckWhy"] = str(sf["why"])[:200]      # CC-112: why a small ticket owes a check (or says nothing)
     return out, [{k: h[k] for k in ("at", "stage", "kind", "from", "to", "by", "note")} for h in hs]
 
 
