@@ -1498,6 +1498,32 @@ class UserCheck(Base):
         self.assertEqual((t["status"], self.pl.work(k)["gate"]), ("BLOCKED", "failure"))
         self.assertEqual(self.pl.work(k)["flow"]["stage"], "userCheck")
 
+    def test_a_handoff_naming_a_failed_check_head_does_not_return_it_to_review(self):
+        # CC-164: a failed check writes a rework too; a handoff may name a newer head but not the one that failed.
+        k = self.approved()
+        self.in_review(k)
+        self.pl.user_check(k, "fail", HEAD, "agent:user-reviewer", "overlaps", ["c1=fail"], pr=self.pr(),
+                           open_prs=[self.pr()], session="ur-1")
+        self.pl.handoff(k, {"done": "fixed", "head": HEAD}, "agent:implementer")
+        self.assertFalse(self.pl.new_head(k, self.pr()))
+        # the same handoff naming a head that did not fail is honoured when that head is a recorded one
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="new head")
+        self.pl.rework(k, "again", "agent:coordinator", open_prs=[self.pr(HEAD2)])
+        self.pl.handoff(k, {"done": "fixed", "head": HEAD2}, "agent:implementer")
+        self.assertTrue(self.pl.new_head(k, self.pr(HEAD2)))
+
+    def test_after_two_failed_checks_a_rework_and_a_handoff_at_the_last_failed_head_stays_in_build(self):
+        k = self.approved()
+        self.in_review(k)
+        self.pl.user_check(k, "fail", HEAD, "agent:user-reviewer", "overlaps", ["c1=fail"], pr=self.pr(),
+                           open_prs=[self.pr()], session="ur-1")
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="new head")
+        t, _, _ = self.pl.user_check(k, "fail", HEAD2, "agent:user-reviewer", "still", pr=self.pr(HEAD2), session="ur-1")
+        self.assertEqual(t["status"], "BLOCKED")
+        self.pl.rework(k, "try again", "agent:coordinator", open_prs=[self.pr(HEAD2)])
+        self.pl.handoff(k, {"done": "fixed", "head": HEAD2}, "agent:implementer")
+        self.assertFalse(self.pl.new_head(k, self.pr(HEAD2)))
+
     def test_a_route_without_a_user_check_refuses_one(self):
         k = self.sized("small")
         self.in_review(k)
@@ -2089,6 +2115,122 @@ class Children(Base):
         self.assertEqual(self.pl.work(parent)["flow"]["waitingOn"], "lead")
         t, _, _ = self.pl.close(parent, "all done", "agent:coordinator")
         self.assertEqual(t["status"], "DONE")
+
+    # CC-166: set a parent after intake without a re-intake, which would replace the criteria.
+    def _events(self, k, kind="pipeline.parent"):
+        return self.ts.db.execute("SELECT COUNT(*) FROM ticket_events WHERE ticket_id=? AND kind=?",
+                                  (self.ts._id_of(k), kind)).fetchone()[0]
+
+    def test_parent_op_sets_parent_after_intake_and_keeps_criteria(self):
+        parent, child = self.ticket(), self.sized()
+        before, status0 = self.pl.work(child), self.status(child)
+        self.pl.parent(child, parent, "agent:coordinator")
+        self.assertEqual(self.ts.get(child)["parent"], parent)
+        after = self.pl.work(child)
+        self.assertEqual(after["criteria"], before["criteria"])
+        self.assertEqual((after["requirements"], after["size"]), (before["requirements"], before["size"]))
+        self.assertEqual(self.status(child), status0)
+
+    def test_parent_op_refuses_a_bad_parent(self):
+        child, other = self.sized(), self.ticket("gyst")
+        cancelled, archived = self.ticket(), self.ticket()
+        self.ts.update(cancelled, {"status": "CANCELLED"}, "jay")
+        self.ts.update(archived, {"archived": True}, "jay")
+        nested, kid = self.ticket(), self.ticket()
+        self.ts.update(kid, {"parent": nested}, "jay")
+        closed_child = self.sized()
+        self.ts.update(closed_child, {"status": "CANCELLED"}, "jay")
+        open_parent = self.ticket()
+        busy, busy_kid = self.ticket(), self.ticket()
+        self.ts.update(busy_kid, {"parent": busy}, "jay")
+        def snap():
+            return json.dumps([self.pl.work(child), self._events(child, "parent"), self._events(child)],
+                              sort_keys=True, default=str)
+        before = snap()
+        for status, who, target, parent in ((400, "agent:coordinator", child, other),
+                                            (409, "agent:coordinator", child, cancelled),
+                                            (409, "agent:coordinator", child, archived),
+                                            (404, "agent:coordinator", child, "SV-9999"),
+                                            (400, "agent:coordinator", child, kid),
+                                            (400, "agent:coordinator", busy, open_parent),
+                                            (400, "agent:coordinator", child, ""),
+                                            (403, "agent:planner", child, open_parent),
+                                            (409, "agent:coordinator", closed_child, open_parent)):
+            self.refused(status, self.pl.parent, target, parent, who)
+        self.assertEqual(snap(), before)
+        self.assertIsNone(self.ts.get(child)["parent"])
+        self.assertIsNone(self.ts.get(closed_child)["parent"])
+
+    def test_parent_op_writes_an_audit_event(self):
+        parent, child = self.ticket(), self.sized()
+        self.pl.parent(child, parent, "agent:coordinator")
+        ev = self.ts.db.execute("SELECT data FROM ticket_events WHERE ticket_id=? AND kind='pipeline.parent'",
+                                (self.ts._id_of(child),)).fetchone()[0]
+        self.assertEqual(json.loads(ev), {"parent": parent, "previous": None})
+        row = self.ts.db.execute("SELECT actor, field, from_value, to_value FROM ticket_events WHERE ticket_id=? "
+                                 "AND kind='parent'", (self.ts._id_of(child),)).fetchone()
+        self.assertEqual(tuple(row), ("agent:coordinator", "parent", None, parent))
+        self.pl.parent(child, parent, "agent:coordinator")
+        self.assertEqual(self._events(child), 1)
+
+    def test_work_in_two_prs_is_split_into_a_child_per_earlier_pr(self):
+        # CC-168: a ticket that ships in several PRs never passes a user check on part of its criteria (CC-116). The
+        # early PR belongs to a child with the criteria that PR delivers; the parent keeps the last PR and checks all.
+        parent = self.ticket()
+        self.pl.intake(parent, "standard", ["first slice works", "whole feature works"], "agent:coordinator",
+                       priority="MEDIUM")
+        child = self.ticket()
+        self.pl.intake(child, "standard", ["first slice works"], "agent:coordinator", parent=parent, priority="MEDIUM")
+        for k in (parent, child):
+            self.pl.role(k, "planner", "agent:planner", session=f"inv-{k}")
+            self.pl.plan(k, PLAN, "agent:planner", session=f"inv-{k}")
+            self.pl.plan_review(k, "APPROVE", "agent:tech-reviewer", "small", blast="one view", tests=["unit"],
+                                session=f"tr-{k}")
+        # c1: the child's check passes at PR 1's head, with only the criterion that PR delivers.
+        self.in_review(child)
+        self.passed(child, HEAD)
+        self.pl.review(child, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr=self.pr())
+        self.ts.update(child, {"status": "VERIFYING"}, "system:automation", trigger="PR merged")
+        self.pl.merged(child, self.pr()["ref"], "f" * 40)
+        # c3: at PR 2's head the parent's check needs both criteria; one of two is refused, both pass.
+        pr2 = dict(self.pr(HEAD2), ref="JayDalool/SamVisionAI#2")
+        self.in_review(parent)
+        ids = [c["id"] for c in self.pl.work(parent)["criteria"]]
+        self.assertEqual(len(ids), 2)
+        self.assertIn("pass needs every criterion", self.refused(
+            409, self.pl.user_check, parent, "pass", HEAD2, "agent:user-reviewer", "tried it", self.marks(parent)[:1],
+            pr=pr2, session="ur-2", proof=self.proof(parent, HEAD2)))
+        self.pl.user_check(parent, "pass", HEAD2, "agent:user-reviewer", "tried it", self.marks(parent), pr=pr2,
+                           session="ur-3", proof=self.proof(parent, HEAD2))
+        self.pl.review(parent, "APPROVE", HEAD2, "agent:reviewer", session="cr-2", pr=pr2)
+        # c2: the child's merged PR does not block the parent's PR; the parent waits for the child, then closes.
+        self.ts.update(parent, {"status": "VERIFYING"}, "system:automation", trigger="PR merged")
+        self.pl.merged(parent, pr2["ref"], "e" * 40)
+        t, _, _ = self.pl.verify(parent, "pass", "ok", "agent:verifier")
+        self.assertEqual(t["status"], "VERIFYING")
+        self.assertIn(child, self.refused(409, self.pl.close, parent, "all done", "agent:coordinator"))
+        self.pl.verify(child, "pass", "ok", "agent:verifier")
+        self.pl.close(child, "first slice done", "agent:coordinator")
+        t, _, _ = self.pl.close(parent, "all done", "agent:coordinator")
+        self.assertEqual(t["status"], "DONE")
+
+    def test_a_late_split_cannot_pin_a_pr_to_a_child_before_its_plan_is_accepted(self):
+        parent = self.ticket()
+        self.pl.intake(parent, "standard", ["whole feature works"], "agent:coordinator", priority="MEDIUM")
+        child = self.ticket()
+        self.pl.intake(child, "standard", ["first slice works"], "agent:coordinator", parent=parent, priority="MEDIUM")
+        self.assertIn("link needs READY_TO_IMPLEMENT", self.refused(409, self.pl.link, child, "JayDalool/SamVisionAI#1",
+                                                    "agent:coordinator"))
+        # Once the child's plan is accepted the PR pins to it, and the parent can no longer take the same PR.
+        for k in (parent, child):
+            self.pl.role(k, "planner", "agent:planner", session=f"inv-{k}")
+            self.pl.plan(k, PLAN, "agent:planner", session=f"inv-{k}")
+            self.pl.plan_review(k, "APPROVE", "agent:tech-reviewer", "small", blast="one view", tests=["unit"],
+                                session=f"tr-{k}")
+        self.pl.link(child, "JayDalool/SamVisionAI#1", "agent:coordinator")
+        self.assertEqual(self.pl.pins()["jaydalool/samvisionai#1"], child)
+        self.assertIn(f"pinned to {child}", self.refused(409, self.pl.link, parent, "JayDalool/SamVisionAI#1",
+                                                         "agent:coordinator"))
 
 
 class Limits(Base):
