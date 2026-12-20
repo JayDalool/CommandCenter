@@ -599,7 +599,7 @@ class FreshSession(cr.ControlRoomApi):
         d = self.daemon
         d.work.set("samvision", True)
         self.patch(mock.patch.object(d.work, "decide", lambda *a, **k: "nudge"))
-        self.patch(mock.patch("ccd.workmode.movable", lambda rows: [{"key": "SV-056", "stage": "Build", "priority": "HIGH", "dueAt": None, "holder": None}]))
+        self.patch(mock.patch("ccd.workmode.movable", lambda rows, hold=0: [{"key": "SV-056", "stage": "Build", "priority": "HIGH", "dueAt": None, "holder": None}]))
         n = len(self.sent())
 
         async def notes_begin():
