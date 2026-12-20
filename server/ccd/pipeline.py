@@ -1141,11 +1141,11 @@ class Pipeline:
                                         ui=bool(pol.get("ui")))
 
     OWED_WAY = {
-        "READY_TO_MERGE": "the lead runs rework and a new commit is checked and reviewed again, or the user reviewer runs the "
+        "READY_TO_MERGE": "the lead runs rework and a new commit is checked and reviewed again, or the user reviewer runs a "
                           "user check now (CC-161), or Jay moves it to In Review in HQ, or drops the label that put a user check on its route",
         # CC-112: a ticket that owes the check because of its PR's files has no label to drop; dropping one would do
         # nothing. Its ways out are a user check, or a PR whose files are only docs, tests or server code outside the user-visible list.
-        "FILES": "the lead runs rework and a new commit is checked and reviewed again (a PR whose files are only docs, tests or server code outside the user-visible list needs no check), or the user reviewer runs the user check now (CC-161), or Jay moves it to In Review in HQ",
+        "FILES": "the lead runs rework and a new commit is checked and reviewed again (a PR whose files are only docs, tests or server code outside the user-visible list needs no check), or the user reviewer runs a user check now (CC-161), or Jay moves it to In Review in HQ",
     }
 
     @classmethod
