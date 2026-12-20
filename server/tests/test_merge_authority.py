@@ -162,6 +162,8 @@ class DocsAgree(unittest.TestCase):
         self.assertIn("is not recorded", agents)
         self.assertNotIn("Jay's recorded approval", flow)
         self.assertIn("Merge without Jay's own \"merge it\" for that PR and head", flow)
+        for path in ("docs/flow/FLOW.md", "docs/adr/0007-auto-merge-policy.md"):          # the same three forms everywhere
+            self.assertIn("Merge ready, his Slack reply or his HQ accept", self.flat(path), path)
         lead = self.flat("docs/flow/seats/lead.md")
         for counts in ("typed it in your pane", "Merge ready or Slack reply", "accepted the merge in HQ"):
             self.assertIn(counts, lead)

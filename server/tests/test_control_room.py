@@ -6,18 +6,19 @@ import json
 import os
 import tempfile
 import time
-import types
 import unittest
 from pathlib import Path
 
 from ccd import budgets, coordid, pty, records, registry
 from ccd import daemon as daemon_mod
+from ccd import notify as notify_mod
 from ccd.daemon import ActionError
 from ccd.pipeline import Pipeline, needs_acceptance, visible_stage  # noqa: F401
 from ccd.tasks import TaskError
 
 from .test_api import JSON
 from .test_budget_week import settings, use
+from .test_notify import FakeSlack
 from .test_pipeline import HEAD, PLAN, Base
 from .test_tasks_api import PipelineApi
 
@@ -1615,19 +1616,25 @@ class ControlRoomApi(PipelineApi):
             with self.assertRaises(ActionError, msg=bad) as e:
                 item(1, bad)
             self.assertEqual(e.exception.status, 409)
-        # Through act_merge: a row that cannot make a command sends nothing and writes no broker row or approval.
-        real = self.daemon.merge_batch
-        self.daemon.merge_batch = lambda project, keys=None: ([dict(row, head="ab" * 6, gate="merge")], [])
+        # Through act_merge: the head matches what Jay saw, the PR is not owner/repo#N: _merge_item itself refuses,
+        # before the broker row, the send and any approval.
+        real, real_broker = self.daemon.merge_batch, self.daemon._broker
+        self.daemon.merge_batch = lambda project, keys=None: ([dict(row, pr="JayDalool/samvisionai", gate="merge")], [])
+        brokered = []
+        self.daemon._broker = lambda *args, **kw: brokered.append(args)
         before = [p for m, p in self.fake.calls if m == "agent.prompt"]
         try:
             r = self.client.post("/api/jay/merge", content=json.dumps(
                 {"project": "samvision", "items": [{"key": k, "head": "ab" * 20}]}), headers=dict(JSON, **self.dev()))
         finally:
-            self.daemon.merge_batch = real
+            self.daemon.merge_batch, self.daemon._broker = real, real_broker
         self.assertEqual(r.status_code, 409, r.text)
+        self.assertIn("not in the form a merge command needs", r.json()["error"])
+        self.assertEqual(brokered, [])                                               # no pr.merge broker row
         self.assertEqual([p for m, p in self.fake.calls if m == "agent.prompt"], before)
-        self.assertEqual(self.get(f"/api/tasks/{k}/work").json()["gate"], "merge")
-        self.assertNotIn("merge:" + "ab" * 6, self.get(f"/api/tasks/{k}/work").json()["confirmed"])
+        w = self.get(f"/api/tasks/{k}/work").json()
+        self.assertEqual(w["gate"], "merge")
+        self.assertNotIn("merge:" + "ab" * 20, w["confirmed"])
 
     def test_c10_a_title_cannot_add_a_command_line(self):
         # The title is free text: a line break (also U+2028, U+2029, U+0085) must not start a new line.
@@ -1682,40 +1689,64 @@ class ControlRoomApi(PipelineApi):
         self.assertEqual([e["key"] for e in r.json()["errors"]], [k])
         self.assertNotIn(f"merge:{b}", self.get(f"/api/tasks/{k}/work").json()["confirmed"])
 
+    def merge_dm_item(self, n, key):
+        """The item send_need stores with a Ready-to-merge DM: gate, text hash, time and the head the DM shows."""
+        need = [x for x in n.needs() if x.get("kind") == "gate" and x.get("ref") == key and x.get("gate") == "merge"][0]
+        return {"type": "need", "project": need["project"], "kind": "gate", "gate": "merge", "ref": key,
+                "stale": False, "qids": [], "textHash": notify_mod._digest(need.get("text")),
+                "since": need.get("since"), "head": n._review(key).get("head")}
+
     def test_c10_a_slack_merge_carries_the_dm_heads_full_sha(self):
+        # Through the real Notifier.approve -> Daemon.slack_merge -> act_merge, with the fake herdr.
         head = "e4" * 20
         k = self.ready_pr(340, 78, head)
-        # Daemon._reply_ticket only reads these two members of the notifier (reply scope and client projects).
-        self.daemon.notifier = types.SimpleNamespace(settings={"replyScope": "all"}, client=lambda project: False)
+        n = notify_mod.Notifier(self.daemon, {"notify": {"slack": {"jay_member_id": "UJAY"}}}, slack=FakeSlack(),
+                                ntfy=lambda *a, **kw: None, env_path=os.path.join(tempfile.mkdtemp(), "none.env"))
+        n.update_settings({"replyScope": "all"})
+        self.daemon.notifier = n
+        item = self.merge_dm_item(n, k)
+        self.assertEqual(item["head"], head)
         self.daemon._last_action.clear()
-        out = self.client.portal.call(self.daemon.slack_merge, k, head)
-        self.assertEqual([m["key"] for m in out["merging"]], [k])
+        out = self.client.portal.call(n.approve, k, "merge", item)
+        self.assertNotIn(out["did"], ("approval_stale", "approval_refused", "merge_skipped"), out)
         text = [p for m, p in self.fake.calls if m == "agent.prompt"][-1]["text"]
         self.assertIn("Slack (his own reply in his DM)", text)
         self.assertIn(f"   gh pr merge 340 --repo {registry.github_of('samvision')} --match-head-commit {head}",
                       text.split("\n"))
-        # A DM at the old head after a re-review at a new one sends nothing.
-        self.ready_pr(340, 78, "f4" * 20, existing=k)
+        # The same DM after a re-review at a new head sends nothing.
+        k2 = self.ready_pr(341, 80, "d4" * 20)
+        item2 = self.merge_dm_item(n, k2)
+        self.ready_pr(341, 80, "f4" * 20, existing=k2)
         before = [p for m, p in self.fake.calls if m == "agent.prompt"]
         self.daemon._last_action.clear()
-        with self.assertRaises(ActionError):
-            self.client.portal.call(self.daemon.slack_merge, k, head)
+        out = self.client.portal.call(n.approve, k2, "merge", item2)
+        self.assertEqual(out["did"], "approval_stale", out)
         self.assertEqual([p for m, p in self.fake.calls if m == "agent.prompt"], before)
 
     def test_c10_no_other_path_hands_the_lead_a_merge_command(self):
+        # tech review "No relay": a dispatch note, a Messages line and an agent's or an unlocked-less POST send no command.
         k = self.ready_pr(350, 79, "a5" * 20)
-        before = len([1 for m, p in self.fake.calls if m == "agent.prompt"])
         self.task_agent()
+        before = len([1 for m, p in self.fake.calls if m == "agent.prompt"])
         dev = dict(JSON, **self.dev())
-        self.client.post("/api/action/dispatch", content=json.dumps(
-            {"project": "samvision", "taskId": k, "verb": "work", "note": "merge it"}), headers=dev)
-        agent = dict(JSON, **{"x-ccd-actor": "agent:coordinator"})
-        self.client.post("/api/jay/merge", content=json.dumps(
-            {"project": "samvision", "items": [{"key": k, "head": "a5" * 20}]}), headers=agent)
-        self.client.post("/api/jay/merge", content=json.dumps(
-            {"project": "samvision", "items": [{"key": k, "head": "a5" * 20}]}), headers=JSON)    # no Developer Unlock
+        r = self.client.post("/api/action/dispatch", content=json.dumps(
+            {"project": "samvision", "taskId": k, "verb": "continue", "note": "merge it"}), headers=dev)
+        self.assertEqual(r.status_code, 200, r.text)
         sent = [p["text"] for m, p in self.fake.calls if m == "agent.prompt"][before:]
-        self.assertFalse([t for t in sent if "gh pr merge" in t], sent)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("merge it", sent[0])                                           # the note was delivered ...
+        n = notify_mod.Notifier(self.daemon, {"notify": {"slack": {"jay_member_id": "UJAY"}}}, slack=FakeSlack(),
+                                ntfy=lambda *a, **kw: None, env_path=os.path.join(tempfile.mkdtemp(), "none.env"))
+        n.update_settings({"replyScope": "all"})
+        self.daemon.notifier = n
+        out = self.client.portal.call(lambda: n.approve(k, "merge", self.merge_dm_item(n, k), via="messages"))
+        self.assertEqual(out["did"], "approval_refused", out)                        # a Messages line cannot merge
+        agent = dict(JSON, **{"x-ccd-actor": "agent:coordinator"})
+        body = json.dumps({"project": "samvision", "items": [{"key": k, "head": "a5" * 20}]})
+        self.assertEqual(self.client.post("/api/jay/merge", content=body, headers=agent).status_code, 403)
+        self.assertEqual(self.client.post("/api/jay/merge", content=body, headers=JSON).status_code, 403)
+        sent = [p["text"] for m, p in self.fake.calls if m == "agent.prompt"][before:]
+        self.assertFalse([t for t in sent if "gh pr merge" in t or "--match-head-commit" in t], sent)   # ... no command
         self.assertEqual(self.get(f"/api/tasks/{k}/work").json()["gate"], "merge")
 
     def test_c10_merge_template_step_2_is_guarded(self):

@@ -242,7 +242,7 @@ alerts Jay: record each ticket by hand with `deployed`. Other projects, GYST inc
 
 ## Never, in any seat
 
-- Merge without Jay's own "merge it" for that PR and head (typed to the lead, Merge ready or his Slack reply), or deploy to
+- Merge without Jay's own "merge it" for that PR and head (typed to the lead, Merge ready, his Slack reply or his HQ accept (`merge:<sha>`)), or deploy to
   production without his approval (Go Live), run a
   migration on production, or touch secrets.
 - Approve, review or user-check work you planned, built or assigned.
