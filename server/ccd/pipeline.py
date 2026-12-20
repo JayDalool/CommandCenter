@@ -1141,11 +1141,11 @@ class Pipeline:
                                         ui=bool(pol.get("ui")))
 
     OWED_WAY = {
-        "READY_TO_MERGE": "the lead runs rework and a new commit is checked and reviewed again, or Jay moves it to "
-                          "In Review in HQ for a user check, or drops the label that put a user check on its route",
+        "READY_TO_MERGE": "the lead runs rework and a new commit is checked and reviewed again, or the user reviewer runs the "
+                          "user check now (CC-161), or Jay moves it to In Review in HQ, or drops the label that put a user check on its route",
         # CC-112: a ticket that owes the check because of its PR's files has no label to drop; dropping one would do
         # nothing. Its ways out are a user check, or a PR whose files are only docs, tests or server code outside the user-visible list.
-        "FILES": "the lead runs rework and a new commit is checked and reviewed again (a PR whose files are only docs, tests or server code outside the user-visible list needs no check), or Jay moves it to In Review in HQ for a user check",
+        "FILES": "the lead runs rework and a new commit is checked and reviewed again (a PR whose files are only docs, tests or server code outside the user-visible list needs no check), or the user reviewer runs the user check now (CC-161), or Jay moves it to In Review in HQ",
     }
 
     @classmethod
@@ -1162,7 +1162,7 @@ class Pipeline:
         if code in ("proof", "observations"):
             # CC-104 c8: a pass recorded before proof existed is kept as history but cannot satisfy the new rule.
             out += (" (proof owed: the user reviewer runs a fresh user check with --proof files and an observation "
-                    "per criterion once the ticket is in In Review)")
+                    "per criterion)")
         if not f["criteria"]:
             return f"{out}, and {t['key']} has no acceptance criteria to pass: the lead replans it (pipeline_cli replan) and adds one"
         if t["status"] == "READY_TO_MERGE":
@@ -3170,12 +3170,21 @@ class Pipeline:
                 pre_err = e
 
         def fn(tid, t, w, at):
-            self._need(t, ("IN_REVIEW",), "a user check")
+            # CC-161 c2: a Ready to Merge ticket whose check is owed (a label added after approval, a row promoted
+            # before the file rule) had no way to get it: the seat was refused "needs IN_REVIEW" and only Jay's HQ
+            # move helped. It is accepted there; every other status, and a Ready ticket whose check counts, keeps the
+            # refusal. The route is read after the surface store below, so it is the one for this head.
+            if t["status"] != "READY_TO_MERGE":
+                self._need(t, ("IN_REVIEW",), "a user check")
             self._one_pr(tid, t, pr, head)
             self._post_merge_guard(t, w, pr)
             if pr and pr.get("head") == head:
                 self._surface_store(tid, pr, at)       # CC-112, as in review()
             f = self._flow(tid)
+            if t["status"] == "READY_TO_MERGE" and (
+                    "userCheck" not in flow_mod.route(f["size"], self._pol(t, f), head=head)
+                    or self._owed(tid, t, head=head) is None):
+                self._need(t, ("IN_REVIEW",), "a user check")
             if "userCheck" not in flow_mod.route(f["size"], self._pol(t, f), head=head):
                 raise TaskError(409, f"{t['key']}'s route has no user check")
             if not pr or not pr.get("head"):
