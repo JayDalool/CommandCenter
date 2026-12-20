@@ -3,9 +3,11 @@ import json
 import os
 import tempfile
 
-from ccd import notify, registry
+from unittest import mock
 
-from .helpers import wait_sync, pr
+from ccd import autodeploy, notify, pipeline, registry
+
+from .helpers import make_proof, seen_marks, wait_sync, pr
 from .test_api import AUTH, HOST, JSON, PORT, TOKEN, ApiBase
 
 
@@ -491,6 +493,24 @@ class PipelineApi(Automation):
         h = dict(JSON, **{"x-ccd-actor": actor}, **(headers or {}))
         return self.client.post(f"/api/tasks/{self.key}/work/{op}", content=json.dumps(body), headers=h)
 
+    def test_ui_review_off_needs_developer_unlock_and_on_needs_only_the_lead(self):
+        self.ticket("IN_PROGRESS")
+        self.assertEqual(self.step("ui-review", {"value": "on", "session": "lead-1"}).status_code, 200)
+        self.assertEqual(self.step("ui-review", {"value": "on"}, "agent:implementer").status_code, 403)
+        flags = lambda: self.tickets.get("SV-056")["flags"]
+        events = lambda: len([e for e in self.get("/api/activity?limit=200").json()["events"]
+                              if e["data"].get("kind") == "pipeline.ui_review_set"])
+        before = events()
+        for actor in ("jay", "agent:coordinator"):
+            r = self.step("ui-review", {"value": "off"}, actor)
+            self.assertEqual(r.status_code, 403, r.text)
+        self.assertIn("needs_ui_review", flags())
+        self.assertEqual(events(), before)
+        sid = self.client.post("/api/developer/unlock", content=json.dumps({"token": self.DEV}), headers=JSON).json()["session"]
+        r = self.step("ui-review", {"value": "off"}, "jay", {"x-ccd-developer": sid})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertNotIn("needs_ui_review", flags())
+
     def test_a_ticket_travels_plan_to_done_and_every_step_is_attributed(self):
         self.ticket("INBOX")
         plan = {"summary": "the feature", "tests": ["unit"]}
@@ -576,6 +596,82 @@ class PipelineApi(Automation):
         self.assertEqual(self.client.put("/api/release/projects/samvision", content=body,
                                          headers=dict(h, **{"x-ccd-actor": "agent:coordinator"})).status_code, 403)
 
+    def test_auto_deploy_switch_is_jays_commandcenter_only_and_committed_before_the_200(self):
+        """CC-128 (c1, F2, F4): off by default; Jay with Developer Unlock; its own signed audit row exists when the
+        200 arrives; another project is refused; a body with anything else is refused."""
+        url = "/api/release/projects/commandcenter/policy"
+        self.assertNotIn("autoDeploy", self.get("/api/release").json()["projects"]["samvision"])
+        self.assertEqual(self.get("/api/release").json()["projects"]["commandcenter"]["autoDeploy"],
+                         {"on": False, "auditId": None, "invalid": None, "reason": None, "available": True})
+        on = json.dumps({"on": True})
+        self.assertEqual(self.client.put(url, content=on, headers=JSON).status_code, 403)          # no Developer Unlock
+        dev = self.client.post("/api/developer/unlock", content=json.dumps({"token": self.DEV}), headers=JSON).json()
+        h = dict(JSON, **{"x-ccd-developer": dev["session"]})
+        self.assertEqual(self.client.put(url, content=on, headers=dict(h, **{"x-ccd-actor": "agent:coordinator"})).status_code, 403)
+        self.assertEqual(self.client.put("/api/release/projects/samvision/policy", content=on, headers=h).status_code, 409)
+        self.assertEqual(self.client.put("/api/release/projects/nope/policy", content=on, headers=h).status_code, 404)
+        for bad in ({"on": "yes"}, {"on": True, "x": 1}, {}):
+            self.assertEqual(self.client.put(url, content=json.dumps(bad), headers=h).status_code, 400)
+        rows = lambda: self.daemon.tasks.db.execute("SELECT summary FROM audit_events WHERE method='SWITCH'").fetchall()  # noqa: E731
+        self.assertEqual(rows(), [])                                    # every refusal above wrote nothing
+        r = self.client.put(url, content=on, headers=h)
+        self.assertEqual(r.status_code, 200, r.text)
+        auto = r.json()["projects"]["commandcenter"]["autoDeploy"]
+        self.assertTrue(auto["on"])
+        self.assertEqual(len(rows()), 1)                                # committed with the 200, not after it
+        self.assertEqual(self.client.put(url, content=on, headers=h).status_code, 200)
+        self.assertEqual(len(rows()), 1)                                # a repeat writes nothing
+        off = self.client.put(url, content=json.dumps({"on": False}), headers=h)
+        self.assertFalse(off.json()["projects"]["commandcenter"]["autoDeploy"]["on"])
+
+    def _cc139_mismatch(self):
+        """A well-formed Jay row whose signature does not verify with the current token; returns (url, headers, rows)."""
+        url = "/api/release/projects/commandcenter/policy"
+        sw = self.daemon._autodeploy().switch
+        at = int(sw.audit.clock())
+        sw.audit.record(actor="jay", verified=True, via="developer", method="SWITCH", path=url,
+                        status=200, summary=f"auto-deploy on seq=1 at={at} prev={'0' * 64} sig={'b' * 64}")
+        rows = lambda: self.daemon.tasks.db.execute("SELECT id, summary FROM audit_events WHERE method='SWITCH' ORDER BY id").fetchall()  # noqa: E731
+        auto = self.get("/api/release").json()["projects"]["commandcenter"]["autoDeploy"]
+        self.assertEqual((auto["on"], auto["reason"]), (False, "signature-mismatch"))
+        dev = self.client.post("/api/developer/unlock", content=json.dumps({"token": self.DEV}), headers=JSON).json()
+        return url, dict(JSON, **{"x-ccd-developer": dev["session"]}), rows
+
+    def test_cc139_off_over_a_signature_mismatch_record_adds_one_signed_off_row_and_on_then_adds_one_more(self):
+        """CC-139 (c1, c2): Off over a mismatch record writes exactly one signed Off row linked to the newest row and
+        reads Off with no reason; a later On adds one more; the earlier row is kept."""
+        url, h, rows = self._cc139_mismatch()
+        before = rows()
+        r = self.client.put(url, content=json.dumps({"on": False}), headers=h)
+        self.assertEqual(r.status_code, 200, r.text)
+        auto = r.json()["projects"]["commandcenter"]["autoDeploy"]
+        self.assertEqual((auto["on"], auto["reason"], auto["invalid"]), (False, None, None))
+        after = rows()
+        self.assertEqual((after[:1], len(after)), (before, 2))
+        sw = self.daemon._autodeploy().switch
+        m = autodeploy.SWITCH_RE.fullmatch(after[1][1])
+        self.assertEqual((m.group(1), m.group(2), m.group(4)), ("off", "2", sw._link(*before[0])))
+        r = self.client.put(url, content=json.dumps({"on": True}), headers=h)
+        self.assertEqual(r.status_code, 200, r.text)
+        auto = r.json()["projects"]["commandcenter"]["autoDeploy"]
+        self.assertEqual((auto["on"], auto["reason"]), (True, None))
+        self.assertEqual((len(rows()), rows()[:2]), (3, after))
+        again = self.get("/api/release").json()["projects"]["commandcenter"]["autoDeploy"]
+        self.assertEqual((again["on"], again["reason"]), (True, None))
+
+    def test_cc139_on_directly_over_a_fresh_signature_mismatch_record_adds_one_linked_row(self):
+        url, h, rows = self._cc139_mismatch()
+        before = rows()
+        r = self.client.put(url, content=json.dumps({"on": True}), headers=h)
+        self.assertEqual(r.status_code, 200, r.text)
+        auto = r.json()["projects"]["commandcenter"]["autoDeploy"]
+        self.assertEqual((auto["on"], auto["reason"]), (True, None))
+        after = rows()
+        self.assertEqual((after[:1], len(after)), (before, 2))
+        sw = self.daemon._autodeploy().switch
+        m = autodeploy.SWITCH_RE.fullmatch(after[1][1])
+        self.assertEqual((m.group(1), m.group(2), m.group(4)), ("on", "2", sw._link(*before[0])))
+
     def test_the_delivery_flow_over_http_and_the_flow_view(self):
         """Intake, technical review, user check, code review, merge, verify, the closing note; /api/flow shows it."""
         self.tickets.create("samvision", "feature", number=56, status="INBOX", description="Comps miss sold homes")
@@ -597,8 +693,10 @@ class PipelineApi(Automation):
         self.assertEqual(self.status(), "IN_REVIEW")
         r = self.step("review", {"verdict": "APPROVE", "head": head, "session": "cr-1"}, "agent:reviewer")
         self.assertEqual(r.status_code, 409, r.text)                               # the user check comes first
+        # CC-104: a pass carries one observation per criterion and a synthetic proof file ccd opens itself.
+        proof = make_proof(self.daemon.pipeline.evidence_root, "samvision", self.key, head)
         r = self.step("user-check", {"result": "pass", "head": head, "note": "tried it", "session": "ur-1",
-                                     "criteria": ["c1=pass"]}, "agent:user-reviewer")
+                                     "criteria": seen_marks(["c1"]), "proof": proof}, "agent:user-reviewer")
         self.assertEqual(r.json()["flow"]["stage"], "codeReview", r.text)
         flow = self.get("/api/flow").json()["projects"]
         sv = next(p for p in flow if p["key"] == "samvision")
@@ -688,6 +786,21 @@ class PipelineApi(Automation):
                 r = self.step("review", {"verdict": "APPROVE", "head": b, "session": "review-2"}, "agent:reviewer")
                 self.assertEqual((r.status_code, r.json()["status"]), (200, "READY_TO_MERGE"), r.text)
 
+    def test_a_stale_poll_of_a_reworked_ticket_does_not_reach_review(self):
+        # CC-112 c2: the ordering check runs before the move to review, so a response fetched before the one already
+        # applied cannot send a reworked ticket back to review on its own.
+        a, b = "94" * 20, "95" * 20
+        self.to_review_at(a)
+        self.step("review", {"verdict": "REQUEST_CHANGES", "head": a, "session": "review-1"}, "agent:reviewer")
+        self.step("rework", {"reason": "fix the findings"}, "agent:coordinator")
+        self.assertEqual(self.status(), "IN_PROGRESS")
+        self.at_head(b)
+        with mock.patch("ccd.daemon._now", return_value=1.0):     # fetched long before the poll applied above
+            self.poll()
+        self.assertEqual(self.status(), "IN_PROGRESS")
+        self.poll()                                               # a current response moves it as before
+        self.assertEqual(self.status(), "IN_REVIEW")
+
     def test_rework_from_blocked_is_not_undone_by_the_next_poll(self):
         a = "94" * 20
         self.to_review_at(a)
@@ -735,6 +848,76 @@ class PipelineApi(Automation):
             self.poll()
             self.assertEqual(self.status(), "IN_PROGRESS")
 
+    def blocked_rework_at(self, a, b):
+        """CC-164: reviewed at a, BLOCKED, the fix b pushed and polled while blocked, then the lead's rework: ccd
+        records b as already seen, so no poll alone returns the ticket to review."""
+        self.to_review_at(a)
+        self.step("review", {"verdict": "REQUEST_CHANGES", "head": a, "session": "review-1"}, "agent:reviewer")
+        self.step("block", {"reason": "waiting on a decision"})
+        self.at_head(b)
+        self.poll()
+        r = self.step("rework", {"reason": "fix it"})
+        self.assertEqual(r.json()["status"], "IN_PROGRESS", r.text)
+        for _ in range(2):
+            self.poll()
+            self.assertEqual(self.status(), "IN_PROGRESS")
+
+    def handoff(self, head):
+        return self.step("handoff", {"done": "fix pushed", "next": "review", "head": head}, "agent:implementer")
+
+    def test_a_handoff_at_the_pr_head_returns_a_reworked_ticket_to_review(self):
+        a, b = "94" * 20, "95" * 20
+        self.blocked_rework_at(a, b)
+        self.assertEqual(self.handoff(b).status_code, 200)
+        self.poll()
+        self.assertEqual(self.status(), "IN_REVIEW")
+        self.assertIn(b[:7], self.tickets.last_status_event(self.key)["trigger"])
+        r = self.step("review", {"verdict": "REQUEST_CHANGES", "head": b, "session": "review-2"}, "agent:reviewer")
+        self.assertEqual(r.status_code, 200, r.text)               # c2: the board takes a review at that head
+        self.step("rework", {"reason": "again"})
+        self.assertEqual(self.status(), "IN_PROGRESS")
+
+    def test_a_stale_handoff_head_does_not_move_a_reworked_ticket(self):
+        a, b = "94" * 20, "95" * 20
+        self.blocked_rework_at(a, b)
+        for stale in (a, "96" * 20):
+            self.assertEqual(self.handoff(stale).status_code, 200)
+            self.poll()
+            self.assertEqual(self.status(), "IN_PROGRESS")
+        self.handoff(b)                                             # the latest handoff counts
+        self.poll()
+        self.assertEqual(self.status(), "IN_REVIEW")
+
+    def test_a_handoff_before_the_rework_does_not_count(self):
+        a, b = "94" * 20, "95" * 20
+        self.to_review_at(a)
+        self.step("review", {"verdict": "REQUEST_CHANGES", "head": a, "session": "review-1"}, "agent:reviewer")
+        self.step("block", {"reason": "waiting on a decision"})
+        self.at_head(b)
+        self.poll()
+        self.handoff(b)
+        self.step("rework", {"reason": "fix it"})
+        for _ in range(2):
+            self.poll()
+            self.assertEqual(self.status(), "IN_PROGRESS")
+
+    def test_a_handoff_head_must_be_the_full_lowercase_sha_and_a_bad_one_writes_nothing(self):
+        self.to_review_at("94" * 20)
+        work = lambda: self.get(f"/api/tasks/{self.key}/work").json()
+        before = work()["handoff"]
+        for bad in ("abc1234", "G" * 40, "AB" * 20, 7):
+            r = self.handoff(bad)
+            self.assertEqual(r.status_code, 400, (bad, r.text))
+        self.assertEqual(work()["handoff"], before)
+        r = self.step("handoff", {"head": "94" * 20}, "agent:implementer")
+        self.assertEqual(r.status_code, 400, r.text)                # a head alone is not a handoff
+        self.assertEqual(self.handoff("94" * 20).status_code, 200)
+        data = self.tickets.db.execute(
+            "SELECT e.data FROM ticket_events e JOIN tickets t ON t.id=e.ticket_id WHERE t.key=? AND e.kind="
+            "'pipeline.handoff' ORDER BY e.id DESC LIMIT 1", (self.key,)).fetchone()[0]
+        self.assertEqual(json.loads(data), {"head": "94" * 20})
+        self.assertEqual(work()["handoff"]["head"], "94" * 20)
+
     def test_a_replacement_pr_returns_a_reworked_ticket_to_review(self):
         a = "94" * 20
         self.to_review_at(a)
@@ -780,6 +963,20 @@ class PipelineApi(Automation):
         self.assertEqual(self.step("confirm", {"gate": "plan"}, "agent:coordinator", dev).status_code, 403)  # not Jay
         r = self.step("confirm", {"gate": "plan"}, "jay", dev)
         self.assertEqual((r.status_code, r.json()["status"]), (200, "READY_TO_IMPLEMENT"))
+
+    def test_samvision_and_mfe_plan_approvals_stay_on_the_original_ticket(self):
+        headers = dict(JSON, **self.unlock())
+        for project in ("samvision", "mfe"):
+            t, _ = self.tickets.create(project, "Test decision", needs_jay=True)
+            key = t["key"]
+            self.daemon.pipeline.plan(key, {"summary": "Decision", "risk": "high"}, "agent:planner")
+            path = f"/api/tasks/{key}/work/confirm"
+            self.assertEqual(self.post(path, {"gate": "plan"}).status_code, 403)
+            r = self.post(path, {"gate": "plan"}, headers=headers)
+            self.assertEqual(r.status_code, 200, r.text)
+            work = self.daemon.task_work(key)
+            self.assertEqual((work["key"], work["gate"], work["planState"]), (key, None, "accepted"))
+
 
     def test_review_refuses_a_ticket_with_several_open_prs(self):
         self.ticket("IN_REVIEW")
@@ -829,7 +1026,9 @@ class PipelineApi(Automation):
         self.assertEqual((w["gate"], w["planState"], w["status"]), ("plan", "proposed", "RESEARCHING"))
 
     def test_a_fix_pr_after_a_failed_verification_needs_review_and_merge_again(self):
-        merged_94 = self.MERGED_94
+        # CC-117: the merged nodes carry their head and Jay OKs each merge, as in the real flow (samvision is
+        # `merge: owner`), so the zero-flag assertion below keeps testing the same thing. MERGED_94 is shared, so copy it.
+        merged_94 = [dict(m, headRefOid="94" * 20) for m in self.MERGED_94]
         self.ticket("INBOX")
         self.step("plan", {"plan": {"summary": "the feature"}}, "agent:planner")
         self.step("start", {"branch": "SV-056-feature", "worktree": "/srv/server/worktrees/sv/SV-056"})
@@ -837,10 +1036,13 @@ class PipelineApi(Automation):
         self.gh.data["samvision"]["prs"] = [dict(pr(94, "SV-056: the feature"), headRefName="SV-056-feature", headRefOid=head)]
         self.poll()
         self.step("review", {"verdict": "APPROVE", "head": head, "session": "review-1"}, "agent:reviewer")
+        self.daemon.pipeline.confirm("SV-056", "merge", "jay")
         self.gh.data["samvision"]["prs"] = []
         self.gh.data["samvision"]["merged"] = merged_94
         self.poll()
         self.assertEqual(self.tickets.get("SV-056")["status"], "VERIFYING")
+        w = self.get("/api/tasks/SV-056/work").json()                    # CC-117 T15: the poll passes the head through
+        self.assertEqual((w["merge"]["head"], w["merge"]["allowedBy"]), (head, "jay:ui"))
         self.assertEqual(self.step("verify", {"result": "fail", "evidence": "health 500"}, "agent:verifier").json()["status"],
                          "BLOCKED")
         r = self.step("rework", {"reason": "fix the 500"})
@@ -857,10 +1059,11 @@ class PipelineApi(Automation):
         # #97 is approved at its head, then merged: VERIFYING once, the merge record is #97
         self.assertEqual(self.step("review", {"verdict": "APPROVE", "head": head97, "session": "review-2"},
                                    "agent:reviewer").json()["status"], "READY_TO_MERGE")
+        self.daemon.pipeline.confirm("SV-056", "merge", "jay")
         self.gh.data["samvision"]["prs"] = []
         self.gh.data["samvision"]["merged"] = [{"number": 97, "title": "SV-056: fix the 500", "url": "u",
                                                 "baseRefName": "main", "mergedAt": "2026-10-05T00:00:00Z",
-                                                "mergeCommit": {"oid": "e" * 40}}] + merged_94
+                                                "mergeCommit": {"oid": "e" * 40}, "headRefOid": head97}] + merged_94
         for _ in range(2):
             self.poll()
             w = self.get("/api/tasks/SV-056/work").json()
@@ -869,6 +1072,189 @@ class PipelineApi(Automation):
         unreviewed = [e for e in self.get("/api/activity?limit=200").json()["events"] if e["kind"] == "task.pipeline"
                       and e["data"].get("kind") == "pipeline.unreviewed_merge"]
         self.assertEqual(unreviewed, [])
+
+    def test_t3_a_linked_pr_merged_at_a_head_jay_ok_d_for_another_pr_is_nobody(self):
+        """CC-117 T3: two linked PRs share one head. Jay OK'd #94 at that head; #95 merges at it. His OK names #94, so
+        the merge of #95 is `nobody` and flagged (an OK for one PR must not pass for another at the same head)."""
+        self.ticket("INBOX")
+        self.step("plan", {"plan": {"summary": "the feature"}}, "agent:planner")
+        self.step("start", {"branch": "SV-056-feature", "worktree": "/srv/server/worktrees/sv/SV-056"})
+        head = "94" * 20
+        a = dict(pr(94, "SV-056: the feature"), headRefName="SV-056-feature", headRefOid=head)
+        b = dict(pr(95, "SV-056: the feature, again"), headRefName="SV-056-feature-b", headRefOid=head)
+        self.gh.data["samvision"]["prs"] = [a]
+        self.poll()
+        r = self.step("review", {"verdict": "APPROVE", "head": head, "session": "review-1"}, "agent:reviewer")
+        self.assertEqual(r.json()["status"], "READY_TO_MERGE", r.text)
+        self.daemon.pipeline.confirm("SV-056", "merge", "jay")
+        self.gh.data["samvision"]["prs"] = [a, b]                      # #95 is opened at the same head and links by key
+        self.poll()
+        other = "JayDalool/SamVisionAI#95"
+        self.gh.data["samvision"]["prs"] = [a]
+        self.gh.data["samvision"]["merged"] = [{"number": 95, "title": "SV-056: merged", "url": "u",
+                                                "baseRefName": "main", "mergedAt": "2026-10-03T00:00:00Z",
+                                                "mergeCommit": {"oid": "f" * 40}, "headRefOid": head}]
+        self.poll()
+        w = self.get("/api/tasks/SV-056/work").json()
+        self.assertEqual((w["status"], w["merge"]["pr"]), ("VERIFYING", other))
+        self.assertEqual((w["merge"]["allowedBy"], w["merge"]["reviewed"], w["merge"]["head"]), ("nobody", False, head))
+        # #94 never merged, so there is no reviewed anchor; the unreviewed merge of #95 must not become one (CC-075).
+        self.assertIsNone(w["merge"]["reviewedPr"])
+        flagged = [e for e in self.get("/api/activity?limit=200").json()["events"] if e["kind"] == "task.pipeline"
+                   and e["data"].get("kind") == "pipeline.unreviewed_merge"]
+        self.assertEqual(len(flagged), 1, flagged)
+        self.assertEqual(flagged[0]["severity"], "action")
+
+    def _same_head_second_pr(self):
+        """CC-152: PR #94 is approved at a head and Jay OK'd it; #94 is replaced by #95 at the same head."""
+        self.ticket("INBOX")
+        self.step("plan", {"plan": {"summary": "the feature"}}, "agent:planner")
+        self.step("start", {"branch": "SV-056-feature", "worktree": "/srv/server/worktrees/sv/SV-056"})
+        head = "94" * 20
+        a = dict(pr(94, "SV-056: the feature"), headRefName="SV-056-feature", headRefOid=head)
+        b = dict(pr(95, "SV-056: the feature, again"), headRefName="SV-056-feature-b", headRefOid=head)
+        self.gh.data["samvision"]["prs"] = [a]
+        self.poll()
+        r = self.step("review", {"verdict": "APPROVE", "head": head, "session": "review-1"}, "agent:reviewer")
+        self.assertEqual(r.json()["status"], "READY_TO_MERGE", r.text)
+        self.daemon.pipeline.confirm("SV-056", "merge", "jay")
+        self.gh.data["samvision"]["prs"] = [b]
+        self.poll()
+        return head, a, b
+
+    def test_cc152_c1_a_fresh_approval_of_another_pr_at_the_same_head_opens_a_new_merge_gate(self):
+        head, a, b = self._same_head_second_pr()
+        r = self.step("review", {"verdict": "APPROVE", "head": head, "session": "review-2"}, "agent:reviewer")
+        self.assertEqual(r.status_code, 200, r.text)
+        w = self.get("/api/tasks/SV-056/work").json()
+        self.assertEqual(w["status"], "READY_TO_MERGE")
+        self.assertEqual(w["gate"], "merge")
+        self.assertNotIn(f"merge:{head}", w["confirmed"])
+        mine = [n for n in self.get("/api/state").json()["needs"] if n.get("ref") == "SV-056"]
+        self.assertEqual([n["kind"] for n in mine], ["gate"])
+
+    def test_cc152_c2_an_approval_of_the_same_pr_at_the_same_head_keeps_jays_ok(self):
+        self.ticket("INBOX")
+        self.step("plan", {"plan": {"summary": "the feature"}}, "agent:planner")
+        self.step("start", {"branch": "SV-056-feature", "worktree": "/srv/server/worktrees/sv/SV-056"})
+        head = "94" * 20
+        a = dict(pr(94, "SV-056: the feature"), headRefName="SV-056-feature", headRefOid=head)
+        self.gh.data["samvision"]["prs"] = [a]
+        self.poll()
+        self.step("review", {"verdict": "APPROVE", "head": head, "session": "review-1"}, "agent:reviewer")
+        self.daemon.pipeline.confirm("SV-056", "merge", "jay")
+        before = self.get("/api/tasks/SV-056/work").json()
+        r = self.step("review", {"verdict": "APPROVE", "head": head, "session": "review-2"}, "agent:reviewer")
+        self.assertEqual(r.status_code, 200, r.text)
+        w = self.get("/api/tasks/SV-056/work").json()
+        self.assertIn(f"merge:{head}", w["confirmed"])
+        self.assertEqual((w["status"], w["gate"]), (before["status"], before["gate"]))
+
+    def test_cc152_c3_after_jay_confirms_the_new_gate_the_merge_is_allowed_by_jay_and_not_flagged(self):
+        head, a, b = self._same_head_second_pr()
+        self.step("review", {"verdict": "APPROVE", "head": head, "session": "review-2"}, "agent:reviewer")
+        self.daemon.pipeline.confirm("SV-056", "merge", "jay")
+        self.gh.data["samvision"]["prs"] = []
+        self.gh.data["samvision"]["merged"] = [{"number": 95, "title": "SV-056: merged", "url": "u",
+                                                "baseRefName": "main", "mergedAt": "2026-10-03T00:00:00Z",
+                                                "mergeCommit": {"oid": "f" * 40}, "headRefOid": head}]
+        self.poll()
+        w = self.get("/api/tasks/SV-056/work").json()
+        self.assertEqual((w["status"], w["merge"]["pr"]), ("VERIFYING", "JayDalool/SamVisionAI#95"))
+        self.assertEqual((w["merge"]["allowedBy"], w["merge"]["reviewed"]), ("jay:ui", True))
+        flagged = [e for e in self.get("/api/activity?limit=200").json()["events"] if e["kind"] == "task.pipeline"
+                   and e["data"].get("kind") == "pipeline.unreviewed_merge"]
+        self.assertEqual(flagged, [])
+
+    def test_cc152_c4_a_replacement_pr_at_another_head_and_back_never_inherits_the_old_ok(self):
+        """CC-152 review: A at H1 is approved and Jay OK'd it; B replaces A at H2; C replaces B at H1. The OK given to
+        A must not reach C, and B returning to H1 must not pass either."""
+        self.ticket("INBOX")
+        self.step("plan", {"plan": {"summary": "the feature"}}, "agent:planner")
+        self.step("start", {"branch": "SV-056-feature", "worktree": "/srv/server/worktrees/sv/SV-056"})
+        h1, h2 = "94" * 20, "95" * 20
+        a = dict(pr(94, "SV-056: the feature"), headRefName="SV-056-feature", headRefOid=h1)
+        b = dict(pr(95, "SV-056: again"), headRefName="SV-056-feature-b", headRefOid=h2)
+        c = dict(pr(96, "SV-056: and again"), headRefName="SV-056-feature-c", headRefOid=h1)
+        self.gh.data["samvision"]["prs"] = [a]
+        self.poll()
+        self.step("review", {"verdict": "APPROVE", "head": h1, "session": "review-1"}, "agent:reviewer")
+        self.daemon.pipeline.confirm("SV-056", "merge", "jay")
+        self.gh.data["samvision"]["prs"] = [b]
+        self.poll()
+        self.step("review", {"verdict": "APPROVE", "head": h2, "session": "review-2"}, "agent:reviewer")
+        self.gh.data["samvision"]["prs"] = [c]
+        self.poll()
+        r = self.step("review", {"verdict": "APPROVE", "head": h1, "session": "review-3"}, "agent:reviewer")
+        self.assertEqual(r.status_code, 200, r.text)
+        w = self.get("/api/tasks/SV-056/work").json()
+        self.assertNotIn(f"merge:{h1}", w["confirmed"])
+        self.assertEqual((w["status"], w["gate"]), ("READY_TO_MERGE", "merge"))
+        # B (same ticket, new PR) back at H1 after a review at H2 is a change of head too: no inherited OK.
+        self.daemon.pipeline.confirm("SV-056", "merge", "jay")
+        self.gh.data["samvision"]["prs"] = [b]
+        self.poll()
+        self.step("review", {"verdict": "APPROVE", "head": h2, "session": "review-4"}, "agent:reviewer")
+        self.gh.data["samvision"]["prs"] = [dict(b, headRefOid=h1)]
+        self.poll()
+        self.step("review", {"verdict": "APPROVE", "head": h1, "session": "review-5"}, "agent:reviewer")
+        w = self.get("/api/tasks/SV-056/work").json()
+        self.assertNotIn(f"merge:{h1}", w["confirmed"])
+        self.assertEqual(w["gate"], "merge")
+
+    def test_cc152_c5_a_replacement_pr_with_red_ci_holds_no_pending_merge_gate(self):
+        """CC-152 review: the gate opened for A must not stay on B when B's CI is red."""
+        self.ticket("INBOX")
+        self.step("plan", {"plan": {"summary": "the feature"}}, "agent:planner")
+        self.step("start", {"branch": "SV-056-feature", "worktree": "/srv/server/worktrees/sv/SV-056"})
+        head = "94" * 20
+        a = dict(pr(94, "SV-056: the feature"), headRefName="SV-056-feature", headRefOid=head)
+        b = dict(pr(95, "SV-056: again", ci="FAILURE"), headRefName="SV-056-feature-b", headRefOid=head)
+        self.gh.data["samvision"]["prs"] = [a]
+        self.poll()
+        r = self.step("review", {"verdict": "APPROVE", "head": head, "session": "review-1"}, "agent:reviewer")
+        self.assertEqual(r.json()["status"], "READY_TO_MERGE", r.text)
+        self.assertEqual(self.get("/api/tasks/SV-056/work").json()["gate"], "merge")
+        self.gh.data["samvision"]["prs"] = [b]
+        self.poll()
+        r = self.step("review", {"verdict": "APPROVE", "head": head, "session": "review-2"}, "agent:reviewer")
+        self.assertEqual(r.status_code, 200, r.text)
+        w = self.get("/api/tasks/SV-056/work").json()
+        self.assertEqual(w["status"], "IN_REVIEW")
+        self.assertIsNone(w["gate"])
+
+    def test_a_merge_node_whose_merge_commit_is_not_an_object_still_records_who_allowed_it(self):
+        """CC-117: a merged node whose mergeCommit is a string, not an object, must not raise after the ticket moved to
+        VERIFYING (that left the merge with no allowedBy record): the merge is recorded, with no commit id."""
+        self.ticket("INBOX")
+        self.step("plan", {"plan": {"summary": "the feature"}}, "agent:planner")
+        self.step("start", {"branch": "SV-056-feature", "worktree": "/srv/server/worktrees/sv/SV-056"})
+        head = "94" * 20
+        a = dict(pr(94, "SV-056: the feature"), headRefName="SV-056-feature", headRefOid=head)
+        b = dict(pr(95, "SV-056: the feature, again"), headRefName="SV-056-feature-b", headRefOid=head)
+        self.gh.data["samvision"]["prs"] = [a]
+        self.poll()
+        r = self.step("review", {"verdict": "APPROVE", "head": head, "session": "review-1"}, "agent:reviewer")
+        self.assertEqual(r.json()["status"], "READY_TO_MERGE", r.text)
+        self.daemon.pipeline.confirm("SV-056", "merge", "jay")
+        self.gh.data["samvision"]["prs"] = [a, b]                      # #95 is opened at the same head and links by key
+        self.poll()
+        other = "JayDalool/SamVisionAI#95"
+        self.gh.data["samvision"]["prs"] = [a]
+        self.gh.data["samvision"]["merged"] = [{"number": 95, "title": "SV-056: merged", "url": "u",
+                                                "baseRefName": "main", "mergedAt": "2026-10-03T00:00:00Z",
+                                                "mergeCommit": "not-an-object", "headRefOid": head}]
+        self.poll()
+        w = self.get("/api/tasks/SV-056/work").json()
+        self.assertEqual((w["status"], w["merge"]["pr"]), ("VERIFYING", other))
+        self.assertEqual((w["merge"]["allowedBy"], w["merge"]["reviewed"], w["merge"]["head"]), ("nobody", False, head))
+        self.assertIsNone(w["merge"]["sha"])
+        # #94 never merged, so there is no reviewed anchor; the unreviewed merge of #95 must not become one (CC-075).
+        self.assertIsNone(w["merge"]["reviewedPr"])
+        flagged = [e for e in self.get("/api/activity?limit=200").json()["events"] if e["kind"] == "task.pipeline"
+                   and e["data"].get("kind") == "pipeline.unreviewed_merge"]
+        self.assertEqual(len(flagged), 1, flagged)
+        self.assertEqual(flagged[0]["severity"], "action")
 
     def test_stack_and_unknown_target_cannot_advance_a_linked_ticket(self):
         self.ticket("INBOX")
@@ -1127,8 +1513,28 @@ class PinnedPr(Automation):
         self.tickets.create(project, f"feature {number}", number=number, status="INBOX", description="Comps miss sold homes")
         self.step("intake", {"size": size, "criteria": ["Five comps show"], "priority": "HIGH"})
         self.step("role", {"role": "planner", "session": f"inv-{number}"}, "agent:planner")
-        self.step("plan", {"plan": {"summary": "the feature"}, "session": f"inv-{number}"}, "agent:planner")
-        r = self.step("plan-review", {"verdict": "APPROVE", "note": "ok", "session": f"tr-{number}"}, "agent:tech-reviewer")
+        # CC-082: Command Center has approval tiers; with no tier an APPROVE is Tier 2 and waits for Jay, so these
+        # lanes (which test PR pinning, not the plan gate) record a Tier 1 on a plan that names a plain, ordinary path.
+        tiered = bool(registry.pipeline_of(project).get("plan_tiers"))
+        # CC-082: ccd reads the project's folders from its git checkout at review time. A test must not depend on this
+        # machine's checkout (CI has none, so every Tier 1 was refused and the lane never reached Build), so say which
+        # folders exist.
+        if tiered:
+            patcher = mock.patch.object(pipeline, "_folders_in_tree", lambda project, folders: set(folders))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+            # CI's checkout has no refs/remotes/origin/HEAD, so the real symlink check reads "could not be read" and
+            # refuses every Tier 1 (CC-082 CI, bbf4333). Say no entry is a symlink here; the check itself stays
+            # fail-closed in production, and its own tests use a real repo.
+            patcher = mock.patch.object(pipeline, "_not_plain_files", lambda project, entries: set())
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.step("plan", {"plan": {"summary": "the feature", **({"affected": ["server/tests/test_x.py"]} if tiered else {})},
+                           "session": f"inv-{number}"}, "agent:planner")
+        review = {"verdict": "APPROVE", "note": "ok", "session": f"tr-{number}"}
+        if tiered:
+            review.update(tier=1, tierReason="a test-only change")
+        r = self.step("plan-review", review, "agent:tech-reviewer")
         self.assertEqual(r.json()["status"], "READY_TO_IMPLEMENT", r.text)
         return self.key
 
@@ -1184,8 +1590,11 @@ class PinnedPr(Automation):
         return self.get(f"/api/tasks/{key or self.key}/work").json()
 
     def user_pass(self, head, key=None):
+        """A pass as CC-104 wants it: one observation per criterion and a synthetic proof file ccd opens itself."""
+        t = self.daemon.pipeline.ts.get(key or self.key)
+        proof = make_proof(self.daemon.pipeline.evidence_root, t["project"], t["key"], head)
         return self.step("user-check", {"result": "pass", "head": head, "note": "tried it", "session": "ur-1",
-                                        "criteria": ["c1=pass"]}, "agent:user-reviewer", key)
+                                        "criteria": seen_marks(["c1"]), "proof": proof}, "agent:user-reviewer", key)
 
     def approve(self, head, key=None):
         return self.step("review", {"verdict": "APPROVE", "head": head, "session": "cr-1"}, "agent:reviewer", key)
@@ -1312,6 +1721,25 @@ class PinnedPr(Automation):
         self.assertEqual(self.events("pipeline.linked", "GZ-001"), [])
         self.tickets.update(self.key, {"status": "IN_REVIEW"}, "jay")
         self.assertEqual(self.pin("JayDalool/SamVisionAI#250").status_code, 409)   # only before review
+
+    def test_parent_goes_through_the_daemon_lead_only_and_refuses_a_paused_project(self):
+        """CC-169: the parent op over the daemon route: the lead succeeds, another seat gets 403, and a paused
+        project is refused (409) like link, with nothing written."""
+        self.lane()
+        self.tickets.create("samvision", "the parent", number=90, status="INBOX")
+        r = self.step("parent", {"parent": "SV-090"}, "agent:implementer")
+        self.assertEqual(r.status_code, 403, r.text)
+        self.assertIsNone(self.tickets.get(self.key)["parent"])
+        r = self.step("parent", {"parent": "SV-090"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self.tickets.get(self.key)["parent"], "SV-090")
+        self.tickets.create("gauzemate", "paused child", number=1, status="INBOX")
+        self.tickets.create("gauzemate", "paused parent", number=2, status="INBOX")
+        r = self.step("parent", {"parent": "GZ-002"}, key="GZ-001", actor="jay")
+        self.assertEqual(r.status_code, 409, r.text)
+        self.assertIn("paused", r.text)
+        self.assertIsNone(self.tickets.get("GZ-001")["parent"])
+        self.assertEqual(self.events("pipeline.parent", "GZ-001"), [])
 
     def test_P2_a_plain_row_in_another_case_does_not_break_the_pin_or_double_the_row(self):
         self.lane()
@@ -1449,6 +1877,26 @@ class PinnedPr(Automation):
         self.sv_merged(249, head=self.H1)
         self.assertEqual(self.status(), "VERIFYING")
 
+    def test_a_pin_only_repos_stale_poll_moves_nothing_and_its_own_fresh_poll_moves_with_projects_failing(self):
+        # CC-112 c2: the pin-only loop orders by its own repo entry's asOf, not by a project's poll left over in `g`.
+        self.lane(7, "commandcenter")
+        self.pin(self.JD)
+        self.step("start", {"branch": "fix-thing", "worktree": "/srv/server/worktrees/x/CC-007"})
+        self.jd(opened=[(10, "fix-thing", self.H1)])
+        self.assertEqual(self.status("CC-007"), "IN_REVIEW")
+        self.step("review", {"verdict": "REQUEST_CHANGES", "head": self.H1, "session": "review-1"}, "agent:reviewer",
+                  "CC-007")
+        self.assertEqual(self.step("rework", {"reason": "fix"}, key="CC-007").json()["status"], "IN_PROGRESS")
+        with mock.patch("ccd.daemon._now", return_value=self.daemon.started + 1e-6):    # fetched before the first poll
+            self.jd(opened=[(10, "fix-thing", self.H2)])
+        self.assertEqual(self.status("CC-007"), "IN_PROGRESS")
+        inner = self.daemon.github_fn
+        projects = {p["key"] for p in self.daemon.cfg["projects"]}
+        self.daemon.github_fn = lambda project: ({"issues": {"error": "boom"}} if project["key"] in projects
+                                                 else inner(project))
+        self.jd(opened=[(10, "fix-thing", self.H2)])
+        self.assertEqual(self.status("CC-007"), "IN_REVIEW")
+
     def test_a_jay_dev_poll_stored_before_this_process_started_moves_nothing(self):
         self.lane(7, "commandcenter")
         self.pin(self.JD)
@@ -1518,6 +1966,18 @@ class PinnedPr(Automation):
         self.sv_merged(249, head=self.H1)
         self.assertEqual(len(self.events("pipeline.merged")), 1)
         self.assertEqual(self.status(), "IN_REVIEW")
+
+    def test_a_pinned_merge_whose_merge_commit_is_not_an_object_is_still_recorded(self):
+        """CC-117: the own-repo pinned place of the poll read mergeCommit with .get; a non-object raised and the merge
+        was never recorded."""
+        self.started(87)
+        self.sv_open((249, self.NATIVE, self.H1, "SV-118 x"))
+        self.user_pass(self.H1)
+        self.assertEqual(self.approve(self.H1).json()["status"], "READY_TO_MERGE")
+        self.sv_merged(249, head=self.H1, mergeCommit="not-an-object")
+        self.assertEqual(self.status(), "VERIFYING")
+        w = self.work()
+        self.assertEqual((w["merge"]["pr"], w["merge"]["sha"], w["merge"]["head"]), (self.SV, None, self.H1))
 
     def test_a_pinned_ticket_takes_no_stacked_link_and_its_pin_is_not_held_to_the_delivery_branch(self):
         # CC-076 meets CC-071: a key-led PR merged into a feature branch is related work for an unpinned ticket
@@ -1625,6 +2085,22 @@ class PinnedPr(Automation):
         self.sv_open((300, "SV-087-follow-up", self.H2, "SV-087: follow-up"))
         self.assertEqual(self.status(), "IN_REVIEW")
 
+    def test_a_handoff_at_the_pinned_prs_head_returns_a_reworked_pinned_ticket_to_review(self):
+        # CC-164: the pinned poll path (_pin_open) takes the same handoff head as the key-led one.
+        self.started(87)
+        self.sv_open((249, self.NATIVE, self.H1, "SV-118 x"))
+        self.assertEqual(self.status(), "IN_REVIEW")
+        self.step("review", {"verdict": "REQUEST_CHANGES", "head": self.H1, "session": "review-1"}, "agent:reviewer")
+        self.step("block", {"reason": "waiting on a decision"})
+        self.sv_open((249, self.NATIVE, self.H2, "SV-118 x"))
+        self.assertEqual(self.step("rework", {"reason": "fix it"}).json()["status"], "IN_PROGRESS")
+        self.sv_open((249, self.NATIVE, self.H2, "SV-118 x"))
+        self.assertEqual(self.status(), "IN_PROGRESS")
+        r = self.step("handoff", {"done": "fix pushed", "head": self.H2}, "agent:implementer")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.sv_open((249, self.NATIVE, self.H2, "SV-118 x"))
+        self.assertEqual(self.status(), "IN_REVIEW")
+
     def test_the_pin_matches_the_polled_slug_in_any_case(self):
         self.started(87)
         self.gh.data["samvision"]["prs"] = [dict(pr(249, "SV-118 x"), headRefName=self.NATIVE, headRefOid=self.H1)]
@@ -1672,6 +2148,20 @@ class PinnedPr(Automation):
         self.assertEqual(self.work()["merge"]["pr"], self.JD)
         kinds = [e["data"].get("kind") for e in self.get("/api/activity?limit=200").json()["events"] if e["kind"] == "task.pipeline"]
         self.assertIn("pipeline.merged", kinds)                                  # announced like any merge
+
+    def test_a_jay_dev_pinned_merge_whose_merge_commit_is_not_an_object_is_still_recorded(self):
+        """CC-117: the jay-dev (pin-only repository) place of the poll had the same direct mergeCommit read."""
+        self.lane(7, "commandcenter")
+        self.assertEqual(self.pin(self.JD).status_code, 200)
+        self.step("start", {"branch": "fix-thing", "worktree": "/srv/server/worktrees/x/CC-007"})
+        self.jd(opened=[(10, "fix-thing", self.H1)])
+        self.assertEqual(self.user_pass(self.H1).status_code, 200)
+        self.assertEqual(self.approve(self.H1).json()["status"], "READY_TO_MERGE")
+        self.jd(merged=[{"number": 10, "title": "jay-dev change", "url": "u", "mergedAt": "x", "headRefOid": self.H1,
+                         "mergeCommit": "not-an-object"}])
+        self.assertEqual(self.status(), "VERIFYING")
+        w = self.work()
+        self.assertEqual((w["merge"]["pr"], w["merge"]["sha"], w["merge"]["head"]), (self.JD, None, self.H1))
 
     def test_an_approved_own_repo_pin_is_merge_ready_with_its_full_ref(self):
         self.cc_polled()

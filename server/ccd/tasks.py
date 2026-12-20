@@ -43,6 +43,7 @@ FLAG_LABEL = {"needs_jay": "needs:jay", "needs_legal": "needs:legal", "needs_ui_
               "needs_deploy": "needs:deploy"}
 RELATION_KINDS = ("blocks", "related", "duplicates")  # "blocked_by" is the inverse view of "blocks"
 LINK_PROVIDERS = ("github", "legacy", "url")
+LINK_KINDS = ("pr", "issue", "legacy_id", "commit", "url", "import_source")
 # CC-071: owner/repo#N, no leading zero on N, no "." or ".." repo, no spaces or newlines (matched with fullmatch).
 PR_REF_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9_][A-Za-z0-9._-]{0,99}#[1-9][0-9]{0,6}")
 
@@ -966,6 +967,12 @@ class TaskStore:
         return {"id": cur.lastrowid, "at": at, "actor": actor, "via": via, "jayMessageId": jay_message_id,
                 "kind": kind, "body": body}
 
+    def budget_releases(self, week):
+        # CC-086: a new release replaces the prior release on its own line, even if another line was released after it.
+        return {(r["scope"], r["key"]): r for (body,) in self.db.execute(
+            "SELECT body FROM budget_changes WHERE kind='release' AND json_extract(body, '$.week')=? ORDER BY id",
+            (week,)) for r in (json.loads(body),)}
+
     def latest_budget_change(self, kind="settings"):
         r = self.db.execute("SELECT id, at, actor, via, jay_message_id, kind, body FROM budget_changes "
                             "WHERE kind = ? ORDER BY id DESC LIMIT 1", (kind,)).fetchone()
@@ -1212,6 +1219,15 @@ class TaskStore:
             "ORDER BY id", (tid,))]
         pr = next((l for l in reversed(t["links"]) if l["kind"] == "pr"), None)
         t["prNumber"], t["prUrl"] = (pr["number"], pr["url"]) if pr else (None, None)
+        # CC-112: ccd's stored read of the PR's changed files (pipeline._surface_store), so pipeline.policy(ticket)
+        # gives every caller, merge_policy included, the same route. None before any poll has read the PR.
+        t["userSurface"] = None
+        if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ticket_flow'").fetchone():
+            r = self.db.execute("SELECT rounds FROM ticket_flow WHERE ticket_id=?", (tid,)).fetchone()
+            try:
+                t["userSurface"] = (json.loads(r[0]) if r and r[0] else {}).get("surface")
+            except (ValueError, AttributeError):
+                t["userSurface"] = None
         rel = {"blocks": [], "blocked_by": [], "related": [], "duplicates": [], "duplicated_by": []}
         for s, d, kind, k_s, k_d, t_s, t_d, st_s, st_d in self.db.execute(
                 "SELECT r.src_id, r.dst_id, r.kind, a.key, b.key, a.title, b.title, a.status, b.status "
@@ -1418,6 +1434,28 @@ class TaskStore:
             raise
         self.last_change = at
         return self.get(key), changes
+
+    def create_requested(self, project, title, description, actor, conv, mid):
+        """Create one inbox ticket for a request, with its provenance in the same write transaction."""
+        ref = f"{conv}:{mid}"
+        last_change = self.last_change
+        try:
+            # BEGIN IMMEDIATE makes the lookup and link atomic even for separate TaskStore connections.
+            with self.batch():
+                existing = self.ticket_by_link("messages", "request", ref)
+                if existing:
+                    raise TaskError(409, f"This message already has ticket {existing}.")
+                ticket, _ = self.create(project, title, actor, description=description)
+                at = _now()
+                self.db.execute("INSERT INTO ticket_links(ticket_id, provider, kind, ref, created_at, created_by) "
+                                "VALUES (?, 'messages', 'request', ?, ?, ?)", (ticket["id"], ref, at, actor))
+                self._audit(ticket["id"], actor, "linked", field="request", to=ref,
+                            data={"provider": "messages", "url": None}, at=at)
+                ticket = self.get(ticket["key"])
+        except BaseException:
+            self.last_change = last_change
+            raise
+        return ticket
 
     def update(self, key, fields, actor="jay", trigger=None):
         """Change fields. Each real change is one audit row; a no-op writes nothing."""
@@ -1688,8 +1726,8 @@ class TaskStore:
         actor = _actor(actor)
         if provider not in LINK_PROVIDERS:
             raise TaskError(400, f"provider must be one of {', '.join(LINK_PROVIDERS)}")
-        if kind not in ("pr", "issue", "legacy_id", "commit", "url", "import_source"):
-            raise TaskError(400, "kind must be pr, issue, legacy_id, commit, url or import_source")
+        if kind not in LINK_KINDS:
+            raise TaskError(400, f"kind must be one of {', '.join(LINK_KINDS)}")
         ref = _printable(str(ref or "").strip(), 300, "ref")
         if not ref:
             raise TaskError(400, "ref is required")

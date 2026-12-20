@@ -368,6 +368,9 @@ export interface Criterion {
   id: string; text: string; state: "open" | "pass" | "fail"; by: string | null; at: number | null; head: string | null;
 }
 export type PipelineStage = "PLAN" | "BUILD" | "REVIEW" | "MERGE" | "VERIFY" | "DONE";
+export interface LiveRelease {
+  sha: string; build: string; releasedAt: string; to?: string; liveNow?: boolean | null;
+}
 export type PipelineGate = "plan" | "merge" | "ui" | "deploy" | "failure";
 /** GET /api/tasks/{key}/work — the ticket's durable pipeline state (plans/TICKET-PIPELINE-V1.md). */
 export interface TicketWork {
@@ -375,7 +378,8 @@ export interface TicketWork {
   stages: { stage: PipelineStage; state: "done" | "active" | "blocked" | "todo" }[];
   plan: { summary?: string; requirements?: string[]; approach?: string; affected?: string[]; risk?: string; tests?: string[]; questions?: string[] };
   planState: "none" | "proposed" | "accepted";
-  policy: { plan: "auto" | "owner"; planReasons: string[]; merge: string; ui: boolean; deploy: boolean };
+  /** `tiers`: the project has approval tiers (CC-082: GYST and Command Center); absent from an older ccd. */
+  policy: { plan: "auto" | "owner"; planReasons: string[]; merge: string; ui: boolean; deploy: boolean; tiers?: boolean };
   gate: PipelineGate | null; gateReason: string | null; confirmed: string[];
   branch: string | null; worktree: string | null; prs: string[];
   roles: Record<string, { model: string | null; session: string | null; at: number }>;
@@ -393,6 +397,10 @@ export interface TicketWork {
   writer?: string | null;
   checkpoint?: Checkpoint | null;
   deploy?: DeployState | null;
+  /** CC-140: the first healthy Go Live build per merged ticket, newest release first (the first is the headline).
+   *  Never the deploy state: that resets on replan and rework. liveNow is null when ccd cannot tell. */
+  liveReleases?: LiveRelease[];
+  liveBuild?: string | null;
   released?: { ptys: string[]; claude: string | null; at: number } | null;
   visibleStage?: VisibleStage;
   session?: TaskSession;
@@ -402,6 +410,8 @@ export interface TicketWork {
   size?: TicketSize | null;
   requirements?: string[];
   criteria?: Criterion[];
+  /** The latest technical review; `tier` and `tierReason` only on a project with approval tiers (CC-082). */
+  planReview?: { verdict: "APPROVE" | "SEND_BACK"; tier?: 1 | 2; tierReason?: string } | null;
   flow?: TicketFlow;
   handoffs?: Handoff[];
   closing?: { note: string; by: string; at: number } | null;
@@ -764,7 +774,11 @@ export interface ReleaseWindow { weekday: number; time: string; tz: string; next
  *  noon on a release day, or the window's start when it opens before noon. A change merged by then goes out in that
  *  day's window. Once it has passed it is next week's, while `window.next` is still this week's window until that
  *  has ended. */
-export interface ReleaseState { window: ReleaseWindow; cutoff: number; projects: Record<string, { live: boolean }> }
+/** CC-128: Jay's standing auto-deploy policy, present on commandcenter only. `on` is the effective state (a record that
+ *  is not valid reads as off, and `invalid` says why); `auditId` is the signed audit row that turned it on;
+ *  `available` is false when ccd has no developer gate to sign with. */
+export interface AutoDeployState { on: boolean; auditId: number | null; invalid: string | null; reason?: "signature-mismatch" | null; available: boolean }
+export interface ReleaseState { window: ReleaseWindow; cutoff: number; projects: Record<string, { live: boolean; autoDeploy?: AutoDeployState }> }
 /** Work mode for one project (GET /api/work-mode, ccd/workmode.py), in epoch seconds. `why` is ccd's last reason for
  *  sending its idle lead nothing (or "reminded"); `next` the ticket keys a reminder would name, in its order. */
 export interface WorkModeProject {

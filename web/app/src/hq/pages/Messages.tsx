@@ -156,6 +156,7 @@ function Thread({ conv, canStart, pulse, limits, onBack, onChange }: {
   const [msgs, setMsgs] = useState<ChatMessage[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [answering, setAnswering] = useState<Answering | null>(null);
   const end = useRef<HTMLDivElement>(null);
   const load = useCallback(() => {
     app.api.chatHistory(conv.id).then((d) => { setMsgs(d.messages); setErr(null); }).catch((e) => setErr((e as Error).message));
@@ -196,13 +197,14 @@ function Thread({ conv, canStart, pulse, limits, onBack, onChange }: {
         return <Fragment key={m.id}>
           {newDay && <p className="hq-chat-day"><span>{dayLabel(m.at, Date.now() / 1000)}</span></p>}
           <Bubble m={m} who={conv.kind === "cto" ? "CTO" : `${conv.name} lead`}
-            face={m.side === "lead" && (newDay || prev?.side !== "lead") ? conv.id : null} />
+            face={m.side === "lead" && (newDay || prev?.side !== "lead") ? conv.id : null}
+            onAnswer={conv.kind === "project" ? setAnswering : undefined} />
         </Fragment>;
       })}
       <div ref={end} />
     </div>
     {notice && <p className="hq-chat-notice" role="status">{notice}</p>}
-    <Composer conv={conv} limits={limits} onSent={(m, d) => { setMsgs((x) => [...(x ?? []), m]); setNotice(DELIVERY[d]); onChange(); }} />
+    <Composer conv={conv} limits={limits} answering={answering} onCancel={() => setAnswering(null)} onSent={(m, d) => { setMsgs((x) => [...(x ?? []), m]); setNotice(DELIVERY[d]); onChange(); }} />
   </section>;
 }
 
@@ -286,12 +288,14 @@ export function dayLabel(at: number, now: number): string {
 
 /** `face`: the conversation whose lead's face goes beside this message (Childish mode, first of a run). Every one of
  *  the lead's messages keeps the same indent then, so a run lines up under its face. */
-function Bubble({ m, who, face }: { m: ChatMessage; who: string; face: string | null }) {
+function Bubble({ m, who, face, onAnswer }: { m: ChatMessage; who: string; face: string | null; onAnswer?: (a: Answering) => void }) {
   const fun = useFun();
   const mine = m.side === "jay";
   // ccd writes budget alerts itself (CC-064): no lead said it, so the row is CommandCenter's, not "<project> lead".
   const system = m.side === "lead" && m.author === "ccd";
   if (system) who = "CommandCenter";
+  // CC-092: ccd's own question message carries ref "questions:KEY"; only that row can be answered from here.
+  const askKey = system && m.ref?.startsWith("questions:") ? m.ref.slice("questions:".length) : null;
   const at = new Date(m.at * 1000);
   return <article className={cx("hq-msg", mine ? "is-me" : "is-lead", fun && !mine && "has-face")} aria-label={`${mine ? "You" : who}, ${at.toLocaleString()}`}>
     {fun && !mine && <span className="hq-msg-face">{face && <Persona lead={face} size={26} />}</span>}
@@ -299,6 +303,8 @@ function Bubble({ m, who, face }: { m: ChatMessage; who: string; face: string | 
       {system && <b className="hq-msg-from">CommandCenter</b>}
       {m.text && <p>{m.text}</p>}
       {m.files.length > 0 && <div className="hq-msg-files">{m.files.map((f) => <FileChip key={f.id} f={f} />)}</div>}
+      {askKey && onAnswer && <button type="button" className="hq-btn hq-msg-answer" aria-label={`Answer ${askKey}'s questions`}
+        onClick={() => onAnswer({ id: m.id, key: askKey })}>Answer</button>}
     </div>
     <footer><time dateTime={at.toISOString()}>{at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>
       {m.via === "slack" && <span> · from Slack</span>}
@@ -337,14 +343,23 @@ function FileChip({ f }: { f: ChatFile }) {
   </div>;
 }
 
+/** The question message Jay is replying to: its id goes out as replyTo, its ticket key names the chip. */
+interface Answering { id: number; key: string }
+
 interface Pending { key: string; name: string; size: number; progress: number; id?: string; error?: string }
 
-function Composer({ conv, limits, onSent }: { conv: ChatConversation; limits: ChatOverview["limits"]; onSent: (m: ChatMessage, d: ChatDelivery) => void }) {
+function Composer({ conv, limits, onSent, answering, onCancel }: {
+  conv: ChatConversation; limits: ChatOverview["limits"]; onSent: (m: ChatMessage, d: ChatDelivery) => void;
+  answering: Answering | null; onCancel: () => void;
+}) {
   const [text, setText] = useState("");
   const [files, setFiles] = useState<Pending[]>([]);
   const [sending, setSending] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const input = useRef<HTMLInputElement>(null);
+  const box = useRef<HTMLTextAreaElement>(null);
+  // Answer puts focus in the box so the reply can be typed at once (keyboard and phone).
+  useEffect(() => { if (answering) box.current?.focus(); }, [answering]);
   const uploading = files.some((f) => !f.id && !f.error);
   const ready = files.filter((f) => f.id);
   const canSend = !sending && !uploading && (text.trim().length > 0 || ready.length > 0) && text.length <= limits.text;
@@ -369,8 +384,8 @@ function Composer({ conv, limits, onSent }: { conv: ChatConversation; limits: Ch
   const send = () => {
     if (!canSend) return;
     setSending(true); setErr(null);
-    app.api.chatSend(conv.id, text, ready.map((f) => f.id!)).then((r) => {
-      setText(""); setFiles([]); onSent(r.message, r.delivery);
+    (answering ? app.api.chatSend(conv.id, text, ready.map((f) => f.id!), answering.id) : app.api.chatSend(conv.id, text, ready.map((f) => f.id!))).then((r) => {
+      setText(""); setFiles([]); onCancel(); onSent(r.message, r.delivery);
     }).catch((e) => setErr((e as Error).message)).finally(() => setSending(false));
   };
   const keys = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -379,6 +394,8 @@ function Composer({ conv, limits, onSent }: { conv: ChatConversation; limits: Ch
   const who = conv.kind === "cto" ? "the CTO" : `the ${conv.name} lead`;
   const tooLong = text.length > limits.text;
   return <div className="hq-chat-compose">
+    {answering && <p className="hq-chat-answering"><span>Answering <b>{answering.key}</b>'s questions</span>
+      <button type="button" className="hq-btn" onClick={() => { onCancel(); box.current?.focus(); }}>Cancel</button></p>}
     {files.length > 0 && <ul className="hq-chat-pending" aria-label="Files to send">{files.map((f) => <li key={f.key} className={cx(f.error && "is-bad")}>
       <span className="hq-ellip">{f.name}</span>
       <small>{f.error ? f.error : f.id ? fmtSize(f.size) : `${Math.round(f.progress * 100)}%`}</small>
@@ -388,7 +405,7 @@ function Composer({ conv, limits, onSent }: { conv: ChatConversation; limits: Ch
       <button type="button" className="hq-btn hq-chat-attach" aria-label="Attach an image, PDF or Markdown file" title="Attach an image, PDF or Markdown file"
         onClick={() => input.current?.click()} disabled={files.length >= limits.filesPerMessage}><Icon name="plus" size={16} /></button>
       <input ref={input} type="file" accept={ACCEPT} multiple hidden onChange={add} />
-      <textarea aria-label={`Message ${who}`} placeholder={`Message ${who}`} rows={2} value={text}
+      <textarea ref={box} aria-label={`Message ${who}`} placeholder={`Message ${who}`} rows={2} value={text}
         onChange={(e) => setText(e.target.value)} onKeyDown={keys} />
       <button type="button" className="hq-btn is-primary" onClick={send} disabled={!canSend}>{sending ? "Sending…" : "Send"}</button>
     </div>

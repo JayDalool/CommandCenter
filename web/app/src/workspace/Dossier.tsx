@@ -5,10 +5,10 @@ import { useEffect, useMemo, useState } from "react";
 import { app } from "../store/app";
 import { useSelector } from "../lib/store";
 import { href } from "../lib/router";
-import type { TaskRecord, TicketDetail } from "../api/types";
+import type { LiveRelease, TaskRecord, TicketDetail } from "../api/types";
 import { initials, pjVar, stageOf, STAGE, type Focus } from "../lib/control";
 import { dossier, walk, STATUS_WORD } from "../tickets/dossier";
-import { useWork } from "../tickets/useWork";
+import { useWork, useWorkRefreshOnFocus } from "../tickets/useWork";
 import { QuestionsForm, AnsweredList } from "../tickets/Questions";
 import { GateCard } from "../tickets/GateCard";
 import { AttachmentsPanel } from "../components/Attachments";
@@ -18,6 +18,32 @@ type Tab = "overview" | "plan" | "questions" | "history" | "files";
 
 export function StagePill({ stage }: { stage: keyof typeof STAGE }) {
   return <span className={`stage-pill vs-${STAGE[stage].tone}`}>{STAGE[stage].short}</span>;
+}
+
+/** The UTC release time as ccd wrote it ("2026-12-11T03:18:00Z"), shown as UTC with no time-zone conversion. */
+const utc = (at: string) => at.replace("T", " ").replace(/Z$/, " UTC");
+
+/** CC-140: the deploy request (waiting, approved, result) and, apart from it, the release receipts. A receipt-only
+ *  ticket has no deploy, so nothing here says "waiting for you"; the headline is the newest release. */
+export function DeploymentSection({ work }: { work: { deploy?: { env: string; approvedAt: number | null; result: string | null; evidence?: string } | null;
+    liveReleases?: LiveRelease[]; merge?: { sha: string | null } | null } | null }) {
+  const deploy = work?.deploy, rel = work?.liveReleases ?? [];
+  // A reopened ticket's newest merge may have no release record yet (not shipped, or a held or delayed record): say
+  // only that there is no record, above the older receipts, never read it as shipped.
+  const latest = work?.merge?.sha;
+  const unshipped = !!latest && rel.length > 0 && !rel.some((r) => r.sha === latest);
+  const m7 = (sha: string) => ` · merge ${sha.slice(0, 7)}`;
+  if (!deploy && !rel.length) return null;
+  return <><h4>Deployment</h4>
+    {deploy && <p className="dossier-p">{deploy.env} · {deploy.result ? deploy.result.toUpperCase() : deploy.approvedAt ? "approved" : "waiting for you"}
+      {deploy.evidence ? ` — ${deploy.evidence}` : ""}</p>}
+    {rel.length > 0 && <>
+      {unshipped && <p className="dossier-p">No release record for the latest merge {latest!.slice(0, 7)} yet</p>}
+      <p className="dossier-p">Shipped in build {rel[0].build}, released {utc(rel[0].releasedAt)}{m7(rel[0].sha)}
+        {rel[0].liveNow === false ? " · Not in the live build now" : ""}</p>
+      {rel.length > 1 && <ul className="dossier-ul">{rel.slice(1).map((r) => <li key={r.sha} className="mono-xs">
+        Shipped in build {r.build}, released {utc(r.releasedAt)}{m7(r.sha)}{r.liveNow === false ? " · Not in the live build now" : ""}</li>)}</ul>}
+    </>}</>;
 }
 
 /** One sentence for "Current status". */
@@ -41,6 +67,7 @@ export function Dossier({ ticketKey, focus, onOpenRoom, onCollapse }: {
   const row = useSelector(app.store, (d) => d.tickets.find((t) => t.key === ticketKey) ?? null);
   const st = useSelector(app.store, (d) => d.state);
   const [work, setWork] = useWork(ticketKey);
+  useWorkRefreshOnFocus(ticketKey);
   const [tab, setTab] = useState<Tab>(focus === "questions" ? "questions" : focus === "history" ? "history" : "overview");
   const [record, setRecord] = useState<TaskRecord | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -135,8 +162,7 @@ export function Dossier({ ticketKey, focus, onOpenRoom, onCollapse }: {
           {work!.findings.map((f, i) => <li key={i}><span className="mono-xs muted">{f.source} · {f.scope} scope · {f.category}</span> {f.summary}</li>)}</ul></>}
         {work?.verification && <><h4>Verification</h4><p className="dossier-p">{work.verification.result.toUpperCase()} — {work.verification.evidence}</p></>}
         {work?.merge && <><h4>Merge</h4><p className="dossier-p mono-xs">{work.merge.pr} · {work.merge.sha?.slice(0, 12) ?? "—"} · <Ago at={work.merge.at} /></p></>}
-        {work?.deploy && <><h4>Deployment</h4><p className="dossier-p">{work.deploy.env} · {work.deploy.result ? work.deploy.result.toUpperCase() : work.deploy.approvedAt ? "approved" : "waiting for you"}
-          {work.deploy.evidence ? ` — ${work.deploy.evidence}` : ""}</p></>}
+        <DeploymentSection work={work} />
         <h4>Evidence</h4>
         {(work?.evidence ?? []).length ? <ul className="dossier-ul">{work!.evidence!.map((e) => <li key={e.id}>
           <span className="mono-xs muted">{e.stage ?? "—"} · {e.kind}</span> {/^https?:\/\//.test(e.ref) ? <a className="link" href={e.ref} target="_blank" rel="noopener noreferrer">{e.ref}</a> : e.ref}

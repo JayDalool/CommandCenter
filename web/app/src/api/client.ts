@@ -83,8 +83,10 @@ export class Api {
   focusTab(tabId: string) { return this.req<{ ok: true }>("POST", "/api/action/focus", { tabId }); }
   answer(agentId: string, text: string) { return this.req<{ ok: true }>("POST", "/api/action/answer", { agentId, text }); }
   ack(alertId: string) { return this.req<{ ok: true }>("POST", "/api/action/ack", { alertId }); }
-  dispatch(project: string, taskId: string, verb: string, note = "") {
-    return this.req<{ ok: true; coordinator: string }>("POST", "/api/action/dispatch", { project, taskId, verb, note });
+  dispatch(project: string, taskId: string, verb: string, note = "", overBudgetOk = false) {
+    return this.req<{ ok: true; coordinator: string }>("POST", "/api/action/dispatch", {
+      project, taskId, verb, note, ...(overBudgetOk ? { overBudgetOk: true } : {}),
+    });
   }
 
   development(project?: string) {
@@ -105,12 +107,16 @@ export class Api {
     return this.req<TicketWork>("POST", `/api/tasks/${encodeURIComponent(key)}/work/${encodeURIComponent(op)}`, body);
   }
   /** The task check (Developer Unlock): the project's idle coordinator Claude proposes stale tasks and adds missing ones. */
-  taskCheck(project: string, copy = false) {
-    return this.req<TaskCheckResult>("POST", "/api/tasks/check", copy ? { project, copy: true } : { project });
+  taskCheck(project: string, copy = false, overBudgetOk = false) {
+    return this.req<TaskCheckResult>("POST", "/api/tasks/check", {
+      project, ...(copy ? { copy: true } : overBudgetOk ? { overBudgetOk: true } : {}),
+    });
   }
   /** Night shift (Developer Unlock): the project's idle coordinator works its open tasks until morning; never deploys. */
-  nightShift(project: string, copy = false) {
-    return this.req<TaskCheckResult>("POST", "/api/tasks/night-shift", copy ? { project, copy: true } : { project });
+  nightShift(project: string, copy = false, overBudgetOk = false) {
+    return this.req<TaskCheckResult>("POST", "/api/tasks/night-shift", {
+      project, ...(copy ? { copy: true } : overBudgetOk ? { overBudgetOk: true } : {}),
+    });
   }
   /** Fresh session for a project lead (Developer Unlock, CC-070). Press 1 asks the idle lead to write its notes; press 2,
    *  once it says ready, clears it and sends one opening line. `step` tells which one happened. */
@@ -127,8 +133,10 @@ export class Api {
     return this.req<{ ok: boolean; told: boolean }>("POST", "/api/night-shift/end", { project });
   }
   /** A UI test run, when Jay asks (Developer Unlock): the coordinator tests the UI merged since its last run. */
-  uiTest(project: string, copy = false) {
-    return this.req<TaskCheckResult>("POST", "/api/tasks/ui-test", copy ? { project, copy: true } : { project });
+  uiTest(project: string, copy = false, overBudgetOk = false) {
+    return this.req<TaskCheckResult>("POST", "/api/tasks/ui-test", {
+      project, ...(copy ? { copy: true } : overBudgetOk ? { overBudgetOk: true } : {}),
+    });
   }
   /** Every project's latest UI test run and Jay's decisions. */
   uiTests() {
@@ -325,8 +333,10 @@ export class Api {
     return this.req<{ conversation: string; messages: ChatMessage[]; lead: ChatLead }>("GET",
       `/api/chat/${encodeURIComponent(conv)}${before ? `?before=${before}` : ""}`);
   }
-  chatSend(conv: string, text: string, files: string[] = []) {
-    return this.req<ChatSendResult>("POST", `/api/chat/${encodeURIComponent(conv)}/messages`, { text, files });
+  /** `replyTo`: the id of ccd's question message when Jay answers a ticket's questions (CC-092); the server decides
+   *  whether it binds, so the button only offers the reply. */
+  chatSend(conv: string, text: string, files: string[] = [], replyTo?: number) {
+    return this.req<ChatSendResult>("POST", `/api/chat/${encodeURIComponent(conv)}/messages`, replyTo ? { text, files, replyTo } : { text, files });
   }
   chatSeen(conv: string, upTo?: number) {
     return this.req<{ ok: true; seen: number }>("POST", `/api/chat/${encodeURIComponent(conv)}/seen`, upTo ? { upTo } : {});
@@ -410,6 +420,8 @@ export class Api {
   release() { return this.req<ReleaseState>("GET", "/api/release"); }
   /** Jay with Developer Unlock. ccd answers with the whole state, as GET does. */
   setLive(project: string, live: boolean) { return this.req<ReleaseState>("PUT", `/api/release/projects/${encodeURIComponent(project)}`, { live }); }
+  /** CC-128. Jay with Developer Unlock; commandcenter only. ccd answers only after its own signed audit row is saved. */
+  setAutoDeploy(project: string, on: boolean) { return this.req<ReleaseState>("PUT", `/api/release/projects/${encodeURIComponent(project)}/policy`, { on }); }
   /** Jay with Developer Unlock. `weekday` 0 = Sunday … 6 = Saturday, `time` "HH:MM" (24-hour, Winnipeg time). */
   setReleaseWindow(weekday: number, time: string) { return this.req<ReleaseState>("PUT", "/api/release/window", { weekday, time }); }
 

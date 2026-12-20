@@ -262,9 +262,10 @@ def ticket_reasons(ticket, work):
         out.append(f"the ticket is {size or 'not sized'}, not small")
     head = str((work.get("review") or {}).get("head") or "")
     # CC-116: the one rule (flow.user_check_owed), with the scope the pass was given for.
-    rt = flow.route(size, pipeline.policy(ticket))
+    rt = flow.route(size, pipeline.policy(ticket), head=head)
     if flow.user_check_owed({"userCheck": work.get("userCheck"), "criteria": work.get("criteria"),
-                             "requirements": work.get("requirements")}, rt, head=head):
+                             "requirements": work.get("requirements")}, rt, head=head,
+                            ui=bool(pipeline.policy(ticket).get("ui"))):
         out.append(f"the user check has not passed at the reviewed head {head[:7] or '?'}")
     return out
 

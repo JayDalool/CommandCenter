@@ -40,8 +40,10 @@ def view(files=None, **over):
 
 
 def ticket(**over):
+    # CC-112: a small ticket is exempt from the user check only through ccd's stored read of its PR's changed files
+    # (pipeline._surface_store); this one read a complete docs-and-tests list at HEAD.
     t = {"key": "CC-040", "project": "commandcenter", "status": "READY_TO_MERGE", "type": "MAINTENANCE", "flags": [],
-         "labels": []}
+         "labels": [], "userSurface": {"head": HEAD, "ref": REF, "owed": False, "why": "every changed file is a doc or a test"}}
     t.update(over)
     return t
 
@@ -397,6 +399,14 @@ class TicketSizeAndUserCheck(unittest.TestCase):
         self.assertTrue(decide(w=work(size="small")).ok)
         self.assertFalse(decide(w={k: v for k, v in work().items() if k != "size"}).ok)
 
+    def test_cc112_a_small_ticket_without_a_complete_docs_and_tests_read_at_the_head_holds(self):
+        owed = {"head": HEAD, "ref": REF, "owed": True, "why": "web/app/src/App.tsx is not a doc or a test"}
+        # (A read for another head is refused where the head is known: review, readiness and the user check.)
+        for surface in (owed, None, {"owed": False}):
+            d = decide(t=ticket(userSurface=surface))
+            self.assertFalse(d.ok, surface)
+            self.assertTrue(any("user check" in r for r in d.reasons), (surface, d.reasons))
+
     def test_a_small_ui_ticket_holds(self):
         d = decide(t=ticket(labels=["ui"]))
         self.assertFalse(d.ok)
@@ -409,7 +419,13 @@ class TicketSizeAndUserCheck(unittest.TestCase):
         why = f"the user check has not passed at the reviewed head {HEAD[:7]}"
         for uc in (None, {"result": "fail", "head": HEAD}, {"result": "pass", "head": "cd" * 20}, {"result": "pass"}):
             self.assertIn(why, mp.ticket_reasons(t, work(userCheck=uc)), uc)
-        self.assertNotIn(why, mp.ticket_reasons(t, work(userCheck={"result": "pass", "head": HEAD})))
+        # CC-104: a pass counts only with its proof (the two views for a ui ticket); one recorded before proof
+        # existed is held, so auto-merge does not take a ticket Merge ready would refuse.
+        proof = [{"ref": "d.png", "kind": "screenshot", "view": "desktop", "bytes": 9, "sha256": "a" * 64},
+                 {"ref": "p.png", "kind": "screenshot", "view": "phone", "bytes": 9, "sha256": "b" * 64}]
+        self.assertNotIn(why, mp.ticket_reasons(t, work(userCheck={"result": "pass", "head": HEAD, "proof": proof})))
+        self.assertIn(why, mp.ticket_reasons(t, work(userCheck={"result": "pass", "head": HEAD})))
+        self.assertIn(why, mp.ticket_reasons(t, work(userCheck={"result": "pass", "head": HEAD, "proof": proof[:1]})))
         self.assertIn(why, mp.ticket_reasons(ticket(), work(size="standard")))
         self.assertEqual(mp.ticket_reasons(ticket(), work()), [])        # small, not UI: no user-check stage
 
@@ -419,7 +435,10 @@ class TicketSizeAndUserCheck(unittest.TestCase):
         t = ticket(labels=["ui"])
         why = f"the user check has not passed at the reviewed head {HEAD[:7]}"
         crit = [{"id": "c1", "text": "works", "state": "pass", "head": HEAD}]
-        scoped = {"result": "pass", "head": HEAD, "scope": flow.scope_digest({"criteria": crit, "requirements": []})}
+        proof = [{"ref": "d.png", "kind": "screenshot", "view": "desktop", "bytes": 9, "sha256": "a" * 64},
+                 {"ref": "p.png", "kind": "screenshot", "view": "phone", "bytes": 9, "sha256": "b" * 64}]
+        scoped = {"result": "pass", "head": HEAD, "scope": flow.scope_digest({"criteria": crit, "requirements": []}),
+                  "proof": proof, "observations": {"c1": "clicked through it and saw it work"}}
         self.assertNotIn(why, mp.ticket_reasons(t, work(userCheck=scoped, criteria=crit, requirements=[])))
         self.assertIn(why, mp.ticket_reasons(t, work(userCheck=scoped, criteria=crit, requirements=["new"])))
         self.assertIn(why, mp.ticket_reasons(t, work(userCheck=scoped, criteria=[dict(crit[0], text="edited")],

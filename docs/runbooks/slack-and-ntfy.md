@@ -37,9 +37,21 @@ cd /srv/server/repos/CommandCenter/server
 .venv/bin/python -m ccd.notify_cli status
 ```
 
-Reply in the test DM's thread: ccd answers there that the reply arrived, and passes it to no one. If nothing comes
-back, posting works but replies do not reach ccd. Check, in order: Settings → Slack shows "Your replies: connected"
-(`notify_cli status`, `socket`); the Slack app subscribes to the bot events `message.im` (and `message.groups` for
+Send a new test DM with this version and reply in its thread. When ccd has recorded the test DM, it acknowledges the
+reply there and passes it to no one. In a test thread every reply is only acknowledged: `305 1` and `questions` do
+nothing there, because they are not answers. Use a fresh test because older test DMs may no longer have a record.
+
+If the test post times out, Slack may still show the message, but ccd did not get a reply to record, so it keeps no
+test record for it. A reply in that thread is then ordinary chat, handled like any other forgotten DM thread (see below), with no test acknowledgment. Run
+the test again. If ccd is rolled back to a version before this one, the code does nothing special for test threads
+that were already recorded: do not rely on the acknowledgment until you have sent a fresh test.
+
+A missing acknowledgment only means you did not see a reply from ccd. ccd acknowledges nothing for a reply that is
+only a file, for an edited message, or for a reply sent while Slack is off in ccd; ccd skips them without a word.
+Otherwise check the inbound socket and the last outbound error, since posting the acknowledgment can fail after ccd
+received the reply. Check, in order: Settings → Slack and phone shows "Your replies: connected" (the other two states
+are "reconnecting", with "see Last error below" when the last error came from the socket, and "off"; also
+`notify_cli status`, `socket`); the Slack app subscribes to the bot events `message.im` (and `message.groups` for
 the private channels) and App Home → Messages Tab lets you send messages to the app; `jay_member_id` is your own
 member ID (ccd drops everyone else's messages without a word), and `team_id`, if set, is this workspace.
 
@@ -121,17 +133,20 @@ ccd reads only messages whose author is `jay_member_id`, never edits or bot mess
   Jay uses) takes the question's recommended option, and is refused on a question without one. `questions` (or
   "show me the questions") lists the open ones with their numbers: in the DM or `#cto` all of them, in a project
   channel that project's, in a ticket's thread that ticket's. Client projects' questions are never listed or
-  answered.
+  answered. These replies do nothing in a test DM's thread, which only acknowledges.
 - **A ticket's thread:** the questions step shows the questions and their options there. A bare pick (`1`,
   `recommended`) answers exactly what ccd last showed in that thread when those questions are still open; with
   several open, only `recommended` (each one's own) or a named pick. Otherwise ccd shows the open questions and
   records nothing. Everything else goes to the project's lead, tagged with the ticket; it never approves a gate.
 - **The DM itself, outside a thread:** a bare pick answers the questions DM only while that DM is ccd's latest
-  top-level post there (not after a lead's reply or another item).
+  top-level post there (not after a lead's reply or another item). In a DM thread ccd no longer remembers, a bare pick
+  is never answered: it goes on as chat, once. When a question is open, ccd also says it was not recorded as an
+  answer; with none open it says nothing. Say `questions` and use the question number to answer.
 - **Anything else** goes to the project's lead through Messages (`Daemon.deliver_to_lead`), and the lead's reply comes
-  back in the same thread. Outside a thread, a project channel goes to its lead; `#cto` and the DM go to the CTO. When
-  that text looks like a pick (`1`, `305 1` for a question that is not open), ccd adds that it was not recorded as an
-  answer and how to record one.
+  back in the same thread. Ordinary chat in a forgotten DM thread still goes to the CTO. Outside a thread, a project
+  channel goes to its lead; `#cto` and the DM go to the CTO. When
+  that text looks like a pick (`1`, `305 1` for a question that is not open) and a question is open, ccd adds that it
+  was not recorded as an answer and how to record one.
 
 ## Files
 
@@ -273,3 +288,30 @@ Read the ledger: `sqlite3 ccd.db "select value from kv where key='release_mail:<
 A failed digest raises the alert `mail:<project>:<window>` until a later digest is delivered or Release email is switched
 off, and each failure is a `notify.failed` event. Changing the window within the mailed release sends nothing more; a
 window moved to a later day after the mailed one ended gets its own digest.
+
+### Pull an item by Slack (CC-088)
+
+With Slack and Release email on, each delivered digest is followed by one DM per app listing its Scheduled items,
+held until quiet hours end (07:00 Wednesday for the Tuesday 22:00 digest). Reply in that message's thread with ticket
+IDs only (`GYST-12`, or `pull GYST-12, GYST-13`): all of them must be in that list, or nothing is pulled. ccd answers
+in the thread. A pulled item is held for the next release: Go Live leaves it out of what it approves and shows it
+under "look at these first" with "pulled from this release: its code still ships until reverted". Its code is on main,
+so revert it before Go Live if it must not ship. A pull lasts until the app's next digest. It is refused after the
+window ends or once Go Live was sent. Anything else typed there (ok, approve, deploy, add) does nothing.
+
+Each pull, and each urgent live deploy you approve after the digest, sends one correction email ("Correction: <App>
+release <time>", threaded under the digest) while Release email is on and the window has not ended; at most 10 per
+digest. Ledger fields on the digest's row:
+
+| field | meaning |
+|---|---|
+| `slack` | the list's post: `state` `posting` (written before the post), `posted` (with `channel` and `ts`), or `failed` (retried once after 300 s; `uncertain`, never re-posted, when ccd stopped during the post or Slack's answer cannot be trusted: a 200 whose `ok` is neither exactly `true` nor exactly `false`, a missing or malformed `ts` on `ok`, or an empty or non-object body. Definite, so retried once: an explicit `ok:false` (with or without an error code), an HTTP 4xx, and a 429 that is still there after its two retries (the call waits the `Retry-After`, held to 0..30 s, and retries a 429 twice before it gives up). Uncertain, so never re-posted: a timeout or connection error, an HTTP 5xx, and the answers above). A final failure raises `mail:<project>:<window>:slack` ("pulls by Slack unavailable") |
+| `slack.shown` | informational only: the keys the Slack list showed (empty when it said "too many" or the post did not finish). No code reads it; what can be pulled is the digest's `listed.scheduled` |
+| `pulls` | `{KEY: {at, by: "jay:slack"}}` |
+| `corrections` | `[{n, keys, urgent, state, uncertain, attempts, at, sentAt, messageId, error}]`, with the digest's states and retry rules; a failure raises `mail:<project>:<window>:c<n>` |
+
+A message from anyone else in a release list's thread is dropped: nothing changes and nobody is told. Nothing is posted
+in quiet hours: a list is posted when they end, and your own reply sent during them still pulls but gets no answer in
+the thread. A list that does not fit one Slack message says "too many" and lists none (use Command Center); you can still
+pull any item the emailed digest listed by replying with its ticket ID, and a key that was not in the digest is refused. A pull is refused while any Go Live is being sent. A list post whose outcome is unknown is never
+re-posted: its alert says "may not have been posted".

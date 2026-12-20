@@ -37,6 +37,15 @@ class Base(unittest.TestCase):
         return {"ref": "JayDalool/SamVisionAI#1", "head": head, "ciGreen": green, "draft": draft}
 
 
+class MessagesApproval(Base):
+    def test_pipeline_refuses_shipping_missing_plan_digest_and_urgent_approval(self):
+        for gate, extra in (("deploy", {}), ("merge", {}), ("plan", {}),
+                            ("plan", {"plan_digest_seen": "digest", "urgent": True})):
+            with self.subTest(gate=gate, extra=extra), self.assertRaises(TaskError) as exc:
+                self.pl.confirm(self.ticket(), gate, "jay", via="messages", **extra)
+            self.assertEqual(exc.exception.status, 403)
+
+
 class Triage(Base):
     """CC-076 (c20, c8): a blocked ticket names its next step and owner, or the lead triages it today."""
 
@@ -104,6 +113,14 @@ class CliBuild(unittest.TestCase):
         self.assertEqual(body, {"next": "Wait", "owner": "lead"})
         with self.assertRaises(SystemExit):
             pipeline_cli.build(["handoff", "CC-9", "--role", "coordinator", "--next", "x", "--next-owner", "nobody"])
+
+    def test_handoff_puts_head_in_the_body(self):
+        head = "ab" * 20
+        _m, _p, body, _a = pipeline_cli.build(["handoff", "CC-9", "--role", "implementer", "--done", "fix pushed",
+                                               "--head", head])
+        self.assertEqual(body, {"done": "fix pushed", "head": head})
+        _m, _p, body, _a = pipeline_cli.build(["handoff", "CC-9", "--role", "implementer", "--done", "x"])
+        self.assertNotIn("head", body)
 
     def test_tasks_marks_a_blocked_ticket_that_needs_triage_whatever_work_mode_says(self):
         import contextlib
@@ -587,12 +604,79 @@ class Cli(unittest.TestCase):
         self.assertEqual((m, path, body, actor), ("POST", "/api/tasks/SV-087/work/link",
                                                   {"pr": "JayDalool/SamVisionAI#249"}, "agent:coordinator"))
 
+    def test_parent_sets_a_tickets_parent_as_the_lead(self):
+        self.assertEqual(pipeline_cli.build(["parent", "SV-087", "--parent", "SV-050"]),
+                         ("POST", "/api/tasks/SV-087/work/parent", {"parent": "SV-050"}, "agent:coordinator"))
+        with self.assertRaises(SystemExit):
+            pipeline_cli.build(["parent", "SV-087"])
+
     def test_plan_reads_a_json_file(self):
         f = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
         json.dump(PLAN, f)
         f.close()
         _, _, body, _ = pipeline_cli.build(["plan", "SV-056", "--role", "planner", "--plan-file", f.name, "--model", "opus"])
         self.assertEqual((body["plan"]["summary"], body["model"]), (PLAN["summary"], "opus"))
+
+
+class UiReviewLabel(Base):
+    """CC-163: only the lead sets needs:ui-review, and each set leaves an audit row with seat and session."""
+
+    def events(self, key):
+        return self.pl.db.execute(
+            "SELECT actor, data FROM ticket_events e JOIN tickets t ON t.id=e.ticket_id "
+            "WHERE t.key=? AND e.kind='pipeline.ui_review_set'", (key,)).fetchall()
+
+    def test_the_lead_sets_it_and_the_audit_row_names_value_seat_and_session(self):
+        key = self.ticket()
+        t, _, _ = self.pl.ui_review(key, "on", "agent:coordinator", "lead-1")
+        self.assertIn("needs_ui_review", t["flags"])
+        (actor, data), = self.events(key)
+        self.assertEqual(actor, "agent:coordinator")
+        self.assertEqual(json.loads(data), {"value": "on", "seat": "agent:coordinator", "session": "lead-1"})
+        t, _, _ = self.pl.ui_review(key, "off", "jay")
+        self.assertNotIn("needs_ui_review", t["flags"])
+        self.assertEqual(json.loads(self.events(key)[1][1])["session"], "unknown")
+
+    def test_the_lead_cannot_turn_it_off_and_the_flag_stays(self):
+        key = self.ticket()
+        self.pl.ui_review(key, "on", "agent:coordinator", "lead-1")
+        with self.assertRaises(TaskError) as exc:
+            self.pl.ui_review(key, "off", "agent:coordinator", "lead-1")
+        self.assertEqual(exc.exception.status, 403)
+        self.assertIn("flags", self.ts.get(key))
+        self.assertIn("needs_ui_review", self.ts.get(key)["flags"])
+        self.assertEqual(len(self.events(key)), 1)
+
+    def test_a_bad_value_is_400_and_a_closed_ticket_is_409(self):
+        key = self.ticket()
+        with self.assertRaises(TaskError) as exc:
+            self.pl.ui_review(key, "maybe", "agent:coordinator")
+        self.assertEqual(exc.exception.status, 400)
+        self.ts.update(key, {"status": "CANCELLED"}, "jay")
+        with self.assertRaises(TaskError) as exc:
+            self.pl.ui_review(key, "on", "agent:coordinator")
+        self.assertEqual(exc.exception.status, 409)
+        self.assertEqual(self.events(key), [])
+
+    def test_the_cli_builds_the_request_and_requires_on_or_off(self):
+        from ccd import pipeline_cli
+        self.assertEqual(
+            pipeline_cli.build(["ui-review", "SV-1", "on", "--role", "coordinator", "--session", "lead-1"]),
+            ("POST", "/api/tasks/SV-1/work/ui-review", {"value": "on", "session": "lead-1"}, "agent:coordinator"))
+        for argv in (["ui-review", "SV-1", "--role", "coordinator"],
+                     ["ui-review", "SV-1", "maybe", "--role", "coordinator"]):
+            with self.assertRaises(SystemExit):
+                pipeline_cli.build(argv)
+
+    def test_another_seat_is_refused_and_nothing_is_written(self):
+        key = self.ticket()
+        for seat in ("agent:implementer", "agent:reviewer", "agent:planner"):
+            with self.subTest(seat=seat), self.assertRaises(TaskError) as exc:
+                self.pl.ui_review(key, "on", seat, "s")
+            self.assertEqual(exc.exception.status, 403)
+            self.assertIn("lead", str(exc.exception))
+        self.assertEqual(self.events(key), [])
+        self.assertNotIn("needs_ui_review", self.ts.get(key)["flags"])
 
 
 if __name__ == "__main__":

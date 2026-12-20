@@ -35,7 +35,7 @@ import { canPickScreen, focusView, forgetPlaces, isPopView, listScreens, popOut,
 import { usePageNav } from "./route";
 import { Pill, cx, plural } from "./ui";
 import { ApiError } from "../../api/client";
-import type { DevDevice, NotifySettings, NotifyState, WorkModeProject, WorkModeState } from "../../api/types";
+import type { AutoDeployState, DevDevice, NotifySettings, NotifyState, WorkModeProject, WorkModeState } from "../../api/types";
 
 // ---------- building blocks ----------
 
@@ -240,10 +240,29 @@ function SlackAndPhone() {
   const [st, setSt] = useState<NotifyLoad>({ s: "loading" });
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<{ tone: "ok" | "bad"; text: string } | null>(null);
+  const [readFailed, setReadFailed] = useState(false);
+  const turn = useRef(0);
+  const writing = useRef(false);
   useEffect(() => {
-    let live = true;
-    app.api.notify().then((d) => { if (live) setSt({ s: "ok", d }); }).catch((e: unknown) => { if (live) setSt({ s: "off", why: notifyOff(e) }); });
-    return () => { live = false; };
+    const poll = () => {
+      // A hidden tab does not poll; it reads again as soon as it is shown (below).
+      if (writing.current || document.hidden) return;
+      const current = ++turn.current;
+      app.api.notify().then((d) => {
+        if (current !== turn.current) return;
+        setSt({ s: "ok", d });
+        setReadFailed(false);
+      }).catch((e: unknown) => {
+        if (current !== turn.current) return;
+        setReadFailed(true);
+        setSt((was) => was.s === "ok" ? was : { s: "off", why: notifyOff(e) });
+      });
+    };
+    poll();
+    const timer = window.setInterval(poll, 15_000);
+    const onShown = () => { if (!document.hidden) poll(); };
+    document.addEventListener("visibilitychange", onShown);
+    return () => { window.clearInterval(timer); document.removeEventListener("visibilitychange", onShown); ++turn.current; };
   }, []);
   if (st.s !== "ok") {
     return <Group title="Slack and phone">
@@ -253,17 +272,21 @@ function SlackAndPhone() {
   const { settings: v, status, configured: c } = st.d;
   /** Resolves true once ccd took the change; false when it was refused, or not sent yet: locked, the Unlock dialog
    *  opens and the same change goes out once Jay has unlocked, without a second press. */
+  // CC-114: a poll that started before a write cannot overwrite the write's response.
+  const beginWrite = () => { writing.current = true; ++turn.current; setBusy(true); setNote(null); };
+  const endWrite = () => { ++turn.current; writing.current = false; setBusy(false); };
   const save = (patch: Partial<NotifySettings>): Promise<boolean> => {
     if (!devOr(() => void save(patch))) return Promise.resolve(false);
-    setBusy(true); setNote(null);
-    return app.api.setNotify(patch).then((d) => { setSt({ s: "ok", d }); return true; })
+    beginWrite();
+    return app.api.setNotify(patch).then((d) => { setSt({ s: "ok", d }); setReadFailed(false); return true; })
       .catch((e: unknown) => { setNote({ tone: "bad", text: e instanceof Error ? e.message : String(e) }); return false; })
-      .finally(() => setBusy(false));
+      .finally(endWrite);
   };
   const test = () => {
     if (!devOr(test)) return;
-    setBusy(true); setNote(null);
+    beginWrite();
     app.api.notifyTest().then((r) => {
+      setReadFailed(false);
       setSt((was) => was.s !== "ok" ? was : { s: "ok", d: { ...was.d, status: r.status } });
       // slack and ntfy are this test's own results. ccd clears lastError when a test starts, so an error shown here is
       // this test's; it is shown only when a channel failed.
@@ -274,7 +297,7 @@ function SlackAndPhone() {
       const err = failed ? r.status.lastError : null;
       setNote({ tone: failed ? "bad" : "ok", text: [...said, err && `Error: ${err}`].filter(Boolean).join(" ") });
     }).catch((e: unknown) => setNote({ tone: "bad", text: e instanceof Error ? e.message : String(e) }))
-      .finally(() => setBusy(false));
+      .finally(endWrite);
   };
   const nameOf = (k: string) => names.find((p) => p.key === k)?.name ?? k;
   const clients = st.d.clientProjects.map(nameOf);
@@ -288,10 +311,13 @@ function SlackAndPhone() {
   const toggleFiles = (k: string) => void save({ slackFiles: filesOn.includes(k) ? filesOn.filter((x) => x !== k) : [...filesOn, k] });
   const plans = st.d.slackPlans === true;
   const clientRule = clients.length ? ` ${clients.join(" and ")} ${clients.length > 1 ? "are client projects" : "is a client project"}: replies there are passed on as text and never answer or approve.` : "";
-  const slackWhy = !c.slackTokens ? (c.slackTokensError ?? "Tokens not set up on jay-server (slack.env)")
-    : !c.jayMemberId ? "Your Slack member ID is not in config.json"
-    // Posting and hearing Jay's replies are separate: replies arrive over Socket Mode, which can be down while posts work.
-    : `Connection: ${status.slack} · Your replies: ${status.socket === "connected" ? "connected" : status.socket === "reconnecting" ? "reconnecting (see Last error below)" : "off"}`;
+  const replyState = readFailed ? "unknown (could not read ccd)" : !v.slack ? "off"
+    : status.socket === "connected" || status.socket === "off" ? status.socket
+      : status.socket === "reconnecting" ? `reconnecting${status.lastError?.startsWith("slack socket:") ? " (see Last error below)" : ""}` : "unknown";
+  const slackConnection = !c.slackTokens ? (c.slackTokensError ?? "Tokens not set up on jay-server (slack.env)")
+    : !c.jayMemberId ? "Your Slack member ID is not in config.json" : `Connection: ${status.slack}`;
+  // Outbound posts and inbound Socket Mode can fail independently.
+  const slackWhy = `${slackConnection} · Your replies: ${replyState}`;
   // Release email (CC-078): what is missing, or the newest digest. ccd never sends the address or the password here.
   const mail = st.d.mail;
   const mailHint = !mail ? "Not available on this ccd" : !mail.configured ? (mail.error ?? "No mail settings on jay-server (mail.env)")
@@ -517,6 +543,19 @@ function Connections() {
   </>;
 }
 
+/** CC-128: what the policy does, in Jay's words. It records results after a Go Live he pressed; it deploys nothing. */
+function autoDeployHint(project: string, a: AutoDeployState): string {
+  if (a.invalid && a.reason === "signature-mismatch") {
+    // CC-139: ccd cannot tell a record left from a key rotation from a forged one, so it says both and never calls it safe.
+    return `Off. The stored switch record cannot be verified (${a.invalid}). It may be left over from a rotation of the developer key, or forged. If you did not rotate it, open Audit and look at the SWITCH rows before you press On. After a rotation you made, unlock Developer mode with the new key and press On to turn automatic records back on.`;
+  }
+  if (a.invalid) return `Off: the stored record is not valid (${a.invalid}). Nothing is recorded automatically until you look at it.`;
+  if (!a.available) return "Off: ccd has no developer token to sign with, so it cannot be switched on.";
+  return a.on
+    ? `On. After a Go Live you pressed, ccd records the release check's result on each ${project} ticket the release carried, and the verifier checks it. It deploys nothing and rolls nothing back. Other projects are unaffected.`
+    : `Off. After a Go Live, the lead records each ${project} ticket by hand. Turning it on records the release check's result for you; it deploys nothing.`;
+}
+
 /** Which projects are live, and the weekly window live projects release in (ccd's release store, GET and PUT
  *  /api/release). Changing either is Jay's and needs Developer Unlock; ccd checks both. Nothing here deploys anything.
  *  An older ccd has no such route, and this group is not shown. */
@@ -556,6 +595,10 @@ function ReleaseDay() {
       hint={projects[key].live ? "Changes wait for the weekly release." : "Changes can go out as soon as they are merged."}>
       <Seg label={`${name(key)} is`} value={projects[key].live ? "live" : "not"} options={[["not", "Not live"], ["live", "Live"]]} disabled={busy}
         onChange={(v) => { if ((v === "live") !== projects[key].live) void save(() => app.api.setLive(key, v === "live")); }} /></Row>)}
+    {projects.commandcenter?.autoDeploy && <Row label="Automatic deploy records" hint={autoDeployHint(name("commandcenter"), projects.commandcenter.autoDeploy)}>
+      <Seg label="Automatic deploy records" value={projects.commandcenter.autoDeploy.on ? "on" : "off"} options={[["off", "Off"], ["on", "On"]]}
+        disabled={busy || !projects.commandcenter.autoDeploy.available}
+        onChange={(v) => { if ((v === "on") !== projects.commandcenter.autoDeploy!.on) void save(() => app.api.setAutoDeploy("commandcenter", v === "on")); }} /></Row>}
     <Row label="Release day" hint={`${windowText(w)}.`}>
       <Seg label="Release weekday" value={String(w.weekday)} options={WEEKDAYS.map((d, i) => [String(i), d.slice(0, 3)] as [string, string])} disabled={busy}
         onChange={(v) => { if (+v !== w.weekday) void save(() => app.api.setReleaseWindow(+v, w.time)); }} /></Row>
