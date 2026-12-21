@@ -52,8 +52,21 @@ PNG_DEPTHS = {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8), 4: (8, 16), 6: (
 PNG_SAMPLES = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
 
 
-def _refuse(msg):
-    raise TaskError(409, msg)
+def _refuse(msg, code=None, label=""):
+    e = TaskError(409, msg)
+    # CC-171: open_proofs runs before ccd knows whether the change has a screen; user_check uses the code to pick
+    # the wording for one that has none.
+    e.code = code
+    e.label = label
+    raise e
+
+
+def no_screen_text(code, key, head, label=""):
+    """CC-171: the refusal wording for a change with no screen, which must not mention PNGs or desktop/phone views."""
+    if code == "no_proof":
+        return (f"pass needs proof files in {key}'s evidence folder for {head[:7]}: --proof PATH "
+                f"(one plain text file saying what you ran and saw at this head)")
+    return f"{label}: this change has no screen, so pass the file without a view: --proof PATH"
 
 
 def _own_private_dir(fd, label):
@@ -225,7 +238,8 @@ def _classify(data, label, view, project, head, inflate_left):
         w, h, inflated = _png(data, label, VIEWS.get(view), inflate_left)
         return "screenshot", {"width": w, "height": h}, inflated
     if view and not text_only:
-        _refuse(f"{label} is not a PNG screenshot; a {view} view is a {VIEWS[view]} px wide PNG")
+        _refuse(f"{label} is not a PNG screenshot; a {view} view is a {VIEWS[view]} px wide PNG",
+                "view_not_png", label)
     if b"\x00" in data:
         _refuse(f"{label} is a format ccd does not accept as proof (PNG or UTF-8 text only)")
     if view:
@@ -304,7 +318,8 @@ def open_proofs(root, project, key, head, refs):
     if not SHA_RE.match(str(head or "")):
         _refuse("proof is bound to the full 40-character head")
     if not refs:
-        _refuse(f"pass needs proof files in {key}'s evidence folder for {head[:7]} (--proof [desktop=|phone=]PATH)")
+        _refuse(f"pass needs proof files in {key}'s evidence folder for {head[:7]} (--proof [desktop=|phone=]PATH)",
+                "no_proof")
     if len(refs) > MAX_FILES:
         _refuse(f"at most {MAX_FILES} proof files")
     try:
