@@ -53,6 +53,7 @@ TICKET_PATH_RE = re.compile(r"/api/tasks/([A-Za-z][A-Za-z0-9-]{0,20}-\d{1,6})(?:
 BASE_SHOWN_MAX = 1000
 from . import nightshift as nightshift_mod
 from . import workmode as workmode_mod
+from . import leadreset as leadreset_mod
 from . import uitests as uitests_mod
 from . import records as records_mod
 from . import tasks as tasks_mod
@@ -388,6 +389,8 @@ class Daemon(LeadChat, HqDaemon):
             if self.pipeline is not None else None
         # Work mode: per project, Jay's switch for reminding an idle lead of tickets it can move (ccd/workmode.py).
         self.work = workmode_mod.WorkMode(cfg.get("work_mode_path") or STATE_DIR / "work-mode.json")
+        # CC-077: alert-only lead reset (ccd/leadreset.py). Reads and records; never types into a pane.
+        self.leadreset = leadreset_mod.LeadReset(self)
         # Auto-merge (CC-025): the config switch is read once, here. `gh_cli(args) -> (code, stdout, stderr)` is the
         # only way ccd writes to GitHub; tests give it a fake. The stop file is checked before every merge.
         self.budget_holds_on = cfg.get("budget_holds") is True
@@ -1307,6 +1310,17 @@ class Daemon(LeadChat, HqDaemon):
                 raise
             except Exception as e:  # noqa: BLE001 — the supervisor must never take ccd down
                 log.warning(json.dumps({"msg": "work mode tick failed", "error": repr(e)[:200]}))
+            # CC-077: its own try, so neither tick can stop the other.
+            try:
+                await self.reset_tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001 — the supervisor must never take ccd down
+                log.warning(json.dumps({"msg": "lead reset tick failed", "error": type(e).__name__}))
+
+    async def reset_tick(self, now=None):
+        """CC-077: save "lead reset due" or "blocked" where its guards say so. Alert only: no pane input."""
+        await self.leadreset.tick(now)
 
     def work_rows(self, project):
         """The project's open tickets as workmode.movable() reads them: the ticket's priority and due date with
@@ -4265,6 +4279,8 @@ class Daemon(LeadChat, HqDaemon):
             gated = {g["ref"] for g in gates}
             # A pipeline gate is the one item for its ticket; a flag on the same ticket would repeat it.
             ticket_needs = gates + [n for n in self.tasks.needs() if n["ref"] not in gated]
+            # CC-077: rebuilt from saved records on every call, so a due reset survives a restart and is DMed once.
+            ticket_needs += self.leadreset.needs()
             snap["needs"] = list(snap.get("needs") or []) + ticket_needs
             totals = dict(snap.get("totals") or {})
             totals["needs"] = totals.get("needs", 0) + len(ticket_needs)

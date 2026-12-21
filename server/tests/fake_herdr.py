@@ -89,9 +89,15 @@ class FakeHerdr:
         self.agent(pane_id)["agent_status"] = status
         self.pane(pane_id)["agent_status"] = status
 
+    def bump_seq(self, pane_id):
+        """herdr moves state_change_seq whenever the pane's state changes (CC-077 reads it as "not quiet")."""
+        for row in (self.agent(pane_id), self.pane(pane_id)):
+            row["state_change_seq"] = row.get("state_change_seq", 0) + 1
+
     def add_agent(self, pane_id, cwd, name=None, status="idle", workspace_id="wE"):
         pane = {"pane_id": pane_id, "workspace_id": workspace_id, "tab_id": f"{workspace_id}:t1",
-                "agent_status": status, "cwd": cwd, "foreground_cwd": cwd, "terminal_title_stripped": "x"}
+                "agent_status": status, "cwd": cwd, "foreground_cwd": cwd, "terminal_title_stripped": "x",
+                "state_change_seq": 1}
         agent = dict(pane, agent="claude",
                      agent_session={"agent": "claude", "kind": "id", "source": "herdr:claude", "value": f"s-{pane_id}"})
         if name:

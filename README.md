@@ -36,6 +36,11 @@ own; when ccd is down, it builds locally exactly as before.
   project lead, at most every 10 minutes, of the tickets it can move without Jay, by key, stage, priority and due
   date (`server/ccd/workmode.py`). Same safety as the night shift: idle pane, empty input line, never over a
   draft; it rests after 3 reminders with no ticket change and stops for the day after 36.
+  **Lead reset alerts** (CC-077, `lead_reset_alerts`, off until Jay turns it on): ccd works out when a project lead
+  should be cleared (a ticket reached DONE with its closing note, evidence and the lead's notes saved, or the lead's
+  context passed `lead_context_reset_tokens`, 200000) and the lead is idle with an empty input line, then saves
+  "reset due" and raises one Needs Jay item. Alert only: Jay types `/clear` by hand and ccd types or sends nothing
+  into any pane (`server/ccd/leadreset.py`).
   **Messages** (Jay's answers C1-C8): Jay's message to a project lead or the CTO is stored, and the idle lead gets one
   fixed nudge to read it with `scripts/cc-inbox` (never Jay's words in the pane). The one place ccd STARTS a Claude:
   Jay's Start in Messages, while `chat_start_leads` is true, after a budget check (`herdr workspace create` +

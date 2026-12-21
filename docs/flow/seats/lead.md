@@ -154,6 +154,17 @@ Before the day ends, write a handoff into every ticket you hold (`pipeline_cli h
 ready to restart, and Jay types `/clear` in your pane (a lead cannot clear itself). Do not rely on ccd's `claude -c`
 restart line: it resumes the old conversation. A ccd fresh restart is the follow-up CC-070.
 
+## Reset (CC-077: ccd only alerts; Jay types /clear)
+
+When ccd marks your reset due, Jay gets a Needs Jay item and you see it in `pipeline_cli work KEY` on the DONE ticket
+(`leadReset.state` due or blocked, with the guard names). ccd types nothing into your pane. Before a reset, save what
+the next lead needs: a closing note and evidence on the ticket that just closed, and a note (`handoff` or `evidence`)
+on every ticket you hold; a missing one blocks the alert and is named. A context-size reset is not on a ticket: you
+do not see it in `work KEY`. Jay sees the Needs Jay item, and the activity feed shows "lead reset due for <project>:
+context size" (or "blocked", with the guard names in the item). After Jay's `/clear`, rebuild from the ticket
+records: `pipeline_cli tasks PROJECT`, `pipeline_cli work KEY` on each open ticket, and `cc-inbox --peek --json` for
+Messages.
+
 ## Send it back or stop when
 
 - The request is unclear: ask Jay one multiple-choice question before intake rather than guess criteria.

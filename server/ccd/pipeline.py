@@ -36,6 +36,10 @@ from . import registry
 from .security import redact
 from .tasks import CLOSED, PR_REF_RE, TaskError, _printable
 
+
+class _ResetRefused(Exception):
+    """CC-077: a lead reset record that would repeat or does not apply; the transaction is rolled back."""
+
 STAGES = ("PLAN", "BUILD", "REVIEW", "MERGE", "VERIFY", "DONE")
 STAGE_OF = {"INBOX": "PLAN", "PROPOSED": "PLAN", "RESEARCHING": "PLAN", "READY_TO_IMPLEMENT": "PLAN",
             "IN_PROGRESS": "BUILD", "IN_REVIEW": "REVIEW", "READY_TO_MERGE": "MERGE", "VERIFYING": "VERIFY",
@@ -650,6 +654,9 @@ class Pipeline:
                                                      len(self._children(tid)["open"]))
         # CC-140: receipts are events, never part of `deploy` (which resets on replan/rework and means "in progress").
         out["liveReleases"] = self._live_releases(events)
+        # CC-077 c7/c8: what a lead rebuilding from the ticket needs to see: is a /clear due or blocked, and why.
+        lr = self.lead_reset_state(key)
+        out["leadReset"] = {k: lr[k] for k in ("state", "guards", "at")} if lr else None
         return out
 
     @staticmethod
@@ -796,6 +803,71 @@ class Pipeline:
                 out = [o for o in out if o["ref"] != k]
             out.append(item)
         return out
+
+    # ---------- CC-077: lead reset records (alert only; ccd never types /clear) ----------
+
+    RESET_EVENTS = ("lead.reset_due", "lead.reset_blocked", "lead.reset_superseded", "lead.reset_cleared")
+
+    @staticmethod
+    def _reset_fold(rows):
+        """{state, at, sessionId, tokens, guards} from one ticket's lead.reset_* events, oldest first."""
+        out = None
+        for kind, at, data in rows:
+            try:
+                d = json.loads(data or "{}")
+            except ValueError:
+                d = {}
+            state = kind.split("_", 1)[1]
+            out = {"state": state, "at": at, "sessionId": d.get("sessionId") or (out or {}).get("sessionId"),
+                   "tokens": d.get("tokens", (out or {}).get("tokens")),
+                   "guards": d.get("guards") if state == "blocked" else None}
+        return out
+
+    def lead_reset(self, key, kind, data=None):
+        """Save lead.reset_<kind> on a DONE ticket in one transaction. False when the record would repeat or does not
+        follow (c12): one due and one blocked per ticket, a superseded or cleared only for an open one. Changes
+        nothing but updated_at: no status, stage, approval or closing."""
+        if kind not in ("due", "blocked", "superseded", "cleared"):
+            raise ValueError(f"unknown lead reset record {kind}")
+        d = {k: data[k] for k in ("paneId", "sessionId", "tokens", "guards", "by") if data and k in data}
+
+        def fn(tid, t, w, at):
+            if t["status"] != "DONE":
+                raise _ResetRefused()
+            have = {k.split("_", 1)[1] for (k,) in self.db.execute(
+                "SELECT kind FROM ticket_events WHERE ticket_id=? AND kind IN (%s)" % ",".join("?" * 4),
+                (tid, *self.RESET_EVENTS))}
+            closed = bool(have & {"superseded", "cleared"})
+            ok = {"due": "due" not in have and not closed, "blocked": not (have & {"due", "blocked"}) and not closed,
+                  "superseded": bool(have & {"due", "blocked"}) and not closed,
+                  "cleared": bool(have & {"due", "blocked"}) and not closed}[kind]
+            if not ok:
+                raise _ResetRefused()
+            return {}, {}, [(f"lead.reset_{kind}", f"lead reset {kind}", d)]
+        try:
+            self._tx(key, "system:leadreset", fn)
+        except _ResetRefused:
+            return False
+        return True
+
+    def lead_reset_state(self, key):
+        """{state, at, sessionId, tokens, guards} of the ticket's lead reset, or None."""
+        tid = self.ts._id_of(key)
+        return self._reset_fold(self.db.execute(
+            "SELECT kind, at, data FROM ticket_events WHERE ticket_id=? AND kind IN (%s) ORDER BY id"
+            % ",".join("?" * 4), (tid, *self.RESET_EVENTS)).fetchall())
+
+    def lead_reset_open(self, project, since=0):
+        """The project's due or blocked records on tickets updated since `since` (a reset record bumps updated_at, and
+        the ticket reached DONE after the baseline), newest first: [{key, state, at, sessionId, tokens, guards}]."""
+        per = {}
+        for k, kind, at, data in self.db.execute(
+                "SELECT t.key, e.kind, e.at, e.data FROM tickets t JOIN ticket_events e ON e.ticket_id=t.id "
+                "WHERE t.project=? AND t.status='DONE' AND t.updated_at>=? AND e.kind IN (%s) ORDER BY e.id"
+                % ",".join("?" * 4), (project, since, *self.RESET_EVENTS)):
+            per.setdefault(k, []).append((kind, at, data))
+        out = [dict(self._reset_fold(rows), key=k) for k, rows in per.items()]
+        return sorted([o for o in out if o["state"] in ("due", "blocked")], key=lambda o: -o["at"])
 
     def gate_counts(self):
         """Two integers for the unauthenticated /api/health (the desktop launcher reads them): how many owner
