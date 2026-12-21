@@ -87,6 +87,7 @@ class SignOff(Base):
 
     def test_f_backstop_refuses_ask_stale_and_every_ticket_move_and_writes_nothing(self):
         k = self.building()
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="PR #1 is open")   # rework needs a review
         before = self.counts(k)
         calls = {
             "ask": lambda: self.pl.ask(k, ["Is it safe?"], SEC),
