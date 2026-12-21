@@ -613,6 +613,42 @@ class ChatApi(ApiBase):
             later += leadchat.NUDGE_EVERY + 1
         self.assertEqual(len(self.prompts()), leadchat.NUDGE_MAX)                    # then it stops reminding
 
+    NAMED_EMPTY = "assistant text\n" + "─" * 20 + " cto ─\n❯ \n" + "─" * 30
+
+    def test_a_named_cto_box_is_nudged_from_the_app_and_from_slack(self):
+        """CC-176: the CTO's box has its session name in the border; that must not read as a draft."""
+        self.fake.add_agent("wL:p1", self.cto_root, name="cto")
+        self.settle()
+        self.fake.tails["wL:p1"] = self.NAMED_EMPTY
+        self.assertEqual(self.send("cto", "from the app").json()["delivery"], "nudged")
+        self.assertEqual(len(self.prompts()), 1)
+        self.daemon.chat.db.execute("DELETE FROM nudges")      # a second nudge inside NUDGE_EVERY is suppressed
+        r = self.client.portal.call(lambda: self.daemon.deliver_to_lead("cto", "from slack", via="slack"))
+        self.assertEqual(r["delivery"], "nudged")
+        self.assertEqual(len(self.prompts()), 2)
+        self.assertEqual({p["target"] for p in self.prompts()}, {"wL:p1"})
+        self.assertEqual(self.prompts()[0]["text"], leadchat.NUDGE_TEXT.format(conv="cto", bin=leadchat.SCRIPTS))
+
+    def test_the_unread_backlog_from_before_the_start_is_never_nudged_in_a_burst(self):
+        old = self.daemon.started - 14 * 86400
+        for conv in ("samvision", "commandcenter"):
+            m = self.daemon.chat.add(conv, "jay", "jay", "old question")
+            self.daemon.chat.db.execute("UPDATE messages SET at=? WHERE id=?", (old, m["id"]))
+        self.fake.tails["wE:p2"] = EMPTY_PROMPT
+        for _ in range(3):
+            self.client.portal.call(self.daemon.chat_tick)
+        self.assertEqual(self.prompts(), [])
+        self.assertEqual(set(self.daemon.chat.waiting_conversations()) & {"samvision", "commandcenter"},
+                         {"samvision", "commandcenter"})       # still unread, still listed
+
+    def test_a_message_sent_after_the_start_is_nudged_even_when_the_lead_was_busy_for_hours(self):
+        self.fake.set_status("wE:p2", "working")
+        self.assertEqual(self.send("samvision", "later").json()["delivery"], "queued")
+        self.fake.set_status("wE:p2", "idle")
+        self.fake.tails["wE:p2"] = EMPTY_PROMPT
+        self.client.portal.call(lambda: self.daemon.chat_tick(now=time.time() + 2 * 3600))
+        self.assertEqual(len(self.prompts()), 1)
+
     def test_offline_and_paused_leads(self):
         self.assertEqual(self.send("gyst", "hello").json()["delivery"], "lead-offline")
         self.assertEqual(self.send("gauzemate", "hello").json()["delivery"], "lead-paused")

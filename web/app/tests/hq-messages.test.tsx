@@ -168,8 +168,23 @@ describe("Messages", () => {
     await act(async () => { fireEvent.keyDown(box, { key: "Enter" }); });
     expect(send).toHaveBeenCalledWith("samvision", "Thanks", []);
     const thread = within(c).getByRole("region", { name: "Conversation with the SamVision lead" });
-    expect(thread.querySelector(".hq-chat-notice")).toHaveTextContent("busy and will be told when it is free");
+    expect(thread.querySelector(".hq-chat-notice")).toHaveTextContent("Not delivered yet");
+    expect(thread.querySelector(".hq-chat-notice")?.textContent).not.toContain("Sent");
     expect(box).toHaveValue("");
+  });
+
+  it("never says Sent when the lead was offline or paused", async () => {
+    for (const delivery of ["lead-offline", "lead-paused"] as const) {
+      load();
+      const sent: ChatMessage = { ...MSGS[0], id: 4, text: "Hello", seenAt: null };
+      vi.spyOn(app.api, "chatSend").mockResolvedValue({ ok: true, message: sent, delivery });
+      const c = await show("#/messages?c=samvision");
+      const box = within(c).getByRole("textbox", { name: "Message the SamVision lead" });
+      fireEvent.change(box, { target: { value: "Hello" } });
+      await act(async () => { fireEvent.keyDown(box, { key: "Enter" }); });
+      const notice = within(c).getByRole("region", { name: "Conversation with the SamVision lead" }).querySelector(".hq-chat-notice");
+      expect(notice?.textContent).toMatch(/^Saved\./);
+    }
   });
 
   it("starts a stopped lead, asking first when that goes over budget", async () => {
