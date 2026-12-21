@@ -81,7 +81,7 @@ import urllib.request
 from . import config
 
 ROLES = ("coordinator", "planner", "implementer", "reviewer", "verifier", "tech-reviewer", "user-reviewer",
-         "design-reviewer")
+         "design-reviewer", "security-engineer")     # CC-167: sign-off only, see docs/flow/seats/security-engineer.md
 # The flow's steps run as their seat when no --role is given.
 OWNERS = ("lead", "investigator", "tech-reviewer", "developer", "user-reviewer", "code-reviewer", "verifier", "jay")
 DEFAULT_ROLE = {"link": "coordinator", "parent": "coordinator", "intake": "coordinator", "criteria": "coordinator", "close": "coordinator",
@@ -274,7 +274,8 @@ def build(argv):
         "ask": lambda: {"questions": _json_file(a.questions_file) if a.questions_file else _questions(p, a)},
         "replan": lambda: {"reason": a.reason},
         "rework": lambda: {"reason": a.reason},
-        "evidence": lambda: {"kind": a.kind, "ref": a.ref, "note": a.note, **({"stage": a.stage} if a.stage else {})},
+        "evidence": lambda: {"kind": a.kind, "ref": a.ref, "note": a.note, **({"stage": a.stage} if a.stage else {}),
+                             **meta},
         "writer": lambda: {"owner": a.owner, "checkpoint": _json_file(a.checkpoint_file) if a.checkpoint_file else None},
         "deploy-request": lambda: {"env": a.env, "what": a.what, "verification": a.verification},
         "deployed": lambda: {"env": a.env, "result": a.result, "evidence": a.evidence},
