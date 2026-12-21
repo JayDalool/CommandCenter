@@ -54,7 +54,14 @@ AUTO_MERGE_KINDS = ("pipeline.auto_merge_held", "pipeline.auto_merged", "pipelin
 GATES = ("plan", "merge", "ui", "deploy", "failure")
 OWNER_GATES = ("plan", "ui", "deploy", "failure", "merge")
 ROLE_NAMES = ("coordinator", "planner", "implementer", "reviewer", "verifier",
-              "tech-reviewer", "user-reviewer", "design-reviewer")       # the flow's seats (flow.ROLE_OF)
+              "tech-reviewer", "user-reviewer", "design-reviewer",       # the flow's seats (flow.ROLE_OF)
+              "security-engineer")
+# CC-167: the security engineer signs off beside the flow, not as a stage seat. It may write only its own role, a
+# note evidence (with its own session) and a review finding; everything else is refused, in the daemon and again in
+# _tx (so a direct Pipeline call, e.g. ask or stale that write rows and return no ticket fields, cannot slip by).
+SECURITY_ENGINEER = "agent:security-engineer"
+SIGNOFF_OPS = ("role", "evidence", "finding")
+SIGNOFF_EVENTS = ("pipeline.role", "pipeline.evidence", "pipeline.finding")
 LEADS = ("jay", "agent:coordinator")          # who runs intake, edits criteria and writes the closing note
 # CC-071: a branch that is not KEY-<slug> (a repo-native name such as SamVision's SV-118-*) may start a ticket only
 # when the lead pinned the ticket to a PR. The name still has to be safe to hand to git, a worktree and `git log`.
@@ -650,6 +657,7 @@ class Pipeline:
                    criteria=f["criteria"], planReview=f["planReview"], userCheck=f["userCheck"], closing=f["closing"])
         events = self._events(tid)
         out["planReviews"] = self._plan_reviews(events)
+        out["securitySignoffs"] = self._security_signoffs(tid, events)
         out["flow"], out["handoffs"] = flow_mod.view(t, out, f, events, out["policy"],
                                                      len(self._children(tid)["open"]))
         # CC-140: receipts are events, never part of `deploy` (which resets on replan/rework and means "in progress").
@@ -657,6 +665,25 @@ class Pipeline:
         # CC-077 c7/c8: what a lead rebuilding from the ticket needs to see: is a /clear due or blocked, and why.
         lr = self.lead_reset_state(key)
         out["leadReset"] = {k: lr[k] for k in ("state", "guards", "at")} if lr else None
+        return out
+
+    def _security_signoffs(self, tid, events):
+        """CC-167: the security engineer's sign-offs, oldest first: its evidence note joined by row id to the event
+        that carries the seat and session. Read-only; nothing gates on it."""
+        rows = {r[0]: r for r in self.db.execute(
+            "SELECT id, stage, ref, note FROM ticket_evidence WHERE ticket_id=?", (tid,))}
+        out = []
+        for at, actor, kind, _f, _from, _to, data in events:
+            if kind != "pipeline.evidence" or actor != SECURITY_ENGINEER:
+                continue
+            try:
+                d = json.loads(data or "{}") if isinstance(data, str) else (data or {})
+            except ValueError:
+                d = {}
+            r = rows.get(d.get("evidence"))
+            if r:
+                out.append({"at": at, "seat": d.get("seat"), "session": d.get("session"),
+                            "stage": r[1], "ref": r[2], "note": r[3]})
         return out
 
     @staticmethod
@@ -1054,6 +1081,11 @@ class Pipeline:
             before = self._scope(tid)
             # CC-121: intake and criteria validate under the write lock, before even an INSERT that would roll back.
             fields, work, events = fn(tid, t, w if w is not None else self._empty_work(), at)
+            # CC-167: the sign-off seat may only record role, evidence and finding. Checked on the events too, since
+            # ask and stale write question rows and return no fields; the raise rolls back every row fn wrote.
+            if actor == SECURITY_ENGINEER and (fields or set(work) - {"roles"}
+                                               or any(e[0] not in SIGNOFF_EVENTS for e in events)):
+                raise TaskError(403, "the security engineer records a sign-off (role, evidence, finding) only")
             if needs_work_row and defer_work_init:
                 self.db.execute("INSERT INTO ticket_work(ticket_id, updated_at) VALUES (?,?)", (tid, at))
             changes = self.ts._apply(tid, fields, actor, at, trigger=events[0][1] if events else None) if fields else []
@@ -2364,6 +2396,10 @@ class Pipeline:
     def role(self, key, role, actor, model=None, session=None):
         if role not in ROLE_NAMES:
             raise TaskError(400, f"role must be one of {', '.join(ROLE_NAMES)}")
+        # CC-167: the sign-off role is its own to write, and it may write no other seat's role (the self-review
+        # checks read roles.implementer and roles.planner sessions).
+        if (role == "security-engineer") != (actor == SECURITY_ENGINEER):
+            raise TaskError(403, "only agent:security-engineer writes the security-engineer role, and only that role")
 
         def fn(tid, t, w, at):
             return {}, {"roles": self._role(w, role, model, session, at)}, \
@@ -2386,6 +2422,8 @@ class Pipeline:
     def finding(self, key, f, actor, source="review"):
         if source not in ("review", "owner", "verifier"):
             raise TaskError(400, "source must be review, owner or verifier")
+        if actor == SECURITY_ENGINEER and source != "review":
+            raise TaskError(403, "the security engineer files findings with source review only")
         row = self._finding(f)
 
         def fn(tid, t, w, at):
@@ -2590,7 +2628,7 @@ class Pipeline:
                                                       {"from": t["status"], "prs": prs})]
         return self._tx(key, actor, fn)
 
-    def evidence(self, key, kind, ref, note, actor, stage=None):
+    def evidence(self, key, kind, ref, note, actor, stage=None, session=None):
         if kind not in self.EVIDENCE_KINDS:
             raise TaskError(400, f"kind must be one of {', '.join(self.EVIDENCE_KINDS)}")
         ref = _text(ref, 500, "ref", multiline=False)
@@ -2599,12 +2637,36 @@ class Pipeline:
             raise TaskError(400, "evidence needs a ref (a link, a file name, a test name …)")
         if stage is not None and stage not in STAGES:
             raise TaskError(400, f"stage must be one of {', '.join(STAGES)}")
+        signoff = actor == SECURITY_ENGINEER
+        if signoff:
+            if kind != "note":
+                raise TaskError(400, "a security sign-off is evidence of kind note")
+            # Sign-offs are kept for good (events are append-only): refuse text the secret filter would hide.
+            for field, val in (("session", session), ("note", note)):
+                if val and redact(str(val))[1]:
+                    raise TaskError(400, f"the {field} has text the secret filter would hide: reword it")
 
         def fn(tid, t, w, at):
             st = stage or stage_of(t["status"]) or (w.get("blocked") or {}).get("stage")
-            self.db.execute("INSERT INTO ticket_evidence(ticket_id, at, actor, stage, kind, ref, note) VALUES (?,?,?,?,?,?,?)",
-                            (tid, at, actor, st, kind, ref, note))
-            return {}, {}, [("pipeline.evidence", f"{kind} evidence: {ref}"[:200], {"kind": kind, "stage": st})]
+            data = {"kind": kind, "stage": st}
+            sess = None
+            if signoff:
+                roles = w["roles"]
+                sess = _meta(_trim(session) or (roles.get("security-engineer") or {}).get("session"), "session")
+                if not sess:
+                    raise TaskError(400, "a security sign-off needs its own session: record the role step with --session")
+                # A sign-off by the seat that planned or built the change is no independent sign-off.
+                barred = {t["key"], t["key"].lower(),
+                          _trim((roles.get("implementer") or {}).get("session")),
+                          _trim((roles.get("planner") or {}).get("session"))} - {None, ""}
+                if _trim(sess) in barred:
+                    raise TaskError(409, "the security engineer cannot sign off under the planner's, the developer's "
+                                         "or the ticket's own session; a fresh session must")
+            cur = self.db.execute("INSERT INTO ticket_evidence(ticket_id, at, actor, stage, kind, ref, note) VALUES (?,?,?,?,?,?,?)",
+                                  (tid, at, actor, st, kind, ref, note))
+            if signoff:
+                data.update(seat="security-engineer", session=sess, evidence=cur.lastrowid)
+            return {}, {}, [("pipeline.evidence", f"{kind} evidence: {ref}"[:200], data)]
         return self._tx(key, actor, fn)
 
     CHECKPOINT_TEXT = ("reason", "branch", "worktree", "dirty", "tests", "decisions", "blocker", "remaining")

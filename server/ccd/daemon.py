@@ -1934,6 +1934,8 @@ class Daemon(LeadChat, HqDaemon):
     GATE_FIELDS = {"labels", "type", "flags", "archived"} | set(tasks_mod.FLAGS)
 
     def task_update(self, key, body, actor="jay", developer=False):
+        if actor == pipeline_mod.SECURITY_ENGINEER:      # CC-167: a sign-off seat edits no ticket field
+            raise ActionError(403, "the security engineer records a sign-off only; it edits no ticket")
         if (self.budget_holds_on and actor != "jay" and isinstance(body, dict)
                 and self.tasks is not None and self.tasks.exists(key)):
             ticket = self.tasks.get(key)
@@ -2043,6 +2045,10 @@ class Daemon(LeadChat, HqDaemon):
         self._need_tasks()
         if op not in self.PIPELINE_OPS:
             raise ActionError(404, f"unknown pipeline step {op}")
+        # CC-167: before the paused check, budget gate and metering, so a refused step costs and records nothing.
+        if actor == pipeline_mod.SECURITY_ENGINEER and op not in pipeline_mod.SIGNOFF_OPS:
+            raise ActionError(403, "the security engineer records a sign-off (role, evidence, finding); it cannot "
+                                   "move a stage, review, link or merge")
         ticket = self.tasks.get(key) if actor != "jay" and self.tasks.exists(key) else None
         if ticket is not None:
             self._not_paused(ticket["project"], "agent work")
@@ -2102,7 +2108,8 @@ class Daemon(LeadChat, HqDaemon):
             r = self._wrap(pl.rework, key, body.get("reason"), actor,
                            open_prs=self._open_prs(self._wrap(self.tasks.get, key)))
         elif op == "evidence":
-            r = self._wrap(pl.evidence, key, body.get("kind"), body.get("ref"), body.get("note"), actor, body.get("stage"))
+            r = self._wrap(pl.evidence, key, body.get("kind"), body.get("ref"), body.get("note"), actor, body.get("stage"),
+                           body.get("session"))
         elif op == "writer":
             r = self._wrap(pl.writer, key, body.get("owner"), actor, body.get("checkpoint"))
         elif op == "stale":
