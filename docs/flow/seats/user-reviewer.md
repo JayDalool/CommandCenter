@@ -16,7 +16,8 @@ branch (the project's dev server or preview), never production.
 ## You must write into the ticket
 
 - Each criterion: `pass` or `fail`, on that exact head.
-- Proof (CC-104): files ccd opens itself, tied to the exact head. For UI work a desktop 1280 wide and a phone 375 wide
+- Proof (CC-104): files ccd opens itself, tied to the exact head. A change with no screen: one plain UTF-8 text file
+  with `--proof PATH`, no view label (CC-171). For UI work a desktop 1280 wide and a phone 375 wide
   PNG, two different files, for the screens the change touches (SamVision: two text files you write, first line the
   full head, made-up counts or data only, never an image). A link or a name is not proof.
 - An observation per criterion you pass, in your own words: what you did and what happened. It is recorded apart from
@@ -30,6 +31,8 @@ branch (the project's dev server or preview), never production.
     python -m ccd.pipeline_cli user-check SV-082 pass --role user-reviewer --head <40-char sha> --session <fresh> \
         --criterion "c1=pass:Exported 3 offers; the file opens in Excel" --criterion "c2=pass:Dates show as dates" \
         --proof desktop=after-1280.png --proof phone=after-375.png --note "Exported 3 offers; table unchanged"
+    python -m ccd.pipeline_cli user-check SV-082 pass --role user-reviewer --head <sha> --session <fresh> \
+        --criterion "c1=pass:what you did and saw" --proof out.txt --note "…"             # no screen: one text file
     python -m ccd.pipeline_cli user-check SV-082 fail --role user-reviewer --head <sha> \
         --criterion c2=fail --note "Dates export as numbers in Excel"                     # (flow PR) back to Build
 
