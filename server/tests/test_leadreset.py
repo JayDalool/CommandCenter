@@ -421,9 +421,16 @@ class SizeTrigger(Base):
         self.check(n)
         self.assertEqual(len(slack.posts), 1)
         self.assertIn("context 250k tokens", slack.posts[0]["text"])
+        first = self.needs()
+        self.assertEqual(len(first), 1)
         self.daemon.leadreset = LeadReset(self.daemon, home=self.home)
+        self.assertEqual(self.needs(), first)                                    # saved records only: the item survives
         self.check(self.notifier(slack))                                         # a new process, no tick yet
         self.assertEqual(len(slack.posts), 1)
+        self.tick(self.t0 + 400)                                                 # the new process's first ticks
+        self.check(self.notifier(slack))
+        self.assertEqual(self.needs(), first)
+        self.assertEqual(len(slack.posts), 1)                                    # still one DM
 
     def test_the_threshold_is_the_configured_one(self):
         self.transcript(SID, [usage_line(150000)])
