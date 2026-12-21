@@ -368,7 +368,11 @@ Routes: `small` = intake, build, (userCheck when `policy.ui`, or when the PR's c
 nine; `risky` = all nine, Jay approves the plan after the technical review (the plan gate) and the release (the deploy
 gate). A ticket whose labels/flags/type open the plan gate (`PLAN_GATE_LABELS`, needs:jay, SECURITY, LEGAL) is risky
 whatever was typed. **A ticket nobody has sized** (`size: null`, "Not sized") keeps the steps it had before the flow:
-no technical review, no user check, no closing note; sizing it puts it on its route.
+no technical review, no user check, no closing note; sizing it puts it on its route. **CC-138:** `work/start` refuses
+(409, nothing written) an unsized ticket, and a standard or risky one (stored size, or made risky by the policy) whose
+current plan has no `APPROVE` technical review; the way out is `replan`, `criteria --size`, a new plan and its review.
+A small ticket starts as before. `flow.stages` and the HQ rail show `techReview` as `todo`, never `skipped`, unless the
+ticket is small. `pipeline_cli tasks` marks open unsized rows `NOT SIZED`.
 
 Steps on `POST /api/tasks/{key}/work/{op}` (agents: `python -m ccd.pipeline_cli <op>`; refusals are one line, 409 for
 order and state, 403 for the wrong seat, 400 for a bad body):

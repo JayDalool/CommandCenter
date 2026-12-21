@@ -1403,10 +1403,29 @@ class Pipeline:
                                                {"parent": p["key"], "previous": t["parent"]})]
         return self._tx(key, actor, fn)
 
+    @staticmethod
+    def _start_refusal(t, w, f, pol):
+        """CC-138: why start must not open build yet, or None. GYST-117 started unsized with no technical review
+        (plan() accepts an unsized plan on the spot) and GYST-111 was sized risky after a legacy accept, so its
+        planReview is null. A small ticket (stored and effective) is exempt: its route has no technical review.
+        plan_review is cleared only by a new plan or a replan, so this reads the review of the current plan."""
+        if f["size"] not in flow_mod.SIZES:
+            return (f"{t['key']} has no size; start needs one. The lead re-plans it (pipeline_cli replan), sizes it "
+                    f"(pipeline_cli criteria {t['key']} --size standard|risky ...) and the new plan goes through "
+                    f"technical review")
+        small = flow_mod.effective_size(f["size"], pol) == "small" and f["size"] == "small"
+        if not small and (f.get("planReview") or {}).get("verdict") != "APPROVE":
+            return (f"{t['key']} is {flow_mod.effective_size(f['size'], pol)} and its plan has no approved technical "
+                    f"review; the lead re-plans it (pipeline_cli replan) so a new plan is reviewed")
+        return None
+
     def start(self, key, branch, worktree, actor, model=None, session=None, base=None):
         def fn(tid, t, w, at):
             self._need(t, ("READY_TO_IMPLEMENT",), "start")
             f = self._flow(tid)
+            problem = self._start_refusal(t, w, f, policy(t))
+            if problem:
+                raise TaskError(409, problem)
             small = flow_mod.effective_size(f["size"], policy(t)) == "small" and f["size"] == "small"
             if w["planState"] != "accepted" and not small:
                 raise TaskError(409, f"{t['key']} has no accepted plan")

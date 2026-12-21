@@ -12,7 +12,7 @@ from ccd.daemon import Daemon
 from ccd.store import Store
 from ccd.tasks import TaskStore
 
-from .helpers import cfg, new_db
+from .helpers import cfg, legacy_start, new_db
 from .test_auto_merge import PLAN, FakeGh
 from .test_auto_merge import size_ticket
 from .test_merge_policy import HEAD, f, view
@@ -141,7 +141,8 @@ class InTheDaemon(unittest.IsolatedAsyncioTestCase):
         d._pipeline_result(*pl.plan(k, PLAN, "agent:planner"))
         if pl.work(k)["gate"] == "plan":
             d._pipeline_result(*pl.confirm(k, "plan", "jay"))
-        pl.start(k, f"{k}-tests", f"/srv/server/worktrees/x/{k}", "agent:coordinator")
+        with legacy_start():
+            pl.start(k, f"{k}-tests", f"/srv/server/worktrees/x/{k}", "agent:coordinator")
         self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="open")
         self.ts.link(k, "github", "pr", ref, None, "x", "system:automation")
         d._pipeline_result(*pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="r",

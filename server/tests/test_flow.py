@@ -10,9 +10,10 @@ from zoneinfo import ZoneInfo
 from ccd import flow, pipeline, pipeline_cli, tasks
 from ccd.pipeline import Pipeline
 from ccd.tasks import TaskError, TaskStore
-from tests.helpers import make_proof, seen_marks
+from tests.helpers import legacy_start, make_proof, seen_marks
 
-PROJECTS = [{"key": "samvision", "name": "SamVision", "prefix": "SV"}, {"key": "gyst", "name": "GYST", "prefix": "GYST"}]
+PROJECTS = [{"key": "samvision", "name": "SamVision", "prefix": "SV"}, {"key": "gyst", "name": "GYST", "prefix": "GYST"},
+            {"key": "commandcenter", "name": "Command Center", "prefix": "CC"}]
 PLAN = {"summary": "Show the valuation comparison", "approach": "new view", "reproduced": "yes",
         "findings": ["the comps query ignores sold dates"]}
 HEAD = "abcdef1234567890abcdef1234567890abcdef12"
@@ -821,6 +822,108 @@ class Intake(Base):
         self.assertEqual(w["flow"]["route"], list(flow.LEGACY_ROUTE))
         t, _, _ = self.pl.plan(k, PLAN, "agent:planner")
         self.assertEqual(t["status"], "READY_TO_IMPLEMENT")          # no technical review for an unsized ticket
+
+
+class StartGate(Base):
+    """CC-138: start opens build only for a sized ticket, and for a standard or risky one only after an approved
+    technical review (GYST-117 started unsized with none; GYST-111 was sized risky after a legacy accept)."""
+
+    def unsized_ready(self, project="samvision", **fields):
+        k = self.ticket(project, **fields)
+        self.pl.role(k, "planner", "agent:planner", session="inv-1")
+        self.pl.plan(k, PLAN, "agent:planner", session="inv-1")
+        return k
+
+    def kinds_of(self, k, kind):
+        return self.pl.db.execute("SELECT COUNT(*) FROM ticket_events WHERE ticket_id=? AND kind=?",
+                                  (self.ts._id_of(k), kind)).fetchone()[0]
+
+    def refused_start(self, k, text):
+        """Refused 409 with nothing written: same status, no started event, no implementer seat."""
+        msg = self.refused(409, self.pl.start, k, f"{k}-x", WT + k, "agent:coordinator")
+        self.assertIn(text, msg)
+        self.assertEqual(self.status(k), "READY_TO_IMPLEMENT")
+        self.assertNotIn("implementer", self.pl.work(k)["roles"])
+        self.assertEqual(self.kinds_of(k, "pipeline.started"), 0)
+        return msg
+
+    def test_an_unsized_ticket_cannot_start_in_any_project(self):
+        for project in ("commandcenter", "gyst", "samvision"):
+            k = self.unsized_ready(project)
+            self.assertEqual(self.status(k), "READY_TO_IMPLEMENT")
+            self.refused_start(k, "has no size")
+
+    def test_an_unsized_policy_risky_ticket_cannot_start_after_jay_confirms_the_plan(self):
+        k = self.ticket(labels=["security"])
+        self.pl.role(k, "planner", "agent:planner", session="inv-1")
+        self.pl.plan(k, PLAN, "agent:planner", session="inv-1")
+        self.pl.confirm(k, "plan", "jay")
+        self.refused_start(k, "has no size")
+
+    def test_a_ticket_sized_after_a_legacy_accept_needs_an_approved_review(self):
+        for size in ("risky", "standard"):
+            k = self.unsized_ready("gyst")
+            self.pl.define(k, "jay", size=size, developer=True)
+            self.assertEqual(self.status(k), "READY_TO_IMPLEMENT")
+            self.assertIsNone(self.pl.work(k)["planReview"])
+            self.refused_start(k, "no approved technical review")
+
+    def test_the_way_out_is_a_new_plan_through_technical_review(self):
+        k = self.unsized_ready()
+        self.pl.replan(k, "size it and review the plan", "agent:coordinator")
+        self.pl.define(k, "agent:coordinator", size="standard")
+        self.pl.role(k, "planner", "agent:planner", session="inv-2")
+        self.pl.plan(k, PLAN, "agent:planner", session="inv-2")
+        self.pl.plan_review(k, "APPROVE", "agent:tech-reviewer", "ok", session="tr-2")
+        self.assertEqual(self.pl.start(k, f"{k}-x", WT + k, "agent:coordinator")[0]["status"], "IN_PROGRESS")
+
+    def test_risky_starts_after_approval_and_jays_plan_confirm(self):
+        k = self.approved_for("risky")
+        self.pl.confirm(k, "plan", "jay")
+        self.assertEqual(self.pl.start(k, f"{k}-x", WT + k, "agent:coordinator")[0]["status"], "IN_PROGRESS")
+
+    def approved_for(self, size):
+        k = self.planned(size=size)
+        self.pl.plan_review(k, "APPROVE", "agent:tech-reviewer", "ok", session="tr-1")
+        return k
+
+    def test_small_starts_with_no_plan_and_no_review(self):
+        k = self.sized("small")
+        self.assertEqual(self.pl.start(k, f"{k}-x", WT + k, "agent:coordinator")[0]["status"], "IN_PROGRESS")
+
+    def test_a_standard_ticket_starts_after_approval(self):
+        k = self.approved_for("standard")
+        self.assertEqual(self.pl.start(k, f"{k}-x", WT + k, "agent:coordinator")[0]["status"], "IN_PROGRESS")
+
+    def test_legacy_start_patches_a_real_attribute_and_only_inside(self):
+        self.assertTrue(callable(Pipeline._start_refusal))
+        k = self.unsized_ready()
+        with legacy_start():
+            self.assertEqual(self.pl.start(k, f"{k}-x", WT + k, "agent:coordinator")[0]["status"], "IN_PROGRESS")
+        k2 = self.unsized_ready()
+        self.refused(409, self.pl.start, k2, f"{k2}-x", WT + k2, "agent:coordinator")
+
+    def test_technical_review_is_todo_never_skipped_unless_small(self):
+        k = self.ticket()
+        for _ in range(2):
+            st = {x["stage"]: x["state"] for x in self.pl.work(k)["flow"]["stages"]}
+            self.assertEqual(st["techReview"], "todo")
+            self.pl.role(k, "planner", "agent:planner", session="inv-1")
+            self.pl.plan(k, PLAN, "agent:planner", session="inv-1")
+        self.assertEqual(self.pl.work(k)["flow"]["route"], list(flow.LEGACY_ROUTE))
+        with legacy_start():
+            self.pl.start(k, f"{k}-x", WT + k, "agent:coordinator")
+        st = {x["stage"]: x["state"] for x in self.pl.work(k)["flow"]["stages"]}
+        self.assertEqual(st["techReview"], "todo")
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="PR #1 is open")
+        st = {x["stage"]: x["state"] for x in self.pl.work(k)["flow"]["stages"]}
+        self.assertEqual(st["techReview"], "todo")
+        s = self.sized("small")
+        st = {x["stage"]: x["state"] for x in self.pl.work(s)["flow"]["stages"]}
+        self.assertEqual(st["techReview"], "skipped")
+        for size in ("standard", "risky"):
+            st = {x["stage"]: x["state"] for x in self.pl.work(self.sized(size))["flow"]["stages"]}
+            self.assertNotEqual(st["techReview"], "skipped")
 
 
 class PriorityAndDue(Base):

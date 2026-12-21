@@ -2,6 +2,7 @@
 
 Steps only Jay can do. Newest first. Delete a line when it's done.
 
+- [ ] CC-138 · Size or re-plan the unsized tickets the PR lists, or they cannot start · docs/flow/FLOW.md
 - [ ] CC-176 · Set `"named_lead_reminders": true`, restart ccd · README.md
 - [ ] CC-077 · After merge, set `"lead_reset_alerts": true` in ccd's config.json and restart ccd to turn the lead reset alert on · README.md
 - [ ] CC-079 · Create 0600 token files ~/.config/command-center/fleet/{samvision,mfe}.token · docs/fleet-contract.md

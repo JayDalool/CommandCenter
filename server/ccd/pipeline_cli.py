@@ -335,10 +335,19 @@ def main(argv=None):
         for t in sorted(out.get("tickets") or [], key=lambda t: t.get("number") or 0):
             if t.get("status") not in ("DONE", "DENIED", "CANCELLED"):
                 # CC-076: a blocked ticket with no next step and owner is marked in every project, work mode or not.
-                print(f"{t['key']}\t{t['status']}\t{t['title']}" + ("\tTRIAGE TODAY" if t.get("needsTriage") else ""))
+                print(f"{t['key']}\t{t['status']}\t{t['title']}" + ("\tTRIAGE TODAY" if t.get("needsTriage") else "")
+                      + ("\tNOT SIZED" if _not_sized(t) else ""))
         return 0
     print(json.dumps(out, indent=2))
     return 0
+
+
+def _not_sized(t):
+    """CC-138: an open row nobody sized. A policy-risky unsized row shows size 'risky' on the legacy route (no
+    techReview), so size None alone would miss it. Rows without a size key print as before."""
+    if "size" not in t:
+        return False
+    return t["size"] is None or (t["size"] != "small" and "techReview" not in (t.get("route") or []))
 
 
 if __name__ == "__main__":

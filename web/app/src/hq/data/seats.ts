@@ -65,13 +65,17 @@ export function routeOf(t: Ticket, flow: boolean): FlowStage[] {
 }
 
 /** The row of stages. `flow` = this ccd runs the nine stages, so every ticket is drawn on the same nine places and a
- *  stage off its route is skipped; where the ticket is always shows. */
+ *  stage off its route is skipped; where the ticket is always shows. CC-138: technical review is skipped only on a
+ *  small ticket. A ticket nobody sized keeps its old route but owes the review (start refuses it without one), so a
+ *  skipped step there would hide the missing review (GYST-068). */
 export function railOf(t: Ticket, flow: boolean): RailStep[] {
   const at = stageOf(t), on = routeOf(t, flow);
   const stages = flow ? FLOW_STAGES : OLD_STAGES;
   const i = at ? stages.indexOf(at) : -1;
   return stages.map((stage, n) => ({ stage,
-    state: n === i ? "active" : !on.includes(stage) ? "skipped" : i >= 0 && n < i ? "done" : "todo" }));
+    state: n === i ? "active"
+      : !on.includes(stage) ? (flow && stage === "techReview" && t.size !== "small" ? "todo" : "skipped")
+      : i >= 0 && n < i ? "done" : "todo" }));
 }
 
 export interface SeatRow {

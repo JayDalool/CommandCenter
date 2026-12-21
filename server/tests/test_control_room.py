@@ -16,6 +16,7 @@ from ccd.daemon import ActionError
 from ccd.pipeline import Pipeline, needs_acceptance, visible_stage  # noqa: F401
 from ccd.tasks import TaskError
 
+from .helpers import legacy_start
 from .test_api import JSON
 from .test_budget_week import settings, use
 from .test_notify import FakeSlack
@@ -164,7 +165,8 @@ class MergeAcceptance(Base):
         t, _ = self.ts.create(project, "Inbox rules", **fields)
         k = t["key"]
         self.pl.plan(k, PLAN, "agent:planner")
-        self.pl.start(k, f"{k}-rules", f"/srv/w/{k}", "agent:coordinator")
+        with legacy_start():
+            self.pl.start(k, f"{k}-rules", f"/srv/w/{k}", "agent:coordinator")
         self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation")
         return k
 
@@ -468,16 +470,20 @@ class TaskCheck(Base):
         self.pl.ask(a, ["Which layout?"], "agent:coordinator")
         self.ts.relate(c, "blocked_by", a, "jay")                          # c depends on a
         with self.assertRaises(TaskError) as e:                           # a has Jay's open question
-            self.pl.start(a, f"{a}-x", f"/srv/w/{a}", "agent:coordinator")
+            with legacy_start():
+                self.pl.start(a, f"{a}-x", f"/srv/w/{a}", "agent:coordinator")
         self.assertEqual(e.exception.status, 409)
         self.assertIn("waits for Jay", e.exception.message)
         with self.assertRaises(TaskError) as e:                           # c is blocked by a
-            self.pl.start(c, f"{c}-x", f"/srv/w/{c}", "agent:coordinator")
+            with legacy_start():
+                self.pl.start(c, f"{c}-x", f"/srv/w/{c}", "agent:coordinator")
         self.assertIn(a, e.exception.message)
-        self.assertEqual(self.pl.start(b, f"{b}-x", f"/srv/w/{b}", "agent:coordinator")[0]["status"], "IN_PROGRESS")
+        with legacy_start():
+            self.assertEqual(self.pl.start(b, f"{b}-x", f"/srv/w/{b}", "agent:coordinator")[0]["status"], "IN_PROGRESS")
         qid = self.pl.work(a)["questions"][0]["id"]
         self.pl.answer(a, [{"id": qid, "answer": "the old one"}], "jay")
-        self.assertEqual(self.pl.start(c, f"{c}-x", f"/srv/w/{c}", "agent:coordinator")[0]["status"], "IN_PROGRESS")
+        with legacy_start():
+            self.assertEqual(self.pl.start(c, f"{c}-x", f"/srv/w/{c}", "agent:coordinator")[0]["status"], "IN_PROGRESS")
 
     def test_a_blocking_plan_or_blocker_holds_but_lawyer_tasks_do_not(self):
         b = self.ticket()
@@ -540,7 +546,8 @@ class TaskCheck(Base):
         self.pl.review(a, "APPROVE", HEAD, "agent:reviewer", session="review-1", pr=self.pr())
         self.assertEqual(self.pl.work(a)["gate"], "merge")                # SamVision: Jay accepts every merge
         self.pl.plan(b, PLAN, "agent:planner")
-        self.assertEqual(self.pl.start(b, f"{b}-x", f"/srv/w/{b}", "agent:coordinator")[0]["status"], "IN_PROGRESS")
+        with legacy_start():
+            self.assertEqual(self.pl.start(b, f"{b}-x", f"/srv/w/{b}", "agent:coordinator")[0]["status"], "IN_PROGRESS")
 
     def test_the_cli_builds_stale_tasks_and_add(self):
         from ccd import pipeline_cli
@@ -1487,8 +1494,9 @@ class ControlRoomApi(PipelineApi):
             h = dict(JSON, **{"x-ccd-actor": "agent:planner"})
             self.client.post(f"/api/tasks/{key}/work/plan", content=json.dumps({"plan": {"summary": "x"}}), headers=h)
             h = dict(JSON, **{"x-ccd-actor": "agent:coordinator"})
-            r = self.client.post(f"/api/tasks/{key}/work/start", content=json.dumps(
-                {"branch": f"{key}-f", "worktree": f"/srv/w/{key}"}), headers=h)
+            with legacy_start():
+                r = self.client.post(f"/api/tasks/{key}/work/start", content=json.dumps(
+                    {"branch": f"{key}-f", "worktree": f"/srv/w/{key}"}), headers=h)
             self.assertEqual(r.status_code, 200, r.text)
         prs = [x for x in self.gh.data["samvision"].get("prs") or [] if x["number"] != number]
         self.gh.data["samvision"]["prs"] = prs + [dict(pr(number, f"{key}: x", ci="SUCCESS" if ci else "FAILURE"),

@@ -95,9 +95,9 @@ describe("buildSeats", () => {
     // a ticket nobody has sized keeps the seven stages it had before the flow, and says so
     const plain = build(world({ ...NINE, "SV-031": { stage: "release", size: null } }));
     const row = team(plain).flight.find((r) => r.t.key === "SV-031")!;
-    expect(row.rail).toHaveLength(9);   // drawn on the same nine places as every other ticket, two of them skipped
+    expect(row.rail).toHaveLength(9);   // drawn on the same nine places as every other ticket, one of them skipped (the user check)
     expect([row.notSized, row.rail.filter((s) => s.state !== "skipped").map((s) => s.stage).join()])
-      .toEqual([true, "intake,investigate,build,codeReview,merge,release,done"]);
+      .toEqual([true, "intake,investigate,techReview,build,codeReview,merge,release,done"]);   // CC-138: the review is owed, not skipped
     expect(team(plain).flight.find((r) => r.t.key === "SV-042")!.notSized).toBe(false);
     expect(team(build(world())).flight.every((r) => !r.notSized)).toBe(true);   // before the flow nothing is sized, and nothing says so
   });
@@ -117,7 +117,7 @@ describe("buildSeats", () => {
     const legacy: FlowStage[] = ["intake", "investigate", "build", "codeReview", "merge", "release", "done"];
     const risky = { ...t, size: "risky" as const, stage: "build" as const, route: legacy };
     expect(routeOf(risky, true)).toEqual(legacy);
-    expect(rail(risky, true).filter((s) => s.endsWith(":skipped"))).toEqual(["techReview:skipped", "userCheck:skipped"]);
+    expect(rail(risky, true).filter((s) => s.endsWith(":skipped"))).toEqual(["userCheck:skipped"]);   // CC-138: the review is owed
     expect(routeOf({ ...risky, route: [] }, true)).toHaveLength(9);          // an empty or unknown route is not one
     expect(routeOf({ ...risky, route: ["later" as FlowStage] }, true)).toHaveLength(9);
     // the stage ccd sends wins over the status; an unknown one falls back to the status
@@ -269,7 +269,7 @@ describe("Teams › Seats", () => {
     expect(stale).toHaveTextContent("StaleRisky");
     const plain = rows.find((r) => r.textContent!.includes("SV-031"))!;
     expect(plain).toHaveTextContent("Not sized");
-    expect(within(plain).getByRole("img", { name: "Stage 6 of 7" }).children).toHaveLength(9);
+    expect(within(plain).getByRole("img", { name: "Stage 7 of 8" }).children).toHaveLength(9);
     expect(within(stale).getByText("Nobody on it")).toBeInTheDocument();
   });
 

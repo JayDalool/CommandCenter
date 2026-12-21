@@ -7,6 +7,7 @@ import unittest
 from ccd import pipeline_cli, tasks
 from ccd.pipeline import MAX_REVIEW_CYCLES, Pipeline, policy, stage_of
 from ccd.tasks import TaskError, TaskStore
+from tests.helpers import legacy_start
 
 PROJECTS = [{"key": "samvision", "name": "SamVision", "prefix": "SV"}, {"key": "gyst", "name": "GYST", "prefix": "GYST"},
             {"key": "commandcenter", "name": "Command Center", "prefix": "CC"}]
@@ -30,7 +31,8 @@ class Base(unittest.TestCase):
 
     def to_review(self, key, branch=None):
         self.pl.plan(key, PLAN, "agent:planner")
-        self.pl.start(key, branch or f"{key}-valuation", f"/srv/server/worktrees/sv/{key}", "agent:coordinator")
+        with legacy_start():
+            self.pl.start(key, branch or f"{key}-valuation", f"/srv/server/worktrees/sv/{key}", "agent:coordinator")
         self.ts.update(key, {"status": "IN_REVIEW"}, "system:automation", trigger="PR #1 is open")
 
     def pr(self, head=HEAD, green=True, draft=False):
@@ -136,6 +138,30 @@ class CliBuild(unittest.TestCase):
             pipeline_cli.call = real
         self.assertEqual(out.getvalue().splitlines(), ["CC-1\tBLOCKED\tstuck\tTRIAGE TODAY", "CC-2\tBLOCKED\towned"])
 
+    def test_tasks_marks_an_open_row_nobody_sized(self):
+        # CC-138: size null, or a policy-risky row on the legacy route (shown 'risky', no techReview in its route).
+        import contextlib
+        import io
+        legacy = ["intake", "investigate", "build", "codeReview", "merge", "release", "done"]
+        full = legacy[:2] + ["techReview"] + legacy[2:]
+        rows = {"tickets": [
+            {"key": "CC-1", "number": 1, "status": "BLOCKED", "title": "a", "size": None, "route": legacy},
+            {"key": "CC-2", "number": 2, "status": "BLOCKED", "title": "b", "size": "risky", "route": legacy},
+            {"key": "CC-3", "number": 3, "status": "BLOCKED", "title": "c", "size": "standard", "route": full},
+            {"key": "CC-4", "number": 4, "status": "BLOCKED", "title": "d", "size": "small", "route": legacy},
+            {"key": "CC-5", "number": 5, "status": "DONE", "title": "e", "size": None, "route": legacy},
+            {"key": "CC-6", "number": 6, "status": "BLOCKED", "title": "f"}]}
+        real, pipeline_cli.call = pipeline_cli.call, lambda *a, **kw: (0, rows)
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                pipeline_cli.main(["tasks", "commandcenter"])
+        finally:
+            pipeline_cli.call = real
+        self.assertEqual(out.getvalue().splitlines(),
+                         ["CC-1\tBLOCKED\ta\tNOT SIZED", "CC-2\tBLOCKED\tb\tNOT SIZED", "CC-3\tBLOCKED\tc",
+                          "CC-4\tBLOCKED\td", "CC-6\tBLOCKED\tf"])
+
 
 class Stages(Base):
     def test_every_canonical_status_maps_to_one_stage(self):
@@ -160,7 +186,8 @@ class Stages(Base):
             self.assertEqual(t["status"], "RESEARCHING", fields)
             self.assertEqual(self.pl.work(k)["gate"], "plan")
             with self.assertRaises(TaskError):
-                self.pl.start(k, f"{k}-x", "/srv/w/x", "agent:coordinator")     # no accepted plan
+                with legacy_start():
+                    self.pl.start(k, f"{k}-x", "/srv/w/x", "agent:coordinator")     # no accepted plan
             with self.assertRaises(TaskError) as e:
                 self.pl.confirm(k, "plan", "agent:coordinator")
             self.assertEqual(e.exception.status, 403)
@@ -217,11 +244,14 @@ class Stages(Base):
         self.pl.plan(k, PLAN, "agent:planner")
         for bad in ("main", "feature/x", f"{k}", f"{k}-UPPER", f"SV-999-{k}", f"{k}-x;rm"):
             with self.assertRaises(TaskError, msg=bad):
-                self.pl.start(k, bad, "/srv/w/x", "agent:coordinator")
+                with legacy_start():
+                    self.pl.start(k, bad, "/srv/w/x", "agent:coordinator")
         for bad in ("relative/path", "/srv/../etc", "/srv/w x", ""):
             with self.assertRaises(TaskError, msg=bad):
-                self.pl.start(k, f"{k}-x", bad, "agent:coordinator")
-        t, _, _ = self.pl.start(k, f"{k}-valuation", f"/srv/w/{k}", "agent:coordinator", model="sonnet")
+                with legacy_start():
+                    self.pl.start(k, f"{k}-x", bad, "agent:coordinator")
+        with legacy_start():
+            t, _, _ = self.pl.start(k, f"{k}-valuation", f"/srv/w/{k}", "agent:coordinator", model="sonnet")
         self.assertEqual((t["status"], t["branch"]), ("IN_PROGRESS", f"{k}-valuation"))
 
     def test_every_ticket_can_build_at_once(self):
@@ -231,12 +261,14 @@ class Stages(Base):
         for k in sv:
             self.pl.plan(k, PLAN, "agent:planner")
         for k in sv:
-            self.assertEqual(self.pl.start(k, f"{k}-x", f"/srv/w/{k}", "agent:coordinator")[0]["status"],
-                             "IN_PROGRESS")
+            with legacy_start():
+                self.assertEqual(self.pl.start(k, f"{k}-x", f"/srv/w/{k}", "agent:coordinator")[0]["status"],
+                                 "IN_PROGRESS")
         gz, _ = self.ts.create("gyst", "Galaxy keyboard navigation", "jay")
         self.pl.plan(gz["key"], PLAN, "agent:planner")
-        self.assertEqual(self.pl.start(gz["key"], f"{gz['key']}-x", "/srv/w/gz", "agent:coordinator")[0]["status"],
-                         "IN_PROGRESS")
+        with legacy_start():
+            self.assertEqual(self.pl.start(gz["key"], f"{gz['key']}-x", "/srv/w/gz", "agent:coordinator")[0]["status"],
+                             "IN_PROGRESS")
         self.assertEqual((self.pl.lanes("samvision"), self.pl.lanes("gyst")), (5, 1))
 
 

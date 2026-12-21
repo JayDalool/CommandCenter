@@ -90,12 +90,13 @@ test("with the flow: eight seats, who sits where, children under their parent, a
   await expect(skipped).toHaveCount(2);
   expect((await box(skipped.first())).height).toBeLessThan(2);
   await expect(rows.filter({ hasText: "SV-060" })).toContainText("StaleRisky");
-  // a ticket nobody sized runs seven stages, drawn on the same nine places; so does one the policy alone makes risky
+  // a ticket nobody sized keeps its old stages but owes the technical review (CC-138), drawn on the same nine places;
+  // so does one the policy alone makes risky
   await expect(rows.filter({ hasText: "SV-014" })).toContainText("Not sized");
   await expect(rows.filter({ hasText: "SV-014" }).locator(".hq-rail i")).toHaveCount(9);
-  await expect(rows.filter({ hasText: "SV-014" }).locator(".hq-rail i.is-skipped")).toHaveCount(2);
+  await expect(rows.filter({ hasText: "SV-014" }).locator(".hq-rail i.is-skipped")).toHaveCount(1);
   await expect(rows.first()).toContainText("Risky");
-  await expect(rows.first().getByRole("img", { name: "Stage 5 of 7" })).toBeVisible();
+  await expect(rows.first().getByRole("img", { name: "Stage 6 of 8" })).toBeVisible();
   expect(await rowsFit(page)).toBe(true);
 
   await parent.getByRole("button", { name: /^SV-056/ }).click();

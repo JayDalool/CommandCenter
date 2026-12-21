@@ -138,3 +138,17 @@ def make_proof(root, project, key, head, ui=False, seed=0):
 def seen_marks(ids, tag=""):
     """["c1=pass:...", ...] with a distinct observation per criterion."""
     return [f"{i}=pass:clicked through {i} and saw it work {tag}" for i in ids]
+
+
+from contextlib import contextmanager
+
+
+@contextmanager
+def legacy_start():
+    """CC-138: start a fixture ticket the way one started before start() asked for a size and an approved technical
+    review. The real start() still runs, so the rows it writes are a real start's; only the refusal is lifted.
+    patch.object raises if _start_refusal is renamed, so a rename fails the tests instead of silently bypassing."""
+    from unittest import mock
+    from ccd.pipeline import Pipeline
+    with mock.patch.object(Pipeline, "_start_refusal", staticmethod(lambda t, w, f, pol: None)):
+        yield

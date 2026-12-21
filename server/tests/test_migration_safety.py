@@ -16,7 +16,7 @@ from ccd import audit, autonomy, identity, ledger, meter, migration_safety as ms
 from ccd.pipeline import Pipeline
 from ccd.validation import fixtures
 
-from .helpers import PROJECTS
+from .helpers import PROJECTS, legacy_start
 
 V9 = [m for m in tasks.MIGRATIONS if m[0] <= 9]
 V10 = [m for m in tasks.MIGRATIONS if m[0] <= 10]
@@ -40,7 +40,8 @@ def build_v9(path):
         ts.link(k, "github", "pr", "JayDalool/SamVisionAI#12", url="https://github.com/JayDalool/SamVisionAI/pull/12")
         pl.plan(k, {"summary": "Valuation view", "requirements": ["comps"], "approach": "new view",
                     "affected": ["web/valuation.tsx"], "risk": "low", "tests": ["unit"], "questions": []}, "agent:planner")
-        pl.start(k, f"{k}-valuation", f"/srv/server/worktrees/sv/{k}", "agent:coordinator")
+        with legacy_start():
+            pl.start(k, f"{k}-valuation", f"/srv/server/worktrees/sv/{k}", "agent:coordinator")
         pl.ask(k, ["Same layout on mobile?"], "agent:coordinator")
         pl.evidence(k, "screenshot", "mobile-375.png", "narrow screen", "agent:verifier")
         pl.finding(k, {"scope": "in", "category": "ux", "summary": "missing empty state"}, "agent:reviewer")

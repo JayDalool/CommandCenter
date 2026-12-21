@@ -16,7 +16,7 @@ from ccd.pipeline import Pipeline
 from ccd.store import Store
 from ccd.tasks import TaskStore
 
-from .helpers import cfg, fake_git, fake_host, new_db
+from .helpers import cfg, fake_git, fake_host, legacy_start, new_db
 
 BRANCH = "CC-024-cleanup"
 ENV = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid", GIT_COMMITTER_NAME="t",
@@ -544,7 +544,8 @@ class Daemons(Repos, unittest.IsolatedAsyncioTestCase):
         self.branch = f"{self.key}-cleanup"
         self.pl.plan(self.key, {"summary": "s", "requirements": ["r"], "approach": "a", "affected": ["f"], "risk": "low",
                                 "tests": ["t"], "questions": []}, "agent:planner")
-        self.pl.start(self.key, self.branch, self.wt, "agent:coordinator")
+        with legacy_start():
+            self.pl.start(self.key, self.branch, self.wt, "agent:coordinator")
         self.db = new_db()
         self.store = Store(self.db)
         self.addCleanup(self.store.close)
