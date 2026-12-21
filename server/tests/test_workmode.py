@@ -341,6 +341,22 @@ class WorkModeApi(ApiBase):
         self.tick()
         self.assertEqual(len(self.prompts()), 1)                                 # the 10-minute gap
 
+    def test_a_named_lead_box_gets_no_reminder_unless_named_lead_reminders_is_exactly_true(self):
+        """CC-176: default off; "true" and 1 stay off (strict `is True`)."""
+        self.tickets.create("samvision", "feature", number=56, status="INBOX")
+        self.put("samvision", True, self.dev())
+        self.fake.tails["wE:p2"] = "assistant text\n" + "─" * 20 + " samvision ─\n❯ \n" + "─" * 30
+        for value in (None, False, "true", 1):
+            with self.subTest(value=value):
+                self.daemon.cfg["named_lead_reminders"] = value
+                self.idle_long_ago()
+                self.tick()
+                self.assertEqual(self.prompts(), [])
+        self.daemon.cfg["named_lead_reminders"] = True
+        self.idle_long_ago()
+        self.tick()
+        self.assertEqual(len(self.prompts()), 1)
+
     def test_a_budget_hold_sends_nothing(self):
         self.tickets.create("samvision", "feature", number=56, status="INBOX")
         self.put("samvision", True, self.dev())

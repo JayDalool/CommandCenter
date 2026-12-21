@@ -71,7 +71,9 @@ NAMED_TOP_BORDER_RE = re.compile(r"\s*[─━]{3,} [A-Za-z0-9_.:-]{1,64} [─━
 
 def input_is_empty(text, named_border=False):
     """True for a visibly empty input box, False for a draft, and None when the pane text is ambiguous.
-    `named_border` also accepts Claude Code's session-name top rule (CC-176); only Messages delivery asks for it."""
+    `named_border` also accepts Claude Code's session-name top rule (CC-176).
+    Messages delivery always asks for it; night shift, work mode and lead reset only when `named_lead_reminders`
+    is true."""
     lines = str(text or "").splitlines()[-60:]
     at = next((i for i in range(len(lines) - 1, -1, -1) if PROMPT_RE.match(lines[i])), None)
     if at is None:
