@@ -9,7 +9,7 @@ import time
 import unittest
 from unittest import mock
 
-from ccd import leadreset, notify, sources
+from ccd import config, leadreset, notify, sources
 from ccd.leadreset import LeadReset, SESSION_RE, context_tokens, transcript_active
 
 from .test_api import ApiBase
@@ -124,6 +124,36 @@ class OffByDefault(Base):
                           if self.store.get(k)[1] is not None], [])
         self.assertFalse([m for m, _p in self.fake.calls if m == "agent.read"])
         self.assertEqual(self.needs(), [])
+
+
+class StrictFlag(Base):
+    """CC-177: the alert flag fails closed. bool("false") is True, so a hand-edited config.json with a string
+    must not switch alerts on; same rule as budget_holds and auto_merge (daemon.py)."""
+
+    def test_default_is_off(self):
+        self.assertIs(config.DEFAULTS["lead_reset_alerts"], False)
+
+    def test_enabled_only_for_json_true(self):
+        lr = self.daemon.leadreset
+        for value in ("false", "true", "0", 1, None):
+            with self.subTest(value=value):
+                self.daemon.cfg["lead_reset_alerts"] = value
+                self.assertIs(lr.enabled(), False)
+        self.daemon.cfg.pop("lead_reset_alerts")
+        self.assertIs(lr.enabled(), False)
+        self.daemon.cfg["lead_reset_alerts"] = True
+        self.assertIs(lr.enabled(), True)
+
+    def test_string_false_and_missing_key_tick_does_nothing(self):
+        for setter in (lambda c: c.__setitem__("lead_reset_alerts", "false"), lambda c: c.pop("lead_reset_alerts")):
+            setter(self.daemon.cfg)
+            with mock.patch("ccd.leadreset.context_tokens") as ct, mock.patch("ccd.leadreset.transcript_active") as ta:
+                self.tick(time.time())
+                self.done(1 if "lead_reset_alerts" in self.daemon.cfg else 2)
+                self.tick(time.time() + 600)
+                self.assertFalse(ct.called or ta.called)
+            self.assertEqual(self.needs(), [])
+            self.assertIsNone(self.store.get("leadreset:baseline:samvision")[1])
 
 
 class TicketTrigger(Base):

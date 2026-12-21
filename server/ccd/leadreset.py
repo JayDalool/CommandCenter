@@ -285,7 +285,9 @@ class LeadReset:
     # -- settings --
 
     def enabled(self):
-        return bool(self.d.cfg.get("lead_reset_alerts")) and self.d.pipeline is not None
+        # CC-177: fail closed. bool("false") is True, so a string in config.json would switch alerts on; only JSON
+        # true does, as for budget_holds and auto_merge (daemon.py).
+        return self.d.cfg.get("lead_reset_alerts") is True and self.d.pipeline is not None
 
     def threshold(self):
         v = _count(self.d.cfg.get("lead_context_reset_tokens"))
