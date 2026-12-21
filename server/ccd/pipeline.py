@@ -3310,6 +3310,12 @@ class Pipeline:
                                          f"run the check again")
                 ui = by_label or changed is True
                 if pre_err is not None:
+                    # CC-171: the proof refusal was worded before ccd knew the change has no screen; say only
+                    # "--proof PATH" there, and keep the PNG wording for a change with a screen.
+                    code = getattr(pre_err, "code", None)
+                    if not ui and code in ("no_proof", "view_not_png"):
+                        raise TaskError(409, evidence_mod.no_screen_text(code, t["key"], head,
+                                                                         getattr(pre_err, "label", "")))
                     raise pre_err
                 if flow_mod.scope_digest(f) != pre_scope:
                     raise TaskError(409, f"{t['key']}'s criteria or requirements changed while ccd read the proof; "
