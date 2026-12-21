@@ -39,3 +39,8 @@
 /* CC-064 design check: the "Unlock…" button.hq-link only sets a colour (office.css), so the browser's grey button chip
  * showed behind it: orange on grey, about 2.6:1 in Dark. Settings and Seats reset it per page; this page does the same. */
 :root[data-ui="hq"] .hq-bud-actions button.hq-link { padding: 0; border: 0; background: none; font: inherit; font-weight: 600; cursor: pointer; }
+:root[data-ui="hq"] .hq-bud-changes { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--hq-line); }
+:root[data-ui="hq"] .hq-bud-changes h4 { margin: 0 0 8px; }
+:root[data-ui="hq"] .hq-bud-changes ul { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+:root[data-ui="hq"] .hq-bud-changes li { display: flex; flex-wrap: wrap; gap: 4px 12px; overflow-wrap: anywhere; }
+:root[data-ui="hq"] .hq-bud-changes time { color: var(--hq-text-2); font-size: var(--hq-fs-sm); }
