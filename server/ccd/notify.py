@@ -114,6 +114,7 @@ SLACK_GATES = LOW_RISK_GATES | PLAN_GATES | SHIP_GATES
 # fix) and "replan: …" is Re-plan, the same three steps as the ticket's blocked card. None merges or deploys.
 UNBLOCK_PROJECTS = frozenset({"commandcenter", "gyst"})
 REPLY_SCOPES = ("answers", "answers_low_risk", "all")
+_SLACK_PROOF = contextvars.ContextVar("cc_slack_proof", default=False)
 _TOP_LEVEL = contextvars.ContextVar("cc_slack_top_level", default=False)
 # CC-093: seen_events keeps only the last SEEN_EVENTS_MAX events, so Slack delivering an older message again gets a
 # new chat id and could file a second ticket. Only a message that is fresh when it arrives may be a request.
@@ -1419,7 +1420,7 @@ class Notifier:
         if kind == "chat.reply":
             await self.relay_reply(ev)
             return
-        if kind == "budget.alert":
+        if kind in ("budget.alert", "budget.shares"):
             await self.relay_budget_alert(ev)
             return
         if kind == "alert.raised" and ev.get("source") == "alerts" and not ev.get("project"):
@@ -1721,11 +1722,14 @@ class Notifier:
                 cands[cand_key] = now
             self.store.put(CANDIDATES_KEY, cands)    # written before the delivery, so a crash cannot allow a replay
         bare = "thread_ts" not in ev and not ev.get("files")
+        # CC-087: budget-share proof is only Jay's own top-level words, never a thread reply or a forward.
+        proof_token = _SLACK_PROOF.set(not thread and not ev.get("message_snapshots"))
         token = _TOP_LEVEL.set(candidate)
         try:
             result = await self.handle_reply(cid, item, text, ev, bare=bare, at=ev.get("ts"), threaded=bool(thread))
         finally:
             _TOP_LEVEL.reset(token)
+            _SLACK_PROOF.reset(proof_token)
         self.d._event("notify", "notify.slack_reply", f"Slack reply: {result['did']}",
                       project=result.get("project"), ref=(item or {}).get("ref"),
                       data={"kind": result["did"], "count": len(text)})
@@ -2406,7 +2410,7 @@ class Notifier:
                     "say": "Messages to leads arrive with the chat update. Open CommandCenter for now."}
         try:
             r = await deliver(conversation, text, via="slack", ref=ref, author="jay", verified_jay=True,
-                              top_level=_TOP_LEVEL.get())
+                              top_level=_TOP_LEVEL.get(), slack_verified=_SLACK_PROOF.get())
         except Exception as e:  # noqa: BLE001
             return {"did": "lead_failed", "project": conversation,
                     "say": f"Could not pass that on: {esc(error_line(e))}"}

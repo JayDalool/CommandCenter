@@ -25,7 +25,7 @@ Read your seat's page, not all of them: [seats/](seats/).
 | 4 | Build | [developer](seats/developer.md) | a PR with the change, its tests, and why-comments; handoff written |
 | 5 | User check | [user-reviewer](seats/user-reviewer.md) (+ [design-reviewer](seats/design-reviewer.md) when a screen changes) | every criterion pass/fail on the PR's exact head, "after" screenshots |
 | 6 | Code review | [code-reviewer](seats/code-reviewer.md) | APPROVE or REQUEST_CHANGES on the exact head, findings |
-| 7 | Merge | Jay (ccd only for small CommandCenter docs/tests tickets with ci/backend and ci/web green, CC-080; flag off) | merged to main |
+| 7 | Merge | Jay decides; the lead runs it only on his own "merge it" for that PR and head, with the full SHA as `--match-head-commit` (ccd itself only for small CommandCenter docs/tests tickets with ci/backend and ci/web green, CC-080; flag off) | merged to main |
 | 8 | Release | [verifier](seats/verifier.md) | deployed (or release-ready) and checked, with evidence |
 | 9 | Done | [lead](seats/lead.md) | closing note: what changed, why, how it was checked, docs updated |
 
@@ -53,8 +53,9 @@ Two rules keep an old approval from outliving what it approved (CC-116, one plac
   same move; verify and close do not read the merge record.
 
 A Ready to Merge ticket that gets a `ui` label has a user check on its route and none done: Jay's merge OK, Merge ready
-and ccd's auto-merge refuse it, and the refusal names the way out: the lead's rework and a new commit, Jay moving it to
-In Review for a user check, or dropping the label; with no criteria, the lead's replan.
+and ccd's auto-merge refuse it, and the refusal names the way out: the lead's rework and a new commit, the user reviewer
+running the user check right there (CC-161: a pass keeps Ready to Merge, a fail sends it back to build), Jay moving it
+to In Review, or dropping the label; with no criteria, the lead's replan.
 
 ## Three sizes
 
@@ -242,7 +243,8 @@ alerts Jay: record each ticket by hand with `deployed`. Other projects, GYST inc
 
 ## Never, in any seat
 
-- Merge or deploy to production without Jay's recorded approval (his merge, Merge ready or Go Live), run a
+- Merge without Jay's own "merge it" for that PR and head (typed to the lead, Merge ready, his Slack reply or his HQ accept (`merge:<sha>`)), or deploy to
+  production without his approval (Go Live), run a
   migration on production, or touch secrets.
 - Approve, review or user-check work you planned, built or assigned.
 - Change your own or another agent's permissions, or create an agent. A lead may propose staffing; Jay decides.

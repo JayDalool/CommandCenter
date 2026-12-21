@@ -201,8 +201,10 @@ class LeadChat:
         ref = chat_mod.REQUEST_SOURCE_REF if (
             verified_jay and reply_to is None and self._may_be_request(conv, text)) else None
         proven = actor == "jay" and verified_jay
+        # CC-087: a share change binds to this row only when it is Jay's own message to the CTO under Developer Unlock.
+        proof = "developer" if proven and conv == chat_mod.CTO else None
         msg = self._chat_add(conv, "jay", "jay", text, via="app", ref=ref, reply_to=reply_to, file_ids=files,
-                             proven=proven, seen=bool(bare and proven))
+                             proven=proven, seen=bool(bare and proven), proof=proof)
         if bare and proven:
             notifier = self.notifier
             result = await notifier.match_bare_approve(text, conv, at=msg["at"], via="messages") if notifier else None
@@ -429,7 +431,7 @@ class LeadChat:
         return [l["number"] for l in self.tasks.get(key)["links"] if l["kind"] == "pr" and l.get("number")]
 
     async def deliver_to_lead(self, conversation, text, *, via="slack", ref=None, author="jay", verified_jay=False,
-                              top_level=False):
+                              top_level=False, slack_verified=False):
         """Jay's words for a lead from somewhere other than HQ (Slack). Stored and delivered like an HQ message;
         never starts a lead (that needs Jay's press and budget check in HQ). Returns {ok, message, delivery}."""
         from .daemon import ActionError
@@ -442,9 +444,12 @@ class LeadChat:
         # Preserve any ticket reference, while keeping ccd relays out of the direct-request filing path.
         # CC-093: a Slack message is a candidate only when it is top-level (thread_ts absent or its own ts); a thread
         # reply answers something and is stored without the mark, so no unmatched thread can slip through as a request.
+        # CC-087: the transport, by itself, cannot distinguish Jay's words from a relay; the mark is decided on the
+        # incoming ref, before the request mark below changes it.
+        proof = "slack" if slack_verified and via == "slack" and ref is None and conversation == chat_mod.CTO else None
         if verified_jay and via == "slack" and top_level and self._may_be_request(conversation, text):
             ref = f"{chat_mod.REQUEST_SOURCE_REF}:{ref}" if ref else chat_mod.REQUEST_SOURCE_REF
-        msg = self._chat_add(conversation, "jay", "jay", text, via=via, ref=ref)
+        msg = self._chat_add(conversation, "jay", "jay", text, via=via, ref=ref, proof=proof)
         delivery = await self._chat_deliver(conversation)
         self._event("chat", "chat.sent", f"Jay messaged {self.chat_lead(conversation)['name']} from {via} ({delivery})",
                     project=self._proj_key(conversation), data={"conversation": conversation, "messageId": msg["id"],

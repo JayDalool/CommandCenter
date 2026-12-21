@@ -5,6 +5,8 @@
         ~/.cache/command-center/chat/<conversation>/ and their paths printed, so you can open them.
     cc-reply [CONVERSATION] "your answer" [--file PATH ...] [--reply-to ID]
         Your answer to Jay. --file sends an image (PNG, JPEG, GIF, WebP), a PDF or a Markdown/text file.
+    cc-shares --message ID app=% ...
+        The CTO's share change on Jay's cited instruction. List every app and supply whole percentages.
 
 CONVERSATION is your project's key (samvision, gyst, mfe, commandcenter, …) or `cto`. Left out, it is the project
 whose registered folder you are in. Talks to the loopback ccd with this account's ccd token, as
@@ -192,6 +194,8 @@ def reply(conv, text, files=(), reply_to=None, out=sys.stdout):
 def main(argv=None, prog=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     prog = prog or os.path.basename(sys.argv[0])
+    if prog == "cc-shares":
+        return shares_main(argv)
     mode = "reply" if prog.endswith("reply") else "inbox" if prog.endswith("inbox") else None
     if mode is None:
         if not argv or argv[0] not in ("inbox", "reply"):
@@ -226,6 +230,29 @@ def main(argv=None, prog=None):
         print(f"cc-{mode}: cannot read this account's ccd token ({e.strerror}); run it as the user ccd runs as",
               file=sys.stderr)
         return 1
+
+
+def shares_main(argv):
+    ap = argparse.ArgumentParser(prog="cc-shares")
+    ap.add_argument("--message", type=int, required=True, metavar="ID")
+    ap.add_argument("shares", nargs="+", metavar="app=%")
+    a = ap.parse_args(argv)
+    shares = {}
+    for item in a.shares:
+        app, sep, value = item.partition("=")
+        if not sep or app not in registry.PROJECTS or app in shares or not re.fullmatch(r"[0-9]{1,3}%?", value):
+            ap.error("each share must be a unique registered app and whole percent, for example gyst=40%")
+        shares[app] = int(value.rstrip("%"))
+    try:
+        code, result = call("POST", "/api/budgets/shares", {"shares": shares, "jayMessageId": a.message}, actor="agent:cto")
+    except OSError as e:
+        print(f"cc-shares: cannot read this account's ccd token ({e.strerror})", file=sys.stderr)
+        return 1
+    if code:
+        print(f"cc-shares: {result.get('error', result)}", file=sys.stderr)
+        return 1
+    print(f"Recorded share change on Jay's message #{a.message}.")
+    return 0
 
 
 if __name__ == "__main__":

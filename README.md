@@ -27,8 +27,7 @@ own; when ccd is down, it builds locally exactly as before.
   project's idle coordinator one fixed message asking it to propose stale
   tasks — only Jay's "Cancel it" cancels one; **Night shift** sends each idle
   coordinator the `/night-shift` skill (`server/ccd/skills/night-shift/SKILL.md`):
-  work every task that does not wait for Jay end to end, merge only where no gate
-  is open (SamVision and GauzeMate: Jay merges), never deploy; **UI tests** (on
+  work every task that does not wait for Jay end to end, never merge or deploy; **UI tests** (on
   request) sends the `/ui-test` skill: Playwright tests of the UI merged since the
   last run, kept in the repo, findings for Jay to Fix it / Skip. ccd then reminds an
   idle night-shift coordinator to continue until its morning report says
@@ -54,13 +53,15 @@ own; when ccd is down, it builds locally exactly as before.
   The Windows client will reach it with `ssh -L 7777:127.0.0.1:7777 jay-server`.
   CommandCenter.exe also signs in over that SSH login (`scripts/cc-session`), so nothing is pasted.
 - **No dangerous endpoints.** There is no API that merges or deploys, and none
-  for production, secrets, Docker, destructive git, or config/rule changes. Merges and deploys
-  are done by agents under the pipeline's gates; ccd only records them, and a
+  for production, secrets, Docker, destructive git, or config/rule changes. Jay decides every merge and
+  the project's lead runs it only on his "merge it"; ccd cannot stop a merge typed by hand and does not record a
+  word typed in a pane. A deploy is done by an agent under the pipeline's gates; ccd only records it, and a
   LIVE deploy cannot be recorded before Jay approved it. Two **Jay presses**
   (`/api/jay/…`, Jay with Developer Unlock, a second confirm in the UI) are the
   only exceptions, and a test keeps it to these two: **Merge ready** approves
   exactly the reviewed, green PR heads and asks each repo's coordinator to merge
-  them one at a time (CI on main between merges); **Go Live** **prepares only**
+  them one at a time (CI on main between merges), each with its own command carrying the approved full SHA as
+  `--match-head-commit`, so GitHub refuses any other head; **Go Live** **prepares only**
   (`POST /api/jay/go-live`): it approves the project's open live-deploy gates and
   asks its coordinator to prepare the deploy (runbook steps, checks, rollback
   plan) and wait. Jay confirms the deploy himself in the coordinator's pane. The

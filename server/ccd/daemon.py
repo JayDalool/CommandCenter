@@ -201,6 +201,11 @@ SLACK_DEPLOY_GO_TEMPLATE = (
 
 # Merge: Jay's one press to merge a project's Ready-to-Merge PRs. ccd merges nothing itself; it approves exactly
 # the reviewed, green heads listed and the coordinator merges them one at a time in that order.
+# CC-057: step 2 used to give no head precondition, so a push after step 1's check merged a head Jay had not
+# approved. Each item now carries its exact command with the full approved SHA as GitHub's --match-head-commit;
+# GitHub refuses any other head. Text only: ccd cannot stop a merge typed by hand.
+MERGE_PR_RE = re.compile(r"(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(?P<num>[1-9][0-9]*)")
+MERGE_SHA_RE = re.compile(r"[0-9a-f]{40}")
 MERGE_TEMPLATE = (
     "Merge from Jay via {via}: merge {project}'s ready PRs now, one at a time, in this order:\n"
     "{items}\n"
@@ -218,8 +223,13 @@ MERGE_TEMPLATE = (
     "can merge it into main without a new commit on the branch. If not — the head changed, CI is not green, there "
     "is a conflict, or GitHub wants the branch updated first — skip it and say why. Never rebase, update or push "
     "to the branch: a new head needs a new review.\n"
-    "2. Merge it the way this repository merges (its existing convention, e.g. gh pr merge <n> --merge). Never "
-    "--admin, never force.\n"
+    "2. Merge it only with the command listed under that ticket, with exactly that SHA. Add only this repository's "
+    "own merge method flag (--merge, --squash or --rebase, by its own rules); change nothing else. Never drop or "
+    "change --match-head-commit, never take the SHA from GitHub or the branch, never --admin, --auto or force, "
+    "never the merge button or the API instead. If GitHub refuses because the head does not match, nothing is "
+    "merged for that PR: do not retry it at any other head, say so in the report and go on with the next. The new "
+    "head needs its own review and a new 'merge it' from Jay. After a timeout or an unclear error, read the PR's "
+    "state before anything else.\n"
     "3. Wait for CI on main for that merge commit. If main goes red: stop merging this repository, say which merge "
     "broke main, and leave the rest for Jay. Do not revert unless this repository's workflow says to.\n"
     "After the last merge, verify main by this repository's own verification workflow and record each merged "
@@ -3532,7 +3542,8 @@ class Daemon(LeadChat, HqDaemon):
             return {"enabled": False, "lines": [], "apps": [], "currency": "USD", "estimate": True,
                     "holds": {"on": self.budget_holds_on},
                     "note": budgets_mod.ESTIMATE}
-        row = self.tasks.latest_budget_change("settings")
+        changes = self.tasks.list_budget_changes(limit=11)
+        row = changes[0] if changes else None
         settings = row["body"] if row else None
         # An app added after the last save has no share yet (0); one that no longer exists drops out.
         if settings is not None:
@@ -3550,6 +3561,12 @@ class Daemon(LeadChat, HqDaemon):
         out["apps"] = [{"key": k, "name": n, "paused": bool(registry.paused(k))} for k, n in apps.items()]
         out["defaultWeek"] = dict(budgets_mod.DEFAULT_WEEK)
         out["changedAt"], out["changedBy"] = (row["at"], row["actor"]) if row else (None, None)
+        out["changes"] = [
+            {**{k: change[k] for k in ("at", "actor", "via", "jayMessageId")},
+             "moved": budgets_mod.share_diff(
+                 changes[i + 1]["body"]["shares"] if i + 1 < len(changes) else {}, change["body"]["shares"])}
+            for i, change in enumerate(changes[:10])
+        ]
         return out
 
     def budget_release(self, body, actor="jay", developer=False):
@@ -3586,6 +3603,88 @@ class Daemon(LeadChat, HqDaemon):
         ts.add_budget_change(actor, "hq", "settings", clean)
         self._event("action", "action.budget_settings", "weekly budget saved", data={"kind": "budget_settings"})
         return self.budget_week_state()
+
+    def budget_shares_set(self, body, actor):
+        """CC-087: one budget-share write on Jay's cited, proven CTO instruction."""
+        mid = body.get("jayMessageId") if isinstance(body, dict) else None
+        try:
+            moved = self._record_budget_shares(body, actor)
+        except (ActionError, tasks_mod.TaskError) as e:
+            # A refusal can name the cite and a fixed reason, never the cited text or submitted values.
+            self._event("budget", "budget.shares_refused", "CTO share change refused", severity="warn",
+                        data={"kind": "budget_shares_refused", "status": e.status, "reason": e.message,
+                              "messageId": mid if type(mid) is int and 0 < mid < chat_mod.ID_MAX else None})
+            raise ActionError(e.status, e.message) from None
+        apps = self._budget_apps()
+        summary = ", ".join(f"{apps[m['app']]} {m['from']}% → {m['to']}%" for m in moved)
+        text = (f"The CTO changed the weekly shares on your message #{mid}: {summary}. "
+                "Estimate, not your bill. To undo, move the sliders on Budgets.")
+        # The committed budget row is authoritative even if one of the notices is unavailable.
+        try:
+            self.chat.add(chat_mod.CTO, "lead", "ccd", text, via="cli")
+        except (OSError, sqlite3.Error, chat_mod.ChatError) as e:
+            log.warning("CC-087 share change notice not posted: %s", type(e).__name__)
+        try:
+            self._event("budget", "budget.shares", text, data={"kind": "budget_shares", "messageId": mid})
+        except sqlite3.Error as e:
+            log.warning("CC-087 share change event not posted: %s", type(e).__name__)
+        return self.budget_week_state()
+
+    def _record_budget_shares(self, body, actor):
+        if actor != "agent:cto":
+            raise ActionError(403, "only the CTO moves shares on Jay's message; Jay uses the sliders")
+        if not isinstance(body, dict) or set(body) - {"shares", "jayMessageId"}:
+            raise ActionError(400, "only shares and jayMessageId may be submitted")
+        mid = body.get("jayMessageId")
+        if type(mid) is not int or not 0 < mid < chat_mod.ID_MAX:
+            raise ActionError(400, "cite Jay's CTO instruction with a valid jayMessageId")
+        ts = self._need_tasks()
+        if self.chat is None:
+            raise ActionError(503, "Messages is unavailable; no shares were changed")
+        try:
+            msg = self.chat.get(mid)
+        except chat_mod.ChatError:
+            raise ActionError(403, "cite Jay's own message in the CTO conversation") from None
+        if msg["conversation"] != chat_mod.CTO or msg["ref"] not in (None, chat_mod.REQUEST_SOURCE_REF):
+            # CC-093 marks Jay's own proven top-level words as a direct request; any other ref is a relay.
+            raise ActionError(403, "cite Jay's own unrelayed message in the CTO conversation")
+        proof = self.chat.proof(mid)
+        if msg["side"] != "jay" or msg["author"] != "jay" or not proof \
+                or {"app": "developer", "slack": "slack"}.get(msg["via"]) != proof:
+            raise ActionError(403, "that message is not proven to be Jay's; ask him in Slack or HQ with Developer Unlock")
+        apps = self._budget_apps()
+        with ts.batch():
+            now = time.time()
+            if not 0 <= now - msg["at"] <= 24 * 3600:
+                raise ActionError(409, "ask Jay for a fresh instruction less than 24 hours old")
+            row = ts.latest_budget_change()
+            if row is None:
+                raise ActionError(409, "set a weekly budget first")
+            if ts.budget_message_used(mid):
+                raise ActionError(409, "that message already moved shares; ask Jay for a new instruction")
+            if msg["at"] <= row["at"]:
+                raise ActionError(409, "the budget changed after that message; ask Jay for a new instruction")
+            before = row["body"]
+            try:
+                clean = budgets_mod.clean_settings(dict(before, shares=body.get("shares")), apps, self._budget_paused())
+            except budgets_mod.BudgetError as e:
+                raise ActionError(400, str(e)) from None
+            moved = budgets_mod.share_diff(before["shares"], clean["shares"])
+            if any(not m["from"] or not m["to"] for m in moved):
+                raise ActionError(400, "only Jay can set a share to zero or raise it from zero")
+            if not 1 <= sum(max(0, m["to"] - m["from"]) for m in moved) <= 25:
+                raise ActionError(400, "move between 1 and 25 percentage points")
+            if not re.search(r"\bshares?\b", msg["text"], re.IGNORECASE):
+                raise ActionError(403, "Jay's message must ask for a share change")
+            for m in moved:
+                app = m["app"]
+                project = registry.PROJECTS.get(app) or {}
+                names = (project.get("name"), project.get("prefix"))
+                if not any(re.search(rf"(?<!\w){re.escape(name)}(?!\w)", msg["text"], re.IGNORECASE)
+                           for name in names if name):
+                    raise ActionError(403, f"Jay's message must name every changed app, including {app}")
+            ts.add_budget_change(actor, "cto", "settings", clean, jay_message_id=mid, at=now)
+        return moved
 
     def budget_tick(self, now=None):
         """After each meter pass: post one Messages alert per line and level per week (50, 80, 95, 100). Nothing is
@@ -4522,7 +4621,7 @@ class Daemon(LeadChat, HqDaemon):
 
     async def act_night_shift(self, project, actor="jay", developer=False, copy=False, over_budget_ok=False):
         """Night shift: the project's idle coordinator works its open tasks under the pipeline until morning —
-        plan, implement, review, merge where no gate is open, verify; never deploy (skills/night-shift/SKILL.md). Jay with
+        plan, implement, review, verify; never merge or deploy (skills/night-shift/SKILL.md). Jay with
         Developer Unlock. With copy, nothing is sent: the message comes back to paste by hand."""
         if actor != "jay" or not developer:
             raise ActionError(403, "Developer Unlock required: the night shift sends a message to Claude")
@@ -4852,6 +4951,21 @@ class Daemon(LeadChat, HqDaemon):
             place(r)
         return [{k: v for k, v in r.items() if k != "blockedBy"} for r in ordered], skipped
 
+    @staticmethod
+    def _merge_item(i, r):
+        """CC-057: one numbered item for MERGE_TEMPLATE: the ticket line, then its own merge command alone on the
+        next line. PR and SHA both come from the same row r, and are refused unless they are exactly owner/repo#N
+        and 40 lowercase hex: a command without the full head precondition is never sent. The title is free text,
+        so it is folded to one line (str.split also splits U+2028/U+2029/U+0085) and never becomes a command."""
+        pr, head = r.get("pr"), r.get("head")
+        m = MERGE_PR_RE.fullmatch(pr) if isinstance(pr, str) else None
+        if not m or not isinstance(head, str) or not MERGE_SHA_RE.fullmatch(head):
+            raise ActionError(409, f"{r.get('key')}: its PR or head is not in the form a merge command needs; "
+                                   "nothing was sent")
+        title = " ".join(str(r.get("title") or "").split())
+        return (f"{i}. {r['key']} — {pr} — head {head} — {title}\n"
+                f"   gh pr merge {m['num']} --repo {m['repo']} --match-head-commit {head}")
+
     async def act_merge(self, project, items=None, actor="jay", developer=False, via=None):
         """Merge: Jay approves exactly the (ticket, head) pairs the confirm box listed (`items`) that are still
         mergeable at those very heads (merge_batch), and asks the project's idle coordinator to merge them one at a
@@ -4880,8 +4994,7 @@ class Daemon(LeadChat, HqDaemon):
         if not ready:
             why = "; ".join(f"{x['key']}: {x['reason']}" for x in skipped)[:300]
             raise ActionError(409, f"{project} has nothing ready to merge" + (f" ({why})" if why else ""))
-        lines = "\n".join(f"{i}. {r['key']} — {r['pr']} — head {r['head'][:12]} — {r['title']}"
-                           for i, r in enumerate(ready, 1))
+        lines = "\n".join(self._merge_item(i, r) for i, r in enumerate(ready, 1))
         text = MERGE_TEMPLATE.format(project=project, items=lines,
                                      via="Slack (his own reply in his DM)" if via == "slack" else "command-center")
         for r in ready:

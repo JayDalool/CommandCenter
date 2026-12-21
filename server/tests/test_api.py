@@ -69,7 +69,7 @@ ALLOWED = {
     ("POST", "/api/coordinators/adopt"),
     ("GET", "/api/tasks/{key}/work"), ("POST", "/api/tasks/{key}/work/{op}"), ("GET", "/api/flow"), ("GET", "/api/release"), ("PUT", "/api/release/window"), ("PUT", "/api/release/projects/{project}"), ("PUT", "/api/release/projects/{project}/policy"), ("GET", "/api/work-mode"), ("PUT", "/api/work-mode/projects/{project}"),
     # CC-064 (a): Jay with Developer Unlock saves the weekly budget and the per-app shares; nothing is held
-    ("POST", "/api/budgets/week"),
+    ("POST", "/api/budgets/week"), ("POST", "/api/budgets/shares"),
     ("POST", "/api/budgets/release"),
     # Control room: Jay answers Claude's questions (resumes the same task session); the readable record
     ("POST", "/api/tasks/{key}/answers"), ("GET", "/api/tasks/{key}/record"),

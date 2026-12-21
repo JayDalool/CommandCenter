@@ -143,10 +143,10 @@ The command is `gh pr merge N --repo <registry repo> --merge --match-head-commit
 `--auto`, `--squash` or `--delete-branch`, and GitHub refuses it if the head changed. ccd uses the `gh` login of the
 user it runs as; no token is read, stored or logged by ccd. Everything else (and any failure) opens a merge gate for
 Jay. Audit: security events `merge.policy` (state at startup) and `merge.auto` (each merge, hold or failure), ticket
-events `pipeline.auto_merged / auto_merge_held / auto_merge_failed` (actor `system:auto-merge`). Agents never merge.
+events `pipeline.auto_merged / auto_merge_held / auto_merge_failed` (actor `system:auto-merge`). Agents never merge without Jay's own "merge it" for that PR and head.
 
 How strong that is, plainly: agents run as the same user as Jay, so they can write `config.json` and the state
-folder, and their `gh` is logged in as Jay. "Agents never merge" and "Jay switches it on" are written rules plus
+folder, and their `gh` is logged in as Jay. "Agents never merge without Jay's merge it" and "Jay switches it on" are written rules plus
 review, not technical blocks; ccd reads `auto_merge` only at start, so a config edit does nothing until ccd is
 restarted. The reviewer's "fresh review" is self-reported: ccd checks the recorded APPROVE, its session name and
 the exact head, not who really read the diff. Details and the missing separation (a second GitHub identity or
@@ -666,6 +666,20 @@ Jay talks to the CTO and each project lead in HQ's Messages (docs/API.md, Messag
   rollback runbook `docs/runbooks/tasks-db-v15-rollback.md`). `ccd.db` events keep only 30 days and a body hash, so the table
   is the durable record of who set the budget. `X-CCD-Actor` is self-asserted until Phase 2, like every Jay-only route; the
   Developer Unlock secret is the real gate.
+- **CTO share changes (CC-087).** Only `agent:cto` can submit `POST /api/budgets/shares`. A cited message
+  must be Jay's own unrelayed instruction in the CTO conversation. In HQ, both standalone messages and replies
+  qualify when sent with Developer Unlock. In Slack, only top-level messages verified by the member and team
+  checks qualify. Token-only messages, relays and mismatched proof/transport are refused. The text must name
+  shares and every affected app. The message must be unused, at most 24 hours old and newer than the last
+  settings save. The transaction consumes it once, moves at most 25 points with no zero transition, and keeps
+  amount, token limit and reset unchanged. Budgets keeps the durable change with its message ID. The note and
+  Slack event carry only that ID and the app/percent changes. A failed notification does not undo the recorded change.
+  Actor identity remains self-asserted. A token holder posing as the CTO can spend a qualifying unused instruction
+  within these limits. Processes sharing Jay's account can read developer credentials, and control of Jay's Slack
+  login is also in scope for this trust model. Revisit the limit and zero rule before enabling budget holds.
+  Proof is in the additive `chat.db` table `jay_proofs`. To roll back, stop ccd and revert the code. Leaving the
+  table in place preserves provenance. If Jay opts to remove it after backup, remove only `jay_proofs` while ccd
+  is stopped. Leave Messages and the append-only budget history intact.
 - **Weekly holds (CC-086).** The gate only checks recorded agent starts, dispatch and edits that could bypass a
   hold. Model checks apply to `role --model`. Panes launched outside the pipeline remain outside this gate, and
   a hold never interrupts a running pane. Security and live incident tickets stay eligible at every level.
