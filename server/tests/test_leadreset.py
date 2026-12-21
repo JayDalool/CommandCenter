@@ -4,14 +4,16 @@ import asyncio
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
 
-from ccd import leadreset, sources
+from ccd import leadreset, notify, sources
 from ccd.leadreset import LeadReset, SESSION_RE, context_tokens, transcript_active
 
 from .test_api import ApiBase
+from .test_notify import JAY, FakeSlack, at
 
 SID = "ae9345c7-8e20-474f-9d2a-de7c3828a8dc"      # the samvision lead in tests/fixtures/snapshot_named.json
 NEW_SID = "11111111-2222-3333-4444-555555555555"
@@ -94,6 +96,17 @@ class Base(ApiBase):
     def prompts(self):
         return [m for m, _p in self.fake.calls if m in ("agent.prompt", "pane.send_text", "pane.send_keys")]
 
+    def notifier(self, slack):
+        """A notifier over the real daemon and store, with a fake Slack: what a (re)started ccd would build."""
+        n = notify.Notifier(self.daemon, {"notify": {"slack": {"jay_member_id": JAY}}}, slack=slack,
+                            ntfy=lambda *a, **k: None, clock=lambda: at(12),
+                            env_path=os.path.join(tempfile.mkdtemp(), "none.env"))
+        n.update_settings({"slack": True})
+        return n
+
+    def check(self, n):
+        self.client.portal.call(n.check_needs)
+
 
 class OffByDefault(Base):
     def equip(self, daemon):
@@ -171,6 +184,9 @@ class TicketTrigger(Base):
                 self.tick(self.t0 + 100)
                 self.assertEqual(self.events(k), [])                          # nothing due, not yet 4 h
                 self.assertEqual(self.needs(), [])
+                self.tick(self.t0 + 4 * HOUR - 60)                            # c6: none at 3 h 59 min
+                self.assertEqual(self.events(k), [])
+                self.assertEqual(self.needs(), [])
                 self.tick(self.t0 + 4 * HOUR + 600)
                 blocked = self.events(k, "blocked")
                 self.assertEqual(len(blocked), 1)
@@ -226,16 +242,24 @@ class TicketTrigger(Base):
         self.assertFalse(self.pl().lead_reset(k, "due", {"sessionId": SID}))
 
     def test_due_survives_a_restart_and_is_not_repeated(self):                                # c11
+        slack = FakeSlack()
+        n = self.notifier(slack)
+        self.check(n)                                                            # the notifier's own baseline
         self.baseline()
         k = self.done(1)
         self.tick(self.t0 + 100)
+        self.check(n)
+        self.assertEqual(len(slack.posts), 1)                                     # the one DM
+        self.assertIn("Lead reset due", slack.posts[0]["text"])
         first = self.needs()
-        fresh = LeadReset(self.daemon, home=self.home)                           # what a new process starts with
-        self.assertEqual(fresh.needs(), [n for n in first])
-        self.daemon.leadreset = fresh
+        self.daemon.leadreset = LeadReset(self.daemon, home=self.home)           # what a new process starts with
+        self.check(self.notifier(slack))                                         # no tick in between: saved records only
+        self.assertEqual(self.needs(), first)
+        self.assertEqual(len(slack.posts), 1)                                     # still one DM, no second
         self.tick(self.t0 + 400)
+        self.check(self.notifier(slack))
         self.assertEqual(len(self.events(k, "due")), 1)
-        self.assertEqual(self.needs(), first)                                    # same ref and kind: one DM per item (notify.item_key)
+        self.assertEqual(len(slack.posts), 1)
 
     def test_paused_project_and_night_shift_are_skipped(self):
         self.baseline()
@@ -283,6 +307,15 @@ class TicketTrigger(Base):
 class SessionGuards(Base):
     def test_a_quiet_idle_lead_with_an_empty_box_has_no_guard(self):
         self.assertEqual(self.guards(), [])
+
+    def test_a_missing_state_change_seq_is_not_quiet(self):
+        # Fail closed: both sides None must not read as "unchanged".
+        proj, lead = self.lead()
+        now = time.time()
+        blind = dict(lead, seq=None)
+        got = self.client.portal.call(self.daemon.leadreset._session_guards, proj, blind, (None, now - 120), now,
+                                      list(self.daemon.panes))
+        self.assertEqual(got, ["lead is not quiet"])
 
     def test_busy_lead(self):
         self.fake.set_status("wE:p2", "working")
@@ -378,6 +411,20 @@ class SizeTrigger(Base):
         self.assertEqual(self.store.get("leadreset:size:samvision")[0]["state"], "cleared")
         self.assertEqual(self.needs(), [])
 
+    def test_size_due_survives_a_restart_with_no_second_dm(self):                              # c11/c12
+        self.transcript(SID, [usage_line(250000)])
+        slack = FakeSlack()
+        n = self.notifier(slack)
+        self.check(n)
+        self.baseline()
+        self.tick(self.t0 + 100)
+        self.check(n)
+        self.assertEqual(len(slack.posts), 1)
+        self.assertIn("context 250k tokens", slack.posts[0]["text"])
+        self.daemon.leadreset = LeadReset(self.daemon, home=self.home)
+        self.check(self.notifier(slack))                                         # a new process, no tick yet
+        self.assertEqual(len(slack.posts), 1)
+
     def test_the_threshold_is_the_configured_one(self):
         self.transcript(SID, [usage_line(150000)])
         self.baseline()
@@ -394,6 +441,9 @@ class SizeTrigger(Base):
         self.tick(self.t0 + 100)
         self.assertEqual(self.needs(), [])
         self.assertEqual(self.store.get("leadreset:size:samvision")[0]["state"], "over")
+        self.tick(self.t0 + 4 * HOUR - 60)                                   # c6 (over since the baseline tick at t0): none at 3 h 59 min
+        self.assertEqual(self.store.get("leadreset:size:samvision")[0]["state"], "over")
+        self.assertEqual(self.needs(), [])
         self.tick(self.t0 + 100 + 4 * HOUR + 60)
         self.assertEqual(self.store.get("leadreset:size:samvision")[0]["state"], "blocked")
         n = self.needs()
@@ -464,22 +514,56 @@ class Transcripts(unittest.TestCase):
         self.assertIsNone(self.tokens())
         self.assertTrue(transcript_active(SID, [ROOT], self.home, time.time()))   # fails closed
 
-    def test_the_read_runs_off_the_event_loop(self):
-        self.write([usage_line(100)])
+class OffTheLoop(Base):
+    def test_the_transcript_reads_run_off_the_event_loop(self):
+        """reset_tick must hand both transcript reads to a thread: they open and read files."""
+        self.transcript(SID, [usage_line(10)])
         seen = {}
+        real_ct, real_ta = leadreset.context_tokens, leadreset.transcript_active
+
+        def ct(*a):
+            seen["tokens"] = threading.get_ident()
+            return real_ct(*a)
+
+        def ta(*a):
+            seen["active"] = threading.get_ident()
+            return real_ta(*a)
 
         async def go():
-            loop_thread = __import__("threading").get_ident()
-            real = leadreset.context_tokens
+            seen["loop"] = threading.get_ident()
+            with mock.patch("ccd.leadreset.context_tokens", ct), mock.patch("ccd.leadreset.transcript_active", ta):
+                await self.daemon.reset_tick(self.t0 + 100)
+        self.baseline()
+        self.done(1)                                  # a pending trigger, so the session guards (and the stat) run
+        self.client.portal.call(go)
+        self.assertEqual(set(seen), {"loop", "tokens", "active"})
+        self.assertNotEqual(seen["tokens"], seen["loop"])
+        self.assertNotEqual(seen["active"], seen["loop"])
 
-            def spy(*a):
-                seen["thread"] = __import__("threading").get_ident()
-                return real(*a)
-            with mock.patch("ccd.leadreset.context_tokens", spy):
-                await asyncio.to_thread(leadreset.context_tokens, SID, [ROOT], self.home)
-            return loop_thread
-        main = asyncio.run(go())
-        self.assertNotEqual(seen["thread"], main)
+
+class SlackReplies(Base):
+    def test_a_reply_to_a_reset_dm_never_approves_merges_deploys_or_answers(self):
+        self.baseline()
+        k = self.done(1)
+        for ref, kind in ((k, "reset"), (k, "reset_blocked"), ("size:" + SID[:8], "reset"),
+                          ("size:" + SID[:8], "reset_blocked")):
+            item = {"type": "need", "project": "samvision", "kind": kind, "gate": None, "ref": ref, "stale": False,
+                    "qids": [], "textHash": "x", "since": 1}
+            for text in ("approve", "approve " + k, "merge", "merge " + k, "deploy", "go live", "ok", "1", k + " 1"):
+                with self.subTest(ref=ref, kind=kind, text=text):
+                    n = self.notifier(FakeSlack())
+                    d = self.daemon
+                    with mock.patch.object(d, "slack_confirm", mock.AsyncMock()) as conf, \
+                            mock.patch.object(d, "slack_merge", mock.AsyncMock()) as merge, \
+                            mock.patch.object(d, "slack_deploy", mock.AsyncMock()) as deploy, \
+                            mock.patch.object(d, "task_answers", mock.AsyncMock()) as ans, \
+                            mock.patch.object(d, "slack_unblock", mock.AsyncMock()) as unblock, \
+                            mock.patch.object(d, "deliver_to_lead", mock.AsyncMock(return_value={"ok": True})):
+                        r = self.client.portal.call(lambda: n.handle_reply("DJAY", item, text))
+                    self.assertFalse(conf.called or merge.called or deploy.called or ans.called or unblock.called)
+                    self.assertNotIn(r.get("did"), ("approved", "merged", "deployed", "answered", "answer", "merge",
+                                                    "deploy", "approve"))
+        self.assertEqual(self.pl().work(k)["status"], "DONE")
 
 
 class Records(Base):

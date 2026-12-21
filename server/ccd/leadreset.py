@@ -444,7 +444,9 @@ class LeadReset:
         out = []
         if lead["status"] not in ("idle", "done"):
             out.append("lead is busy")
-        if prev is None or prev[0] != lead["seq"] or now - prev[1] < QUIET_FOR:
+        # CC-077 review: a lead row without state_change_seq (herdr left it out) cannot show it was quiet, so it
+        # counts as not quiet (fail closed) instead of None == None passing.
+        if prev is None or lead["seq"] is None or prev[0] != lead["seq"] or now - prev[1] < QUIET_FOR:
             out.append("lead is not quiet")
         # Only a plainly empty box counts: a draft (False) and an unreadable or suggestion line (None) both block.
         try:

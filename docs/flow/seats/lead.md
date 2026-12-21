@@ -146,7 +146,9 @@ restart line: it resumes the old conversation. A ccd fresh restart is the follow
 When ccd marks your reset due, Jay gets a Needs Jay item and you see it in `pipeline_cli work KEY` on the DONE ticket
 (`leadReset.state` due or blocked, with the guard names). ccd types nothing into your pane. Before a reset, save what
 the next lead needs: a closing note and evidence on the ticket that just closed, and a note (`handoff` or `evidence`)
-on every ticket you hold; a missing one blocks the alert and is named. After Jay's `/clear`, rebuild from the ticket
+on every ticket you hold; a missing one blocks the alert and is named. A context-size reset is not on a ticket: you
+do not see it in `work KEY`. Jay sees the Needs Jay item, and the activity feed shows "lead reset due for <project>:
+context size" (or "blocked", with the guard names in the item). After Jay's `/clear`, rebuild from the ticket
 records: `pipeline_cli tasks PROJECT`, `pipeline_cli work KEY` on each open ticket, and `cc-inbox --peek --json` for
 Messages.
 
