@@ -1,9 +1,11 @@
 """CC-167: the security engineer is a sign-off seat. It may write only role (its own), evidence (kind note, its own
 session) and finding (source review); no stage, verdict, PR link or merge, in the CLI, the daemon and Pipeline."""
 import asyncio
+import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from ccd import pipeline_cli
 from ccd.config import task_projects
@@ -109,6 +111,11 @@ class SignOff(Base):
         self.pl.evidence(k, "screenshot", "a.png", None, "agent:planner", session="ignored")
         row = self.pl.work(k)["evidence"][-1]
         self.assertEqual((row["actor"], row["kind"]), ("agent:planner", "screenshot"))
+        # the verifier case: a session is ignored and the event data keeps its two keys
+        self.pl.evidence(k, "test", "suite", None, "agent:verifier", session="ver-1")
+        ev = self.ts.db.execute("SELECT data FROM ticket_events WHERE ticket_id=? AND kind='pipeline.evidence' "
+                                "ORDER BY id DESC LIMIT 1", (self.ts._id_of(k),)).fetchone()[0]
+        self.assertEqual(set(json.loads(ev)), {"kind", "stage"})
         self.pl.ask(k, ["Which?"], "agent:coordinator")
         self.assertEqual(self.pl.work(k)["securitySignoffs"], [])
 
@@ -138,6 +145,30 @@ class Daemon403(unittest.IsolatedAsyncioTestCase):
                     self.d.task_work_op(self.k, op, {"usage": {"model": "claude-opus-5-5", "inputTokens": 1,
                                                                 "outputTokens": 1}}, SEC)
                 self.assertEqual(e.exception.status, 403)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_d_the_403_comes_before_the_paused_check_budget_and_metering(self):
+        with mock.patch.object(self.d, "_not_paused") as paused, mock.patch.object(self.d, "budget_gate") as gate, \
+                mock.patch.object(self.d, "_meter_report") as meter:
+            self.d.budget_holds_on = True
+            for op in ("start", "rework", "replan", "plan"):
+                with self.assertRaises(ActionError) as e:
+                    self.d.task_work_op(self.k, op, {"usage": {}}, SEC)
+                self.assertEqual(e.exception.status, 403)
+        paused.assert_not_called()
+        gate.assert_not_called()
+        meter.assert_not_called()
+
+    def test_e_patch_is_refused_on_a_pipeline_ticket(self):
+        self.ts.update(self.k, {"description": "Check the sign-off seat is refused PATCH"}, "jay")
+        self.d.task_work_op(self.k, "intake", {"size": "standard", "criteria": ["Works"], "priority": "HIGH"},
+                            "agent:coordinator")
+        self.assertTrue(self.d.pipeline.participating(self.k))
+        before = self.snapshot()
+        for body in ({"status": "DONE"}, {"labels": ["x"]}, {"title": "y"}):
+            with self.assertRaises(ActionError) as e:
+                self.d.task_update(self.k, body, SEC)
+            self.assertEqual(e.exception.status, 403)
         self.assertEqual(self.snapshot(), before)
 
     def test_d_the_signoff_ops_are_not_refused_by_the_new_check(self):

@@ -17,6 +17,7 @@
     python -m ccd.pipeline_cli replan   SV-056 --role coordinator --reason "the answer changes the auth model"
     python -m ccd.pipeline_cli rework   SV-056 --role coordinator --reason "buttons overlap on narrow screens"
     python -m ccd.pipeline_cli evidence SV-056 --role verifier --kind screenshot --ref mobile-375.png [--note …]
+    python -m ccd.pipeline_cli evidence SV-056 --role security-engineer --kind note --ref security-signoff --note "pass|fail: scope, findings" --session S   # CC-167 sign-off
     python -m ccd.pipeline_cli writer   SV-056 --role coordinator --owner claude [--checkpoint-file cp.json]
     python -m ccd.pipeline_cli deploy-request SV-056 --role coordinator --env live --what "…" --verification "…"
     python -m ccd.pipeline_cli deploy-plan SV-056 --role coordinator --summary "…"   (a deploy Jay approved from Slack)
