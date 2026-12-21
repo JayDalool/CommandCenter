@@ -53,8 +53,9 @@ Two rules keep an old approval from outliving what it approved (CC-116, one plac
   same move; verify and close do not read the merge record.
 
 A Ready to Merge ticket that gets a `ui` label has a user check on its route and none done: Jay's merge OK, Merge ready
-and ccd's auto-merge refuse it, and the refusal names the way out: the lead's rework and a new commit, Jay moving it to
-In Review for a user check, or dropping the label; with no criteria, the lead's replan.
+and ccd's auto-merge refuse it, and the refusal names the way out: the lead's rework and a new commit, the user reviewer
+running the user check right there (CC-161: a pass keeps Ready to Merge, a fail sends it back to build), Jay moving it
+to In Review, or dropping the label; with no criteria, the lead's replan.
 
 ## Three sizes
 
