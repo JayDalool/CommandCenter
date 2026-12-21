@@ -406,7 +406,12 @@ def handoffs(events, rt, created_at=None):
             entered["build"] = entered.get("build") or at
             cur = "build"
         elif kind == "pipeline.user_checked":
-            if d.get("result") == "pass":
+            if d.get("result") == "pass" and d.get("from") == "READY_TO_MERGE":
+                # CC-161: a check passed while the ticket waits at Ready to Merge is a merge-stage event; "advanced
+                # to codeReview" would end the history at code review while flow.stage says merge.
+                out.append({"at": at, "stage": "merge", "kind": "advanced", "from": seat("merge"),
+                            "to": seat("merge"), "by": actor, "note": NOTES["user_pass"]})
+            elif d.get("result") == "pass":
                 add(at, "advanced", "codeReview", actor, "user_pass", "userCheck")
             elif not d.get("blocked"):
                 add(at, "sentBack", "build", actor, "user_fail", "userCheck")
