@@ -2,6 +2,7 @@
 
 Screens Jay must check. Newest first. Delete a line when it's done.
 
+- [ ] CC-087 · Budgets: Recent changes names the CTO's cited message, opens the CTO conversation and shows the moved shares on desktop and phone · http://127.0.0.1:7777/#/budgets
 - [ ] CC-139 · Settings: after a key rotation the switch says it cannot be verified, On works · http://127.0.0.1:7777/#/settings?tab=profiles
 - [ ] CC-140 · Ticket Deployment section: build id, UTC time, no 'waiting for you' · http://127.0.0.1:7777/#/tickets
 - [ ] CC-114 · Settings > Slack: 'Your replies' shows connected or reconnecting · http://127.0.0.1:7777/#/settings

@@ -57,6 +57,12 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS messages_conv ON messages(conversation, id);
 CREATE INDEX IF NOT EXISTS messages_unseen ON messages(side, seen_at);
+-- CC-087: old or token-only Messages cannot retroactively authorize a share change.
+CREATE TABLE IF NOT EXISTS jay_proofs (
+  message_id   INTEGER PRIMARY KEY REFERENCES messages(id),
+  proof        TEXT NOT NULL CHECK (proof IN ('developer','slack')),
+  at           REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS files (
   id           TEXT PRIMARY KEY,
   conversation TEXT NOT NULL,
@@ -208,12 +214,20 @@ class Chat:
             raise ChatError(404, "no such message")
         return self._rows([r])[0]
 
-    def add(self, conversation, side, author, text, *, via="app", ref=None, reply_to=None, file_ids=(), proven=False, seen=False):
+    def proof(self, mid):
+        row = self.db.execute("SELECT proof FROM jay_proofs WHERE message_id=?", (mid,)).fetchone()
+        return row[0] if row else None
+
+    def add(self, conversation, side, author, text, *, via="app", ref=None, reply_to=None, file_ids=(), proven=False, seen=False, proof=None):
         """Store one message, attaching files this side uploaded to this conversation and not yet sent."""
         file_ids = list(dict.fromkeys(file_ids or ()))
         if len(file_ids) > FILES_PER_MESSAGE:
             raise ChatError(400, f"at most {FILES_PER_MESSAGE} files per message")
         text = check_text(text, required=not file_ids)
+        if proof is not None and (conversation != CTO or side != "jay" or author != "jay"
+                                  or (ref is not None and ref != REQUEST_SOURCE_REF)   # CC-093 mark is Jay's own words
+                                  or {"app": "developer", "slack": "slack"}.get(via) != proof):
+            raise ChatError(400, "proof must belong to Jay's own CTO message")
         if ref is not None and (not isinstance(ref, str) or len(ref) > 120):
             raise ChatError(400, "ref must be a short string")
         if reply_to is not None:
@@ -234,6 +248,8 @@ class Chat:
                                   (conversation, side, author, text, via, ref, reply_to, at, at if seen else None,
                                    int(side == "jay" and proven)))
             mid = cur.lastrowid
+            if proof is not None:
+                self.db.execute("INSERT INTO jay_proofs(message_id, proof, at) VALUES (?,?,?)", (mid, proof, at))
             for fid in file_ids:
                 n = self.db.execute("UPDATE files SET message_id=? WHERE id=? AND message_id IS NULL",
                                     (mid, fid)).rowcount
