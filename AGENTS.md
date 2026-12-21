@@ -64,8 +64,9 @@ plan gate, never the code review, user check or Jay's merge; unclear is Tier 2.
 
 - One ticket, one branch, one worktree, one PR. Branch names start with the ticket key (`CC-123-short-name`).
 - PR title starts with the ticket key; the body lists each acceptance criterion and how it is met.
-- Never force-push a shared branch, rewrite main's history, merge, tag or release. Jay merges (ADR 0007's low-risk
-  policy is the only exception, and it is off: CC-080 keeps `auto_merge` off until its retarget slice lands).
+- Never force-push a shared branch, rewrite main's history, merge, tag or release. Jay decides every merge; only the lead runs it, after Jay's own "merge it" for that PR and head, with that head's full SHA as `--match-head-commit`; a new head needs a new "merge it" (docs/flow/seats/lead.md); a
+  repository's stricter rule wins (GYST's rule 13). A word typed in a pane is not recorded: this is a written rule, not a
+  block. ADR 0007's low-risk policy is the only exception, and it is off: CC-080 keeps `auto_merge` off until its retarget slice lands).
 - Feature flags stay off unless Jay turns them on: `auto_merge`, `onboarding_groundwork`, `phase2_*`, `chat_start_leads`.
 
 ## Who decides

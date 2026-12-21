@@ -137,3 +137,7 @@ ccd's own merge path only: main has no branch protection, and nothing technical 
 `gh pr merge` itself. Later slices, each its own PR and review with `auto_merge` off throughout: slice 2 retarget
 detection and a post-merge target alert; slice 3 a per-project switch in Settings; slice 4 other projects; slice 5
 ccd performing Jay's merges and a guard on agents' merges.
+
+## Amendment 2026-12-20 (CC-057)
+
+Rule 2 above is unedited. How Jay's own merge works: Jay decides every merge; after his "merge it" for that PR and head (typed to the lead, Merge ready, his Slack reply or his HQ accept (`merge:<sha>`)) the lead runs it with that head's full SHA as `--match-head-commit`. "Agents never merge" means never without that. It is a written rule: ccd cannot stop a merge typed by hand.

@@ -200,6 +200,11 @@ SLACK_DEPLOY_GO_TEMPLATE = (
 
 # Merge: Jay's one press to merge a project's Ready-to-Merge PRs. ccd merges nothing itself; it approves exactly
 # the reviewed, green heads listed and the coordinator merges them one at a time in that order.
+# CC-057: step 2 used to give no head precondition, so a push after step 1's check merged a head Jay had not
+# approved. Each item now carries its exact command with the full approved SHA as GitHub's --match-head-commit;
+# GitHub refuses any other head. Text only: ccd cannot stop a merge typed by hand.
+MERGE_PR_RE = re.compile(r"(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(?P<num>[1-9][0-9]*)")
+MERGE_SHA_RE = re.compile(r"[0-9a-f]{40}")
 MERGE_TEMPLATE = (
     "Merge from Jay via {via}: merge {project}'s ready PRs now, one at a time, in this order:\n"
     "{items}\n"
@@ -217,8 +222,13 @@ MERGE_TEMPLATE = (
     "can merge it into main without a new commit on the branch. If not — the head changed, CI is not green, there "
     "is a conflict, or GitHub wants the branch updated first — skip it and say why. Never rebase, update or push "
     "to the branch: a new head needs a new review.\n"
-    "2. Merge it the way this repository merges (its existing convention, e.g. gh pr merge <n> --merge). Never "
-    "--admin, never force.\n"
+    "2. Merge it only with the command listed under that ticket, with exactly that SHA. Add only this repository's "
+    "own merge method flag (--merge, --squash or --rebase, by its own rules); change nothing else. Never drop or "
+    "change --match-head-commit, never take the SHA from GitHub or the branch, never --admin, --auto or force, "
+    "never the merge button or the API instead. If GitHub refuses because the head does not match, nothing is "
+    "merged for that PR: do not retry it at any other head, say so in the report and go on with the next. The new "
+    "head needs its own review and a new 'merge it' from Jay. After a timeout or an unclear error, read the PR's "
+    "state before anything else.\n"
     "3. Wait for CI on main for that merge commit. If main goes red: stop merging this repository, say which merge "
     "broke main, and leave the rest for Jay. Do not revert unless this repository's workflow says to.\n"
     "After the last merge, verify main by this repository's own verification workflow and record each merged "
@@ -4595,7 +4605,7 @@ class Daemon(LeadChat, HqDaemon):
 
     async def act_night_shift(self, project, actor="jay", developer=False, copy=False, over_budget_ok=False):
         """Night shift: the project's idle coordinator works its open tasks under the pipeline until morning —
-        plan, implement, review, merge where no gate is open, verify; never deploy (skills/night-shift/SKILL.md). Jay with
+        plan, implement, review, verify; never merge or deploy (skills/night-shift/SKILL.md). Jay with
         Developer Unlock. With copy, nothing is sent: the message comes back to paste by hand."""
         if actor != "jay" or not developer:
             raise ActionError(403, "Developer Unlock required: the night shift sends a message to Claude")
@@ -4925,6 +4935,21 @@ class Daemon(LeadChat, HqDaemon):
             place(r)
         return [{k: v for k, v in r.items() if k != "blockedBy"} for r in ordered], skipped
 
+    @staticmethod
+    def _merge_item(i, r):
+        """CC-057: one numbered item for MERGE_TEMPLATE: the ticket line, then its own merge command alone on the
+        next line. PR and SHA both come from the same row r, and are refused unless they are exactly owner/repo#N
+        and 40 lowercase hex: a command without the full head precondition is never sent. The title is free text,
+        so it is folded to one line (str.split also splits U+2028/U+2029/U+0085) and never becomes a command."""
+        pr, head = r.get("pr"), r.get("head")
+        m = MERGE_PR_RE.fullmatch(pr) if isinstance(pr, str) else None
+        if not m or not isinstance(head, str) or not MERGE_SHA_RE.fullmatch(head):
+            raise ActionError(409, f"{r.get('key')}: its PR or head is not in the form a merge command needs; "
+                                   "nothing was sent")
+        title = " ".join(str(r.get("title") or "").split())
+        return (f"{i}. {r['key']} — {pr} — head {head} — {title}\n"
+                f"   gh pr merge {m['num']} --repo {m['repo']} --match-head-commit {head}")
+
     async def act_merge(self, project, items=None, actor="jay", developer=False, via=None):
         """Merge: Jay approves exactly the (ticket, head) pairs the confirm box listed (`items`) that are still
         mergeable at those very heads (merge_batch), and asks the project's idle coordinator to merge them one at a
@@ -4953,8 +4978,7 @@ class Daemon(LeadChat, HqDaemon):
         if not ready:
             why = "; ".join(f"{x['key']}: {x['reason']}" for x in skipped)[:300]
             raise ActionError(409, f"{project} has nothing ready to merge" + (f" ({why})" if why else ""))
-        lines = "\n".join(f"{i}. {r['key']} — {r['pr']} — head {r['head'][:12]} — {r['title']}"
-                           for i, r in enumerate(ready, 1))
+        lines = "\n".join(self._merge_item(i, r) for i, r in enumerate(ready, 1))
         text = MERGE_TEMPLATE.format(project=project, items=lines,
                                      via="Slack (his own reply in his DM)" if via == "slack" else "command-center")
         for r in ready:
