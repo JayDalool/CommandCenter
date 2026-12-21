@@ -264,7 +264,7 @@ alerts Jay: record each ticket by hand with `deployed`. Other projects, GYST inc
 | design-reviewer | `design-reviewer` (flow PR) | [design-reviewer](seats/design-reviewer.md) |
 | code-reviewer | `reviewer` | [code-reviewer](seats/code-reviewer.md) |
 | verifier | `verifier` | [verifier](seats/verifier.md) |
-| security-engineer | `security-engineer` (sign-off only, no stage) | [security-engineer](seats/security-engineer.md) |
+| security-engineer | `security-engineer` (security record only, no stage; approves nothing, Jay approves merges) | [security-engineer](seats/security-engineer.md) |
 
 First record yourself in your seat: `python -m ccd.pipeline_cli role KEY --role <role> --model <model>
 --session <your session>`. All commands run from `server/` on jay-server. Every write is
