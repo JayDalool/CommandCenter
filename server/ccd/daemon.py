@@ -1284,7 +1284,8 @@ class Daemon(LeadChat, HqDaemon):
                         # text (never stored or logged) and send only when the input line is plainly empty;
                         # a draft, or a screen we cannot parse, means skip (best effort, not counted).
                         screen = await self.herdr.read_tail(agent["pane_id"], 40)
-                        if nightshift_mod.input_is_empty(screen["text"]) is not True:
+                        if nightshift_mod.input_is_empty(
+                                screen["text"], named_border=self.cfg.get("named_lead_reminders") is True) is not True:
                             self.night.skipped(key, "input line not empty or not recognised")
                             continue
                         self._broker("pane.input", key, f"night-shift nudge -> pane {agent['pane_id']}")
@@ -1387,7 +1388,8 @@ class Daemon(LeadChat, HqDaemon):
                     continue
                 # As the night shift does: send only when the input line is plainly empty, never over a draft.
                 screen = await self.herdr.read_tail(agent["pane_id"], 40)
-                if nightshift_mod.input_is_empty(screen["text"]) is not True:
+                if nightshift_mod.input_is_empty(
+                                screen["text"], named_border=self.cfg.get("named_lead_reminders") is True) is not True:
                     self.work.note(key, "input line not empty or not recognised")
                     continue
                 self._broker("pane.input", key, f"work-mode reminder -> pane {agent['pane_id']}")

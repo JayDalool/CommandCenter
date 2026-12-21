@@ -453,7 +453,8 @@ class LeadReset:
         # Only a plainly empty box counts: a draft (False) and an unreadable or suggestion line (None) both block.
         try:
             screen = await d.herdr.read_tail(lead["paneId"], 40)
-            empty = nightshift_mod.input_is_empty(screen["text"])
+            empty = nightshift_mod.input_is_empty(
+                screen["text"], named_border=d.cfg.get("named_lead_reminders") is True)
         except Exception:  # noqa: BLE001 — unreadable is not empty
             empty = None
         if empty is not True:

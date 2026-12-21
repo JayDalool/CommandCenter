@@ -36,6 +36,9 @@ own; when ccd is down, it builds locally exactly as before.
   project lead, at most every 10 minutes, of the tickets it can move without Jay, by key, stage, priority and due
   date (`server/ccd/workmode.py`). Same safety as the night shift: idle pane, empty input line, never over a
   draft; it rests after 3 reminders with no ticket change and stops for the day after 36.
+  **Named lead reminders** (CC-176, `named_lead_reminders`, off until Jay turns it on): Messages nudges already reach
+  a named lead (`claude -n cto`). With this on, the night-shift, work-mode and lead-reset checks also accept a named
+  lead's input box. Read at start; only a JSON `true` counts.
   **Lead reset alerts** (CC-077, `lead_reset_alerts`, off until Jay turns it on): ccd works out when a project lead
   should be cleared (a ticket reached DONE with its closing note, evidence and the lead's notes saved, or the lead's
   context passed `lead_context_reset_tokens`, 200000) and the lead is idle with an empty input line, then saves

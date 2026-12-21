@@ -63,10 +63,17 @@ def _now():
 TOP_BORDER_RE = re.compile(r"\s*(?:[╭┌][─━]+[╮┐]|[─━]+)\s*")
 BOTTOM_BORDER_RE = re.compile(r"\s*(?:[╰└][─━]+[╯┘]|[─━]+)\s*")
 PROMPT_RE = re.compile(r"^\s*(?:[│┃]\s*)?(?:>|❯)(?:\s+(.*?))?\s*(?:[│┃])?\s*$")
+# CC-176: `claude -n cto` puts the session name in the box's top rule ("──── cto ─"), so every named lead's empty box
+# read as a draft and no Messages nudge was delivered after CC-113. The name stays strict (no space, 64 at most) so
+# a pasted dashed line with words is still a draft.
+NAMED_TOP_BORDER_RE = re.compile(r"\s*[─━]{3,} [A-Za-z0-9_.:-]{1,64} [─━]{1,4}\s*")
 
 
-def input_is_empty(text):
-    """True for a visibly empty input box, False for a draft, and None when the pane text is ambiguous."""
+def input_is_empty(text, named_border=False):
+    """True for a visibly empty input box, False for a draft, and None when the pane text is ambiguous.
+    `named_border` also accepts Claude Code's session-name top rule (CC-176).
+    Messages delivery always asks for it; night shift, work mode and lead reset only when `named_lead_reminders`
+    is true."""
     lines = str(text or "").splitlines()[-60:]
     at = next((i for i in range(len(lines) - 1, -1, -1) if PROMPT_RE.match(lines[i])), None)
     if at is None:
@@ -78,7 +85,8 @@ def input_is_empty(text):
 
     # CC-113: a pasted line can be just ">", even inside a box. An empty prompt cannot be preceded by draft text.
     above = next((line for line in reversed(lines[:at]) if line.strip().strip("│┃").strip()), None)
-    if above is not None and not TOP_BORDER_RE.fullmatch(above):
+    if above is not None and not TOP_BORDER_RE.fullmatch(above) \
+            and not (named_border and NAMED_TOP_BORDER_RE.fullmatch(above)):
         return False
     below = next((line for line in lines[at + 1:] if line.strip().strip("│┃").strip()), "")
     return bool(BOTTOM_BORDER_RE.fullmatch(below))

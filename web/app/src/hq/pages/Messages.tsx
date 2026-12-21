@@ -25,9 +25,10 @@ import { Pill, cx, plural } from "./ui";
 const ACCEPT = "image/png,image/jpeg,image/gif,image/webp,application/pdf,.md,.markdown,.txt";
 const DELIVERY: Record<ChatDelivery, string> = {
   nudged: "Sent. The lead has been told to read it.",
-  queued: "Sent. The lead is busy and will be told when it is free.",
-  "lead-offline": "Sent. The lead is not running, so the message waits for it.",
-  "lead-paused": "Sent. This project is paused, so its lead is not told until it resumes.",
+  // CC-176: only "nudged" is Sent; the others are saved but the lead has not been told.
+  queued: "Not delivered yet. The lead is busy or has text in its input line; ccd tells it when its pane is free. No reply in 15 minutes? Open its pane in Workspace.",
+  "lead-offline": "Saved. The lead is not running, so the message waits for it.",
+  "lead-paused": "Saved. This project is paused, so its lead is not told until it resumes.",
 };
 
 /** The newest Messages event, so a page that is open reloads when a lead replies or reads. */

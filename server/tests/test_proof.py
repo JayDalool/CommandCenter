@@ -555,6 +555,13 @@ class Pass(Base):
         self.proof(self.k)      # the head's folder exists now, with other files in it
         self.refused_clean(409, "does not exist", proof=[{"view": None, "ref": "nope.txt"}])
 
+    def test_no_screen_and_no_proof_asks_only_for_a_proof_file(self):
+        # CC-171: a change with no screen is never told to send PNGs, desktop or phone views.
+        msg = self.refused_clean(409, "needs proof files", proof=[])
+        self.assertIn("--proof PATH", msg)
+        for word in ("PNG", "desktop", "phone", "1280", "375"):
+            self.assertNotIn(word, msg)
+
     def test_a_link_is_not_proof(self):
         self.refused(400, self.pl.user_check, self.k, "pass", HEAD, "agent:user-reviewer", "ok", self.marks(self.k),
                      pr=self.pr(), session="ur-1", proof=["https://example.test/a.png"])
@@ -695,6 +702,38 @@ class UiPass(Base):
                 msg = self.refused(409, self.call, pr, False)
                 self.assertTrue("changed files" in msg or "current head" in msg, msg)
         self.assertIsNone(self.pl.work(self.k)["userCheck"])
+
+    def test_a_view_label_on_text_proof_of_a_no_screen_change_says_send_it_without_a_view(self):
+        # CC-171: gyst takes images for views; a no-screen change that labels text desktop= is told to drop the label.
+        k = self.approved(project="gyst")
+        self.in_review(k)
+        put_proof(self.pl.evidence_root, "gyst", k, HEAD, "t.txt", f"{HEAD}\nran it, saw 3 rows\n".encode())
+        msg = self.refused(409, self.pl.user_check, k, "pass", HEAD, "agent:user-reviewer", "x", self.marks(k),
+                           pr=self.files(("server/ccd/x.py", "MODIFIED")), session="ur-1",
+                           proof=[{"view": "desktop", "ref": "t.txt"}])
+        self.assertIn("without a view", msg)
+        self.assertIn("--proof PATH", msg)
+        for word in ("PNG", "1280", "375", "phone"):
+            self.assertNotIn(word, msg)
+
+    def test_a_screen_change_with_no_proof_keeps_the_view_wording(self):
+        # CC-171 guard: only a change with no screen loses the PNG/desktop/phone wording.
+        k = self.approved()
+        self.in_review(k)
+        msg = self.refused(409, self.pl.user_check, k, "pass", HEAD, "agent:user-reviewer", "x", self.marks(k),
+                           pr=self.files(("web/app/src/App.tsx", "MODIFIED")), session="ur-1", proof=[])
+        self.assertIn("[desktop=|phone=]", msg)
+
+    def test_a_screen_change_with_a_labelled_text_file_keeps_the_png_wording(self):
+        # CC-171 guard: gyst takes images for views, so a labelled text file on a screen change is still refused so.
+        k = self.approved(project="gyst")
+        self.in_review(k)
+        put_proof(self.pl.evidence_root, "gyst", k, HEAD, "t.txt", f"{HEAD}\nran it, saw 3 rows\n".encode())
+        msg = self.refused(409, self.pl.user_check, k, "pass", HEAD, "agent:user-reviewer", "x", self.marks(k),
+                           pr=self.files(("web/app/src/App.tsx", "MODIFIED")), session="ur-1",
+                           proof=[{"view": "desktop", "ref": "t.txt"}])
+        self.assertIn("not a PNG screenshot", msg)
+        self.assertIn("1280", msg)
 
     def test_two_views_that_are_the_same_bytes_are_refused(self):
         root = self.pl.evidence_root

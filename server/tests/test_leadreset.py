@@ -368,6 +368,18 @@ class SessionGuards(Base):
                 self.fake.tails["wE:p2"] = text
                 self.assertEqual(self.guards(), ["draft or unreadable input line"] if blocked else [])
 
+    def test_a_named_lead_box_blocks_unless_named_lead_reminders_is_exactly_true(self):
+        """CC-176: default off; "true" and 1 stay off (strict `is True`), like lead_reset_alerts."""
+        from ccd import config
+        self.assertIs(config.DEFAULTS["named_lead_reminders"], False)
+        self.fake.tails["wE:p2"] = "done\n" + "─" * 20 + " samvision ─\n❯ \n" + "─" * 30
+        for value in (None, False, "true", 1):
+            with self.subTest(value=value):
+                self.daemon.cfg["named_lead_reminders"] = value
+                self.assertEqual(self.guards(), ["draft or unreadable input line"])
+        self.daemon.cfg["named_lead_reminders"] = True
+        self.assertEqual(self.guards(), [])
+
     def test_messages_waiting(self):
         from ccd import chat as chat_mod
         base = tempfile.mkdtemp(prefix="lr-chat-")

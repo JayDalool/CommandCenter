@@ -118,6 +118,21 @@ class Endpoint(ApiBase):
         self.assertIn("1. Which database for the reports?", msgs[0]["text"])
         self.assertIn("chat.reply", [e["kind"] for e in self.store.since(0)])        # so it reaches Slack
 
+    def test_a_slack_reply_to_a_cto_question_reaches_the_asking_session(self):
+        """CC-176: the question reaches the cto conversation; Jay's Slack reply '2' must be nudged into its pane."""
+        root = os.path.join(self.base, "home")
+        os.makedirs(root)
+        self.daemon.cfg["chat_cto_root"] = root
+        self.fake.add_agent("wL:p1", root, name="cto")
+        self.settle()
+        self.fake.tails["wL:p1"] = "done\n" + "─" * 20 + " cto ─\n❯ \n" + "─" * 30
+        r = self.ask("s-wL:p1")
+        self.assertEqual((r["routed"], r["conversation"]), ("lead", "cto"))
+        res = self.client.portal.call(lambda: self.daemon.notifier.to_lead("cto", "2", None))
+        self.assertEqual(res["did"], "lead_nudged")
+        sent = [p for m, p in self.fake.calls if m == "agent.prompt"]
+        self.assertEqual([p["target"] for p in sent], ["wL:p1"])
+
     def test_jays_question_back_reaches_the_task_session_and_its_reply_is_recorded(self):
         t, _ = self.tickets.create("samvision", "Reports")
         k = t["key"]

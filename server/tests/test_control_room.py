@@ -1092,6 +1092,24 @@ class ControlRoomApi(PipelineApi):
         self.assertFalse(self.get("/api/night-shift").json()["projects"]["samvision"]["active"])
         self.assertEqual(self.client.post("/api/night-shift/end", content=body, headers=dev).status_code, 409)
 
+    def test_a_named_lead_box_gets_no_night_shift_reminder_unless_the_flag_is_exactly_true(self):
+        """CC-176: default off; "true" and 1 stay off (strict `is True`)."""
+        ns = self.night()
+        dev = dict(JSON, **self.dev())
+        self.client.post("/api/tasks/night-shift", content=json.dumps({"project": "samvision"}), headers=dev)
+        self.fake.tails["wE:p2"] = "assistant text\n" + "\u2500" * 20 + " samvision \u2500\n\u276f \n" + "\u2500" * 30
+        before = len(self.prompts())          # starting the shift types its own first prompt
+        for value in (None, False, "true", 1):
+            with self.subTest(value=value):
+                self.daemon.cfg["named_lead_reminders"] = value
+                s = ns.state["samvision"]
+                s["idleSince"] = s["startedAt"] - 3600
+                self.client.portal.call(self.daemon.night_tick)
+                self.assertEqual(len(self.prompts()), before)
+        self.daemon.cfg["named_lead_reminders"] = True
+        self.client.portal.call(self.daemon.night_tick)
+        self.assertEqual(len(self.prompts()), before + 1)
+
     EMPTY_PROMPT = "assistant text\n\u256d" + "\u2500" * 20 + "\u256e\n\u2502 > " + " " * 16 + "\u2502\n\u2570" + "\u2500" * 20 + "\u256f"
 
     def go_live(self, project="samvision", keys=None):

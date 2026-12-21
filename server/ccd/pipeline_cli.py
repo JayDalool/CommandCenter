@@ -36,12 +36,12 @@ The delivery flow (docs/flow/FLOW.md). Each line runs as the seat named in brack
                                            [--test "…"] [--size risky] [--tier 1|2|unsure --tier-reason "…"] [tech-reviewer]
     python -m ccd.pipeline_cli user-check  SV-056 pass|fail --head <sha> --session <fresh> --note "…" \
                                            --criterion "c1=pass:what you did and saw" [--criterion c2=fail …] \
-                                           --proof desktop=a-1280.png --proof phone=a-375.png [--proof out.txt]
+                                           --proof PATH (no screen) | --proof desktop=a-1280.png --proof phone=a-375.png
                                                                                                                 [user-reviewer]
     python -m ccd.pipeline_cli close       SV-056 --note "what was done, what to know next time"             [lead]
 
 `--proof PATH` (user-check pass, CC-104) copies your file into ccd's private evidence folder for this ticket and the
-full --head, then names it to ccd, which opens it itself; a link or a name alone is not proof. UI work needs
+full --head, then names it to ccd, which opens it itself; a link or a name alone is not proof. A change with no screen needs just `--proof PATH`, one plain text file. UI work needs
 `desktop=PATH` (1280 wide PNG) and `phone=PATH` (375 wide PNG); SamVision's two views are text files you write, first
 line the full head, made-up data or counts only. Each criterion you pass needs its own `ID=pass:what you did and saw`.
 This command never creates the evidence folder; ccd does at startup.
@@ -230,7 +230,8 @@ def build(argv):
     p.add_argument("--criterion", action="append",
                    help="intake/criteria: a criterion's text; user-check: ID=pass|fail[:what you did and saw]")
     p.add_argument("--proof", action="append",
-                   help="user-check pass: a file showing the running change, [desktop=|phone=]PATH (repeatable)")
+                   help="user-check pass: a file showing the change at --head. No screen: PATH (one plain text file). "
+                        "Screen: desktop=PNG and phone=PNG (repeatable)")
     p.add_argument("--requirement", action="append")
     p.add_argument("--parent")
     p.add_argument("--blast", action="append")
