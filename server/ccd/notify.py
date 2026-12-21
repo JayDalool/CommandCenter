@@ -2415,7 +2415,8 @@ class Notifier:
             return {"did": "lead_failed", "project": conversation,
                     "say": f"Could not pass that on: {esc(error_line(e))}"}
         delivery = (r or {}).get("delivery")
-        say = {"nudged": f"Sent to {who}.", "queued": f"Sent; {who} sees it when it finishes what it is doing.",
+        say = {"nudged": f"Sent to {who}.", "queued": (f"Not delivered yet: {who} is busy or has text in its input line. ccd tells it when its pane is free. "
+                      "No reply in 15 minutes? Open its pane in Workspace."),
                "lead-offline": f"Saved, but {who} is not running. Open Messages in CommandCenter to start it.",
                "lead-paused": f"Saved. {self.name(conversation)} is paused, so {who} reads it when you resume it."}
         return {"did": f"lead_{delivery or 'sent'}", "project": conversation, "say": say.get(delivery, f"Sent to {who}."),

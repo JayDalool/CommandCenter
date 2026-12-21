@@ -236,6 +236,23 @@ class FakeDaemon:
         return {"ok": True, "message": {"id": 7}, "delivery": "nudged"}
 
 
+class QueuedWording(unittest.TestCase):
+    def test_a_queued_reply_never_says_sent(self):
+        """CC-176: queued means the lead was not told; the Slack reply says so and how to retry."""
+        n, d, slack, pushes = make()
+        for delivery, expect_sent in (("queued", False), ("nudged", True)):
+            async def deliver(*a, _x=delivery, **k):
+                return {"ok": True, "message": {"id": 7}, "delivery": _x}
+            d.deliver_to_lead = deliver
+            r = asyncio.run(n.to_lead("cto", "2", None))
+            self.assertEqual("Sent" in r["say"], expect_sent, r["say"])
+            if not expect_sent:
+                self.assertIn("Not delivered yet", r["say"])
+                self.assertIn("15 minutes", r["say"])
+            else:
+                self.assertEqual(r["say"], "Sent to the CTO.")
+
+
 def make(clock=None, settings=None, conf=None, ntfy_url="https://ntfy.sh/topic-abcdef"):
     store = Store(os.path.join(tempfile.mkdtemp(), "ccd.db"))
     d = FakeDaemon(store)

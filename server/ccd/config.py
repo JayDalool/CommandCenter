@@ -80,6 +80,9 @@ DEFAULTS = {
     # 2026-12-20: 200k), and the lead is idle with an empty input line. Jay types /clear; ccd types nothing. Off until
     # Jay sets it true; read at start.
     "lead_reset_alerts": False,
+    # CC-176: night-shift, work-mode and lead-reset checks also accept a named lead's input box (`claude -n cto`).
+    # Messages delivery always does. Off until Jay sets it true (strict `is True`); read at start.
+    "named_lead_reminders": False,
     "lead_context_reset_tokens": 200000,
     # Onboarding groundwork (ccd/onboarding.py; D-024 proposed): agent registration records, drafts, validation,
     # read-only APIs and the shadow budget report. Off until Jay sets it true; read at start. Records only: it grants

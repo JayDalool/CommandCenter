@@ -238,6 +238,25 @@ class InputLine(unittest.TestCase):
         for text in ("", None, "line one\nline two", "Working... (esc to interrupt)"):
             self.assertIsNone(input_is_empty(text))
 
+    def named(self, name="cto", typed=""):
+        return f"done.\n{'─' * 20} {name} ─\n❯ {typed}\n{self.RULE}\n  ? for shortcuts"
+
+    def test_a_named_leads_empty_box_is_empty_only_when_asked(self):
+        """CC-176: `claude -n cto` names the box's top rule; Messages delivery accepts it, other callers do not."""
+        self.assertTrue(input_is_empty(self.named(), named_border=True))
+        self.assertTrue(input_is_empty(self.named("lead-samvision.v2:x"), named_border=True))
+        self.assertFalse(input_is_empty(self.named()))                          # default: as before, a draft
+
+    def test_a_draft_under_a_named_border_is_still_a_draft(self):
+        self.assertFalse(input_is_empty(self.named(typed="half a sentence"), named_border=True))
+        dashed = f"{'─' * 20} fix the thing ─\n❯ \n{self.RULE}"
+        self.assertFalse(input_is_empty(dashed, named_border=True))
+
+    def test_a_name_with_a_space_or_over_64_characters_is_not_a_border(self):
+        self.assertFalse(input_is_empty(self.named("two words"), named_border=True))
+        self.assertFalse(input_is_empty(self.named("n" * 65), named_border=True))
+        self.assertTrue(input_is_empty(self.named("n" * 64), named_border=True))
+
     def test_text_under_the_prompt_without_a_border_is_not_trusted(self):
         self.assertFalse(input_is_empty("> \n? for shortcuts"))
 

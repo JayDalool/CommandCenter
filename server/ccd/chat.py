@@ -335,6 +335,12 @@ class Chat:
         return [r[0] for r in self.db.execute(
             "SELECT DISTINCT conversation FROM messages WHERE side='jay' AND seen_at IS NULL ORDER BY conversation")]
 
+    def newest_waiting_at(self, conversation):
+        """When Jay's newest message the lead has not read was sent (epoch s), or None."""
+        r = self.db.execute("SELECT MAX(at) FROM messages WHERE conversation=? AND side='jay' AND seen_at IS NULL",
+                            (conversation,)).fetchone()
+        return r[0] if r else None
+
     # ---------- files ----------
 
     _FCOLS = "id, conversation, message_id, side, name, kind, mime, size, sha256, uploaded_at, uploaded_by"

@@ -41,6 +41,10 @@ NUDGE_TEXT = ("There is a new message for you in Command Center Messages (conver
 NUDGE_EVERY = 15 * 60
 NUDGE_MAX = 3
 CHAT_TICK = 20
+# CC-176: Jay's messages left unread since before this ccd started, by more than this, get no tick nudge after a
+# deploy (no burst for the 2026-12-07 backlog). They stay listed as unread. Counted from ccd's start, not from now, so
+# a lead busy for hours is still nudged for a message sent after the start.
+CHAT_BACKLOG_MAX_S = 3600
 CTO_MODEL = "opus"
 AGENT_RE = re.compile(r"^agent:[a-z0-9_:-]{1,64}$")
 QUESTIONS_KV = "chat:questions"     # ccd.db kv: the question messages ccd wrote; no route writes it (CC-092)
@@ -551,7 +555,7 @@ class LeadChat:
             screen = await self.herdr.read_tail(agent["pane_id"], 40)
         except (OSError, herdr_mod.HerdrError, asyncio.TimeoutError):
             return "queued"
-        if nightshift_mod.input_is_empty(screen["text"]) is not True:
+        if nightshift_mod.input_is_empty(screen["text"], named_border=True) is not True:
             return "queued"      # never submit a half-typed draft of Jay's in that pane
         self._broker("pane.input", self._proj_key(conv), f"messages nudge -> pane {agent['pane_id']}")
         try:
@@ -583,6 +587,9 @@ class LeadChat:
         now = time.time() if now is None else now
         for conv in self.chat.waiting_conversations():
             if conv not in self.chat_ids():
+                continue
+            newest = self.chat.newest_waiting_at(conv)
+            if newest is not None and newest < self.started - CHAT_BACKLOG_MAX_S:
                 continue
             st = self.chat.nudge_state(conv)
             if st["count"] >= NUDGE_MAX or (st["lastAt"] and now - st["lastAt"] < NUDGE_EVERY):
