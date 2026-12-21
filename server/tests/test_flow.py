@@ -697,7 +697,10 @@ class MessageRequests(unittest.TestCase):
             code = pipeline_cli.main(["add", "gyst", "--from-message", "999", "--title", "A request",
                                       "--note", "Summary"])
         self.assertEqual(code, 1)
-        self.assertEqual(err.getvalue().strip(), "refused: The source message could not be found.")
+        # CC-175: assert the refused line, not the whole stderr. Unrelated ResourceWarnings (unclosed sqlite3
+        # connections or event loops from earlier tests) surface when garbage collection runs inside this
+        # capture and broke an exact match (seen on #205 and #231).
+        self.assertIn("refused: The source message could not be found.", err.getvalue().splitlines())
         self.assertEqual(self.tasks.list(project="gyst"), [])
 
     def test_samvision_mfe_gauzemate_and_an_empty_text_request_are_refused(self):
