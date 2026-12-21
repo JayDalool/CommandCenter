@@ -716,6 +716,25 @@ class UiPass(Base):
         for word in ("PNG", "1280", "375", "phone"):
             self.assertNotIn(word, msg)
 
+    def test_a_screen_change_with_no_proof_keeps_the_view_wording(self):
+        # CC-171 guard: only a change with no screen loses the PNG/desktop/phone wording.
+        k = self.approved()
+        self.in_review(k)
+        msg = self.refused(409, self.pl.user_check, k, "pass", HEAD, "agent:user-reviewer", "x", self.marks(k),
+                           pr=self.files(("web/app/src/App.tsx", "MODIFIED")), session="ur-1", proof=[])
+        self.assertIn("[desktop=|phone=]", msg)
+
+    def test_a_screen_change_with_a_labelled_text_file_keeps_the_png_wording(self):
+        # CC-171 guard: gyst takes images for views, so a labelled text file on a screen change is still refused so.
+        k = self.approved(project="gyst")
+        self.in_review(k)
+        put_proof(self.pl.evidence_root, "gyst", k, HEAD, "t.txt", f"{HEAD}\nran it, saw 3 rows\n".encode())
+        msg = self.refused(409, self.pl.user_check, k, "pass", HEAD, "agent:user-reviewer", "x", self.marks(k),
+                           pr=self.files(("web/app/src/App.tsx", "MODIFIED")), session="ur-1",
+                           proof=[{"view": "desktop", "ref": "t.txt"}])
+        self.assertIn("not a PNG screenshot", msg)
+        self.assertIn("1280", msg)
+
     def test_two_views_that_are_the_same_bytes_are_refused(self):
         root = self.pl.evidence_root
         put_proof(root, SV, self.k, HEAD, "d.txt", f"{HEAD}\nview with made-up counts 3 rows\n".encode())
