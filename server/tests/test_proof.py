@@ -542,6 +542,24 @@ class Cli(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertTrue((self._dir(root) / "desktop.png").exists())
 
+    def test_a_later_proof_that_fails_to_copy_removes_only_this_runs_earlier_copies(self):
+        """CC-185: _undo_copies had no test. Three proofs: an identical file already stored, a new copy, then one that cannot be copied. Only the
+        new copy goes; a file already in the store (same bytes as a proof, and an unrelated one) stays."""
+        root, src = self._setup()
+        (src / "phone.png").write_bytes(png_bytes(400))
+        d = self._dir(root)
+        d.mkdir(parents=True)
+        (d / "phone.png").write_bytes(png_bytes(400))          # already there, identical: copy_in does not create it
+        (d / "other.png").write_bytes(png_bytes(999))           # already there, not named by this run
+        with self.assertRaises(SystemExit) as ex:               # argparse's p.error exits 2
+            self._run(root, src, [("phone", "phone.png"), ("desktop", "desktop.png"),
+                                  ("phone", "missing.png")], "pass", [])
+        self.assertEqual(ex.exception.code, 2)
+        self.assertFalse((d / "desktop.png").exists())          # this run's own copy is undone
+        self.assertEqual((d / "phone.png").read_bytes(), png_bytes(400))
+        self.assertEqual((d / "other.png").read_bytes(), png_bytes(999))
+        self.assertEqual(sorted(x.name for x in d.iterdir()), ["other.png", "phone.png"])
+
     def test_a_fail_result_copies_no_proof(self):
         root, src = self._setup()
         code, _ = self._run(root, src, [("desktop", "desktop.png")], "fail", [(0, {})])
