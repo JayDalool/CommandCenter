@@ -1050,7 +1050,7 @@ class Criteria(Base):
         w = self.pl.work(k)
         self.assertEqual([(c["id"], c["text"]) for c in w["criteria"]], [("c1", "Five comps show"), ("c3", "New one")])
         self.assertEqual(events[0][0], "pipeline.criteria")
-        self.assertEqual(events[0][1], "criteria updated: c3 added, c2 removed")
+        self.assertEqual(events[0][1], "criteria updated: priority low, c3 added, c2 removed")
         self.assertEqual((self.status(k), self.ts.get(k)["priority"]), ("READY_TO_IMPLEMENT", "LOW"))
         self.assertEqual(w["stage"], "BUILD")
         self.refused(403, self.pl.define, k, "jay", criteria=["x"])            # Jay still needs Developer Unlock
