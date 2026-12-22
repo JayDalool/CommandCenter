@@ -35,9 +35,10 @@ class TaskApi(ApiBase):
     def test_patch_comment_relate_link(self):
         self.create()
         self.create(title="other")
-        r = self.patch("CC-001", {"status": "IN_PROGRESS", "needs_jay": True, "labels": ["ui"]})
+        # CC-183: an untracked ticket no longer takes a manual IN_PROGRESS; another status keeps this edit covered.
+        r = self.patch("CC-001", {"status": "RESEARCHING", "needs_jay": True, "labels": ["ui"]})
         self.assertEqual(r.status_code, 200, r.text)
-        self.assertEqual(r.json()["status"], "IN_PROGRESS")
+        self.assertEqual(r.json()["status"], "RESEARCHING")
         self.assertEqual(self.post("/api/tasks/CC-001/comments", {"body": "hello\nworld"}).json()["comments"][0]["body"],
                          "hello\nworld")
         self.assertEqual(self.post("/api/tasks/CC-001/relations", {"kind": "blocked_by", "target": "CC-002"})
@@ -479,6 +480,18 @@ class DevelopmentView(ApiBase):
         from ccd import sources
         self.assertEqual(sources.branches_ahead("/srv/server/apps/samvisionai", "--upload-pack=touch /tmp/x"), {})
         self.assertEqual(sources.branches_ahead("/srv/server/apps/samvisionai", ""), {})
+
+
+class TaskCreateInProgress(ApiBase):
+    def test_create_with_in_progress_is_refused_for_every_actor_cc183(self):
+        for actor in ("jay", "agent:coordinator"):
+            r = self.post("/api/tasks", {"project": "commandcenter", "title": "x", "status": "IN_PROGRESS"},
+                          dict(JSON, **{"x-ccd-actor": actor}))
+            self.assertEqual(r.status_code, 409, (actor, r.text))
+            self.assertIn("only through start", r.json()["error"])
+        self.assertEqual(self.get("/api/tasks").json()["tickets"], [])
+        r = self.post("/api/tasks", {"project": "commandcenter", "title": "y", "status": "READY_TO_IMPLEMENT"})
+        self.assertEqual(r.status_code, 201, r.text)
 
 
 class PipelineApi(Automation):
@@ -1455,6 +1468,36 @@ class PipelineApi(Automation):
         self.tickets.update("SV-056", {"labels": ["migration"]}, "jay")
         self.step("plan", {"plan": {"summary": "x"}}, "agent:planner")
         self.assertEqual(self.patch({"archived": True}).status_code, 409)
+
+    def test_untracked_ticket_cannot_be_edited_into_in_progress_cc183(self):
+        t = self.ticket("READY_TO_IMPLEMENT")
+        self.assertFalse(self.daemon.pipeline.participating(self.key))
+        before = self.tickets.last_status_event(self.key)
+        for first in ("READY_TO_IMPLEMENT", "RESEARCHING"):
+            self.tickets.update(self.key, {"status": first}, "jay")
+            before = self.tickets.last_status_event(self.key)
+            for actor in ("agent:coordinator", "jay"):
+                r = self.patch({"status": "IN_PROGRESS"}, actor)
+                self.assertEqual(r.status_code, 409, (first, actor, r.text))
+                self.assertIn("not tracked by the pipeline", r.json()["error"])
+            stored = self.tickets.get(self.key)
+            self.assertEqual((stored["status"], stored["startedAt"]), (first, t["startedAt"]))
+            self.assertEqual(self.tickets.last_status_event(self.key), before)
+
+    def test_untracked_in_progress_override_and_noop_still_pass_cc183(self):
+        self.ticket("READY_TO_IMPLEMENT")
+        r = self.patch({"status": "IN_PROGRESS"}, "jay", self.unlock())
+        self.assertEqual((r.status_code, r.json()["status"]), (200, "IN_PROGRESS"), r.text)
+        r = self.patch({"status": "IN_PROGRESS", "priority": "HIGH"})        # already there: a no-op, not refused
+        self.assertEqual(r.status_code, 200, r.text)
+
+    def test_implement_dispatch_leaves_an_untracked_ticket_where_it_is_cc183(self):
+        self.ticket("READY_TO_IMPLEMENT")
+        self.assertFalse(self.daemon.pipeline.participating(self.key))
+        r = self.post("/api/action/dispatch", {"project": "samvision", "taskId": "SV-056", "verb": "implement"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self.status(), "READY_TO_IMPLEMENT")
+        self.assertEqual(self.events("task.updated")[-1].get("kind"), "dispatch")
 
     def test_dispatch_never_moves_a_pipeline_ticket_past_start(self):
         self.ticket("INBOX")

@@ -75,8 +75,8 @@ TICKET_KEY_RE = re.compile(r"^[A-Z][A-Z0-9]{1,5}-\d{1,6}$")
 REQUEST_PROJECTS = frozenset(("gyst", "commandcenter"))
 CREATE_FIELDS = {"description", "status", "priority", "type", "assignee", "agentRole", "parent", "branch", "labels",
                  "flags", "dueAt", "estimate"} | set(tasks_mod.FLAGS)
-DISPATCH_TRANSITIONS = {"plan": (("INBOX", "PROPOSED"), "RESEARCHING"),
-                        "implement": (("READY_TO_IMPLEMENT",), "IN_PROGRESS")}
+# CC-183: no "implement" entry; a ticket reaches IN_PROGRESS only through start, never by dispatch.
+DISPATCH_TRANSITIONS = {"plan": (("INBOX", "PROPOSED"), "RESEARCHING")}
 ANSWER_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,2000}$")
 NOTE_RE = re.compile(r"^[^\x00-\x1f\x7f]{0,500}$")
 # The dispatch skill's message, verbatim apart from the filled-in fields.
@@ -1859,6 +1859,10 @@ class Daemon(LeadChat, HqDaemon):
         extra = set(body) - {"project", "title"} - CREATE_FIELDS
         if extra:
             raise ActionError(400, f"cannot set {', '.join(sorted(extra))} on create")
+        # CC-183 (found in the CC-138 security review): a new ticket is always untracked, so creating it in
+        # IN_PROGRESS would skip start the same way a manual edit does. Create has no Developer Unlock.
+        if body.get("status") == "IN_PROGRESS":
+            raise ActionError(409, "a new ticket is not started: it reaches IN_PROGRESS only through start")
         fields = {k: v for k, v in body.items() if k in CREATE_FIELDS}
         if actor != "jay":
             project = str(body.get("project") or "")
@@ -1953,6 +1957,13 @@ class Daemon(LeadChat, HqDaemon):
                 if set(body) & self.GATE_FIELDS and not owner:
                     raise ActionError(409, f"{w['key']} is in the pipeline: its labels, type, flags and archive "
                                            f"change only with Jay's Developer Unlock")
+            # CC-183 (found in the CC-138 security review): an untracked ticket fell through to TaskStore.update
+            # and could be set IN_PROGRESS without start. Placed after the block above so tracked tickets keep
+            # their own message; a no-op (already IN_PROGRESS) is not refused.
+            elif body.get("status") == "IN_PROGRESS" and not owner and w["status"] != "IN_PROGRESS":
+                raise ActionError(409, f"{w['key']} is not tracked by the pipeline: it reaches IN_PROGRESS only "
+                                       f"through start (intake, plan, technical review, then pipeline_cli start), "
+                                       f"or by Jay with Developer Unlock")
         ticket, changes = self._wrap(self._need_tasks().update, key, body, actor)
         self._announce(ticket, changes, teardown=actor == "jay" and developer)
         return self._with_work([ticket])[0]
@@ -5263,7 +5274,8 @@ class Daemon(LeadChat, HqDaemon):
             rule = DISPATCH_TRANSITIONS.get(verb)
             t = self.tasks.get(task)
             self._task_event("task.updated", t, f"dispatched: {verb} → {name}", {"kind": "dispatch"})
-            # A pipeline ticket moves only through its own steps (start records branch, worktree, lane).
+            # A pipeline ticket moves only through its own steps (start records branch, worktree, lane);
+            # CC-183: start is the only way into IN_PROGRESS, so only "plan" has a rule here.
             if rule and not self.pipeline.participating(task):
                 self._auto(task, rule[0], rule[1], f"dispatch '{verb}' accepted by idle coordinator {name}")
         return {"ok": True, "coordinator": name, "task": task, "verb": verb, "plan": plan}
