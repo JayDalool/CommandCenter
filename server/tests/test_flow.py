@@ -967,6 +967,15 @@ class PriorityAndDue(Base):
         self.pl.intake(k, "small", ["works"], "agent:coordinator", priority="HIGH")
         self.assertEqual(self.ts.get(k)["priority"], "HIGH")
 
+    def test_work_shows_the_priority_and_due_date_intake_stored(self):
+        # CC-180: intake stored the priority, but work() (what pipeline_cli work prints) left priority and dueAt out,
+        # so GYST-310..312 read None for a LOW ticket. work() must carry both.
+        k = self.ticket()
+        self.pl.intake(k, "small", ["works"], "agent:coordinator", priority="LOW", due="2026-11-19")
+        w = self.pl.work(k)
+        self.assertEqual(w["priority"], "LOW")
+        self.assertEqual(w["dueAt"], self.end_of(2026, 11, 19))
+
     def test_the_due_date_is_given_or_kept_or_comes_from_the_size(self):
         days = {"small": 18, "standard": 21, "risky": 26}                       # 2, 5 and 10 days from Monday the 16th
         for size, day in days.items():

@@ -654,7 +654,9 @@ class Pipeline:
                     for i, a, ac, st, k, ref, n in self.db.execute(
                         "SELECT id, at, actor, stage, kind, ref, note FROM ticket_evidence WHERE ticket_id=? ORDER BY id",
                         (tid,)).fetchall()]
+        # CC-180: priority and dueAt were missing here, so `pipeline_cli work` read None for a ticket intake had set.
         out = dict(w, key=t["key"], status=t["status"], stage=stage, branch=t.get("branch"), prs=prs,
+                   priority=t.get("priority"), dueAt=t.get("dueAt"),
                    policy=policy(t), stages=self._stages(t["status"], stage), findings=findings,
                    questions=questions, openQuestions=sum(1 for q in questions if q["answer"] is None),
                    evidence=evidence)
