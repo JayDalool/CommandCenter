@@ -4,7 +4,6 @@ Jay's merge OK; a ticket that went through Verifying with no recorded merge of t
 it returns to an earlier stage (probes H1 to H9). Pipeline level, on made-up tickets; the daemon-level cases (Merge
 ready, Slack, hand moves over HTTP) are in test_control_room.py."""
 import ast
-import contextlib
 import json
 import pathlib
 import unittest
@@ -1059,8 +1058,7 @@ class HttpGate(ApiBase):
         h = dict(JSON, **{"x-ccd-actor": actor})
         if actor == "jay":
             h.update(self.dev())
-        with legacy_start() if op == "start" else contextlib.nullcontext():     # CC-138: unsized fixture tickets
-            r = self.client.post(f"/api/tasks/{key or self.key}/work/{op}", content=json.dumps(body), headers=h)
+        r = self.client.post(f"/api/tasks/{key or self.key}/work/{op}", content=json.dumps(body), headers=h)
         return r
 
     def work(self, key=None):
