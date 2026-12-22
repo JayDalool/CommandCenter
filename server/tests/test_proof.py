@@ -353,9 +353,48 @@ class Copy(unittest.TestCase):
         with self.assertRaises(ValueError) as e:
             self.copy("out.txt")
         self.assertIn("different bytes", str(e.exception))
+        # CC-181: the refusal names the stored file, so a leftover can be found and removed; no rename workaround.
+        self.assertIn(str(Path(self.root) / SV / "SV-9" / HEAD / "out.txt"), str(e.exception))
+        self.assertNotIn("another file name", str(e.exception))
         d = Path(self.root) / SV / "SV-9" / HEAD
         self.assertEqual((d / "out.txt").read_bytes(), b"made up output\n")
         self.assertEqual([p.name for p in d.iterdir()], ["out.txt"])
+
+    def test_created_lists_only_a_file_this_call_made(self):
+        # CC-181: the CLI removes only what its own run created, so an identical leftover must not be listed.
+        made = []
+        path = self.src / "out.txt"
+        path.write_bytes(b"made up output\n")
+        evidence.copy_in(self.root, SV, "SV-9", HEAD, None, path, created=made)
+        self.assertEqual(made, [("out.txt", __import__("hashlib").sha256(b"made up output\n").hexdigest())])
+        again = []
+        evidence.copy_in(self.root, SV, "SV-9", HEAD, None, path, created=again)
+        self.assertEqual(again, [])
+
+    def test_discard_removes_only_the_exact_regular_file(self):
+        import hashlib
+        data = b"made up output\n"
+        sha = hashlib.sha256(data).hexdigest()
+        d = Path(self.root) / SV / "SV-9" / HEAD
+        self.copy("a.txt", data)
+        self.assertFalse(evidence.discard(self.root, SV, "SV-9", HEAD, "a.txt", "0" * 64))      # other bytes: kept
+        self.assertTrue((d / "a.txt").exists())
+        os.link(d / "a.txt", d / "b.txt")                                                        # hard-linked: kept
+        self.assertFalse(evidence.discard(self.root, SV, "SV-9", HEAD, "a.txt", sha))
+        os.unlink(d / "b.txt")
+        os.symlink(d / "a.txt", d / "s.txt")                                                     # a link: kept
+        self.assertFalse(evidence.discard(self.root, SV, "SV-9", HEAD, "s.txt", sha))
+        self.assertTrue((d / "s.txt").is_symlink())
+        self.assertTrue(evidence.discard(self.root, SV, "SV-9", HEAD, "a.txt", sha))
+        self.assertFalse((d / "a.txt").exists())
+        self.assertFalse(evidence.discard(self.root, SV, "SV-9", HEAD, "a.txt", sha))            # already gone
+
+    def test_discard_never_creates_the_root_or_folders(self):
+        gone = os.path.join(self.root, "nope")
+        self.assertFalse(evidence.discard(gone, SV, "SV-9", HEAD, "a.txt", "0" * 64))
+        self.assertFalse(os.path.exists(gone))
+        self.assertFalse(evidence.discard(self.root, SV, "SV-9", HEAD, "a.txt", "0" * 64))
+        self.assertEqual(list(Path(self.root).iterdir()), [])
 
     def test_the_root_is_never_created_here(self):
         (self.src / "x.txt").write_bytes(b"made up output\n")
@@ -442,6 +481,72 @@ class Cli(unittest.TestCase):
         with mock.patch.object(pipeline_cli, "_evidence_root", lambda: root), self.assertRaises(SystemExit):
             pipeline_cli.build(["user-check", "GYST-9", "pass", "--head", HEAD[:7], "--session", "u", "--note", "ok",
                                 "--proof", "x.txt"])
+
+    # CC-181: a refused user-check record must not leave its copied proof, or a corrected file at the same head
+    # under the same name is refused for "different bytes" (CC-138 hit this with a 1156 px desktop PNG).
+    def _run(self, root, src, files, result, calls):
+        argv = ["user-check", "GYST-9", result, "--head", HEAD, "--session", "u", "--note", "ok",
+                "--criterion", "c1=pass:clicked and saw it work"]
+        for view, name in files:
+            argv += ["--proof", f"{view}={src / name}"]
+        with mock.patch.object(pipeline_cli, "_evidence_root", lambda: root), \
+                mock.patch.object(pipeline_cli, "call", side_effect=calls), \
+                mock.patch("sys.stderr", new_callable=__import__("io").StringIO) as err:
+            return pipeline_cli.main(argv), err.getvalue()
+
+    def _dir(self, root):
+        return Path(root) / "gyst" / "GYST-9" / HEAD
+
+    def _setup(self):
+        root = tempfile.mkdtemp(prefix="ev-")
+        src = Path(tempfile.mkdtemp(prefix="wt-"))
+        (src / "desktop.png").write_bytes(png_bytes(1156))
+        return root, src
+
+    def test_a_refused_pass_leaves_no_copied_proof_and_a_retake_is_accepted(self):
+        root, src = self._setup()
+        refuse = [(1, {"error": "1156 px wide"}), (0, {"evidence": []})]                    # POST, then GET work
+        code, _ = self._run(root, src, [("desktop", "desktop.png")], "pass", refuse)
+        self.assertEqual(code, 1)
+        self.assertEqual(list(self._dir(root).iterdir()), [])
+        (src / "desktop.png").write_bytes(png_bytes(1280))                                    # the corrected file
+        code, err = self._run(root, src, [("desktop", "desktop.png")], "pass", [(0, {})])
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual((self._dir(root) / "desktop.png").read_bytes(), png_bytes(1280))
+
+    def test_a_refused_pass_keeps_a_file_a_recorded_check_names(self):
+        root, src = self._setup()
+        calls = [(1, {"error": "x"}), (0, {"evidence": [{"ref": f"{HEAD}/desktop.png"}]})]
+        self._run(root, src, [("desktop", "desktop.png")], "pass", calls)
+        self.assertTrue((self._dir(root) / "desktop.png").exists())
+
+    def test_a_refused_pass_keeps_the_file_when_ccd_cannot_say_and_names_its_path(self):
+        root, src = self._setup()
+        calls = [(1, {"error": "timed out"}), (1, {"error": "not reachable"})]
+        code, err = self._run(root, src, [("desktop", "desktop.png")], "pass", calls)
+        self.assertEqual(code, 1)
+        self.assertTrue((self._dir(root) / "desktop.png").exists())
+        self.assertIn(str(self._dir(root) / "desktop.png"), err)
+
+    def test_a_refused_pass_never_removes_a_file_that_was_already_there(self):
+        root, src = self._setup()
+        self._run(root, src, [("desktop", "desktop.png")], "pass", [(0, {})])                 # an earlier run copied it
+        calls = [(1, {"error": "x"}), (0, {"evidence": []})]
+        self._run(root, src, [("desktop", "desktop.png")], "pass", calls)                     # same bytes: not created
+        self.assertTrue((self._dir(root) / "desktop.png").exists())
+
+    def test_a_refused_record_without_proof_leaves_an_earlier_calls_files(self):
+        root, src = self._setup()
+        self._run(root, src, [("desktop", "desktop.png")], "pass", [(0, {})])                 # recorded, files stay
+        code, _ = self._run(root, src, [], "pass", [(1, {"error": "x"}), (0, {"evidence": []})])
+        self.assertEqual(code, 1)
+        self.assertTrue((self._dir(root) / "desktop.png").exists())
+
+    def test_a_fail_result_copies_no_proof(self):
+        root, src = self._setup()
+        code, _ = self._run(root, src, [("desktop", "desktop.png")], "fail", [(0, {})])
+        self.assertEqual(code, 0)
+        self.assertFalse(self._dir(root).exists())                                          # ccd ignores proof on fail
 
 
 class Sources(unittest.TestCase):
