@@ -37,6 +37,7 @@ class SizeRaiseGate(tf.Base):
             with self.subTest(status):
                 k = self.at_status(status)
                 before = self.kinds_of(k, "pipeline.gate_opened")
+                reviews_before = self.pl.work(k)["planReviews"]
                 self.pl.define(k, LEAD, size="risky")
                 w = self.pl.work(k)
                 self.assertEqual(self.pl._flow(self.ts._id_of(k))["size"], "risky")
@@ -44,11 +45,13 @@ class SizeRaiseGate(tf.Base):
                 self.assertEqual(self.status(k), after)
                 self.assertEqual(w["planReview"]["verdict"], "APPROVE")
                 self.assertEqual(w["planState"], "accepted")
+                self.assertEqual(w["planReviews"], reviews_before)
                 self.assertEqual(self.kinds_of(k, "pipeline.gate_opened"), before + 1)
 
     def test_a_raise_at_ready_to_merge_drops_the_merge_ok(self):
         k = self.raised("READY_TO_MERGE")
         self.assertFalse([g for g in self.pl.work(k)["confirmed"] if g.startswith("merge")])
+        self.assertNotEqual(self.pl.work(k)["review"]["verdict"], "APPROVE")     # the code approval drops too
         self.assertEqual(self.pl.work(k)["gate"], "plan")
 
     def test_a_fresh_approval_does_not_overwrite_the_plan_gate_with_a_merge_gate(self):
@@ -56,6 +59,26 @@ class SizeRaiseGate(tf.Base):
         self.passed(k)
         self.pl.review(k, "APPROVE", tf.HEAD, "agent:reviewer", session="cr-2", pr=self.pr())
         self.assertEqual((self.status(k), self.pl.work(k)["gate"]), ("IN_REVIEW", "plan"))
+
+    def test_after_jay_confirms_the_poll_promotes_to_ready_to_merge_and_opens_the_merge_gate(self):
+        k = self.raised("READY_TO_MERGE")
+        self.passed(k)
+        self.pl.review(k, "APPROVE", tf.HEAD, "agent:reviewer", session="cr-2", pr=self.pr())
+        self.pl.sync_pr(k, self.pr())
+        self.assertEqual((self.status(k), self.pl.work(k)["gate"]), ("IN_REVIEW", "plan"))
+        self.pl.confirm(k, "plan", "jay")
+        self.assertEqual(self.status(k), "IN_REVIEW")
+        self.pl.sync_pr(k, self.pr())
+        self.assertEqual((self.status(k), self.pl.work(k)["gate"]), ("READY_TO_MERGE", "merge"))
+
+    def test_a_raise_in_researching_with_a_plan_awaiting_review_opens_no_gate_until_plan_review(self):
+        k = self.planned()
+        self.pl.define(k, LEAD, size="risky")
+        w = self.pl.work(k)
+        self.assertEqual((self.status(k), w["gate"]), ("RESEARCHING", None))
+        self.assertEqual(self.pl._flow(self.ts._id_of(k))["size"], "risky")
+        self.pl.plan_review(k, "APPROVE", "agent:tech-reviewer", "ok", session="tr-1")
+        self.assertEqual(self.pl.work(k)["gate"], "plan")
 
     def test_start_is_refused_while_the_gate_is_open_and_goes_after_jay_confirms(self):
         k = self.raised("READY_TO_IMPLEMENT")
