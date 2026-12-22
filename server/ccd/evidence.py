@@ -367,11 +367,13 @@ def require_views(items, ui, project=None):
 
 # ---------- the CLI side: copy a reviewer's file in ----------
 
-def copy_in(root, project, key, head, view, source):
+def copy_in(root, project, key, head, view, source, created=None):
     """Copy one caller file into root/project/KEY/head/ without ever creating the root; return the name for --proof.
     The source must be a regular file (no link, FIFO or folder) within the size cap; identical bytes already there
     are fine, different bytes under the same name are refused. A temp name is written exclusively and linked into
-    place only when complete, so ccd never sees a half-written proof."""
+    place only when complete, so ccd never sees a half-written proof. CC-181: when `created` is a list, a file this
+    call newly linked into place is appended to it as (name, sha256), an identical one already there is not, so a
+    caller can undo exactly its own copy (see discard)."""
     if not SHA_RE.match(str(head or "")):
         raise ValueError("--head must be the full 40-character commit SHA")
     # The key and project become folder names under the root: a slash or ".." would walk out of it (CC-104 review 1).
@@ -432,11 +434,15 @@ def copy_in(root, project, key, head, view, source):
             os.close(dfd)
         try:
             os.link(tmp, name, src_dir_fd=cur, dst_dir_fd=cur, follow_symlinks=False)
+            if created is not None:
+                created.append((name, digest.hexdigest()))
         except FileExistsError:
             same = _same_bytes(cur, name, digest.hexdigest())
             if not same:
-                raise ValueError(f"{name} already exists for this head with different bytes; use another file "
-                                 f"name") from None
+                # CC-181: name the stored file in full so the leftover can be found; no rename workaround.
+                raise ValueError(f"{os.path.join(str(root), project, key, head, name)} already holds different "
+                                 f"bytes for this head; if no recorded user check names it (pipeline_cli work "
+                                 f"KEY, evidence), remove it and run the check again") from None
         return name
     finally:
         if tmp and fds:
@@ -447,6 +453,35 @@ def copy_in(root, project, key, head, view, source):
         for fd in reversed(fds):
             os.close(fd)
         os.close(sfd)
+
+
+def discard(root, project, key, head, name, sha256):
+    """CC-181: undo one copy_in. Removes root/project/KEY/head/name only if it is a regular file of this user with a
+    single link whose bytes still hash to `sha256` (what this run wrote); anything else stays. Never creates the root
+    or a folder. Best effort: any OSError means keep. Returns True if the file was removed."""
+    fds = []
+    try:
+        cur = os.open(str(root), os.O_RDONLY | DIRECTORY | NOFOLLOW)
+        fds.append(cur)
+        for part in (project, key, head):
+            cur = os.open(part, os.O_RDONLY | DIRECTORY | NOFOLLOW, dir_fd=cur)
+            fds.append(cur)
+        fd = os.open(name, os.O_RDONLY | NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=cur)
+        try:
+            st = os.fstat(fd)
+        finally:
+            os.close(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+            return False
+        if not _same_bytes(cur, name, sha256):
+            return False
+        os.unlink(name, dir_fd=cur)
+        return True
+    except OSError:
+        return False
+    finally:
+        for fd in reversed(fds):
+            os.close(fd)
 
 
 def _same_bytes(dir_fd, name, want):
