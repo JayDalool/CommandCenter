@@ -1763,11 +1763,19 @@ class Pipeline:
             return None
         # What does not carry: an approval that went back through Verifying or is older than a scope edit, and a user
         # check that is owed for any reason but the head (scope, criteria, proof, files), judged at the old head.
-        if self._spent(tid, w) or self._approval_predates_scope(tid, w) or self._owed(tid, t, head=h0):
+        if self._spent(tid, w) or self._approval_predates_scope(tid, w) or self._owed_for_carry(tid, t, h0, pr["head"]):
             return None
         if not pr.get("ciGreen") or pr.get("ciNone") or pr.get("draft"):
             return "hold"
         return "carry"
+
+    def _owed_for_carry(self, tid, t, h0, h1):
+        """CC-192: user_check_owed for the check at the OLD head on the route the NEW head's files give. The poll stores
+        the new head's file read first, so asking _owed(head=h0) reads no files for h0 and puts a user check on the
+        route of a small ticket that has none (docs, tests, server code), which dropped its approval."""
+        f = self._flow(tid)
+        pol = self._pol(t, f)
+        return flow_mod.user_check_owed(f, flow_mod.route(f["size"], pol, head=h1), head=h0, ui=bool(pol.get("ui")))
 
     def _base_merge_hold(self, t, w, pr):
         """CC-192: a proven base merge whose CI is not green yet (red, pending, no checks, or a draft) keeps the

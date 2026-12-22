@@ -159,6 +159,33 @@ class Carry(Gate):
         self.assertEqual(self.carried(k), [])
         self.assertEqual(self.pl.work(k)["review"]["head"], HEAD)
 
+    def test_a_user_check_owed_for_criteria_or_proof_does_not_carry(self):
+        for label, change in (("proof", lambda uc, crit: (dict(uc, proof=None), crit)),
+                              ("criteria", lambda uc, crit: (uc, [dict(c, state="open") for c in crit]))):
+            k = self.ready()
+            tid = self.ts._id_of(k)
+            f = self.pl._flow(tid)
+            uc, crit = change(f["userCheck"], f["criteria"])
+            self.pl._flow_set(tid, time.time(), user_check=uc, criteria=crit)
+            self.poll_bm(k, fact())
+            self.assertEqual(self.carried(k), [], label)
+            self.assertEqual(self.pl.work(k)["review"]["head"], HEAD, label)
+
+    def test_after_a_carry_verifying_and_a_scope_edit_stop_the_next_carry(self):
+        # The carry writes no pipeline.review, so _spent and _approval_predates_scope still measure from the real one.
+        k = self.ready()
+        self.poll_bm(k, fact())
+        self.assertEqual(len(self.carried(k)), 1)
+        h3 = "3" * 40
+        self.row_at(k, "IN_REVIEW")
+        self.poll_bm(k, fact(h0=HEAD2, h1=h3), head=h3)
+        self.assertEqual(len(self.carried(k)), 1, "went through Verifying: no second carry")
+        k2 = self.ready()
+        self.poll_bm(k2, fact())
+        self.ts._audit(self.ts._id_of(k2), "agent:coordinator", "pipeline.intake", data={}, at=time.time() + 5)
+        self.poll_bm(k2, fact(h0=HEAD2, h1=h3), head=h3)
+        self.assertEqual(len(self.carried(k2)), 1, "older than a scope edit: no second carry")
+
     def test_a_request_for_changes_and_a_failed_check_are_left_alone(self):
         k = self.approved()
         self.in_review(k)
@@ -199,7 +226,7 @@ class DaemonBase(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         self.store.close()
 
-    def ticket(self):
+    def ticket(self, check=True):
         t, _ = self.tickets.create("commandcenter", "Add tests")
         k = t["key"]
         ref = f"{registry.github_of('commandcenter')}#7"
@@ -213,7 +240,10 @@ class DaemonBase(unittest.IsolatedAsyncioTestCase):
         self.tickets.link(k, "github", "pr", ref, None, "x", "system:automation")
         self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="review-1",
                        pr=dict(DOCS_ONLY, ref=ref, head=HEAD, ciGreen=True, ciNone=False, draft=False))
-        checked(self.pl, k, head=HEAD)
+        if check:
+            checked(self.pl, k, head=HEAD)
+        else:
+            self.pl._flow_set(self.tickets._id_of(k), time.time(), size="small")
         return k
 
     def poll(self, head=HEAD2, ci="SUCCESS", seen=None):
@@ -278,6 +308,15 @@ class Daemon192(DaemonBase):
         self.assertEqual(records._SECTION["pipeline.review_carried"], "Review")
         from ccd import hq
         self.assertIn("pipeline.review_carried", hq.PIPELINE_HIGHLIGHTS)
+
+    async def test_a_small_ticket_with_no_user_check_carries_its_approval(self):
+        # Code review of d02c6b9: the new head's file read made _owed(head=H0) put a check on a route with none.
+        k = self.ticket(check=False)
+        self.assertIsNone(self.pl.work(k)["userCheck"])
+        await self.cycle()
+        self.assertEqual(self.pl.work(k)["review"]["head"], HEAD2)
+        self.assertEqual(self.carried_events()[0]["ref"], k)
+        self.assertEqual(self.tickets.get(k)["status"], "READY_TO_MERGE")
 
     async def test_the_result_is_cached_per_head_pair(self):
         self.ticket()
