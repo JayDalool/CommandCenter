@@ -45,7 +45,9 @@ The delivery flow (docs/flow/FLOW.md). Each line runs as the seat named in brack
 full --head, then names it to ccd, which opens it itself; a link or a name alone is not proof. A change with no screen needs just `--proof PATH`, one plain text file. UI work needs
 `desktop=PATH` (1280 wide PNG) and `phone=PATH` (375 wide PNG); SamVision's two views are text files you write, first
 line the full head, made-up data or counts only. Each criterion you pass needs its own `ID=pass:what you did and saw`.
-This command never creates the evidence folder; ccd does at startup.
+This command never creates the evidence folder; ccd does at startup. CC-181: a pass ccd refuses removes the files that
+run copied in (unless ccd's ticket evidence names them), so the corrected file can go in under the same name; a fail
+copies nothing.
 
 `link` (CC-071) is the lead's, or Jay's: it pins the ticket to exactly one PR (owner/repo#N), the only PR that can move,
 review or merge it. Use it when the PR's branch does not lead with the ticket key (SamVision's SV-118-*) or lives in
@@ -137,6 +139,11 @@ def _evidence_root():
         return str(config.DATA_DIR / "evidence")
 
 
+# CC-181: what the last _proofs call newly copied in, as (root, project, KEY, head, name, sha256), so main() can undo
+# exactly that if ccd refuses the record.
+_COPIED = []
+
+
 def _proofs(p, a):
     """CC-104: copy each --proof file into ccd's evidence folder for this ticket and head, and return the plain names
     to send ([{view, ref}]). The folder is ccd's; this never creates it. Only names go over the wire: ccd opens and
@@ -151,16 +158,50 @@ def _proofs(p, a):
     if len(a.proof) > evidence.MAX_FILES:
         p.error(f"--proof: at most {evidence.MAX_FILES} files")
     out = []
+    _COPIED.clear()
+    root = _evidence_root()
     for raw in a.proof:
         view, sep, path = raw.partition("=")
         if not sep or view not in evidence.VIEWS:
             view, path = None, raw
+        made = []
         try:
-            name = evidence.copy_in(_evidence_root(), found[1], a.key.upper(), a.head, view, path)
+            name = evidence.copy_in(root, found[1], a.key.upper(), a.head, view, path, created=made)
         except ValueError as e:
+            _undo_copies(root, found[1], a.key.upper(), a.head)
             p.error(f"--proof: {e}")
+        _COPIED.extend((root, found[1], a.key.upper(), a.head, n, h) for n, h in made)
         out.append({"view": view, "ref": name})
     return out
+
+
+def _undo_copies(root, project, key, head):
+    for r, pr, k, h, n, sha in _COPIED:
+        if (r, pr, k, h) == (root, project, key, head):
+            from . import evidence
+            evidence.discard(r, pr, k, h, n, sha)
+    _COPIED.clear()
+
+
+def _clean_refused_copies(key):
+    """CC-181: ccd refused a user-check record, so the proof files this run copied in are unreferenced and, left
+    there, block a corrected file of the same name at the same head ("different bytes"). Remove each one this run
+    newly created unless ccd's ticket evidence names it. When ccd cannot say (down, or a timeout after it may have
+    recorded the check) keep them and print their paths: a recorded file must never be deleted."""
+    if not _COPIED:
+        return
+    from . import evidence
+    code, out = call("GET", f"/api/tasks/{key}/work", None, None)
+    if code:
+        for r, pr, k, h, n, _sha in _COPIED:
+            sys.stderr.write(f"kept {os.path.join(r, pr, k, h, n)}: ccd could not say whether it recorded the "
+                             f"check\n")
+    else:
+        recorded = {e.get("ref") for e in out.get("evidence") or [] if isinstance(e, dict)}
+        for r, pr, k, h, n, sha in _COPIED:
+            if f"{h}/{n}" not in recorded:
+                evidence.discard(r, pr, k, h, n, sha)
+    _COPIED.clear()
 
 
 def _questions(p, a):
@@ -297,7 +338,10 @@ def build(argv):
                                 **{k: v for k, v in (("tier", a.tier), ("tierReason", a.tier_reason)) if v}, **meta},
         "user-check": lambda: {"result": a.decision or a.result, "head": a.head, "note": a.note,
                                "criteria": a.criterion or [], **meta,
-                               **({"proof": _proofs(p, a)} if a.proof else {})},
+                               **({"proof": _proofs(p, a)}
+                                  # CC-181: ccd ignores proof on a fail, so copying it only left files that
+                                  # blocked a later pass under the same name.
+                                  if a.proof and (a.decision or a.result) == "pass" else {})},
         "close": lambda: {"note": a.note},
     }
     if a.op == "work":
@@ -324,6 +368,8 @@ def main(argv=None):
     method, path, body, actor = build(sys.argv[1:] if argv is None else argv)
     code, out = call(method, path, body, actor)
     if code:
+        if path.endswith("/work/user-check"):
+            _clean_refused_copies(path.split("/")[3])
         sys.stderr.write(f"refused: {out.get('error') or out}\n")
         return 1
     if method == "GET" and path.startswith("/api/tasks?"):   # tasks: one line per open ticket
