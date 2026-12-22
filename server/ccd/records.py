@@ -97,7 +97,8 @@ def render_task(ticket, work):
 _SECTION = {
     "pipeline.plan": "Planning", "pipeline.plan_accepted": "Planning", "pipeline.replan": "Planning",
     "pipeline.started": "Implementation", "pipeline.rework": "Rework", "pipeline.writer": "Implementation",
-    "pipeline.review": "Review", "pipeline.review_stale": "Review", "pipeline.ready_to_merge": "Review",
+    "pipeline.review": "Review", "pipeline.review_stale": "Review", "pipeline.review_carried": "Review",
+    "pipeline.ready_to_merge": "Review",
     "pipeline.not_ready": "Review", "pipeline.verified": "Verification", "pipeline.merged": "Merge",
     "pipeline.unreviewed_merge": "Merge", "pipeline.auto_merge_held": "Merge", "pipeline.auto_merged": "Merge",
     "pipeline.auto_merge_failed": "Merge", "pipeline.deploy_requested": "Deployment",

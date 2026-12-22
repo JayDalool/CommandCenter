@@ -1705,6 +1705,108 @@ class Pipeline:
         self._tx(key, "system:automation", lambda tid, t, w, at: (out.append(self._poll_gate(tid, pr, at)), ({}, {}, []))[1])
         return out[0]
 
+    @staticmethod
+    def _no_carry_note(pr):
+        """CC-192: why a new head that the daemon looked at was not carried (the reason the proof gave)."""
+        bm = pr.get("baseMerge")
+        return f" (not carried: {str(bm['reason'])[:80]})" if isinstance(bm, dict) and bm.get("ok") is not True \
+            and bm.get("reason") else ""
+
+    def _bound(self, tid, w, f=None):
+        """The head the recorded approval (APPROVE) or, failing that, the passing user check is bound to."""
+        rv = w["review"]
+        if rv["verdict"] == "APPROVE" and rv.get("head"):
+            return rv["head"]
+        f = f if f is not None else self._flow(tid)
+        return self._passed_head(f)
+
+    @staticmethod
+    def _passed_head(f):
+        """The head a passing user check is bound to, or None. Whether it passes is asked of user_check_owed, the one
+        function that reads a stored check's result (test_only_the_one_function_reads_a_checks_result)."""
+        head = (f["userCheck"] or {}).get("head")
+        return head if head and flow_mod.user_check_owed(f, head=head) != "none" else None
+
+    def bound_head(self, key):
+        """CC-192: the head the ticket's records are bound to (read-only; the daemon asks before it reads GitHub)."""
+        tid = self.ts._id_of(key)
+        w = self._row(tid)
+        return self._bound(tid, w) if w else None
+
+    def carry_candidates(self):
+        """CC-192: {pr ref (lower case): (key, bound head)} for tickets in review whose records a base merge could carry."""
+        out = {}
+        for key, tid in self.db.execute("SELECT key, id FROM tickets WHERE status IN ('IN_REVIEW', 'READY_TO_MERGE') "
+                                        "AND archived=0").fetchall():
+            w = self._row(tid)
+            if not w:
+                continue
+            f = self._flow(tid)
+            head = self._bound(tid, w, f)
+            ref = w["review"].get("pr") or (f["userCheck"] or {}).get("pr")
+            if head and ref:
+                out[str(ref).lower()] = (key, head)
+        return out
+
+    def _base_merge_plan(self, tid, t, w, pr):
+        """CC-192: "carry", "hold" or None (today's rules). A carry needs the daemon's proof for exactly this head and
+        every guard below; "hold" is the same proof while CI on the new head is not real green yet."""
+        bm = pr.get("baseMerge")
+        if not isinstance(bm, dict) or bm.get("ok") is not True or t["status"] not in ("IN_REVIEW", "READY_TO_MERGE"):
+            return None
+        f = self._flow(tid)
+        h0 = self._bound(tid, w, f)
+        rv, uc = w["review"], f["userCheck"] or {}
+        ref = str(rv.get("pr") or uc.get("pr") or "").lower()
+        if not (h0 and pr.get("head") and bm.get("from") == h0 and bm.get("to") == pr["head"] and pr["head"] != h0
+                and ref and ref == str(pr.get("ref") or "").lower()):
+            return None
+        # What does not carry: an approval that went back through Verifying or is older than a scope edit, and a user
+        # check that is owed for any reason but the head (scope, criteria, proof, files), judged at the old head.
+        if self._spent(tid, w) or self._approval_predates_scope(tid, w) or self._owed(tid, t, head=h0):
+            return None
+        if not pr.get("ciGreen") or pr.get("ciNone") or pr.get("draft"):
+            return "hold"
+        return "carry"
+
+    def _base_merge_hold(self, t, w, pr):
+        """CC-192: a proven base merge whose CI is not green yet (red, pending, no checks, or a draft) keeps the
+        approval and the user check at the old head and promotes nothing. A READY_TO_MERGE ticket goes back to review
+        (Jay's merge OK was for the old head); a ticket already in review writes nothing per poll."""
+        dirty = t["status"] == "READY_TO_MERGE" or w["confirmed"] != _no_merge(w["confirmed"]) or w["gate"] == "merge"
+        if not dirty:
+            return {}, {}, []
+        work = {"confirmed": _no_merge(w["confirmed"])}
+        if w["gate"] == "merge":
+            work.update(gate=None, gate_reason=None)
+        status = {"status": "IN_REVIEW"} if t["status"] == "READY_TO_MERGE" else {}
+        events = [("pipeline.not_ready", f"back to review: waiting for green CI on a base merge (new head {pr['head'][:7]})",
+                   {"head": pr["head"]})] if status else []
+        return status, work, events
+
+    def _carry(self, tid, w, pr, at):
+        """CC-192: move the records bound to the old head to the new one. Returns the ticket_work columns and the audit
+        event; the user check and criteria (flow columns) are written here, inside the caller's transaction."""
+        rv, f = w["review"], self._flow(tid)
+        h0, h1 = pr["baseMerge"]["from"], pr["head"]
+        records, work = [], {"confirmed": _no_merge(w["confirmed"])}
+        if rv["verdict"] == "APPROVE" and rv.get("head") == h0:
+            work["review_head"] = h1
+            records.append("approval")
+        uc = f["userCheck"] or {}
+        if self._passed_head(f) == h0:
+            crit = [dict(c, head=h1) if isinstance(c, dict) and c.get("head") == h0 else c for c in f["criteria"]]
+            self._flow_set(tid, at, user_check=dict(uc, head=h1, carriedFrom=h0), criteria=crit)
+            records.append("user_check")
+        if w["gate"] == "merge":
+            work.update(gate=None, gate_reason=None)
+        bm = pr["baseMerge"]
+        base = str(bm.get("base") or "")
+        return work, [("pipeline.review_carried",
+                       f"checks carried from {h0[:7]} to {h1[:7]}: merge of the base at {base[:7]}, PR diff unchanged, CI green",
+                       {"from": h0, "to": h1, "base": base, "baseBranch": bm.get("baseBranch"), "reason": bm["reason"], "records": records,
+                        "diff": bm.get("diff"), "securitySignoff": "kept (not bound to a head)"})]
+
     def sync_pr(self, key, pr, ordered=False):
         """ccd's GitHub poll, per linked PR: promote a covered approval, or invalidate a stale one. A user check that
         passed on another head of the same PR is cleared: the new commits are checked again. `ordered`: the caller ran
@@ -1724,7 +1826,20 @@ class Pipeline:
                 return {}, {}, []
             if not (rv0.get("pr") and pr.get("ref") != rv0["pr"]):
                 self._surface_store(tid, pr, at)
+            # CC-192: a head proven to be only a merge of the base into the reviewed head keeps the records, once CI is
+            # green on it. Until then nothing is dropped and nothing is bound to the new head.
+            plan = self._base_merge_plan(tid, t, w, pr)
+            carry_work, carry_events = {}, []
+            if plan == "hold":
+                return self._base_merge_hold(t, w, pr)
+            if plan == "carry":
+                carry_work, carry_events = self._carry(tid, w, pr, at)
+                w = dict(w, review=dict(w["review"], head=carry_work.get("review_head", w["review"]["head"])),
+                         confirmed=carry_work["confirmed"], gate=carry_work.get("gate", w["gate"]),
+                         gateReason=carry_work.get("gate_reason", w["gateReason"]))
             status, work, events = inner(tid, t, w, at)
+            work = dict(carry_work, **work)
+            events = carry_events + events
             f = self._flow(tid)
             uc = f["userCheck"] or {}
             # `pr.get("head") and`: a poll node without a head must never clear a good pass (CC-116 condition 4).
@@ -1732,8 +1847,8 @@ class Pipeline:
                     and (not uc.get("pr") or uc["pr"] == pr.get("ref")):
                 self._flow_set(tid, at, user_check=None)
                 events = events + [("pipeline.user_check_stale",
-                                    f"new PR head {pr['head'][:7]}; the user check was for {str(uc.get('head'))[:7]}",
-                                    {"head": pr["head"]})]
+                                    f"new PR head {pr['head'][:7]}; the user check was for {str(uc.get('head'))[:7]}"
+                                    f"{self._no_carry_note(pr)}", {"head": pr["head"]})]
             return status, work, events
 
         def inner(tid, t, w, at):
@@ -1748,7 +1863,8 @@ class Pipeline:
                         "gate": None if w["gate"] == "merge" else w["gate"],
                         "gate_reason": None if w["gate"] == "merge" else w["gateReason"]}
                 return {"status": "IN_REVIEW"}, work, [("pipeline.review_stale",
-                                                        f"new PR head {pr['head'][:7]}; approval was for {rv['head'][:7]}",
+                                                        f"new PR head {pr['head'][:7]}; approval was for {rv['head'][:7]}"
+                                                        f"{self._no_carry_note(pr)}",
                                                         {"head": pr["head"]})]
             if t["status"] == "READY_TO_MERGE" and rv["verdict"] == "APPROVE" and (not pr.get("ciGreen") or pr.get("draft")):
                 why = "checks are not green" if not pr.get("ciGreen") else "the PR is a draft again"

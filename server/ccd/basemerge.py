@@ -1,0 +1,100 @@
+"""CC-192: is a new PR head only a merge of the base branch into the head the reviewer and the user checker saw?
+
+Pure decisions plus one reader that takes the `gh` runner as an argument (the daemon passes its own gh_cli, which
+carries the timeout). Nothing here writes; the pipeline acts only on the fact the daemon builds from these reads.
+
+All three must hold or the records are not carried (the pipeline then drops them, as before this ticket):
+  1. the new head H1 has exactly two parents and the first is H0, the head the records are bound to;
+  2. the second parent B1 is in the base branch (GitHub compares B1...base as ahead or identical);
+  3. the PR's own diff is unchanged: compare B1...H1 equals compare B1...H0 once the lines that move with the base
+     (index hashes and hunk line numbers) are left out.
+(1) and (2) catch an extra commit before the merge, a merge of another branch, a rebase and an octopus; (3) catches a
+conflict resolution that changes the PR's lines and any change hidden inside the merge commit."""
+import hashlib
+import json
+import re
+from urllib.parse import quote
+
+MAX_DIFF = 5_000_000        # bytes of one diff; a bigger one is not read (fail closed)
+MAX_FILES = 300             # GitHub lists at most 300 files of a compare; a diff naming that many may be cut off
+
+_SHA = re.compile(r"[0-9a-f]{40}")
+_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
+
+
+def normalize(text):
+    """The diff without what moves when the base moves: `index` lines and the numbers in `@@` hunk headers. The rest,
+    including the hunk's heading text, context, +/- lines, file names and modes, stays byte for byte."""
+    out = []
+    for line in text.split("\n"):
+        if line.startswith("index "):
+            continue
+        out.append(_HUNK.sub("@@ @@", line, count=1))
+    return "\n".join(out)
+
+
+def diff_digest(text):
+    return hashlib.sha256(normalize(text).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def diff_files(text):
+    return sum(1 for line in text.split("\n") if line.startswith("diff --git "))
+
+
+def decide(h0, h1, parents, base_contains, reviewed_digest, new_digest, files=0):
+    """The fact the pipeline reads: {ok, from, to, base, reason, diff}. `parents` None or a digest None means the
+    read failed; a refusal always says why."""
+    b1 = parents[1] if isinstance(parents, list) and len(parents) == 2 else None
+
+    def no(why):
+        return {"ok": False, "from": h0, "to": h1, "base": b1, "reason": why, "diff": None}
+    if not isinstance(parents, list):
+        return no("diff unavailable")
+    if len(parents) != 2:
+        return no("not a merge")
+    if parents[0] != h0:
+        return no("first parent is not the reviewed head")
+    if base_contains is not True:
+        return no("merged branch is not the base")
+    if reviewed_digest is None or new_digest is None:
+        return no("diff unavailable")
+    if files >= MAX_FILES:
+        return no("diff too large")
+    if reviewed_digest != new_digest:
+        return no("PR diff changed")
+    return {"ok": True, "from": h0, "to": h1, "base": b1, "reason": "base_merge_same_diff", "diff": new_digest}
+
+
+def facts(run, repo, base_branch, h0, h1):
+    """Read GitHub (4 `gh api` calls at most) and decide. `run(args) -> (code, stdout, stderr)` is bounded by its own
+    timeout. Any error, a diff over the cap or a malformed answer gives a refusal, never a carry."""
+    if not (_SHA.fullmatch(str(h0)) and _SHA.fullmatch(str(h1)) and re.fullmatch(r"[\w.-]+/[\w.-]+", str(repo))):
+        return decide(h0, h1, None, False, None, None)
+
+    def api(path, *more):
+        code, out, _err = run(["gh", "api", *more, f"repos/{repo}/{path}"])
+        return out if code == 0 and isinstance(out, str) else None
+
+    parents = None
+    try:
+        raw = api(f"commits/{h1}", "--jq", ".parents|map(.sha)")
+        got = json.loads(raw) if raw is not None else None
+        if isinstance(got, list) and all(isinstance(p, str) and _SHA.fullmatch(p) for p in got):
+            parents = got
+    except ValueError:
+        parents = None
+    if parents is None or len(parents) != 2 or parents[0] != h0:
+        return decide(h0, h1, parents, False, None, None)
+    b1 = parents[1]
+    status = api(f"compare/{b1}...{quote(base_branch, safe='/')}", "--jq", ".status")
+    contains = status is not None and status.strip() in ("ahead", "identical")
+    if not contains:
+        return decide(h0, h1, parents, False, None, None)
+    diffs = []
+    for head in (h0, h1):
+        text = api(f"compare/{b1}...{head}", "-H", "Accept: application/vnd.github.diff")
+        diffs.append(text if text is not None and len(text) <= MAX_DIFF else None)
+    if None in diffs:
+        return decide(h0, h1, parents, True, None, None)
+    return decide(h0, h1, parents, True, diff_digest(diffs[0]), diff_digest(diffs[1]),
+                  files=max(diff_files(diffs[0]), diff_files(diffs[1])))

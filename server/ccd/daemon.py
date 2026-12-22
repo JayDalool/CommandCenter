@@ -23,7 +23,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import __version__, autonomy, coordid, coordinators, github, ledger, merge_policy, model, profiles, registry, sources
+from . import __version__, autonomy, basemerge, coordid, coordinators, github, ledger, merge_policy, model, profiles, registry, sources
 from . import chat as chat_mod
 from . import flow as flow_mod
 from . import chat as chat_mod
@@ -400,6 +400,7 @@ class Daemon(LeadChat, HqDaemon):
         self.gh_cli = gh_cli or sources._run
         self.auto_merge_stop = AUTO_MERGE_STOP
         self._am_busy = False
+        self._bm_cache = {}    # CC-192: (repo, H0, H1) → the base-merge proof, errors included
         self._am_next = {}    # ticket key → time.monotonic() before which it is not looked at again
         # ticket key → (review stamp, time.monotonic() when it first had to wait): the 30-minute pending clock.
         # Memory only, on purpose: a restart merely delays the gate by up to 30 minutes, it never merges earlier.
@@ -1040,11 +1041,53 @@ class Daemon(LeadChat, HqDaemon):
         quiet = self.seq == snap_seq  # nobody logged anything while we awaited
         self._decorate(snap)
         self._diff_and_alert(snap)    # synchronous: what it logs IS this snapshot
+        await self._base_merge_facts()   # CC-192: ccd's own GitHub reads, before the poll decides what a new head drops
         self._ticket_automation()
         await self._auto_merge()
         self._workers_beat()
         snap["seq"] = self.seq if quiet else snap_seq
         self.snap = snap
+
+    BASE_MERGE_CACHE = 200      # (repo, H0, H1) results kept; commits are immutable, so a result never goes stale
+    BASE_MERGE_WAIT = 120       # seconds for one pair's gh reads (each gh call also has its own 25 s timeout)
+
+    async def _base_merge_facts(self):
+        """CC-192: for each open PR whose head differs from the head a ticket's approval or user check is bound to, work
+        out once whether the new head is only a merge of the base into the old one (basemerge.facts). The result,
+        errors and timeouts included, is cached per (repo, H0, H1) so a poll never repeats a read, and is handed to
+        the pipeline by _with_base_merge. Nothing outside ccd's own gh reads can set it."""
+        if self.tasks is None:
+            return
+        cands = self.pipeline.carry_candidates()
+        if not cands:
+            return
+        for p in self.cfg["projects"]:
+            g = self.gh.get(p["key"]) or {}
+            if g.get("error") or not isinstance(g.get("data"), dict):
+                continue
+            for pr in g["data"].get("prs") if isinstance(g["data"].get("prs"), list) else []:
+                c = cands.get(f"{p['repo']}#{pr.get('number')}".lower())
+                h1 = pr.get("headRefOid")
+                base = pr.get("baseRefName") or p.get("branch") or "main"
+                if not c or not h1 or h1 == c[1] or base != (p.get("branch") or "main"):
+                    continue
+                key = (p["repo"], c[1], h1)
+                if key in self._bm_cache:
+                    continue
+                try:
+                    fact = await asyncio.wait_for(asyncio.to_thread(basemerge.facts, self.gh_cli, p["repo"], base, c[1], h1),
+                                                  self.BASE_MERGE_WAIT)
+                except (Exception, asyncio.TimeoutError):  # noqa: BLE001 - any failure is "no carry", cached below
+                    fact = basemerge.decide(c[1], h1, None, False, None, None)
+                self._bm_cache[key] = dict(fact, baseBranch=base)
+                while len(self._bm_cache) > self.BASE_MERGE_CACHE:
+                    self._bm_cache.pop(next(iter(self._bm_cache)))
+
+    def _with_base_merge(self, key, repo, pr_state):
+        """CC-192: the poll node plus the cached proof for (the head this ticket's records are bound to, this head)."""
+        h0 = self.pipeline.bound_head(key)
+        fact = self._bm_cache.get((repo, h0, pr_state.get("head"))) if h0 else None
+        return dict(pr_state, baseMerge=fact) if fact else pr_state
 
     def _decorate(self, snap):
         """Public shape: agent roles, canonical coordinators, source freshness."""
@@ -3980,7 +4023,8 @@ class Daemon(LeadChat, HqDaemon):
                             self._auto(k, frm, "IN_REVIEW", why)
                         if self.pipeline.participating(k):
                             # A pipeline ticket: only its recorded review, tied to this PR's head, decides.
-                            self._pipeline_result(*self.pipeline.sync_pr(k, pr_state, ordered=True))
+                            self._pipeline_result(*self.pipeline.sync_pr(
+                                k, self._with_base_merge(k, p["repo"], pr_state), ordered=True))
                         elif ready:
                             self._auto(k, ("IN_REVIEW",), "READY_TO_MERGE",
                                        f"PR #{n} approved, {'no CI checks' if ci == '–' else 'checks green'}, not draft")
@@ -4099,7 +4143,8 @@ class Daemon(LeadChat, HqDaemon):
                    else f"PR #{pr['number']} new head {sha}" if self.pipeline.review_head(owner)
                    else f"PR #{pr['number']} is open")
             self._auto(owner, ("IN_PROGRESS",), "IN_REVIEW", why)
-        self._pipeline_result(*self.pipeline.sync_pr(owner, st, ordered=True))
+        self._pipeline_result(*self.pipeline.sync_pr(
+            owner, self._with_base_merge(owner, ref.rsplit("#", 1)[0], st), ordered=True))
 
     # ---------- auto-merge (CC-025, docs/adr/0007-auto-merge-policy.md) ----------
 

@@ -1,0 +1,358 @@
+"""CC-192: a new PR head that is only a merge of the base into the reviewed head keeps the user check and the code
+approval (FLOW.md, the third rule), once CI is green on it. Every other new head drops them as before."""
+import json
+import os
+import tempfile
+import time
+import unittest
+
+from ccd import registry
+from ccd.config import task_projects
+from ccd.daemon import Daemon
+from ccd.store import Store
+from ccd.tasks import TaskStore
+
+from .helpers import cfg, new_db
+from .test_auto_merge import DOCS_ONLY, PLAN, REPO, FakeGh, checked
+from .test_user_check_gate import Gate
+from .test_flow import HEAD, HEAD2
+
+B1 = "c" * 40
+DIGEST = "d" * 64
+
+
+def fact(h0=HEAD, h1=HEAD2, **over):
+    out = {"ok": True, "from": h0, "to": h1, "base": B1, "reason": "base_merge_same_diff", "diff": DIGEST}
+    out.update(over)
+    return out
+
+
+class Carry(Gate):
+    """The pipeline half: sync_pr is handed the fact the daemon proved."""
+
+    def poll_bm(self, k, bm, head=HEAD2, **over):
+        return self.pl.sync_pr(k, dict(self.pr(head), baseMerge=bm, **over))
+
+    def carried(self, k):
+        return self.kinds(k, "pipeline.review_carried")
+
+    def test_a_clean_base_merge_carries_everything_bound_to_the_old_head(self):
+        k = self.ready()
+        self.assertTrue(self.merge_ok(k))
+        self.poll_bm(k, fact())
+        w = self.pl.work(k)
+        self.assertEqual((w["review"]["head"], w["review"]["verdict"]), (HEAD2, "APPROVE"))
+        self.assertEqual((w["userCheck"]["head"], w["userCheck"]["carriedFrom"], w["userCheck"]["result"]), (HEAD2, HEAD, "pass"))
+        self.assertTrue(all(c["head"] == HEAD2 for c in w["criteria"]), w["criteria"])
+        t = self.ts.get(k)
+        self.assertIsNone(self.pl._owed(self.ts._id_of(k), t, head=HEAD2))
+        self.assertEqual(self.status(k), "READY_TO_MERGE")
+        self.assertEqual(w["gate"], "merge", "a new merge gate for Jay at the new head")
+        self.assertFalse(self.merge_ok(k), "Jay's merge OK for the old head never carries")
+        self.assertEqual(len(self.carried(k)), 1)
+        self.assertEqual(self.kinds(k, "pipeline.review_stale"), [])
+        self.assertEqual(self.kinds(k, "pipeline.user_check_stale"), [])
+
+    def test_the_audit_event_names_both_heads_and_the_reason(self):
+        k = self.ready()
+        self.poll_bm(k, fact())
+        e = self.carried(k)[0]
+        self.assertEqual({x: e["data"][x] for x in ("from", "to", "base", "reason", "diff")},
+                         {"from": HEAD, "to": HEAD2, "base": B1, "reason": "base_merge_same_diff", "diff": DIGEST})
+        self.assertIn(HEAD[:7], e["text"] if "text" in e else e["trigger"])
+        self.assertIn(HEAD2[:7], e["text"] if "text" in e else e["trigger"])
+        self.assertEqual(sorted(e["data"]["records"]), ["approval", "user_check"])
+
+    def test_a_second_poll_of_the_same_head_writes_nothing_more(self):
+        k = self.ready()
+        self.poll_bm(k, fact())
+        before = len(self.ts.get(k)["timeline"])
+        self.poll_bm(k, fact())
+        self.assertEqual(len(self.carried(k)), 1)
+        self.assertEqual(len(self.ts.get(k)["timeline"]), before)
+
+    def test_a_conflict_edit_drops_as_today_and_says_why(self):
+        k = self.ready()
+        self.poll_bm(k, fact(ok=False, reason="PR diff changed", diff=None))
+        self.assert_dropped(k, check=False)
+        self.assertIsNone(self.pl.work(k)["userCheck"])
+        self.assertEqual(self.carried(k), [])
+        self.assertIn("PR diff changed", self.kinds(k, "pipeline.user_check_stale")[0]["trigger"])
+
+    def test_no_fact_at_all_drops_as_today(self):
+        k = self.ready()
+        self.poll(k, HEAD2)
+        self.assert_dropped(k, check=False)
+        self.assertEqual(self.carried(k), [])
+
+    def test_a_fact_for_other_heads_is_ignored(self):
+        k = self.ready()
+        self.poll_bm(k, fact(h0="1" * 40))                       # not the head the records are bound to
+        self.assert_dropped(k, check=False)
+        k2 = self.ready()
+        self.poll_bm(k2, fact(h1="2" * 40))                      # not the head this poll is for
+        self.assert_dropped(k2, check=False)
+        self.poll_bm(self.ready(), fact(base=None, ok="yes"))    # not literally true
+        self.assertEqual(self.carried(k) + self.carried(k2), [])
+
+    def test_red_ci_holds_without_carrying_and_keeps_the_records(self):
+        k = self.ready()
+        self.poll_bm(k, fact(), ciGreen=False)
+        w = self.pl.work(k)
+        self.assertEqual(self.status(k), "IN_REVIEW")
+        self.assertEqual((w["review"]["verdict"], w["review"]["head"]), ("APPROVE", HEAD), "the approval is kept at the old head")
+        self.assertEqual(w["userCheck"]["head"], HEAD)
+        self.assertFalse(self.merge_ok(k))
+        self.assertNotEqual(w["gate"], "merge")
+        self.assertEqual(self.carried(k), [])
+        self.assertEqual(len(self.kinds(k, "pipeline.not_ready")), 1)
+        self.assertIn("base merge", self.kinds(k, "pipeline.not_ready")[0]["trigger"])
+        n = len(self.ts.get(k)["timeline"])
+        self.poll_bm(k, fact(), ciGreen=False)
+        self.assertEqual(len(self.ts.get(k)["timeline"]), n, "a second red poll writes nothing")
+        self.poll_bm(k, fact())                                  # green now
+        self.assertEqual(len(self.carried(k)), 1)
+        self.assertEqual(self.status(k), "READY_TO_MERGE")
+        self.assertEqual(self.pl.work(k)["review"]["head"], HEAD2)
+
+    def test_no_checks_and_a_draft_wait_for_green_instead_of_dropping(self):
+        for over in ({"ciNone": True}, {"draft": True}):
+            k = self.ready()
+            self.poll_bm(k, fact(), **over)
+            w = self.pl.work(k)
+            self.assertEqual(self.carried(k), [], over)
+            self.assertEqual(w["review"]["verdict"], "APPROVE", over)
+            self.assertEqual(w["userCheck"]["head"], HEAD, over)
+            self.assertEqual(self.kinds(k, "pipeline.review_stale"), [], over)
+            self.assertEqual(self.kinds(k, "pipeline.user_check_stale"), [], over)
+            self.poll_bm(k, fact())
+            self.assertEqual(len(self.carried(k)), 1, over)
+
+    def test_a_later_head_after_a_hold_drops_as_today(self):
+        k = self.ready()
+        self.poll_bm(k, fact(), ciGreen=False)
+        h3 = "3" * 40
+        self.poll_bm(k, fact(h0=HEAD, h1=h3, ok=False, reason="first parent is not the reviewed head"), head=h3)
+        self.assertEqual(self.carried(k), [])
+        self.assertIsNone(self.pl.work(k)["userCheck"])
+
+    def test_an_approval_that_went_through_verifying_does_not_carry(self):
+        k = self.ready()
+        self.row_at(k, "IN_REVIEW")
+        self.poll_bm(k, fact())
+        self.assertEqual(self.carried(k), [])
+        self.assertEqual(self.pl.work(k)["review"]["head"], HEAD)
+
+    def test_an_approval_older_than_a_scope_edit_does_not_carry(self):
+        k = self.ready()
+        self.ts._audit(self.ts._id_of(k), "agent:coordinator", "pipeline.intake", data={}, at=time.time() + 5)
+        self.poll_bm(k, fact())
+        self.assertEqual(self.carried(k), [])
+        self.assertEqual(self.pl.work(k)["review"]["head"], HEAD)
+
+    def test_a_user_check_owed_for_another_reason_does_not_carry(self):
+        k = self.ready()
+        tid = self.ts._id_of(k)
+        uc = self.pl.work(k)["userCheck"]
+        self.pl._flow_set(tid, time.time(), user_check=dict(uc, scope="not-the-digest"))
+        self.poll_bm(k, fact())
+        self.assertEqual(self.carried(k), [])
+        self.assertEqual(self.pl.work(k)["review"]["head"], HEAD)
+
+    def test_a_request_for_changes_and_a_failed_check_are_left_alone(self):
+        k = self.approved()
+        self.in_review(k)
+        self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", session="cr-1", pr=self.pr(), findings=[])
+        self.poll_bm(k, fact())
+        self.assertEqual(self.carried(k), [])
+        self.assertEqual(self.pl.work(k)["review"]["verdict"], "REQUEST_CHANGES")
+
+    def test_a_pr_that_is_not_the_reviewed_one_changes_nothing(self):
+        k = self.ready()
+        other = dict(self.pr(HEAD2), ref="JayDalool/SamVisionAI#9", baseMerge=fact())
+        self.pl.sync_pr(k, other)
+        self.assertEqual(self.carried(k), [])
+        self.assertEqual(self.pl.work(k)["review"]["head"], HEAD)
+
+    def test_the_history_shows_a_neutral_note(self):
+        k = self.ready()
+        self.poll_bm(k, fact())
+        notes = [h.get("note", "") for h in self.pl.work(k)["handoffs"]]
+        self.assertTrue(any("carried" in n for n in notes), notes)
+
+
+class DaemonBase(unittest.IsolatedAsyncioTestCase):
+    """The daemon half: GitHub's answers come from a stubbed gh, ccd's own reads decide."""
+
+    async def asyncSetUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="bm-")
+        self.config = cfg(auto_merge=True, task_projects=[{"key": "commandcenter"}, {"key": "zaylolabs"}])
+        self.store = Store(new_db())
+        self.tickets = TaskStore(os.path.join(self.tmp, "tasks.db"), task_projects(self.config))
+        self.gh = BaseMergeGh()
+        self.daemon = Daemon(dict(self.config), self.store, None, tasks=self.tickets, gh_cli=self.gh)
+        self.daemon.auto_merge_stop = os.path.join(self.tmp, "stop")
+        if not any(p["key"] == "commandcenter" for p in self.daemon.cfg["projects"]):
+            self.daemon.cfg["projects"].append({"key": "commandcenter", "repo": REPO})
+        self.pl = self.daemon.pipeline
+
+    async def asyncTearDown(self):
+        self.store.close()
+
+    def ticket(self):
+        t, _ = self.tickets.create("commandcenter", "Add tests")
+        k = t["key"]
+        ref = f"{registry.github_of('commandcenter')}#7"
+        self.pl.plan(k, PLAN, "agent:planner")
+        if self.pl.work(k)["gate"] == "plan":
+            self.pl.confirm(k, "plan", "jay")
+        from .helpers import legacy_start
+        with legacy_start():
+            self.pl.start(k, f"{k}-tests", f"/srv/server/worktrees/x/{k}", "agent:coordinator")
+        self.tickets.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="PR #7 is open")
+        self.tickets.link(k, "github", "pr", ref, None, "x", "system:automation")
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="review-1",
+                       pr=dict(DOCS_ONLY, ref=ref, head=HEAD, ciGreen=True, ciNone=False, draft=False))
+        checked(self.pl, k, head=HEAD)
+        return k
+
+    def poll(self, head=HEAD2, ci="SUCCESS", seen=None):
+        rollup = [{"state": ci}] if ci else []
+        pr = {"number": 7, "title": "Add tests", "headRefName": "cc-7", "headRefOid": head, "baseRefName": "main",
+              "statusCheckRollup": rollup, "isDraft": False, "reviewDecision": None, "files": DOCS_ONLY["files"],
+              "filesComplete": True}
+        self.daemon.gh["commandcenter"] = {"data": {"prs": [pr], "merged": []},
+                                           "asOf": seen or time.time() + 1 + len(self.gh.calls) / 1000, "error": None}
+
+    async def cycle(self, **kw):
+        self.poll(**kw)
+        await self.daemon._base_merge_facts()
+        self.daemon._ticket_automation()
+        self.daemon._auto_seen.clear()
+
+    def carried_events(self):
+        return [e for e in self.store.since(0) if e["kind"] == "task.pipeline"
+                and (e.get("data") or {}).get("kind") == "pipeline.review_carried"]
+
+
+class BaseMergeGh(FakeGh):
+    """gh api answers for repos/R/commits/H1 and repos/R/compare/...; a plain `pr view` is not used here."""
+    DIFF0 = "diff --git a/docs/API.md b/docs/API.md\nindex 1..2 100644\n--- a/docs/API.md\n+++ b/docs/API.md\n@@ -1,2 +1,3 @@\n a\n+b\n"
+
+    def __init__(self):
+        super().__init__()
+        self.parents = [HEAD, B1]
+        self.status = "ahead"
+        self.d1 = self.DIFF0.replace("@@ -1,2 +1,3 @@", "@@ -9,2 +9,3 @@")
+        self.d0 = self.DIFF0
+        self.fail = False
+
+    def __call__(self, args):
+        self.calls.append(list(args))
+        if args[:2] != ["gh", "api"]:
+            return 1, "", "unexpected gh call"
+        if self.fail:
+            return 1, "", "gh: down"
+        path = next(a for a in args if a.startswith("repos/"))
+        if "/commits/" in path:
+            return 0, json.dumps(self.parents), ""
+        if path.endswith("...main"):
+            return 0, self.status + "\n", ""
+        return 0, self.d0 if path.endswith(f"...{HEAD}") else self.d1, ""
+
+
+class Daemon192(DaemonBase):
+    async def test_a_clean_base_merge_carries_on_the_first_poll(self):
+        k = self.ticket()
+        await self.cycle()
+        w = self.pl.work(k)
+        self.assertEqual((w["review"]["head"], w["userCheck"]["head"]), (HEAD2, HEAD2))
+        self.assertEqual(self.tickets.get(k)["status"], "READY_TO_MERGE")
+        self.assertEqual(len(self.carried_events()), 1, "one task.pipeline event in HQ")
+        self.assertIn(HEAD2[:7], self.carried_events()[0]["text"])
+        sections = [e for e in self.tickets.get(k)["timeline"] if e["kind"] == "pipeline.review_carried"]
+        self.assertEqual(len(sections), 1)
+        d = sections[0]["data"]     # the full record is on the ticket; HQ's feed carries the kind and the text
+        self.assertEqual((d["from"], d["to"], d["baseBranch"], d["reason"]), (HEAD, HEAD2, "main", "base_merge_same_diff"))
+        from ccd import records
+        self.assertEqual(records._SECTION["pipeline.review_carried"], "Review")
+        from ccd import hq
+        self.assertIn("pipeline.review_carried", hq.PIPELINE_HIGHLIGHTS)
+
+    async def test_the_result_is_cached_per_head_pair(self):
+        self.ticket()
+        await self.cycle()
+        n = len(self.gh.calls)
+        self.assertGreaterEqual(n, 4)
+        await self.cycle()
+        await self.cycle()
+        self.assertEqual(len(self.gh.calls), n, "no new gh call for the same (repo, head, head)")
+
+    async def test_a_conflict_edit_in_the_merge_drops(self):
+        k = self.ticket()
+        self.gh.d1 = self.gh.d0.replace("+b", "+B")
+        await self.cycle()
+        w = self.pl.work(k)
+        self.assertEqual((w["review"]["verdict"], w["userCheck"]), (None, None))
+        self.assertEqual(self.carried_events(), [])
+
+    async def test_a_hidden_extra_change_drops_in_each_variant(self):
+        for name, setup in {
+            "extra hunk in the merge commit": lambda g: setattr(g, "d1", g.d1 + "@@ -50,1 +60,2 @@\n a\n+b\n"),
+            "extra commit before the merge": lambda g: setattr(g, "parents", ["e" * 40, B1]),
+            "merge of a non-base branch": lambda g: setattr(g, "status", "diverged"),
+        }.items():
+            with self.subTest(name):
+                self.gh.__init__()
+                self.daemon._bm_cache.clear()
+                k = self.ticket()
+                setup(self.gh)
+                await self.cycle()
+                self.assertIsNone(self.pl.work(k)["review"]["verdict"], name)
+                self.tickets.update(k, {"status": "CANCELLED"}, "jay")
+
+    async def test_a_gh_error_drops_and_is_cached_too(self):
+        k = self.ticket()
+        self.gh.fail = True
+        await self.cycle()
+        self.assertIsNone(self.pl.work(k)["review"]["verdict"])
+        n = len(self.gh.calls)
+        self.gh.fail = False
+        await self.cycle()
+        self.assertEqual(len(self.gh.calls), n, "an error is cached for the pair, not retried every poll")
+
+    async def test_red_ci_does_not_promote_and_green_later_carries(self):
+        k = self.ticket()
+        await self.cycle(ci="FAILURE")
+        self.assertEqual(self.tickets.get(k)["status"], "IN_REVIEW")
+        self.assertEqual(self.pl.work(k)["review"]["head"], HEAD)
+        self.assertEqual(self.carried_events(), [])
+        await self.cycle()
+        self.assertEqual(self.pl.work(k)["review"]["head"], HEAD2)
+        self.assertEqual(len(self.carried_events()), 1)
+
+    async def test_no_checks_does_not_carry(self):
+        k = self.ticket()
+        await self.cycle(ci=None)
+        self.assertEqual(self.carried_events(), [])
+        self.assertEqual(self.pl.work(k)["review"]["head"], HEAD)
+        self.assertEqual(self.pl.work(k)["review"]["verdict"], "APPROVE")
+
+    async def test_three_hundred_files_do_not_carry(self):
+        k = self.ticket()
+        many = "".join(f"diff --git a/f{i} b/f{i}\n--- a/f{i}\n+++ b/f{i}\n@@ -1 +1 @@\n-a\n+b\n" for i in range(300))
+        self.gh.d0 = self.gh.d1 = many
+        await self.cycle()
+        self.assertEqual(self.carried_events(), [])
+        self.assertIsNone(self.pl.work(k)["review"]["verdict"])
+
+    async def test_every_gh_call_is_a_gh_api_read_on_this_repo(self):
+        self.ticket()
+        await self.cycle()
+        for c in self.gh.calls:
+            self.assertEqual(c[:2], ["gh", "api"])
+            self.assertTrue(any(a.startswith(f"repos/{REPO}/") for a in c), c)
+
+
+if __name__ == "__main__":
+    unittest.main()
