@@ -284,6 +284,8 @@ class BudgetGate(ApiBase):
         self.budget(40)
         self.assertEqual(self.daemon.budget_level("samvision"), 80)
         agent = dict(JSON, **{"x-ccd-actor": "agent:coordinator"})
+        # CC-183: IN_PROGRESS is refused on an untracked ticket whatever the budget, so the allowed cases
+        # use IN_REVIEW (workmode.STARTED) and the budget-hold cases keep IN_PROGRESS.
         for priority, extra, expected in (
             ("LOW", {}, 409),
             ("MEDIUM", {}, 409),
@@ -295,15 +297,21 @@ class BudgetGate(ApiBase):
             with self.subTest(priority=priority, fields=extra):
                 ticket, _ = self.tickets.create("samvision", "Work", status="RESEARCHING", priority=priority, **extra)
                 key = ticket["key"]
-                response = self.client.patch(f"/api/tasks/{key}", json={"status": "IN_PROGRESS"}, headers=agent)
+                target = "IN_PROGRESS" if expected == 409 else "IN_REVIEW"
+                response = self.client.patch(f"/api/tasks/{key}", json={"status": target}, headers=agent)
                 self.assertEqual(response.status_code, expected, response.text)
                 stored = self.tickets.get(key)
                 if expected == 409:
                     self.assertIn("Budget hold", response.json()["error"])
                     self.assertEqual((stored["status"], stored["startedAt"]), (ticket["status"], ticket["startedAt"]))
                 else:
-                    self.assertEqual(stored["status"], "IN_PROGRESS")
-                    self.assertIsNotNone(stored["startedAt"])
+                    self.assertEqual(stored["status"], "IN_REVIEW")      # startedAt is IN_PROGRESS's, not IN_REVIEW's
+                    # The same allowed ticket still cannot reach IN_PROGRESS: the CC-183 409, not a budget hold.
+                    self.tickets.update(key, {"status": "RESEARCHING"}, "jay")
+                    again = self.client.patch(f"/api/tasks/{key}", json={"status": "IN_PROGRESS"}, headers=agent)
+                    self.assertEqual(again.status_code, 409, again.text)
+                    self.assertIn("not tracked by the pipeline", again.json()["error"])
+                    self.assertNotIn("Budget hold", again.json()["error"])
 
     def test_researching_urgent_ticket_cannot_open_an_agent_seat_at_95_percent(self):
         use(self.tickets.db, time.time(), 95, project="commandcenter")
