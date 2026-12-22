@@ -128,6 +128,15 @@ class Facts(unittest.TestCase):
         r = self.run_facts(Stub(d0=many, d1=many))
         self.assertEqual((r["ok"], r["reason"]), (False, "diff too large"))
 
+    def test_a_binary_content_swap_in_the_merge_does_not_carry(self):
+        # The index line is the only difference between two binary contents, and normalize() drops it.
+        b0 = DIFF + "diff --git a/i.png b/i.png\nindex 1111111..2222222 100644\nBinary files a/i.png and b/i.png differ\n"
+        b1 = b0.replace("index 1111111..2222222 100644\nBinary", "index 1111111..9999999 100644\nBinary")
+        self.assertEqual(basemerge.diff_digest(b0), basemerge.diff_digest(b1), "the digest alone cannot see it")
+        self.assertEqual(self.run_facts(Stub(d0=b0, d1=b1))["reason"], "binary file in the diff")
+        patch = DIFF + "diff --git a/f.woff2 b/f.woff2\nindex 1..2 100644\nGIT binary patch\nliteral 3\nabc\n"
+        self.assertFalse(self.run_facts(Stub(d0=patch, d1=patch))["ok"])
+
     def test_a_malformed_sha_never_reaches_gh(self):
         s = Stub()
         self.assertFalse(basemerge.facts(s, REPO, "main", "x; rm", H1)["ok"])

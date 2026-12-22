@@ -41,7 +41,13 @@ def diff_files(text):
     return sum(1 for line in text.split("\n") if line.startswith("diff --git "))
 
 
-def decide(h0, h1, parents, base_contains, reviewed_digest, new_digest, files=0):
+def has_binary(text):
+    """A binary section's only trace of its content is the `index` line normalize() drops, so a swapped binary would
+    digest the same. Any binary section in either diff means no carry (CC-192 security review)."""
+    return any(line.startswith(("Binary files ", "GIT binary patch")) for line in text.split("\n"))
+
+
+def decide(h0, h1, parents, base_contains, reviewed_digest, new_digest, files=0, binary=False):
     """The fact the pipeline reads: {ok, from, to, base, reason, diff}. `parents` None or a digest None means the
     read failed; a refusal always says why."""
     b1 = parents[1] if isinstance(parents, list) and len(parents) == 2 else None
@@ -60,6 +66,8 @@ def decide(h0, h1, parents, base_contains, reviewed_digest, new_digest, files=0)
         return no("diff unavailable")
     if files >= MAX_FILES:
         return no("diff too large")
+    if binary:
+        return no("binary file in the diff")
     if reviewed_digest != new_digest:
         return no("PR diff changed")
     return {"ok": True, "from": h0, "to": h1, "base": b1, "reason": "base_merge_same_diff", "diff": new_digest}
@@ -97,4 +105,5 @@ def facts(run, repo, base_branch, h0, h1):
     if None in diffs:
         return decide(h0, h1, parents, True, None, None)
     return decide(h0, h1, parents, True, diff_digest(diffs[0]), diff_digest(diffs[1]),
-                  files=max(diff_files(diffs[0]), diff_files(diffs[1])))
+                  files=max(diff_files(diffs[0]), diff_files(diffs[1])),
+                  binary=has_binary(diffs[0]) or has_binary(diffs[1]))
