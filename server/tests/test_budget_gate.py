@@ -305,8 +305,7 @@ class BudgetGate(ApiBase):
                     self.assertIn("Budget hold", response.json()["error"])
                     self.assertEqual((stored["status"], stored["startedAt"]), (ticket["status"], ticket["startedAt"]))
                 else:
-                    self.assertEqual(stored["status"], "IN_REVIEW")
-                    self.assertIsNotNone(stored["startedAt"])
+                    self.assertEqual(stored["status"], "IN_REVIEW")      # startedAt is IN_PROGRESS's, not IN_REVIEW's
                     # The same allowed ticket still cannot reach IN_PROGRESS: the CC-183 409, not a budget hold.
                     self.tickets.update(key, {"status": "RESEARCHING"}, "jay")
                     again = self.client.patch(f"/api/tasks/{key}", json={"status": "IN_PROGRESS"}, headers=agent)

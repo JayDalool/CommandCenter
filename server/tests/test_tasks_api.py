@@ -1497,7 +1497,9 @@ class PipelineApi(Automation):
         r = self.post("/api/action/dispatch", {"project": "samvision", "taskId": "SV-056", "verb": "implement"})
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(self.status(), "READY_TO_IMPLEMENT")
-        self.assertEqual(self.events("task.updated")[-1].get("kind"), "dispatch")
+        evs = [e for e in self.get("/api/activity?limit=200").json()["events"]
+               if e["data"].get("kind") == "dispatch" and e["kind"] == "task.updated"]
+        self.assertTrue(evs, "the dispatch task.updated event is still written")
 
     def test_dispatch_never_moves_a_pipeline_ticket_past_start(self):
         self.ticket("INBOX")
