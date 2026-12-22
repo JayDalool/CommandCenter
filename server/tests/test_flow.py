@@ -895,6 +895,14 @@ class StartGate(Base):
         k = self.approved_for("standard")
         self.assertEqual(self.pl.start(k, f"{k}-x", WT + k, "agent:coordinator")[0]["status"], "IN_PROGRESS")
 
+    def test_legacy_start_lifts_only_the_no_size_refusal(self):
+        for size in ("standard", "risky"):
+            k = self.unsized_ready("gyst")
+            self.pl.define(k, "jay", size=size, developer=True)
+            with legacy_start():
+                self.assertIn("no approved technical review",
+                              self.refused(409, self.pl.start, k, f"{k}-x", WT + k, "agent:coordinator"))
+
     def test_legacy_start_patches_a_real_attribute_and_only_inside(self):
         self.assertTrue(callable(Pipeline._start_refusal))
         k = self.unsized_ready()
@@ -924,6 +932,13 @@ class StartGate(Base):
         for size in ("standard", "risky"):
             st = {x["stage"]: x["state"] for x in self.pl.work(self.sized(size))["flow"]["stages"]}
             self.assertNotEqual(st["techReview"], "skipped")
+
+    def test_a_done_unsized_ticket_still_owes_the_review_and_skips_the_user_check(self):
+        k = self.unsized_ready()
+        t = dict(self.ts.get(k), status="DONE")
+        v = flow.view(t, self.pl.work(k), {"size": None}, [], pipeline.policy(t))[0]
+        st = {x["stage"]: x["state"] for x in v["stages"]}
+        self.assertEqual((st["techReview"], st["userCheck"]), ("todo", "skipped"))
 
 
 class PriorityAndDue(Base):

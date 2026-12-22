@@ -1522,7 +1522,7 @@ class PinnedPr(Automation):
 
     def step(self, op, body, actor="agent:coordinator", key=None):
         h = dict(JSON, **{"x-ccd-actor": actor})
-        with legacy_start() if op == "start" else contextlib.nullcontext():     # CC-138: lanes are not reviewed
+        with legacy_start() if op == "start" else contextlib.nullcontext():     # CC-138: lifts only the no-size refusal; lanes get their APPROVE
             return self.client.post(f"/api/tasks/{key or self.key}/work/{op}", content=json.dumps(body), headers=h)
 
     def lane(self, number=87, project="samvision", size="standard"):
