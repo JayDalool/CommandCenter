@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 from ccd import flow, pipeline, pipeline_cli, tasks
 from ccd.pipeline import Pipeline
 from ccd.tasks import TaskError, TaskStore
-from tests.helpers import legacy_start, make_proof, seen_marks
+from tests.helpers import legacy_plan, legacy_start, make_proof, seen_marks
 
 PROJECTS = [{"key": "samvision", "name": "SamVision", "prefix": "SV"}, {"key": "gyst", "name": "GYST", "prefix": "GYST"},
             {"key": "commandcenter", "name": "Command Center", "prefix": "CC"}]
@@ -820,8 +820,10 @@ class Intake(Base):
         w = self.pl.work(k)
         self.assertIsNone(w["size"])
         self.assertEqual(w["flow"]["route"], list(flow.LEGACY_ROUTE))
-        t, _, _ = self.pl.plan(k, PLAN, "agent:planner")
-        self.assertEqual(t["status"], "READY_TO_IMPLEMENT")          # no technical review for an unsized ticket
+        # CC-191: no longer accepted by being recorded; it stays proposed and asks the lead for a size.
+        t, w, _ = self.pl.plan(k, PLAN, "agent:planner")
+        self.assertEqual(t["status"], "INBOX")
+        self.assertEqual(self.pl.work(k)["planState"], "proposed")
 
 
 class StartGate(Base):
@@ -831,7 +833,8 @@ class StartGate(Base):
     def unsized_ready(self, project="samvision", **fields):
         k = self.ticket(project, **fields)
         self.pl.role(k, "planner", "agent:planner", session="inv-1")
-        self.pl.plan(k, PLAN, "agent:planner", session="inv-1")
+        with legacy_plan():     # CC-191: a ticket that reached Ready to Implement unsized before the rule changed
+            self.pl.plan(k, PLAN, "agent:planner", session="inv-1")
         return k
 
     def kinds_of(self, k, kind):
@@ -856,7 +859,8 @@ class StartGate(Base):
     def test_an_unsized_policy_risky_ticket_cannot_start_after_jay_confirms_the_plan(self):
         k = self.ticket(labels=["security"])
         self.pl.role(k, "planner", "agent:planner", session="inv-1")
-        self.pl.plan(k, PLAN, "agent:planner", session="inv-1")
+        with legacy_plan():     # CC-191: the legacy path (plan gate on an unsized ticket); real rule in test_unsized_plan
+            self.pl.plan(k, PLAN, "agent:planner", session="inv-1")
         self.pl.confirm(k, "plan", "jay")
         self.refused_start(k, "has no size")
 
@@ -917,7 +921,8 @@ class StartGate(Base):
             st = {x["stage"]: x["state"] for x in self.pl.work(k)["flow"]["stages"]}
             self.assertEqual(st["techReview"], "todo")
             self.pl.role(k, "planner", "agent:planner", session="inv-1")
-            self.pl.plan(k, PLAN, "agent:planner", session="inv-1")
+            with legacy_plan():     # CC-191: it must reach start unsized, as a pre-rule ticket did
+                self.pl.plan(k, PLAN, "agent:planner", session="inv-1")
         self.assertEqual(self.pl.work(k)["flow"]["route"], list(flow.LEGACY_ROUTE))
         with legacy_start():
             self.pl.start(k, f"{k}-x", WT + k, "agent:coordinator")

@@ -158,3 +158,31 @@ def legacy_start():
         return None if f["size"] not in flow.SIZES else real(t, w, f, pol)
     with mock.patch.object(Pipeline, "_start_refusal", staticmethod(unsized_passes)):
         yield
+
+
+@contextmanager
+def legacy_plan():
+    """CC-191: record a plan on an unsized fixture ticket the way plan() did before it stopped accepting one: the
+    plan is accepted at once (READY_TO_IMPLEMENT), or Jay's plan gate opens under an owner policy. About 286
+    fixture tests only need an accepted plan as setup, and sizing and reviewing each would change its route.
+    The old branch is copied verbatim and patched in for _unsized_plan only inside this block; patch.object
+    raises if the hook is renamed, so a rename fails the tests instead of bypassing the new rule."""
+    from unittest import mock
+    from ccd.pipeline import Pipeline
+
+    def old_branch(self, t, w, pol, plan, model, session, at):
+        sticky = "owner:plan" in w["confirmed"] or w["gate"] == "plan"
+        confirmed = [g for g in w["confirmed"] if g != "plan"]
+        work = {"plan": plan, "roles": self._role(w, "planner", model, session, at), "confirmed": confirmed}
+        events = [("pipeline.plan", "plan recorded", {"owner": pol["plan"] == "owner"})]
+        if pol["plan"] == "owner" or sticky:
+            reason = ", ".join(pol["planReasons"]) or "this ticket's plan needed Jay before"
+            work.update(plan_state="proposed", gate="plan", gate_reason=reason,
+                        confirmed=sorted(set(confirmed) | {"owner:plan"}))
+            events.append(("pipeline.gate_opened", "plan gate: " + reason, {"gate": "plan"}))
+            return ({"status": "RESEARCHING"} if t["status"] != "RESEARCHING" else {}), work, events
+        work.update(plan_state="accepted", gate=None, gate_reason=None)
+        events.append(("pipeline.plan_accepted", "plan accepted (no owner gate)", {}))
+        return ({"status": "READY_TO_IMPLEMENT"} if t["status"] != "READY_TO_IMPLEMENT" else {}), work, events
+    with mock.patch.object(Pipeline, "_unsized_plan", old_branch):
+        yield

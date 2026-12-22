@@ -14,6 +14,7 @@ from ccd import chat as chat_mod
 from ccd import chat_cli
 from ccd import leadchat, notify, registry, security
 
+from .helpers import legacy_plan
 from .test_notify import FakeSlack
 
 from .test_api import ApiBase, JSON, AUTH
@@ -207,6 +208,10 @@ class Store(unittest.TestCase):
 class ChatApi(ApiBase):
     DEV = "d" * 43
     LEAD = dict(JSON, **{"x-ccd-actor": "agent:lead-samvision"})
+
+    def setUp(self):
+        self.enterContext(legacy_plan())    # CC-191: these tests need the plan gate an unsized plan opened before
+        super().setUp()
 
     def equip(self, daemon):
         daemon.dev_gate = security.DeveloperGate(self.DEV)

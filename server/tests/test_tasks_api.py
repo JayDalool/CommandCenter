@@ -8,7 +8,7 @@ from unittest import mock
 
 from ccd import autodeploy, notify, pipeline, registry
 
-from .helpers import legacy_start, make_proof, seen_marks, wait_sync, pr
+from .helpers import legacy_plan, legacy_start, make_proof, seen_marks, wait_sync, pr
 from .test_api import AUTH, HOST, JSON, PORT, TOKEN, ApiBase
 
 
@@ -367,6 +367,10 @@ class ServerData(ApiBase):
 class DevelopmentView(ApiBase):
     """Ticket → branch → commits → PR → CI → review → merge → verify, on evidence only."""
 
+    def setUp(self):
+        self.enterContext(legacy_plan())    # CC-191: these tickets are planned unsized and need the plan accepted
+        super().setUp()
+
     def poll(self):
         self.daemon._auto_seen.clear()
         self.client.portal.call(self.daemon.poll_github_once)
@@ -499,6 +503,10 @@ class PipelineApi(Automation):
     owner gates only with Developer Unlock, gates in the one Needs Jay queue."""
     DEV = "d" * 43
     key = "SV-056"
+
+    def setUp(self):
+        self.enterContext(legacy_plan())    # CC-191: these tickets are planned unsized and need the plan accepted
+        super().setUp()
 
     def equip(self, daemon):
         from ccd import security

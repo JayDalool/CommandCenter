@@ -95,7 +95,7 @@ def render_task(ticket, work):
 
 # Timeline kinds → the workflow section they belong to.
 _SECTION = {
-    "pipeline.plan": "Planning", "pipeline.plan_accepted": "Planning", "pipeline.replan": "Planning",
+    "pipeline.plan": "Planning", "pipeline.size_needed": "Planning", "pipeline.plan_accepted": "Planning", "pipeline.replan": "Planning",
     "pipeline.started": "Implementation", "pipeline.rework": "Rework", "pipeline.writer": "Implementation",
     "pipeline.review": "Review", "pipeline.review_stale": "Review", "pipeline.ready_to_merge": "Review",
     "pipeline.not_ready": "Review", "pipeline.verified": "Verification", "pipeline.merged": "Merge",

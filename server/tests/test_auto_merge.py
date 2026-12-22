@@ -13,7 +13,7 @@ from ccd.config import task_projects, DEFAULTS
 from ccd.store import Store
 from ccd.tasks import TaskStore
 
-from .helpers import cfg, legacy_start, new_db
+from .helpers import cfg, legacy_plan, legacy_start, new_db
 from .test_merge_policy import GREEN, HEAD, REF, f, run, view
 from .test_notify import ReplyBase, need
 
@@ -79,6 +79,7 @@ def checked(pl, key, head=HEAD):
 
 class Base(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.enterContext(legacy_plan())    # CC-191: the fixtures here plan unsized tickets and need them accepted
         self.tmp = tempfile.mkdtemp(prefix="am-")
         # CC-105: zaylolabs holds tickets here, or the owner-projects loop below skips it and proves nothing.
         self.config = cfg(auto_merge=True, task_projects=[{"key": "commandcenter"}, {"key": "zaylolabs"}])
