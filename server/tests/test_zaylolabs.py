@@ -26,7 +26,7 @@ from ccd.workmode import WorkMode
 import tests
 from tests import ZAYLOLABS_ROOT
 
-from .helpers import FakeGitHub
+from .helpers import FakeGitHub, legacy_start
 from .test_api import AUTH, HOST, JSON, PORT, TOKEN, ApiBase
 from .test_autonomy import facts
 
@@ -175,7 +175,8 @@ class DeployGate(unittest.TestCase):
         t, _ = self.ts.create("zaylolabs", "Launch page")
         self.key = k = t["key"]
         self.pl.plan(k, PLAN, "agent:planner")
-        self.pl.start(k, f"{k}-launch", f"/srv/server/worktrees/zl/{k}", "agent:coordinator")
+        with legacy_start():
+            self.pl.start(k, f"{k}-launch", f"/srv/server/worktrees/zl/{k}", "agent:coordinator")
         self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="PR #1 is open")
         pr = {"ref": "JayDalool/Zaylolabs-Web#1", "head": HEAD, "ciGreen": True, "draft": False}
         self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="review-1", pr=pr)

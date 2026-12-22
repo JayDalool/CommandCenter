@@ -71,6 +71,11 @@ A ticket with a plan-gate label (`security`, `migration`, `destructive`, `archit
 `ambiguous`, `financial`, `legal`, `gate:plan`), a SECURITY or LEGAL type, or a needs-Jay or needs-legal flag is risky whatever
 was typed. The route decides which stages run; a skipped stage is refused by ccd, never chosen by an agent.
 
+**Start needs a size and an approved review (CC-138).** `start` refuses a ticket with no size, and a standard or risky
+ticket whose current plan has no approved technical review; a small ticket starts without either. A ticket nobody sized
+shows Technical review as owed, never skipped. The way out is the lead's: `replan`, then `criteria --size standard|risky`,
+then a new plan that goes through technical review.
+
 **Bundle exception (Jay to confirm).** Related small requests in one area may be one ticket with several criteria and
 stay small only when every item would be small alone, all are in one area, none touches a protected or sensitive path,
 and the whole change is at most 3 files plus their tests. Otherwise the bundle is standard.

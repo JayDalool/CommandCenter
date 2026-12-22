@@ -1,4 +1,5 @@
 """Tickets over HTTP/WS, GitHub automation, dispatch by ticket, workspaces, and the served UI."""
+import contextlib
 import json
 import os
 import tempfile
@@ -7,7 +8,7 @@ from unittest import mock
 
 from ccd import autodeploy, notify, pipeline, registry
 
-from .helpers import make_proof, seen_marks, wait_sync, pr
+from .helpers import legacy_start, make_proof, seen_marks, wait_sync, pr
 from .test_api import AUTH, HOST, JSON, PORT, TOKEN, ApiBase
 
 
@@ -386,8 +387,9 @@ class DevelopmentView(ApiBase):
         self.tickets.create("samvision", "plain", status="IN_PROGRESS", assignee="agent:planner")
         self.tickets.create("samvision", "piped", status="INBOX")
         self.daemon.pipeline.plan("SV-002", {"summary": "do it", "tests": ["unit"]}, "agent:planner", model="opus")
-        self.daemon.pipeline.start("SV-002", "SV-002-piped", "/srv/server/worktrees/sv/SV-002", "agent:implementer",
-                                   model="sonnet")
+        with legacy_start():
+            self.daemon.pipeline.start("SV-002", "SV-002-piped", "/srv/server/worktrees/sv/SV-002", "agent:implementer",
+                                       model="sonnet")
         rows = self.rows()
         self.assertEqual(rows["SV-001"]["roles"], {})
         self.assertIsNone(rows["SV-001"]["pipelineReview"])
@@ -491,7 +493,10 @@ class PipelineApi(Automation):
 
     def step(self, op, body, actor="agent:coordinator", headers=None):
         h = dict(JSON, **{"x-ccd-actor": actor}, **(headers or {}))
-        return self.client.post(f"/api/tasks/{self.key}/work/{op}", content=json.dumps(body), headers=h)
+        # CC-138: the fixture tickets here were never sized or reviewed; start's own refusal is tested in
+        # test_flow.StartGate and test_start_on_an_unsized_ticket_is_refused_409_and_writes_nothing.
+        with legacy_start() if op == "start" else contextlib.nullcontext():
+            return self.client.post(f"/api/tasks/{self.key}/work/{op}", content=json.dumps(body), headers=h)
 
     def test_ui_review_off_needs_developer_unlock_and_on_needs_only_the_lead(self):
         self.ticket("IN_PROGRESS")
@@ -1356,15 +1361,28 @@ class PipelineApi(Automation):
             k = self.tickets.create("samvision", f"lane {n}", number=200 + n, status="INBOX")[0]["key"]
             self.client.post(f"/api/tasks/{k}/work/plan", content=json.dumps({"plan": {"summary": "x"}}),
                              headers=dict(JSON, **{"x-ccd-actor": "agent:planner"}))
-            r = self.client.post(f"/api/tasks/{k}/work/start", headers=dict(JSON, **agent),
-                                 content=json.dumps({"branch": f"{k}-x", "worktree": f"/srv/w/{k}"}))
+            with legacy_start():
+                r = self.client.post(f"/api/tasks/{k}/work/start", headers=dict(JSON, **agent),
+                                     content=json.dumps({"branch": f"{k}-x", "worktree": f"/srv/w/{k}"}))
             self.assertEqual(r.status_code, 200, r.text)
         k = self.tickets.create("samvision", "third", number=210, status="INBOX")[0]["key"]
         self.client.post(f"/api/tasks/{k}/work/plan", content=json.dumps({"plan": {"summary": "x"}}),
                          headers=dict(JSON, **{"x-ccd-actor": "agent:planner"}))
-        r = self.client.post(f"/api/tasks/{k}/work/start", headers=dict(JSON, **agent),
-                             content=json.dumps({"branch": f"{k}-x", "worktree": f"/srv/w/{k}"}))
+        with legacy_start():
+            r = self.client.post(f"/api/tasks/{k}/work/start", headers=dict(JSON, **agent),
+                                 content=json.dumps({"branch": f"{k}-x", "worktree": f"/srv/w/{k}"}))
         self.assertEqual((r.status_code, r.json()["status"]), (200, "IN_PROGRESS"), r.text)
+
+    def test_start_on_an_unsized_ticket_is_refused_409_and_writes_nothing(self):
+        # CC-138: GYST-117 started with no size and no technical review.
+        k = self.tickets.create("samvision", "unsized", number=220, status="INBOX")[0]["key"]
+        self.client.post(f"/api/tasks/{k}/work/plan", content=json.dumps({"plan": {"summary": "x"}}),
+                         headers=dict(JSON, **{"x-ccd-actor": "agent:planner"}))
+        r = self.client.post(f"/api/tasks/{k}/work/start", headers=dict(JSON, **{"x-ccd-actor": "agent:coordinator"}),
+                             content=json.dumps({"branch": f"{k}-x", "worktree": f"/srv/w/{k}"}))
+        self.assertEqual(r.status_code, 409, r.text)
+        self.assertIn("has no size", r.json()["error"])
+        self.assertEqual(self.tickets.get(k)["status"], "READY_TO_IMPLEMENT")
 
     def test_blocked_needs_triage_until_it_names_a_next_step_and_an_owner(self):
         self.ticket("INBOX")
@@ -1504,7 +1522,8 @@ class PinnedPr(Automation):
 
     def step(self, op, body, actor="agent:coordinator", key=None):
         h = dict(JSON, **{"x-ccd-actor": actor})
-        return self.client.post(f"/api/tasks/{key or self.key}/work/{op}", content=json.dumps(body), headers=h)
+        with legacy_start() if op == "start" else contextlib.nullcontext():     # CC-138: lifts only the no-size refusal; lanes get their APPROVE
+            return self.client.post(f"/api/tasks/{key or self.key}/work/{op}", content=json.dumps(body), headers=h)
 
     def lane(self, number=87, project="samvision", size="standard"):
         """A planned ticket: READY_TO_IMPLEMENT, with an accepted plan. Later steps act on its key."""

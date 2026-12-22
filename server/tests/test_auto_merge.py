@@ -13,7 +13,7 @@ from ccd.config import task_projects, DEFAULTS
 from ccd.store import Store
 from ccd.tasks import TaskStore
 
-from .helpers import cfg, new_db
+from .helpers import cfg, legacy_start, new_db
 from .test_merge_policy import GREEN, HEAD, REF, f, run, view
 from .test_notify import ReplyBase, need
 
@@ -108,7 +108,8 @@ class Base(unittest.IsolatedAsyncioTestCase):
             pl.confirm(k, "plan", "jay")
         if pin:    # CC-071: the lead pinned the ticket to this PR
             pl.link(k, ref, "agent:coordinator")
-        pl.start(k, f"{k}-tests", f"/srv/server/worktrees/x/{k}", "agent:coordinator")
+        with legacy_start():
+            pl.start(k, f"{k}-tests", f"/srv/server/worktrees/x/{k}", "agent:coordinator")
         self.tickets.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger=f"PR #{number} is open")
         self.tickets.link(k, "github", "pr", ref, None, "x", "system:automation")
         pl.review(k, "APPROVE", head, "agent:reviewer", session="review-1",

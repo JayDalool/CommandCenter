@@ -16,7 +16,8 @@ a ticket live in pipeline.py, as before; there is no second status set.
     9  done         lead            DONE
 
 Routes by size. A ticket nobody has sized yet ("Not sized") keeps the steps it had before the flow existed: no
-technical review, no user check. Sizing it (intake, or the `criteria` op) puts it on its route.
+technical review, no user check; technical review still shows as owed (todo) and the ticket cannot start until it
+is sized and its plan approved (CC-138). Sizing it (intake, or the `criteria` op) puts it on its route.
 
     small     intake > build > codeReview > merge > release > done      (+ userCheck when policy().ui, or when the
                                                                          PR's changed files are not all docs, tests or server code outside the user-visible list, CC-112)
@@ -509,7 +510,9 @@ def view(t, w, f, events, pol, open_children=0, now=None):
         seat = SEAT_OF[s]
         sess = (roles.get(ROLE_OF.get(seat)) or {}).get("session") if ROLE_OF.get(seat) else None
         if s not in rt:
-            state = "skipped"
+            # CC-138: only a small ticket skips technical review. An unsized ticket keeps its old route but
+            # owes the review (start refuses it until it has one), so it is drawn as todo, never skipped.
+            state = "todo" if s == "techReview" and f.get("size") != "small" else "skipped"
         elif t["status"] == "DONE" or i < at_i:
             state = "done"
         elif i == at_i:

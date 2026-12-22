@@ -138,3 +138,23 @@ def make_proof(root, project, key, head, ui=False, seed=0):
 def seen_marks(ids, tag=""):
     """["c1=pass:...", ...] with a distinct observation per criterion."""
     return [f"{i}=pass:clicked through {i} and saw it work {tag}" for i in ids]
+
+
+from contextlib import contextmanager
+
+
+@contextmanager
+def legacy_start():
+    """CC-138: start a fixture ticket nobody sized, the way one started before start() asked for a size. Only the
+    no-size refusal is lifted: a sized ticket still gets the real check, so a standard or risky one with no
+    approved technical review is refused inside this block too. The real start() runs, so its rows are a real
+    start's. patch.object raises if _start_refusal is renamed, so a rename fails the tests instead of bypassing."""
+    from unittest import mock
+    from ccd import flow
+    from ccd.pipeline import Pipeline
+    real = Pipeline._start_refusal
+
+    def unsized_passes(t, w, f, pol):
+        return None if f["size"] not in flow.SIZES else real(t, w, f, pol)
+    with mock.patch.object(Pipeline, "_start_refusal", staticmethod(unsized_passes)):
+        yield
