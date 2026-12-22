@@ -59,7 +59,7 @@ to In Review, or dropping the label; with no criteria, the lead's replan.
 
 ## Three sizes
 
-The lead sets the size at intake. The technical reviewer may raise it. Only Jay lowers a `risky`.
+The lead sets the size at intake. The technical reviewer may raise it, and so may the lead until Ready to Merge (never a lowering). A raise to `risky` after the technical review opens Jay's plan gate and holds start, handoff and Ready to Merge until he answers; the plan review stays. A small ticket past intake is replanned, not raised. Only Jay lowers a `risky`.
 
 | Size | For | Route |
 |---|---|---|
