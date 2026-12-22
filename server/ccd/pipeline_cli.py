@@ -222,6 +222,9 @@ def _questions(p, a):
 
 
 def build(argv):
+    # CC-181 review: a successful run leaves its copies listed; a later refused record with no --proof in the same
+    # process must not see them and discard files a recorded check may use.
+    _COPIED.clear()
     p = argparse.ArgumentParser(prog="ccd.pipeline_cli", description="Record a ticket pipeline step in Command Center.")
     p.add_argument("op", choices=("work", "plan", "start", "review", "verify", "handoff", "block", "role", "finding",
                                   "ask", "replan", "rework", "evidence", "writer", "deploy-request", "deployed", "stale",

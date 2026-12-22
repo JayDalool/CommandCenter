@@ -535,6 +535,13 @@ class Cli(unittest.TestCase):
         self._run(root, src, [("desktop", "desktop.png")], "pass", calls)                     # same bytes: not created
         self.assertTrue((self._dir(root) / "desktop.png").exists())
 
+    def test_a_refused_record_without_proof_leaves_an_earlier_calls_files(self):
+        root, src = self._setup()
+        self._run(root, src, [("desktop", "desktop.png")], "pass", [(0, {})])                 # recorded, files stay
+        code, _ = self._run(root, src, [], "pass", [(1, {"error": "x"}), (0, {"evidence": []})])
+        self.assertEqual(code, 1)
+        self.assertTrue((self._dir(root) / "desktop.png").exists())
+
     def test_a_fail_result_copies_no_proof(self):
         root, src = self._setup()
         code, _ = self._run(root, src, [("desktop", "desktop.png")], "fail", [(0, {})])
