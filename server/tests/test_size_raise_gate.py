@@ -147,7 +147,7 @@ class SizeRaiseGate(tf.Base):
         self.pl.confirm(k, "failure", "jay")
         self.assertEqual(self.pl.work(k)["gate"], "plan")
         self.refused(409, self.pl.start, k, f"{k}-x", tf.WT + k, LEAD)
-        self.assertNotEqual(self.status(k), "IN_PROGRESS")
+        self.assertEqual(self.status(k), "READY_TO_IMPLEMENT")
 
     def test_the_plan_gate_survives_a_third_code_review_send_back(self):
         k = self.raised("IN_REVIEW")
@@ -167,6 +167,35 @@ class SizeRaiseGate(tf.Base):
         self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="new head")
         self.pl.user_check(k, "fail", tf.HEAD2, "agent:user-reviewer", "still", pr=self.pr(tf.HEAD2), session="ur-1")
         self.assert_gate_survives(k, "IN_PROGRESS")
+
+    def assert_rework_keeps_gate(self, k):
+        # CC-179: rework clears a block; it must not clear the plan gate the block replaced.
+        self.assertEqual(self.status(k), "BLOCKED")
+        self.pl.rework(k, "fix it", LEAD)
+        self.assertEqual((self.status(k), self.pl.work(k)["gate"]), ("IN_PROGRESS", "plan"))
+        self.refused(409, self.pl.handoff, k, {"done": "x"}, "agent:implementer")
+        t = self.ts.get(k)
+        w = self.pl.work_row(self.ts._id_of(k))
+        pr = self.pr()
+        review = {"verdict": "APPROVE", "head": tf.HEAD, "pr": pr["ref"], "cycles": 0}
+        self.assertEqual(self.pl._ready(dict(t, status="IN_REVIEW"), dict(w, review=review), pr), ({}, {}, []))
+        self.pl.confirm(k, "plan", "jay")
+        self.assertEqual(self.status(k), "IN_PROGRESS")
+        self.pl.handoff(k, {"done": "x"}, "agent:implementer")
+
+    def test_the_plan_gate_survives_a_block_then_rework(self):
+        k = self.raised("IN_REVIEW")
+        self.pl.block(k, "stuck", LEAD)
+        self.assert_rework_keeps_gate(k)
+
+    def test_the_plan_gate_survives_a_third_send_back_then_rework(self):
+        k = self.raised("IN_REVIEW")
+        for i, head in enumerate((tf.HEAD, tf.HEAD2)):
+            self.pl.review(k, "REQUEST_CHANGES", head, "agent:reviewer", [{"summary": "fix", "category": "code"}],
+                           session=f"cr-{i}", pr=self.pr(head))
+            if i == 0:
+                self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="new head")
+        self.assert_rework_keeps_gate(k)
 
     def test_a_block_with_no_plan_gate_still_clears_to_no_gate(self):
         k = self.at_status("IN_PROGRESS")

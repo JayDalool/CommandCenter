@@ -44,7 +44,6 @@ STAGES = ("PLAN", "BUILD", "REVIEW", "MERGE", "VERIFY", "DONE")
 STAGE_OF = {"INBOX": "PLAN", "PROPOSED": "PLAN", "RESEARCHING": "PLAN", "READY_TO_IMPLEMENT": "PLAN",
             "IN_PROGRESS": "BUILD", "IN_REVIEW": "REVIEW", "READY_TO_MERGE": "MERGE", "VERIFYING": "VERIFY",
             "DONE": "DONE"}
-# Where a resolved failure returns the ticket to.
 def _keep_plan_gate(w, blocked):
     """CC-179: a failure gate takes the single gate slot, but Jay's plan approval is still owed (planState stays
     accepted after review, so nothing else would ask for it). Record the open plan gate in `blocked` (no schema
@@ -56,6 +55,7 @@ def _keep_plan_gate(w, blocked):
 
 # CC-179: where the lead may raise a size alone (after investigation, before the merge).
 RAISE_STATUSES = ("RESEARCHING", "READY_TO_IMPLEMENT", "IN_PROGRESS", "IN_REVIEW", "READY_TO_MERGE")
+# Where a resolved failure returns the ticket to.
 RESUME_STATUS = {"PLAN": "RESEARCHING", "BUILD": "IN_PROGRESS", "REVIEW": "IN_REVIEW", "MERGE": "IN_REVIEW",
                  "VERIFY": "VERIFYING"}
 PLAN_GATE_LABELS = {"security", "migration", "destructive", "architecture", "product-decision", "ambiguous",
@@ -2669,6 +2669,10 @@ class Pipeline:
                     "blocked": None, "verification": None, "deploy": None}
             if w["gate"] in ("merge", "failure", "ui", "deploy"):
                 work.update(gate=None, gate_reason=None)
+            if (w["blocked"] or {}).get("planGate"):
+                # CC-179: rework clears the block, and with it the record of Jay's plan gate that the block
+                # replaced; his approval is still owed, so the gate returns (as confirm(failure) does).
+                work.update(gate="plan", gate_reason=w["blocked"]["planGate"])
             if self._flow(tid)["userCheck"]:
                 self._flow_set(tid, at, user_check=None)
             return {"status": "IN_PROGRESS"}, work, [("pipeline.rework", f"back to implementation: {reason}",
