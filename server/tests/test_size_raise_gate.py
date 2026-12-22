@@ -103,6 +103,18 @@ class SizeRaiseGate(tf.Base):
         self.pl.confirm(k, "plan", "jay")
         self.assertEqual(self.status(k), "IN_REVIEW")
 
+    def test_confirm_plan_keeps_a_later_status_and_only_clears_the_gate(self):
+        # CC-179 review finding: a merge outside Merge ready leaves the ticket VERIFYING with the plan gate open;
+        # Approve plan must not send it back to READY_TO_IMPLEMENT.
+        for status in ("VERIFYING", "DONE"):
+            with self.subTest(status=status):
+                k = self.raised("IN_REVIEW")
+                self.ts.update(k, {"status": status}, "system:automation", trigger="merged outside Merge ready")
+                self.assertEqual(self.pl.work(k)["gate"], "plan")
+                self.pl.confirm(k, "plan", "jay")
+                self.assertEqual(self.status(k), status)
+                self.assertIsNone(self.pl.work(k)["gate"])
+
     def test_jay_with_unlock_raises_the_same_way(self):
         k = self.at_status("READY_TO_IMPLEMENT")
         self.pl.define(k, "jay", size="risky", developer=True)

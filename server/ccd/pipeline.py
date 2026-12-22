@@ -2321,7 +2321,9 @@ class Pipeline:
                 if self._flow(tid)["reviewDue"] is not None:
                     self._flow_set(tid, at, review_due=None)
                 # CC-179: a plan gate raised on a ticket already in build or review must not send it backwards.
-                if t["status"] in ("READY_TO_IMPLEMENT", "IN_PROGRESS", "IN_REVIEW", "READY_TO_MERGE"):
+                # Review finding: a merge outside Merge ready leaves VERIFYING with the gate open, so only the
+                # statuses before a plan exists move to READY_TO_IMPLEMENT; any later status keeps itself.
+                if t["status"] not in ("INBOX", "PROPOSED", "RESEARCHING"):
                     return {}, work, events
                 return {"status": "READY_TO_IMPLEMENT"}, work, events
             if gate == "failure":
