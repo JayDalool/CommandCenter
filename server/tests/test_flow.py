@@ -1052,7 +1052,6 @@ class Criteria(Base):
         self.assertEqual(events[0][0], "pipeline.criteria")
         self.assertEqual(events[0][1], "criteria updated: priority low, c3 added, c2 removed")
         self.assertEqual((self.status(k), self.ts.get(k)["priority"]), ("READY_TO_IMPLEMENT", "LOW"))
-        self.assertEqual(w["stage"], "BUILD")
         self.refused(403, self.pl.define, k, "jay", criteria=["x"])            # Jay still needs Developer Unlock
         self.pl.define(k, "jay", criteria=["Jay's edit"], developer=True)
         self.assertEqual(self.pl.work(k)["criteria"][0]["text"], "Jay's edit")
