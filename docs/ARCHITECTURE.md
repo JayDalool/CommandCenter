@@ -203,13 +203,12 @@ added, in one transaction, and refuses while any of them holds a row
 
 **Workflow.** `INBOX → PROPOSED → RESEARCHING → READY_TO_IMPLEMENT → IN_PROGRESS
 → IN_REVIEW → READY_TO_MERGE → VERIFYING → DONE`; off-pipeline `BLOCKED`,
-`DENIED`, `CANCELLED`. Jay can set any status; automation only moves along these
+`DENIED`, `CANCELLED`. Jay can set any status except IN_PROGRESS on a ticket the pipeline does not track (that needs Developer Unlock, CC-183); automation only moves along these
 deterministic triggers, each recorded as `system:automation` with its trigger:
 
 | trigger | move |
 |---|---|
 | dispatch `plan` accepted by an idle coordinator | INBOX/PROPOSED → RESEARCHING |
-| dispatch `implement` accepted | READY_TO_IMPLEMENT → IN_PROGRESS |
 | open PR whose title or a branch segment **leads** with the key (same project) | link PR, set branch; READY_TO_IMPLEMENT/IN_PROGRESS → IN_REVIEW |
 | pipeline ticket after `rework`: a PR or head that is neither the reviewed head nor an open PR recorded by the rework | IN_PROGRESS → IN_REVIEW (polls at known heads leave it IN_PROGRESS) |
 | linked PR approved, checks green, not draft | IN_REVIEW → READY_TO_MERGE |
