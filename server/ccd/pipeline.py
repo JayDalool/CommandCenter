@@ -44,6 +44,17 @@ STAGES = ("PLAN", "BUILD", "REVIEW", "MERGE", "VERIFY", "DONE")
 STAGE_OF = {"INBOX": "PLAN", "PROPOSED": "PLAN", "RESEARCHING": "PLAN", "READY_TO_IMPLEMENT": "PLAN",
             "IN_PROGRESS": "BUILD", "IN_REVIEW": "REVIEW", "READY_TO_MERGE": "MERGE", "VERIFYING": "VERIFY",
             "DONE": "DONE"}
+def _keep_plan_gate(w, blocked):
+    """CC-179: a failure gate takes the single gate slot, but Jay's plan approval is still owed (planState stays
+    accepted after review, so nothing else would ask for it). Record the open plan gate in `blocked` (no schema
+    change) so confirm(failure) reopens it instead of closing with no gate."""
+    if w["gate"] == "plan":
+        return dict(blocked, planGate=w["gateReason"] or "plan approval")
+    return blocked
+
+
+# CC-179: where the lead may raise a size alone (after investigation, before the merge).
+RAISE_STATUSES = ("RESEARCHING", "READY_TO_IMPLEMENT", "IN_PROGRESS", "IN_REVIEW", "READY_TO_MERGE")
 # Where a resolved failure returns the ticket to.
 RESUME_STATUS = {"PLAN": "RESEARCHING", "BUILD": "IN_PROGRESS", "REVIEW": "IN_REVIEW", "MERGE": "IN_REVIEW",
                  "VERIFY": "VERIFYING"}
@@ -1428,6 +1439,8 @@ class Pipeline:
             problem = self._start_refusal(t, w, f, policy(t))
             if problem:
                 raise TaskError(409, problem)
+            if w["gate"] == "plan":      # CC-179: Jay has not approved the (raised) plan yet
+                raise TaskError(409, f"{t['key']} waits for Jay's plan approval; build starts after he confirms it")
             small = flow_mod.effective_size(f["size"], policy(t)) == "small" and f["size"] == "small"
             if w["planState"] != "accepted" and not small:
                 raise TaskError(409, f"{t['key']} has no accepted plan")
@@ -1566,7 +1579,8 @@ class Pipeline:
                 status = {"status": "IN_REVIEW"} if t["status"] != "IN_REVIEW" else {}
                 if cycles >= MAX_REVIEW_CYCLES:
                     reason = f"{cycles} review cycles requested changes"
-                    work.update(gate="failure", gate_reason=reason, blocked={"stage": "REVIEW", "reason": reason, "at": at})
+                    work.update(gate="failure", gate_reason=reason,
+                                blocked=_keep_plan_gate(w, {"stage": "REVIEW", "reason": reason, "at": at}))
                     events.append(("pipeline.blocked", reason, {"stage": "REVIEW"}))
                     status = {"status": "BLOCKED"}
                 return status, work, events
@@ -1616,6 +1630,8 @@ class Pipeline:
         """IN_REVIEW → READY_TO_MERGE when the recorded approval covers the PR's current head and CI is green."""
         rv = w["review"]
         if t["status"] != "IN_REVIEW" or rv["verdict"] != "APPROVE" or not pr:
+            return {}, {}, []
+        if w["gate"] == "plan":     # CC-179: a merge gate must not overwrite Jay's open plan gate (one gate slot)
             return {}, {}, []
         if rv.get("pr") and pr.get("ref") != rv["pr"]:
             return {}, {}, []   # another PR on this ticket says nothing about the reviewed one
@@ -2306,6 +2322,11 @@ class Pipeline:
                 work["plan_state"] = "accepted"
                 if self._flow(tid)["reviewDue"] is not None:
                     self._flow_set(tid, at, review_due=None)
+                # CC-179: a plan gate raised on a ticket already in build or review must not send it backwards.
+                # Review finding: a merge outside Merge ready leaves VERIFYING with the gate open, so only the
+                # statuses before a plan exists move to READY_TO_IMPLEMENT; any later status keeps itself.
+                if t["status"] not in ("INBOX", "PROPOSED", "RESEARCHING"):
+                    return {}, work, events
                 return {"status": "READY_TO_IMPLEMENT"}, work, events
             if gate == "failure":
                 stage = (w["blocked"] or {}).get("stage") or "PLAN"
@@ -2315,6 +2336,12 @@ class Pipeline:
                     rounds = dict(self._flow(tid)["rounds"], **{fs: 0})
                     self._flow_set(tid, at, rounds=rounds)
                 back = RESUME_STATUS.get(stage, "RESEARCHING")
+                if (w["blocked"] or {}).get("planGate"):
+                    # CC-179: the block replaced Jay's plan gate (one gate slot); his approval is still owed, so the
+                    # gate comes back with the ticket, in the status it was in.
+                    work.update(gate="plan", gate_reason=w["blocked"]["planGate"])
+                    if (w["blocked"] or {}).get("fromStatus") in ("READY_TO_IMPLEMENT", "IN_PROGRESS", "IN_REVIEW"):
+                        back = w["blocked"]["fromStatus"]
                 # CC-099: a small ticket's route has no investigation, so RESEARCHING is a dead end (plan
                 # refuses it, start needs READY_TO_IMPLEMENT). Only a ticket that WAS ready to implement when
                 # block recorded it goes back there: size alone would skip intake (blocked in INBOX/PROPOSED)
@@ -2369,9 +2396,12 @@ class Pipeline:
             if not isinstance(head, str) or not SHA_RE.match(head):
                 raise TaskError(400, "head must be the full 40-character lowercase PR head commit SHA")
             h["head"] = head
-        return self._tx(key, actor, lambda tid, t, w, at: ({}, {"handoff": dict(h, at=at, by=actor)},
-                                                          [("pipeline.handoff", "handoff updated",
-                                                            {"head": head} if head else {})]))
+        def fn(tid, t, w, at):
+            if w["gate"] == "plan":     # CC-179: nothing moves on until Jay approves the raised plan
+                raise TaskError(409, f"{t['key']} waits for Jay's plan approval; a handoff comes after he confirms it")
+            return {}, {"handoff": dict(h, at=at, by=actor)}, [("pipeline.handoff", "handoff updated",
+                                                                {"head": head} if head else {})]
+        return self._tx(key, actor, fn)
 
     EXPLAIN = ("what", "why", "action", "impact", "technical")
 
@@ -2409,8 +2439,8 @@ class Pipeline:
             if not stage or stage == "DONE":
                 raise TaskError(409, f"{t['key']} is {t['status']}; nothing to block")
             return {"status": "BLOCKED"}, {"gate": "failure", "gate_reason": reason,
-                                           "blocked": dict(more, stage=stage, reason=reason, at=at,
-                                                           fromStatus=t["status"])}, \
+                                           "blocked": _keep_plan_gate(w, dict(more, stage=stage, reason=reason, at=at,
+                                                                              fromStatus=t["status"]))}, \
                 [("pipeline.blocked", reason, {"stage": stage})]
         return self._tx(key, actor, fn)
 
@@ -2643,6 +2673,10 @@ class Pipeline:
                     "blocked": None, "verification": None, "deploy": None}
             if w["gate"] in ("merge", "failure", "ui", "deploy"):
                 work.update(gate=None, gate_reason=None)
+            if (w["blocked"] or {}).get("planGate"):
+                # CC-179: rework clears the block, and with it the record of Jay's plan gate that the block
+                # replaced; his approval is still owed, so the gate returns (as confirm(failure) does).
+                work.update(gate="plan", gate_reason=w["blocked"]["planGate"])
             if self._flow(tid)["userCheck"]:
                 self._flow_set(tid, at, user_check=None)
             return {"status": "IN_PROGRESS"}, work, [("pipeline.rework", f"back to implementation: {reason}",
@@ -3034,7 +3068,10 @@ class Pipeline:
             pol = policy(t)
             early = t["status"] in ("INBOX", "PROPOSED") or (t["status"] == "RESEARCHING" and not f["reviewDue"]
                                                               and w["gate"] != "plan")
-            if scope and actor != "jay" and not early:
+            # CC-179: the lead may raise (never lower) the size alone until Ready to Merge. A size raise is the lead's
+            # safety brake: a ticket found risky after its technical review must not wait for Jay to notice it.
+            size_only = size is not None and criteria is None and requirements is None
+            if scope and actor != "jay" and not early and not (size_only and t["status"] in RAISE_STATUSES):
                 raise TaskError(409, f"{t['key']} is past investigation; only Jay edits its criteria now")
             if scope and actor == "jay" and not early and not developer:
                 raise TaskError(403, "Developer Unlock required: changing a ticket past investigation is Jay's")
@@ -3047,7 +3084,7 @@ class Pipeline:
                                        ("size", size is not None), ("due", due is not None)):
                     if changing and name in base and base[name] != stored[name]:
                         raise TaskError(409, f"{t['key']}: the {name} changed since your draft; nothing was saved")
-            cols, said, fields, ids_changed = {}, [], {}, {}
+            cols, said, fields, ids_changed, gate_work = {}, [], {}, {}, {}
             if priority is not None:
                 fields["priority"] = priority
                 said.append(f"priority {priority.lower()}")
@@ -3078,11 +3115,27 @@ class Pipeline:
                     raise TaskError(403, "only Jay lowers a risky ticket (with Developer Unlock)")
                 if old in flow_mod.SIZES and order[new] < order[old] and not early and actor != "jay":
                     raise TaskError(403, "only Jay lowers a size after investigation")
+                if old in flow_mod.SIZES and order[new] > order[old] and not early:
+                    if t["status"] == "BLOCKED":       # one gate slot: a plan gate must not replace the block
+                        raise TaskError(409, f"{t['key']} is blocked; clear the block first, then raise the size")
+                    if old == "small":      # a small route has no technical review to keep: plan it again instead
+                        raise TaskError(409, f"{t['key']} is small and past intake; replan it "
+                                             f"(pipeline_cli replan {t['key']}) so a new plan is sized and reviewed")
                 if new != old:
                     if new == "small" and t["status"] not in ("INBOX", "PROPOSED"):
                         raise TaskError(409, f"{t['key']} is past intake; it cannot become small now")
                     cols["size"] = new
                     said.append(f"size {new}")
+                    # CC-179: effective sizes, so a ticket the policy already made risky opens nothing new. In
+                    # RESEARCHING no gate is written: plan_review opens it as it does today.
+                    if t["status"] in RAISE_STATUSES and t["status"] != "RESEARCHING" and w["gate"] != "plan" \
+                            and flow_mod.effective_size(old, pol) != "risky" \
+                            and flow_mod.effective_size(new, pol) == "risky":
+                        reason = "size raised to risky after technical review: Jay approves the plan"
+                        # planReview and plan_state stay: the review still counts and the ticket keeps its stage.
+                        # "owner:plan" is sticky, like plan() and plan_review write it.
+                        gate_work = {"gate": "plan", "gate_reason": reason,
+                                     "confirmed": sorted((set(w["confirmed"]) - {"plan"}) | {"owner:plan"})}
             if cols:
                 self._flow_set(tid, at, **cols)
             data = {k: (len(v) if isinstance(v, list) else v) for k, v in cols.items()}
@@ -3096,8 +3149,10 @@ class Pipeline:
             if ids_changed:     # new keys beside data.criteria (still the count), so existing readers do not break
                 data.update({k: v for k, v in ids_changed.items() if v})
             # A priority or due date alone is no scope change, and the activity line says what it was.
-            return fields, {}, [("pipeline.criteria", ("criteria updated: " if scope else "updated: ") + ", ".join(said),
-                                 data)]
+            events = [("pipeline.criteria", ("criteria updated: " if scope else "updated: ") + ", ".join(said), data)]
+            if gate_work:
+                events.append(("pipeline.gate_opened", "plan gate: " + gate_work["gate_reason"], {"gate": "plan"}))
+            return fields, gate_work, events
         return self._tx(key, actor, fn, defer_work_init=True)
 
     def plan_review(self, key, verdict, actor, note, blast=None, tests=None, size=None, model=None, session=None,
@@ -3441,7 +3496,8 @@ class Pipeline:
             if rounds["userCheck"] >= MAX_REVIEW_CYCLES:
                 reason = f"{rounds['userCheck']} user checks failed"
                 work.update(gate="failure", gate_reason=reason,
-                            blocked={"stage": "BUILD", "flowStage": "userCheck", "reason": reason, "at": at})
+                            blocked=_keep_plan_gate(w, {"stage": "BUILD", "flowStage": "userCheck",
+                                                        "reason": reason, "at": at}))
                 return {"status": "BLOCKED"}, work, events + [("pipeline.blocked", reason, {"stage": "BUILD"})]
             # The PRs this rework is about (rework_prs / new_head): only a new head returns it to review.
             return {"status": "IN_PROGRESS"}, work, events + [
