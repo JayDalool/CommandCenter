@@ -23,11 +23,17 @@ _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
 
 
 def normalize(text):
-    """The diff without what moves when the base moves: `index` lines and the numbers in `@@` hunk headers. The rest,
-    including the hunk's heading text, context, +/- lines, file names and modes, stays byte for byte."""
-    out = []
+    """The diff without what moves when the base moves: `index` lines of a file header and the numbers in `@@` hunk
+    headers. The rest, including the hunk's heading text, context, +/- lines, file names, modes, rename and copy
+    lines and submodule pointers, stays byte for byte. An `index` line inside a hunk body is content and is kept
+    (CC-192 security review): a file header runs from its `diff --git` line to its first `@@`."""
+    out, header = [], False
     for line in text.split("\n"):
-        if line.startswith("index "):
+        if line.startswith("diff --git "):
+            header = True
+        elif line.startswith("@@"):
+            header = False
+        elif header and line.startswith("index "):
             continue
         out.append(_HUNK.sub("@@ @@", line, count=1))
     return "\n".join(out)
@@ -47,7 +53,7 @@ def has_binary(text):
     return any(line.startswith(("Binary files ", "GIT binary patch")) for line in text.split("\n"))
 
 
-def decide(h0, h1, parents, base_contains, reviewed_digest, new_digest, files=0, binary=False):
+def decide(h0, h1, parents, base_contains, reviewed_digest, new_digest, files=0, binary=False, cr=False):
     """The fact the pipeline reads: {ok, from, to, base, reason, diff}. `parents` None or a digest None means the
     read failed; a refusal always says why."""
     b1 = parents[1] if isinstance(parents, list) and len(parents) == 2 else None
@@ -68,6 +74,8 @@ def decide(h0, h1, parents, base_contains, reviewed_digest, new_digest, files=0,
         return no("diff too large")
     if binary:
         return no("binary file in the diff")
+    if cr:
+        return no("carriage return in the diff")
     if reviewed_digest != new_digest:
         return no("PR diff changed")
     return {"ok": True, "from": h0, "to": h1, "base": b1, "reason": "base_merge_same_diff", "diff": new_digest}
@@ -81,7 +89,11 @@ def facts(run, repo, base_branch, h0, h1):
 
     def api(path, *more):
         code, out, _err = run(["gh", "api", *more, f"repos/{repo}/{path}"])
-        return out if code == 0 and isinstance(out, str) else None
+        if code != 0:
+            return None
+        if isinstance(out, bytes):
+            out = out.decode("latin-1")     # one char per byte: nothing is merged, replaced or translated
+        return out if isinstance(out, str) else None
 
     parents = None
     try:
@@ -104,6 +116,8 @@ def facts(run, repo, base_branch, h0, h1):
         diffs.append(text if text is not None and len(text) <= MAX_DIFF else None)
     if None in diffs:
         return decide(h0, h1, parents, True, None, None)
+    # A CR is a line break to some readers and not to others; a diff that holds one is not proven (CC-192).
     return decide(h0, h1, parents, True, diff_digest(diffs[0]), diff_digest(diffs[1]),
+                  cr="\r" in diffs[0] or "\r" in diffs[1],
                   files=max(diff_files(diffs[0]), diff_files(diffs[1])),
                   binary=has_binary(diffs[0]) or has_binary(diffs[1]))

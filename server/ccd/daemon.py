@@ -402,6 +402,7 @@ class Daemon(LeadChat, HqDaemon):
             if hasattr(self.policy, "profile"):
                 self.pipeline.protected_paths = self._protected_paths
         self.gh_cli = gh_cli or sources._run
+        self.gh_raw_cli = gh_cli or sources._run_bytes   # CC-192: the base-merge diffs are read as bytes
         self.auto_merge_stop = AUTO_MERGE_STOP
         self._am_busy = False
         self._bm_cache = {}    # CC-192: (repo, H0, H1) → the base-merge proof, errors included
@@ -1079,7 +1080,7 @@ class Daemon(LeadChat, HqDaemon):
                 if key in self._bm_cache:
                     continue
                 try:
-                    fact = await asyncio.wait_for(asyncio.to_thread(basemerge.facts, self.gh_cli, p["repo"], base, c[1], h1),
+                    fact = await asyncio.wait_for(asyncio.to_thread(basemerge.facts, self.gh_raw_cli, p["repo"], base, c[1], h1),
                                                   self.BASE_MERGE_WAIT)
                 except (Exception, asyncio.TimeoutError):  # noqa: BLE001 - any failure is "no carry", cached below
                     fact = basemerge.decide(c[1], h1, None, False, None, None)

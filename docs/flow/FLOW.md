@@ -57,7 +57,7 @@ unchanged-diff case through (CC-192):
   three: (1) H1 has exactly two parents and the first is H0, the head the records are bound to; (2) the second parent
   is in the base branch; (3) the PR's diff against its merge base is unchanged (GitHub's compare of the second parent
   against H1 equals the one against H0, leaving out only `index` lines and hunk line numbers). Anything else, a gh error
-  or timeout, a diff of 300 or more files, over 5 MB or with a binary file in it, drops them as before. They move to H1 only **after real CI is
+  or timeout, a diff of 300 or more files, over 5 MB, or with a binary file or a carriage return in it, drops them as before; the diffs are read as bytes and compared byte for byte, apart from file-header `index` lines and hunk line numbers. They move to H1 only **after real CI is
   green on H1** (no checks reported is not green; a draft waits too); until then nothing is dropped and nothing
   promotes (a Ready to Merge ticket returns to In Review, keeping both records at H0). Jay's merge OK never carries: a
   new merge gate opens for H1. An approval that went through Verifying, one older than a scope edit, or a user check

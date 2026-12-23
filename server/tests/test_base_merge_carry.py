@@ -318,6 +318,47 @@ class Daemon192(DaemonBase):
         self.assertEqual(self.carried_events()[0]["ref"], k)
         self.assertEqual(self.tickets.get(k)["status"], "READY_TO_MERGE")
 
+    async def test_a_cr_hidden_index_line_in_a_hunk_body_does_not_carry_through_the_real_runner(self):
+        # Security review of f97f797: gh read in text mode turned "line\rindex x" into two lines and normalize() dropped
+        # the "index" one, so a merge could add code to a PR line and still match. A fake gh that writes real bytes
+        # goes through ccd's own runner (the daemon built without an injected gh_cli).
+        import stat
+        import sys
+        from unittest import mock
+        gh_dir = tempfile.mkdtemp(prefix="fakegh-")
+        d0 = BaseMergeGh.DIFF0
+        d1 = d0.replace("+b\n", "+b\rindex 9..9\n")        # the added line now holds hidden bytes
+        script = f"""#!{sys.executable}
+import sys
+a = sys.argv[1:]
+path = [x for x in a if x.startswith("repos/")][0]
+out = sys.stdout.buffer
+if "/commits/" in path:
+    out.write(b'["{HEAD}", "{B1}"]')
+elif path.endswith("...main"):
+    out.write(b"ahead\\n")
+elif path.endswith("...{HEAD}"):
+    out.write({d0.encode()!r})
+else:
+    out.write({d1.encode()!r})
+"""
+        gh = os.path.join(gh_dir, "gh")
+        with open(gh, "w") as fh:
+            fh.write(script)
+        os.chmod(gh, os.stat(gh).st_mode | stat.S_IXUSR)
+        k = self.ticket()
+        d = Daemon(dict(self.config), self.store, None, tasks=self.tickets)     # the real runner, as in production
+        d.gh = self.daemon.gh
+        d.cfg["projects"] = self.daemon.cfg["projects"]
+        with mock.patch.dict(os.environ, {"PATH": gh_dir + os.pathsep + os.environ["PATH"]}):
+            self.daemon = d
+            self.pl = d.pipeline
+            await self.cycle()
+        self.assertEqual(self.carried_events(), [])
+        self.assertIsNone(self.pl.work(k)["review"]["verdict"])
+        fact = next(iter(d._bm_cache.values()))
+        self.assertEqual(fact["reason"], "carriage return in the diff")
+
     async def test_the_result_is_cached_per_head_pair(self):
         self.ticket()
         await self.cycle()

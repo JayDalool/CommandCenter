@@ -137,6 +137,65 @@ class Facts(unittest.TestCase):
         patch = DIFF + "diff --git a/f.woff2 b/f.woff2\nindex 1..2 100644\nGIT binary patch\nliteral 3\nabc\n"
         self.assertFalse(self.run_facts(Stub(d0=patch, d1=patch))["ok"])
 
+    # ---- CC-192 security review, round 3: the whole compare, area by area ----
+
+    def refused(self, d0, d1, why=None):
+        r = self.run_facts(Stub(d0=d0, d1=d1))
+        self.assertFalse(r["ok"], r)
+        if why:
+            self.assertEqual(r["reason"], why)
+
+    def test_cr_in_any_line_refuses_even_when_gh_text_mode_would_hide_it(self):
+        # The attack: a CR plus an "index" line inside a line the PR added. Read in text mode the CR becomes a newline
+        # and normalize() dropped the "index" line, so the diffs matched. Read as bytes, the CR is refused.
+        sneaky = DIFF.encode().replace(b"+more\n", b"+more\rindex 5..6\n+evil()\n")
+        self.refused(DIFF.encode(), sneaky, "carriage return in the diff")
+        self.refused(DIFF.encode(), DIFF.encode().replace(b"\n", b"\r\n"), "carriage return in the diff")
+        self.refused(DIFF, DIFF.replace("+new", "+new\r"), "carriage return in the diff")
+
+    def test_an_index_line_inside_a_hunk_body_is_content(self):
+        hidden = DIFF.replace("+more\n", "+more\n+index 5..6\n")
+        self.assertNotEqual(basemerge.diff_digest(DIFF), basemerge.diff_digest(hidden))
+        self.assertEqual(basemerge.diff_digest(DIFF), basemerge.diff_digest(DIFF.replace("index 1111111..2222222 100644\n", "")),
+                         "a file header's index line is still ignored")
+
+    def test_bytes_are_compared_as_bytes_non_utf8_and_a_bom_included(self):
+        base = DIFF.encode()
+        self.assertTrue(self.run_facts(Stub(d0=base, d1=shifted(DIFF).encode()))["ok"], "plain bytes carry")
+        bom = base.replace(b"+new", b"+\xef\xbb\xbfnew")                      # a BOM at the start of an added line
+        self.assertTrue(self.run_facts(Stub(d0=bom, d1=shifted(bom.decode("latin-1")).encode("latin-1")))["ok"])
+        self.refused(base, bom, "PR diff changed")                                          # a BOM added by the merge
+        self.refused(base, b"\xef\xbb\xbf" + base)                                         # or in front of the diff
+        a, b = base.replace(b"+new", b"+n\xe9w"), base.replace(b"+new", b"+n\xc3\xa9w")
+        self.assertTrue(self.run_facts(Stub(d0=a, d1=shifted(a.decode("latin-1")).encode("latin-1")))["ok"])
+        self.refused(a, b, "PR diff changed")                                               # latin-1 e-acute vs utf-8
+        self.refused(base.replace(b"+new", b"+n\xff\xfew"), base.replace(b"+new", "+n\ufffdw".encode()), "PR diff changed")
+
+    def test_renames_copies_modes_and_submodule_entries_are_compared_byte_for_byte(self):
+        ren = "diff --git a/a.py b/b.py\nsimilarity index 90%\nrename from a.py\nrename to b.py\nindex 1..2 100644\n--- a/a.py\n+++ b/b.py\n@@ -1 +1 @@\n-x\n+y\n"
+        self.assertTrue(self.run_facts(Stub(d0=ren, d1=ren.replace("index 1..2", "index 7..8")))["ok"])
+        self.refused(ren, ren.replace("90%", "91%"))
+        self.refused(ren, ren.replace("rename to b.py", "rename to c.py"))
+        self.refused(ren, ren.replace("rename", "copy"))
+        self.refused(DIFF, DIFF.replace("index 1111111..2222222 100644", "old mode 100644\nnew mode 100755\nindex 1111111..2222222"))
+        sub = "diff --git a/lib b/lib\nindex 1..2 160000\n--- a/lib\n+++ b/lib\n@@ -1 +1 @@\n-Subproject commit " + "a" * 40 + "\n+Subproject commit " + "b" * 40 + "\n"
+        self.assertTrue(self.run_facts(Stub(d0=sub, d1=sub.replace("index 1..2", "index 3..4")))["ok"])
+        self.refused(sub, sub.replace("b" * 40, "c" * 40))                                # a moved submodule pointer
+
+    def test_whitespace_context_drift_and_header_text_are_not_ignored(self):
+        self.refused(DIFF, DIFF.replace("+new", "+new "))
+        self.refused(DIFF, DIFF.replace("+new", "+\tnew"))
+        self.refused(DIFF, DIFF.replace(" keep", " keep2"))                                # context moved by the base
+        self.refused(DIFF, DIFF.replace("--- a/x.py", "--- a/x.pyy"))
+        self.refused(DIFF, DIFF.replace("diff --git a/x.py b/x.py", "diff --git a/x.py b/x.py\nnew file mode 100644"))
+
+    def test_the_diff_is_asked_for_without_any_whitespace_or_rename_option(self):
+        s = Stub()
+        self.run_facts(s)
+        for call in s.calls:
+            for a in call:
+                self.assertNotRegex(a, r"(?i)(^|[?&])(w|ignore|find|renames)=?")
+
     def test_a_malformed_sha_never_reaches_gh(self):
         s = Stub()
         self.assertFalse(basemerge.facts(s, REPO, "main", "x; rm", H1)["ok"])
