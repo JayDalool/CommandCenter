@@ -395,3 +395,59 @@ class Daemon192(DaemonBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+from .test_security_gate import GateBase as SecBase, HEAD as SHEAD, HEAD2 as SHEAD2   # noqa: E402
+
+
+class SecurityCarry(SecBase):
+    """CC-193 x CC-192: a security pass at H0 counts at H1 only through the review_carried event, in the same poll."""
+
+    def go(self, k, bm, head=SHEAD2):
+        return self.pl.sync_pr(k, dict(self.pr(head), baseMerge=bm))
+
+    def carried(self, k):
+        return self.kinds(k, "pipeline.review_carried")
+
+    def owed(self, k, head):
+        return self.pl.security_owed(self.ts._id_of(k), self.ts.get(k), head)
+
+    def signed_ready(self):
+        k = self.reviewed()
+        self.sign(k, SHEAD)
+        self.poll(k, SHEAD)
+        self.assertEqual(self.status(k), "READY_TO_MERGE")
+        return k
+
+    def test_a_pass_at_the_old_head_counts_at_the_new_one_in_the_same_poll(self):
+        k = self.signed_ready()
+        self.go(k, fact(SHEAD, SHEAD2))
+        self.assertEqual(len(self.carried(k)), 1)
+        self.assertIn("security", self.carried(k)[0]["data"]["records"])
+        self.assertEqual(self.pl.work(k)["review"]["head"], SHEAD2)
+        self.assertTrue(self.gate(k)["signed"], self.gate(k))
+        self.assertEqual(self.status(k), "READY_TO_MERGE")
+        self.assertEqual([e for e in self.kinds(k, "pipeline.security_owed") if e["data"]["head"] == SHEAD2], [],
+                         "no false hold for one poll")
+        self.assertEqual(self.pl.work(k)["securitySignoffs"][-1]["head"], SHEAD, "the sign-off record is not rewritten")
+
+    def test_without_a_carry_the_old_pass_does_not_count_at_the_new_head(self):
+        k = self.signed_ready()
+        self.go(k, fact(SHEAD, SHEAD2, ok=False, reason="PR diff changed"))
+        self.assertEqual(self.carried(k), [])
+        self.assertIsNotNone(self.owed(k, SHEAD2))
+
+    def test_a_fail_never_carries_as_a_pass_and_the_latest_sign_off_wins(self):
+        k = self.signed_ready()
+        self.sign(k, SHEAD, result="fail")
+        self.go(k, fact(SHEAD, SHEAD2))
+        self.assertFalse(self.gate(k)["signed"])
+        self.assertIn("fail", self.gate(k)["reason"])
+        self.assertNotEqual(self.pl.work(k)["gate"], "merge", "no merge gate for an unsigned head")
+
+    def test_a_pass_recorded_at_the_old_head_after_the_carry_does_not_count(self):
+        k = self.reviewed()
+        self.go(k, fact(SHEAD, SHEAD2))                  # carried with no security record at H0
+        self.assertEqual(len(self.carried(k)), 1)
+        self.sign(k, SHEAD)                              # a late pass for the head the carry already left
+        self.assertFalse(self.gate(k)["signed"])

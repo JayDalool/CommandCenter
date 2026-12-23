@@ -333,6 +333,7 @@ NOTES = {
     "changes": "Code review asked for changes", "ready": "Code review approved; ready to merge",
     "not_ready": "Back to code review", "merged": "Merged", "done": "Closed", "blocked": "Blocked",
     "resumed": "Jay cleared the blocker", "rework": "Back to build", "replan": "Back to investigation",
+    "security_owed": "Approved; held for a security sign-off at this head (protected paths changed)",
     "moved": "Moved by hand", "carried": "Base merged in, PR diff unchanged: checks carried to the new head",
     "scope_changed": "Scope changed: checked and reviewed again",
 }
@@ -429,6 +430,9 @@ def handoffs(events, rt, created_at=None):
                         "to": "developer", "by": actor, "note": NOTES["changes"]})
         elif kind == "pipeline.ready_to_merge":
             add(at, "advanced", "merge", actor, "ready")
+        elif kind == "pipeline.security_owed":
+            # CC-193: the stage stays code review; this row only says why the approval has not moved it on.
+            add(at, "blocked", None, actor, "security_owed", "codeReview")
         elif kind == "pipeline.not_ready" and d.get("spent"):
             continue
         elif kind == "pipeline.not_ready" and d.get("scope"):

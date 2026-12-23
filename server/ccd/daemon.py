@@ -75,8 +75,8 @@ TICKET_KEY_RE = re.compile(r"^[A-Z][A-Z0-9]{1,5}-\d{1,6}$")
 REQUEST_PROJECTS = frozenset(("gyst", "commandcenter"))
 CREATE_FIELDS = {"description", "status", "priority", "type", "assignee", "agentRole", "parent", "branch", "labels",
                  "flags", "dueAt", "estimate"} | set(tasks_mod.FLAGS)
-DISPATCH_TRANSITIONS = {"plan": (("INBOX", "PROPOSED"), "RESEARCHING"),
-                        "implement": (("READY_TO_IMPLEMENT",), "IN_PROGRESS")}
+# CC-183: no "implement" entry; a ticket reaches IN_PROGRESS only through start, never by dispatch.
+DISPATCH_TRANSITIONS = {"plan": (("INBOX", "PROPOSED"), "RESEARCHING")}
 ANSWER_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,2000}$")
 NOTE_RE = re.compile(r"^[^\x00-\x1f\x7f]{0,500}$")
 # The dispatch skill's message, verbatim apart from the filled-in fields.
@@ -397,6 +397,10 @@ class Daemon(LeadChat, HqDaemon):
         self.auto_merge_on = cfg.get("auto_merge") is True
         if self.pipeline is not None:
             self.pipeline.auto_merge = self.auto_merge_on
+            # CC-193: the protected-path gate needs the policy profiles; a daemon given something that is not a
+            # Policy (a test's {}) has none to read, so the gate stays off there.
+            if hasattr(self.policy, "profile"):
+                self.pipeline.protected_paths = self._protected_paths
         self.gh_cli = gh_cli or sources._run
         self.auto_merge_stop = AUTO_MERGE_STOP
         self._am_busy = False
@@ -1902,6 +1906,10 @@ class Daemon(LeadChat, HqDaemon):
         extra = set(body) - {"project", "title"} - CREATE_FIELDS
         if extra:
             raise ActionError(400, f"cannot set {', '.join(sorted(extra))} on create")
+        # CC-183 (found in the CC-138 security review): a new ticket is always untracked, so creating it in
+        # IN_PROGRESS would skip start the same way a manual edit does. Create has no Developer Unlock.
+        if body.get("status") == "IN_PROGRESS":
+            raise ActionError(409, "a new ticket is not started: it reaches IN_PROGRESS only through start")
         fields = {k: v for k, v in body.items() if k in CREATE_FIELDS}
         if actor != "jay":
             project = str(body.get("project") or "")
@@ -1996,6 +2004,13 @@ class Daemon(LeadChat, HqDaemon):
                 if set(body) & self.GATE_FIELDS and not owner:
                     raise ActionError(409, f"{w['key']} is in the pipeline: its labels, type, flags and archive "
                                            f"change only with Jay's Developer Unlock")
+            # CC-183 (found in the CC-138 security review): an untracked ticket fell through to TaskStore.update
+            # and could be set IN_PROGRESS without start. Placed after the block above so tracked tickets keep
+            # their own message; a no-op (already IN_PROGRESS) is not refused.
+            elif body.get("status") == "IN_PROGRESS" and not owner and w["status"] != "IN_PROGRESS":
+                raise ActionError(409, f"{w['key']} is not tracked by the pipeline: it reaches IN_PROGRESS only "
+                                       f"through start (intake, plan, technical review, then pipeline_cli start), "
+                                       f"or by Jay with Developer Unlock")
         ticket, changes = self._wrap(self._need_tasks().update, key, body, actor)
         self._announce(ticket, changes, teardown=actor == "jay" and developer)
         return self._with_work([ticket])[0]
@@ -2152,7 +2167,7 @@ class Daemon(LeadChat, HqDaemon):
                            open_prs=self._open_prs(self._wrap(self.tasks.get, key)))
         elif op == "evidence":
             r = self._wrap(pl.evidence, key, body.get("kind"), body.get("ref"), body.get("note"), actor, body.get("stage"),
-                           body.get("session"))
+                           body.get("session"), head=body.get("head"), result=body.get("result"))
         elif op == "writer":
             r = self._wrap(pl.writer, key, body.get("owner"), actor, body.get("checkpoint"))
         elif op == "stale":
@@ -4925,6 +4940,35 @@ class Daemon(LeadChat, HqDaemon):
                     project=project, ref=ticket, data={"kind": "ui_finding", "run": run, "decision": decision})
         return {"ok": True, "finding": finding, **d}
 
+    def _protected_paths(self, project):
+        """CC-193: the globs the project's policy profile says need Jay (target.self_protection.require_jay_for_paths):
+        a list, [] when the profile lists none, None when the profile is missing or the value is not a list of strings
+        (the gate then holds the PR). Read-only: the profile is the shadow engine's table, and this only adds a hold."""
+        try:
+            prof = self.policy.profile(project)
+        except Exception:      # noqa: BLE001 — an unreadable profile is "unknown", never "nothing protected"
+            return None
+        if prof is None:
+            return None
+        if not isinstance(prof, dict):
+            return None
+        target = prof.get("target")
+        if target is None:
+            return []
+        if not isinstance(target, dict):
+            return None
+        sp = target.get("self_protection")
+        if sp is None:
+            return []
+        if not isinstance(sp, dict):
+            return None
+        paths = sp.get("require_jay_for_paths")
+        if paths is None:
+            return []
+        if isinstance(paths, list) and all(isinstance(p, str) and p for p in paths):
+            return list(paths)
+        return None
+
     def _merge_hold(self, t, w):
         """Why a Ready to Merge ticket's user check does not count, with the way out, or None (CC-116: the one rule,
         flow.user_check_owed, behind merge_batch, act_merge and Slack's merge)."""
@@ -4932,7 +4976,9 @@ class Daemon(LeadChat, HqDaemon):
         code = flow_mod.user_check_owed(f, tuple(w["flow"]["route"]), head=w["review"].get("head"),
                                         ui=bool(pipeline_mod.policy(t).get("ui")))
         if not code:
-            return None
+            # CC-193: the user check counts; a protected-path PR also needs the security sign-off at this head.
+            sg = w.get("securityGate") or {}
+            return sg.get("reason") if sg.get("required") and not sg.get("signed") else None
         if not w.get("criteria"):
             way = "the lead has no criteria to pass: it replans the ticket (pipeline_cli replan) and adds one"
         else:
@@ -5308,7 +5354,8 @@ class Daemon(LeadChat, HqDaemon):
             rule = DISPATCH_TRANSITIONS.get(verb)
             t = self.tasks.get(task)
             self._task_event("task.updated", t, f"dispatched: {verb} → {name}", {"kind": "dispatch"})
-            # A pipeline ticket moves only through its own steps (start records branch, worktree, lane).
+            # A pipeline ticket moves only through its own steps (start records branch, worktree, lane);
+            # CC-183: start is the only way into IN_PROGRESS, so only "plan" has a rule here.
             if rule and not self.pipeline.participating(task):
                 self._auto(task, rule[0], rule[1], f"dispatch '{verb}' accepted by idle coordinator {name}")
         return {"ok": True, "coordinator": name, "task": task, "verb": verb, "plan": plan}
