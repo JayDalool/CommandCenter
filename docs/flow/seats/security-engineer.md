@@ -4,7 +4,7 @@
 
 ## Your job
 
-On a protected-path ticket, review the change for security and record the sign-off in the ticket. A fresh session, never
+On a protected-path or risky ticket (CC-118: every risky ticket waits for your pass at each head, whatever files it changes), review the change for security and record the sign-off in the ticket. A fresh session, never
 the planner's, the developer's or the ticket's own.
 
 ## You may write
@@ -22,4 +22,4 @@ the planner's, the developer's or the ticket's own.
 ## You may never
 
 Move a stage, give a verdict, link a PR, merge, edit a ticket, ask Jay or write another seat's role. ccd refuses each (403).
-CC-193: for a PR that changes a protected path (server/ccd/**, scripts/**, .github/**, policy/**, AGENTS.md and the rest of the project's list) your `--result pass` at the PR's exact `--head` is what lets the row reach Ready to Merge; the result is the `--result` word, never the note. A pass at an older head does not count: any new commit, a merge of main included, needs a fresh sign-off at the new head. The board names the head it waits for.
+CC-193: for a PR that changes a protected path (server/ccd/**, scripts/**, .github/**, policy/**, AGENTS.md and the rest of the project's list) your `--result pass` at the PR's exact `--head` is what lets the row reach Ready to Merge; the result is the `--result` word, never the note. A pass at an older head does not count: any new commit needs a fresh sign-off at the new head, except a merge of main that ccd proves changed nothing in the PR diff (CC-192 carry). A pass written under a session that is or was the ticket's planner or developer never counts, even if you wrote it before that session took its seat. The board names the head it waits for.

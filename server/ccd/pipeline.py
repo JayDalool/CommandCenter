@@ -796,34 +796,64 @@ class Pipeline:
                     f"cannot be ruled out; the security engineer records a pass with --head {h}")
         return st["reason"] if st["required"] and not st["signed"] else None
 
+    def _is_risky(self, tid, t):
+        """CC-118: risky as the board shows it (stored size, or a plan-gate label/flag/type), the same helper work()
+        uses for `size`, so what the board calls risky is what the gate holds."""
+        f = self._flow(tid)
+        return flow_mod.shown_size(f["size"], self._pol(t, f)) == "risky"
+
+    def _signoff_barred(self, tid, t):
+        """CC-118 c2: the sessions whose security pass never counts: the ticket's own key, and every session that ever
+        took the implementer or planner seat (the pipeline.role events keep the replaced ones; the roles row keeps
+        only the latest). Read when the gate is read, not only when the sign-off is written (the write-time 409 saw
+        the roles of that moment, so a seat taken later by the same session slipped past it)."""
+        barred = {t["key"], t["key"].lower()}
+        w = self._row(tid)
+        for role in ("implementer", "planner"):
+            barred.add(_trim(((w or {}).get("roles") or {}).get(role, {}).get("session")))
+        for (data,) in self.db.execute("SELECT data FROM ticket_events WHERE ticket_id=? AND kind='pipeline.role' "
+                                       "ORDER BY id", (tid,)):
+            try:
+                d = json.loads(data or "{}")
+            except ValueError:
+                continue
+            if isinstance(d, dict) and d.get("role") in ("implementer", "planner"):
+                barred.add(_trim(d.get("session")))
+        return barred - {None, ""}
+
     def _security_state(self, tid, t, head):
         none = {"required": False, "signed": False, "reason": None, "hit": [], "unknown": False}
-        if self.protected_paths is None:
+        # CC-118 c1: a risky ticket needs the pass whatever it changed, and also when the protected-path rule cannot be
+        # read; a non-risky ticket goes through the CC-193 rule exactly as before.
+        risky = self._is_risky(tid, t)
+        if self.protected_paths is None and not risky:
             return none
         h = head[:7]
         tail = f"the security engineer records a pass with --head {h}"
-        try:
-            pats = self.protected_paths(t["project"])
-        except Exception:      # noqa: BLE001 — a broken policy reader means "cannot rule out", not "nothing protected"
-            pats = None
-        if pats is not None and not (isinstance(pats, (list, tuple)) and all(isinstance(p, str) and p for p in pats)):
-            pats = None
-        if pats is None:
-            return dict(none, required=True, unknown=True,
-                        reason=f"no security sign-off at {h}: {t['project']}'s policy profile is missing or invalid, "
+        hit, unknown, why_unknown = [], False, None
+        if self.protected_paths is not None:
+            try:
+                pats = self.protected_paths(t["project"])
+            except Exception:      # noqa: BLE001 — a broken policy reader means "cannot rule out", not "nothing protected"
+                pats = None
+            if pats is not None and not (isinstance(pats, (list, tuple)) and all(isinstance(p, str) and p for p in pats)):
+                pats = None
+            if pats is None:
+                unknown = True
+                why_unknown = (f"no security sign-off at {h}: {t['project']}'s policy profile is missing or invalid, "
                                f"so protected paths cannot be ruled out; {tail}")
-        if not pats:
-            return none      # a valid profile that lists no protected paths: this project is unaffected
-        rec = (self._flow(tid)["rounds"] or {}).get("protected")
-        if not isinstance(rec, dict) or rec.get("head") != head:
-            rec = {"unknown": True, "paths": []}      # no read of this head yet: cannot rule it out
-        hit = _protected_hits(rec.get("paths") or [], pats)
-        unknown = rec.get("unknown") is not False
-        if not hit and not unknown:
+            elif pats:      # a valid profile that lists no protected paths: this project is unaffected
+                rec = (self._flow(tid)["rounds"] or {}).get("protected")
+                if not isinstance(rec, dict) or rec.get("head") != head:
+                    rec = {"unknown": True, "paths": []}      # no read of this head yet: cannot rule it out
+                hit = _protected_hits(rec.get("paths") or [], pats)
+                unknown = rec.get("unknown") is not False
+        if not hit and not unknown and not risky:
             return none
         state = dict(none, required=True, hit=hit[:20], unknown=unknown)
-        last = None
+        last, barred_pass = None, False
         heads = self._signoff_scope(tid, head)
+        barred = self._signoff_barred(tid, t)
         for eid, data in self.db.execute("SELECT id, data FROM ticket_events WHERE ticket_id=? AND "
                                          "kind='pipeline.evidence' AND actor=? ORDER BY id", (tid, SECURITY_ENGINEER)):
             try:
@@ -833,12 +863,24 @@ class Pipeline:
             if isinstance(d, dict) and d.get("seat") == "security-engineer" and d.get("head") in heads \
                     and d.get("result") in ("pass", "fail") \
                     and (d["result"] == "fail" or heads[d["head"]] is None or eid < heads[d["head"]]):
+                # Only a pass is skipped for a barred session: a fail from any session still holds the PR.
+                if d["result"] == "pass" and _trim(d.get("session")) in barred:
+                    barred_pass = True
+                    continue
                 last = d["result"]          # the latest sign-off wins: a fail after a pass holds
         if last == "pass":
             return dict(state, signed=True)
         if last == "fail":
             return dict(state, reason=f"the security sign-off at {h} is a fail: the developer fixes it and the "
                                       f"security engineer signs off again at the new head")
+        if barred_pass:
+            return dict(state, reason=f"the security sign-off at {h} was written under the developer's or planner's "
+                                      f"session and does not count; a fresh session signs off at {h}")
+        if risky:
+            more = f" and the PR changes protected paths ({', '.join(hit[:3])})" if hit else ""
+            return dict(state, reason=f"no security sign-off at {h}: {t['key']} is a risky ticket{more}; {tail}")
+        if why_unknown:
+            return dict(state, reason=why_unknown)
         if hit:
             return dict(state, reason=f"no security sign-off at {h}: the PR changes protected paths "
                                       f"({', '.join(hit[:3])}); {tail}")
@@ -1827,7 +1869,8 @@ class Pipeline:
             except Exception:     # noqa: BLE001 — the hold stands; only the event's detail is lost
                 st = {}
             return {}, {}, [("pipeline.security_owed", f"held at {rv['head'][:7]}: {why}",
-                             {"head": rv["head"], "files": st.get("hit") or [], "unknown": bool(st.get("unknown"))})]
+                             {"head": rv["head"], "files": st.get("hit") or [], "unknown": bool(st.get("unknown")),
+                              "risky": self._is_risky(tid, t)})]
         # "–" (no checks configured) counts as ready, but the record must not call it green.
         none = bool(pr.get("ciNone"))
         work, events = {}, [("pipeline.ready_to_merge",
@@ -2644,6 +2687,10 @@ class Pipeline:
                 code = self._owed(tid, t, head=w["review"]["head"])
                 if code:
                     raise TaskError(409, f"{t['key']} cannot be approved for merge: {self.owed_text(tid, t, code)}")
+                # CC-118 c3: Jay's merge OK is never recorded for a head the security rule still holds.
+                held = self.security_owed(tid, t, w["review"]["head"])
+                if held:
+                    raise TaskError(409, held)
             add = {f"merge:{w['review']['head']}"} if gate == "merge" else {gate} - {"failure"}
             confirmed = sorted(set(w["confirmed"]) | add)
             work = {"confirmed": confirmed, "gate": None, "gate_reason": None}
@@ -2793,7 +2840,7 @@ class Pipeline:
 
         def fn(tid, t, w, at):
             return {}, {"roles": self._role(w, role, model, session, at)}, \
-                [("pipeline.role", f"{role} reported", {"role": role})]
+                [("pipeline.role", f"{role} reported", {"role": role, "session": _meta(session, "session")})]
         return self._tx(key, actor, fn)
 
     @staticmethod
