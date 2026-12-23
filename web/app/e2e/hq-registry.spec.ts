@@ -16,7 +16,7 @@ const ROLES = [
 const STATE = { enabled: true, mode: "groundwork", agents: { registered: 1, retired: 0 }, drafts: {},
   permissions: [{ id: "repo.read", ceiling: "allow" }, { id: "run.tests", ceiling: "allow" }, { id: "repo.merge", ceiling: "deny" },
     { id: "data.prod", ceiling: "deny" }, { id: "infra.dns", ceiling: "deny" }], note: "Records only." };
-const ADA = { id: "agent:ada", name: "Ada", status: "registered", createdAt: 1_795_000_000, retiredAt: null, fromDraft: null, version: 1, active: false, credentials: null };
+const ADA: Record<string, unknown> & { id: string; name: string } = { id: "agent:ada", name: "Ada", status: "registered", createdAt: 1_795_000_000, retiredAt: null, fromDraft: null, version: 1, active: false, credentials: null };
 const detail = (a = ADA) => ({ ...a, versions: [{ version: 1, config: { title: "Project Lead", template: "lead", projects: ["commandcenter"], reportsTo: "jay" },
   configSha: "x", createdAt: 1_795_000_000, createdBy: "jay", note: "registered" }], events: [{ id: 1, subject: a.id, at: 1_795_000_000, kind: "registered", actor: "jay", data: {} }] });
 const WARNINGS = { ok: true, errors: [], warnings: [{ field: "name", code: "confusable_name", message: "\"Adda\" is easy to confuse with Ada." },
@@ -26,7 +26,7 @@ const WARNINGS = { ok: true, errors: [], warnings: [{ field: "name", code: "conf
 async function serveOn(page: Page, opts: { retireFirst?: "409" } = {}) {
   const writes: string[] = [];
   const bodies: Record<string, unknown> = {};
-  let agents = [ADA];
+  let agents: (typeof ADA)[] = [ADA];
   await page.route("**/api/developer/unlock", (r) => r.fulfill({ json: { ok: true, session: SESSION, expiresIn: 7200 } }));
   await page.route(/\/api\/onboarding(\/|$)/, (route) => {
     const req = route.request();
@@ -39,6 +39,7 @@ async function serveOn(page: Page, opts: { retireFirst?: "409" } = {}) {
       case "GET /api/onboarding/roles": return json({ roles: ROLES });
       case "GET /api/onboarding/agents": return json({ agents });
       case "GET /api/onboarding/agents/agent%3Aada": return json(detail(agents[0]));
+      case "GET /api/onboarding/agents/agent%3Aadda": return json(detail(agents[1]));
       case "POST /api/onboarding/validate": return json(WARNINGS);
       case "POST /api/onboarding/drafts": return json({ id: "d-bbbbbbbbbbbb", kind: "agent", state: "open", body: {}, bodySha: "s", revision: 1,
         createdAt: 1, updatedAt: 1, closedAt: null, result: null, validation: WARNINGS });
@@ -73,7 +74,7 @@ for (const [width, height] of [[1440, 900], [390, 844]] as const) {
     await page.getByLabel("Role").selectOption("lead");
     await page.getByLabel("ID", { exact: true }).fill("adda");
     await page.getByLabel("Display name").fill("Adda");
-    await page.getByLabel("Projects").fill("commandcenter");
+    await page.getByLabel("Projects", { exact: true }).fill("commandcenter");
     await page.getByRole("button", { name: "Validate", exact: true }).click();
     const boxes = page.getByRole("checkbox");
     await expect(boxes).toHaveCount(2);
@@ -127,7 +128,7 @@ test("retire: the confirmation starts on Cancel, Escape cancels, and confirming 
   await page.getByRole("button", { name: "Retire Ada…" }).click();
   await page.getByRole("dialog").getByRole("button", { name: "Retire Ada", exact: true }).click();
   await expect(page.getByText("Ada is retired. This is final.")).toBeVisible();
-  await expect(page.locator(".reg-detail").getByText("Retired (final)")).toBeVisible();
+  await expect(page.locator(".reg-detail").locator(".hq-pill", { hasText: "Retired (final)" })).toBeVisible();
   await expect(page.locator(".reg-detail").getByRole("button")).toHaveCount(0);
   expect(s.writes).toEqual(["POST /api/onboarding/agents/agent%3Aada/retire"]);
   expect(await problems(page, watch)).toEqual([]);

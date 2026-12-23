@@ -9,7 +9,7 @@ import { app, initial } from "../src/store/app";
 import { prefs } from "../src/lib/prefs";
 import { developer } from "../src/api/developer";
 import { loadHqFrame } from "../src/components/Shell";
-import type { OnbAgent, OnbDraft, OnbRole, OnbState, OnbValidation } from "../src/api/types";
+import type { OnbAgent, OnbAgentRow, OnbDraft, OnbRole, OnbState, OnbValidation } from "../src/api/types";
 import { jsonResponse, state, tasks } from "./helpers";
 
 const STATE: OnbState = { enabled: true, mode: "groundwork", agents: { registered: 1, retired: 1 }, drafts: { open: 0 },
@@ -21,11 +21,11 @@ const ROLES: OnbRole[] = [
   { id: "backend", title: "Backend Engineer", scope: "project", seat: "developer", model: { provider: "anthropic", model: "claude-sonnet-5-5", reasoning: "medium" },
     requested: { "repo.read": "allow" }, reportsTo: "lead" },
 ];
-const AGENTS = [
-  { id: "agent:ada", name: "Ada", status: "registered", createdAt: 1_795_000_000, retiredAt: null, fromDraft: "d-aaaaaaaaaaaa", version: 1, active: false, credentials: null },
-  { id: "agent:old", name: "Olive", status: "retired", createdAt: 1_794_000_000, retiredAt: 1_794_500_000, fromDraft: null, version: 1, active: false, credentials: null },
+const AGENTS: OnbAgentRow[] = [
+  { id: "agent:ada", name: "Ada", status: "registered" as const, createdAt: 1_795_000_000, retiredAt: null, fromDraft: "d-aaaaaaaaaaaa", version: 1, active: false, credentials: null },
+  { id: "agent:old", name: "Olive", status: "retired" as const, createdAt: 1_794_000_000, retiredAt: 1_794_500_000, fromDraft: null, version: 1, active: false, credentials: null },
 ];
-const DETAIL = (i: number): OnbAgent => ({ ...AGENTS[i], status: AGENTS[i].status as "registered" | "retired",
+const DETAIL = (i: number): OnbAgent => ({ ...AGENTS[i],
   versions: [{ version: 1, config: { title: "Project Lead", template: "lead", projects: ["commandcenter"], reportsTo: "jay" }, configSha: "x",
     createdAt: 1_795_000_000, createdBy: "jay", note: "registered" }],
   events: [{ id: 7, subject: AGENTS[i].id, at: 1_795_000_000, kind: "registered", actor: "jay", data: {} }] });
@@ -58,7 +58,7 @@ async function open() { render(<Registry />); await settle(); }
 const unlock = (on: boolean) => developer.set({ active: on, expiresAt: on ? Date.now() + 3_600_000 : null, error: null });
 const pickRole = async (id = "lead") => { fireEvent.change(screen.getByLabelText("Role"), { target: { value: id } }); await settle(); };
 const type = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
-const press = async (name: string) => { fireEvent.click(screen.getByRole("button", { name })); await settle(); };
+const press = async (name: string | RegExp) => { fireEvent.click(screen.getByRole("button", { name })); await settle(); };
 
 beforeEach(() => { unlockAsked.mockClear(); window.addEventListener("cc:dev-unlock", unlockAsked); unlock(false); });
 afterEach(() => { window.removeEventListener("cc:dev-unlock", unlockAsked); cleanup(); unlock(false); vi.unstubAllGlobals(); vi.restoreAllMocks(); prefs.patch({ ui: "classic" }); });
@@ -197,7 +197,7 @@ describe("writes need Developer Unlock (a write opens the dialog and sends nothi
   it("Retire, at the button and again at the confirmation", async () => {
     const s = serve(ON({ "GET /api/onboarding/agents/agent%3Aada": DETAIL(0) }));
     await open();
-    await press("Ada agent:ada Registered Version 1");
+    await press(/^Ada agent:ada Registered Version 1$/);
     await press("Retire Ada…");
     expect(unlockAsked).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("dialog")).toBeNull();
@@ -274,7 +274,7 @@ describe("an agent's page and retiring it", () => {
   it("shows its versions and its audit trail", async () => {
     serve(ON({ "GET /api/onboarding/agents/agent%3Aada": DETAIL(0) }));
     await open();
-    await press("Ada agent:ada Registered Version 1");
+    await press(/^Ada agent:ada Registered Version 1$/);
     const d = within(document.querySelector(".reg-detail") as HTMLElement);
     expect(d.getByText("Version 1")).toBeInTheDocument();
     expect(d.getByText(/Project Lead · lead · commandcenter · reports to jay/)).toBeInTheDocument();
@@ -284,7 +284,7 @@ describe("an agent's page and retiring it", () => {
   it("a retired agent is Retired (final) in words and has no actions", async () => {
     serve(ON({ "GET /api/onboarding/agents/agent%3Aold": DETAIL(1) }));
     await open();
-    await press("Olive agent:old Retired (final) Version 1");
+    await press(/^Olive agent:old Retired \(final\) Version 1$/);
     const d = within(document.querySelector(".reg-detail") as HTMLElement);
     expect(d.getByText("Retired (final)")).toBeInTheDocument();
     expect(d.queryByRole("button")).toBeNull();
@@ -293,7 +293,7 @@ describe("an agent's page and retiring it", () => {
     unlock(true);
     const s = serve(ON({ "GET /api/onboarding/agents/agent%3Aada": DETAIL(0) }));
     await open();
-    await press("Ada agent:ada Registered Version 1");
+    await press(/^Ada agent:ada Registered Version 1$/);
     await press("Retire Ada…");
     const dlg = screen.getByRole("dialog", { name: /Retire Ada\? This is final/ });
     expect(dlg).toHaveTextContent(/never reused/);
@@ -313,7 +313,7 @@ describe("an agent's page and retiring it", () => {
     const s = serve(ON({ "GET /api/onboarding/agents/agent%3Aada": DETAIL(0),
       "POST /api/onboarding/agents/agent%3Aada/retire": { ...DETAIL(0), status: "retired", retiredAt: 1_795_100_000 } }));
     await open();
-    await press("Ada agent:ada Registered Version 1");
+    await press(/^Ada agent:ada Registered Version 1$/);
     await press("Retire Ada…");
     await press("Retire Ada");
     expect(s.writes().map((c) => `${c.method} ${c.path}`)).toEqual(["POST /api/onboarding/agents/agent%3Aada/retire"]);

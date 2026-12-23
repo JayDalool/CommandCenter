@@ -261,8 +261,8 @@ function Registered({ state, roles, rows, reload, open, setOpen }: {
       {rows.s === "on" && rows.rows.length === 0 && <p className="hq-empty">No agents yet. Add one from a role.</p>}
       {rows.s === "on" && rows.rows.length > 0 && <ul className="reg-list">{rows.rows.map((r) => <li key={r.id}>
         <button type="button" className={cx("reg-agent", open === r.id && "is-open")} aria-pressed={open === r.id} onClick={() => setOpen(open === r.id ? null : r.id)}>
-          <b>{r.name}</b><code>{r.id}</code>
-          {r.status === "retired" ? <Pill tone="idle">Retired (final)</Pill> : <Pill tone="ok">Registered</Pill>}
+          <b>{r.name}</b>{" "}<code>{r.id}</code>{" "}
+          {r.status === "retired" ? <Pill tone="idle">Retired (final)</Pill> : <Pill tone="ok">Registered</Pill>}{" "}
           <small>Version {r.version}</small></button></li>)}</ul>}
       {open && <Detail key={open} id={open} onRetired={reload} />}
     </section>
