@@ -3055,13 +3055,16 @@ class Pipeline:
                 sess = _meta(_trim(session) or (roles.get("security-engineer") or {}).get("session"), "session")
                 if not sess:
                     raise TaskError(400, "a security sign-off needs its own session: record the role step with --session")
-                # A sign-off by the seat that planned or built the change is no independent sign-off.
-                barred = {t["key"], t["key"].lower(),
-                          _trim((roles.get("implementer") or {}).get("session")),
-                          _trim((roles.get("planner") or {}).get("session"))} - {None, ""}
+                # A sign-off by a session that holds any other seat on the ticket is no independent sign-off. CC-201:
+                # this was only the planner and implementer, so the lead's or a reviewer's session could sign off.
+                # The role is self-declared, so this narrows the gate and does not authenticate it.
+                barred = {t["key"], t["key"].lower()} | {
+                    _trim((r or {}).get("session")) for name, r in roles.items() if name != "security-engineer"}
+                barred -= {None, ""}
                 if _trim(sess) in barred:
-                    raise TaskError(409, "the security engineer cannot sign off under the planner's, the developer's "
-                                         "or the ticket's own session; a fresh session must")
+                    raise TaskError(409, "the security engineer cannot sign off under the session of another seat on "
+                                         "the ticket (lead, planner, developer, reviewer) or the ticket's own; "
+                                         "a fresh session must")
             cur = self.db.execute("INSERT INTO ticket_evidence(ticket_id, at, actor, stage, kind, ref, note) VALUES (?,?,?,?,?,?,?)",
                                   (tid, at, actor, st, kind, ref, note))
             if signoff:

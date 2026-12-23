@@ -78,6 +78,18 @@ class SignOff(Base):
             self.refused(409, self.pl.evidence, k, "note", "s", "n", SEC, session=sess)
         self.assertEqual(self.counts(k), before)
 
+    def test_c2_a_session_holding_any_other_seat_cannot_sign_off(self):
+        # CC-201: the lead, the reviewers and the verifier hold seats too; a sign-off under their session is not independent.
+        k = self.building()
+        self.pl.role(k, "security-engineer", SEC, session="sec-1")
+        for role, sess in (("coordinator", "lead-1"), ("reviewer", "rev-1"), ("verifier", "ver-9"),
+                           ("user-reviewer", "usr-1"), ("tech-reviewer", "tech-1")):
+            self.pl.role(k, role, f"agent:{role}", session=sess)
+            before = self.counts(k)
+            self.refused(409, self.pl.evidence, k, "note", "s", "n", SEC, session=sess)
+            self.assertEqual(self.counts(k), before, role)
+        self.pl.evidence(k, "note", "security-signoff", "pass: ok", SEC, session="sec-fresh")  # a fresh session still signs
+
     def test_g_only_the_security_engineer_writes_its_role_and_only_that_role(self):
         k = self.building()
         before = self.counts(k)
