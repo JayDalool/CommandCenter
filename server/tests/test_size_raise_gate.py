@@ -202,6 +202,23 @@ class SizeRaiseGate(tf.Base):
             self.pl.rework(k, "fix it", LEAD)
             self.assertEqual((self.status(k), self.pl.work(k)["gate"]), ("IN_PROGRESS", "plan"))
             self.refused(409, self.pl.handoff, k, {"done": "x"}, "agent:implementer")
+        # CC-199 tech review: a block from READY_TO_MERGE resumes in IN_REVIEW (stage MERGE), and an older block
+        # with no fromStatus must still get its plan gate through the RESUME_STATUS fallback on the stage.
+        with self.subTest("READY_TO_MERGE"):
+            k = self.unsized_blocked("READY_TO_MERGE")
+            self.jay_raise(k)
+            self.assertTrue(self.pl.work(k)["blocked"]["planGate"])
+            self.assert_gate_survives(k, "IN_REVIEW")
+        with self.subTest("no fromStatus (review block, stage REVIEW)"):
+            k = self.unsized_blocked("IN_REVIEW")
+            tid = self.ts._id_of(k)
+            rec = json.loads(self.ts.db.execute("SELECT blocked FROM ticket_work WHERE ticket_id=?", (tid,)).fetchone()[0])
+            self.assertEqual(rec["stage"], "REVIEW")
+            del rec["fromStatus"]
+            self.ts.db.execute("UPDATE ticket_work SET blocked=? WHERE ticket_id=?", (json.dumps(rec), tid))
+            self.jay_raise(k)
+            self.assertTrue(self.pl.work(k)["blocked"]["planGate"])
+            self.assert_gate_survives(k, "IN_REVIEW")
 
     def test_unsized_blocked_raise_boundaries_stay_as_before(self):
         for status in ("RESEARCHING", "VERIFYING"):
