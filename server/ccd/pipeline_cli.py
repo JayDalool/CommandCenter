@@ -344,9 +344,9 @@ def build(argv):
         "user-check": lambda: {"result": a.decision or a.result, "head": a.head, "note": a.note,
                                "criteria": a.criterion or [], **meta,
                                **({"proof": _proofs(p, a)}
-                                  # CC-181: ccd ignores proof on a fail, so copying it only left files that
-                                  # blocked a later pass under the same name.
-                                  if a.proof and (a.decision or a.result) == "pass" else {})},
+                                  # CC-203 (QA report): a fail keeps its proof too (CC-181 dropped it because ccd
+                                  # ignored it then); a refused record's copies are still cleaned up, as for a pass.
+                                  if a.proof else {})},
         "close": lambda: {"note": a.note},
     }
     if a.op == "work":

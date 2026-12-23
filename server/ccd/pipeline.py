@@ -3555,14 +3555,16 @@ class Pipeline:
             raise TaskError(400, "say which session ran the user check (--session)")
         _meta(session, "session")
         marks, seen_by = self._marks(marks)
-        refs = evidence_mod.parse(proof) if result == "pass" else []
+        # CC-203 (QA report): a fail carries its proof files too; CC-181's "ccd ignores proof on a fail" left failure
+        # evidence without files. A fail needs none (refs may be empty); a pass still does.
+        refs = evidence_mod.parse(proof)
         prs = [{"ref": str(p.get("ref")), "head": str(p.get("head") or "")} for p in open_prs or ()
                if isinstance(p, dict) and p.get("ref")]
         # CC-104: the files are opened BEFORE the transaction (a slow disk must not hold the write lock) and every
         # condition they were read under is rechecked inside it. A refusal here is held until the cheaper checks in
         # fn have spoken, so their messages and order stay as they were.
         items, pre_err, pre_scope = None, None, None
-        if result == "pass":
+        if result == "pass" or refs:
             try:
                 tid0 = self.ts._id_of(key)
                 t0 = self.ts.get(key)
@@ -3651,6 +3653,15 @@ class Pipeline:
                     raise TaskError(409, f"{t['key']}'s criteria or requirements changed while ccd read the proof; "
                                          f"run the check again")
                 evidence_mod.require_views(items, ui, t["project"])
+            elif refs:
+                # CC-203: a fail's files are kept as given; a refused file refuses the record (nothing written, no
+                # round spent), and the screen-view rule is a pass rule only.
+                if pre_err is not None:
+                    raise pre_err
+                if flow_mod.scope_digest(f) != pre_scope:
+                    raise TaskError(409, f"{t['key']}'s criteria or requirements changed while ccd read the proof; "
+                                         f"run the check again")
+            if items:
                 self._proof_reuse(tid, head, items)
             check = {"result": result, "head": head, "pr": pr.get("ref"), "by": actor, "session": session, "at": at,
                      "note": note}
@@ -3659,6 +3670,11 @@ class Pipeline:
                 check["ui"] = ui
                 check["proof"] = items
                 check["observations"] = {c["id"]: seen_by[c["id"]] for c in crit}
+            elif seen_by:
+                check["observations"] = seen_by
+            if items:
+                if result != "pass":
+                    check["proof"] = items       # CC-203
                 for i in items:
                     dims = f"; {i['width']}x{i['height']}" if "width" in i else ""
                     self.db.execute("INSERT INTO ticket_evidence(ticket_id, at, actor, stage, kind, ref, note) "
@@ -3666,8 +3682,6 @@ class Pipeline:
                                     (tid, at, actor, stage_of(t["status"]), i["kind"], f"{head}/{i['ref']}",
                                      f"user check proof at {head[:7]}{' (' + i['view'] + ')' if i['view'] else ''}; "
                                      f"sha256 {i['sha256']}; {i['bytes']} bytes{dims}"))
-            elif seen_by:
-                check["observations"] = seen_by
             seat = "design-reviewer" if actor == "agent:design-reviewer" else "user-reviewer"
             work = {"roles": self._role(w, seat, model, session, at)}
             if result == "pass":

@@ -560,11 +560,12 @@ class Cli(unittest.TestCase):
         self.assertEqual((d / "other.png").read_bytes(), png_bytes(999))
         self.assertEqual(sorted(x.name for x in d.iterdir()), ["other.png", "phone.png"])
 
-    def test_a_fail_result_copies_no_proof(self):
+    def test_a_fail_result_copies_its_proof(self):
+        # CC-203 (QA report): failure evidence could not carry files; a fail keeps its proof as a pass does.
         root, src = self._setup()
         code, _ = self._run(root, src, [("desktop", "desktop.png")], "fail", [(0, {})])
         self.assertEqual(code, 0)
-        self.assertFalse(self._dir(root).exists())                                          # ccd ignores proof on fail
+        self.assertEqual((self._dir(root) / "desktop.png").read_bytes(), png_bytes(1156))
 
 
 class Sources(unittest.TestCase):
@@ -672,6 +673,20 @@ class Pass(Base):
         self.assertEqual(len(ev), 1)
         self.assertTrue(ev[0][1].startswith(HEAD + "/"))
         self.assertIn("sha256", ev[0][2])
+
+    def test_a_fail_keeps_its_proof_file_as_a_pass_does(self):
+        # CC-203 (QA report): user_check dropped proof on a fail, so failure evidence carried no files.
+        self.call(result="fail", marks=["c1=fail"])
+        uc = self.pl.work(self.k)["userCheck"]
+        self.assertEqual(uc["result"], "fail")
+        self.assertEqual(len(uc["proof"]), 1)
+        ev = self.ts.db.execute("SELECT ref, note FROM ticket_evidence").fetchall()
+        self.assertEqual(len(ev), 1)
+        self.assertTrue(ev[0][0].startswith(HEAD + "/"))
+
+    def test_a_fail_with_no_proof_still_needs_none(self):
+        self.call(result="fail", marks=["c1=fail"], proof=[])
+        self.assertNotIn("proof", self.pl.work(self.k)["userCheck"])
 
     def test_no_proof_or_unreadable_proof_is_refused_cleanly(self):
         self.refused_clean(409, "needs proof files", proof=[])
