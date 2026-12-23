@@ -23,7 +23,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import __version__, autonomy, coordid, coordinators, github, ledger, merge_policy, model, profiles, registry, sources
+from . import __version__, autonomy, basemerge, coordid, coordinators, github, ledger, merge_policy, model, profiles, registry, sources
 from . import chat as chat_mod
 from . import flow as flow_mod
 from . import chat as chat_mod
@@ -397,9 +397,15 @@ class Daemon(LeadChat, HqDaemon):
         self.auto_merge_on = cfg.get("auto_merge") is True
         if self.pipeline is not None:
             self.pipeline.auto_merge = self.auto_merge_on
+            # CC-193: the protected-path gate needs the policy profiles; a daemon given something that is not a
+            # Policy (a test's {}) has none to read, so the gate stays off there.
+            if hasattr(self.policy, "profile"):
+                self.pipeline.protected_paths = self._protected_paths
         self.gh_cli = gh_cli or sources._run
+        self.gh_raw_cli = gh_cli or sources._run_bytes   # CC-192: the base-merge diffs are read as bytes
         self.auto_merge_stop = AUTO_MERGE_STOP
         self._am_busy = False
+        self._bm_cache = {}    # CC-192: (repo, H0, H1) → the base-merge proof, errors included
         self._am_next = {}    # ticket key → time.monotonic() before which it is not looked at again
         # ticket key → (review stamp, time.monotonic() when it first had to wait): the 30-minute pending clock.
         # Memory only, on purpose: a restart merely delays the gate by up to 30 minutes, it never merges earlier.
@@ -1040,11 +1046,53 @@ class Daemon(LeadChat, HqDaemon):
         quiet = self.seq == snap_seq  # nobody logged anything while we awaited
         self._decorate(snap)
         self._diff_and_alert(snap)    # synchronous: what it logs IS this snapshot
+        await self._base_merge_facts()   # CC-192: ccd's own GitHub reads, before the poll decides what a new head drops
         self._ticket_automation()
         await self._auto_merge()
         self._workers_beat()
         snap["seq"] = self.seq if quiet else snap_seq
         self.snap = snap
+
+    BASE_MERGE_CACHE = 200      # (repo, H0, H1) results kept; commits are immutable, so a result never goes stale
+    BASE_MERGE_WAIT = 120       # seconds for one pair's gh reads (each gh call also has its own 25 s timeout)
+
+    async def _base_merge_facts(self):
+        """CC-192: for each open PR whose head differs from the head a ticket's approval or user check is bound to, work
+        out once whether the new head is only a merge of the base into the old one (basemerge.facts). The result,
+        errors and timeouts included, is cached per (repo, H0, H1) so a poll never repeats a read, and is handed to
+        the pipeline by _with_base_merge. Nothing outside ccd's own gh reads can set it."""
+        if self.tasks is None:
+            return
+        cands = self.pipeline.carry_candidates()
+        if not cands:
+            return
+        for p in self.cfg["projects"]:
+            g = self.gh.get(p["key"]) or {}
+            if g.get("error") or not isinstance(g.get("data"), dict):
+                continue
+            for pr in g["data"].get("prs") if isinstance(g["data"].get("prs"), list) else []:
+                c = cands.get(f"{p['repo']}#{pr.get('number')}".lower())
+                h1 = pr.get("headRefOid")
+                base = pr.get("baseRefName") or p.get("branch") or "main"
+                if not c or not h1 or h1 == c[1] or base != (p.get("branch") or "main"):
+                    continue
+                key = (p["repo"], c[1], h1)
+                if key in self._bm_cache:
+                    continue
+                try:
+                    fact = await asyncio.wait_for(asyncio.to_thread(basemerge.facts, self.gh_raw_cli, p["repo"], base, c[1], h1),
+                                                  self.BASE_MERGE_WAIT)
+                except (Exception, asyncio.TimeoutError):  # noqa: BLE001 - any failure is "no carry", cached below
+                    fact = basemerge.refused(c[1], h1)
+                self._bm_cache[key] = dict(fact, baseBranch=base)
+                while len(self._bm_cache) > self.BASE_MERGE_CACHE:
+                    self._bm_cache.pop(next(iter(self._bm_cache)))
+
+    def _with_base_merge(self, key, repo, pr_state):
+        """CC-192: the poll node plus the cached proof for (the head this ticket's records are bound to, this head)."""
+        h0 = self.pipeline.bound_head(key)
+        fact = self._bm_cache.get((repo, h0, pr_state.get("head"))) if h0 else None
+        return dict(pr_state, baseMerge=fact) if fact else pr_state
 
     def _decorate(self, snap):
         """Public shape: agent roles, canonical coordinators, source freshness."""
@@ -2120,7 +2168,7 @@ class Daemon(LeadChat, HqDaemon):
                            open_prs=self._open_prs(self._wrap(self.tasks.get, key)))
         elif op == "evidence":
             r = self._wrap(pl.evidence, key, body.get("kind"), body.get("ref"), body.get("note"), actor, body.get("stage"),
-                           body.get("session"))
+                           body.get("session"), head=body.get("head"), result=body.get("result"))
         elif op == "writer":
             r = self._wrap(pl.writer, key, body.get("owner"), actor, body.get("checkpoint"))
         elif op == "stale":
@@ -3991,7 +4039,8 @@ class Daemon(LeadChat, HqDaemon):
                             self._auto(k, frm, "IN_REVIEW", why)
                         if self.pipeline.participating(k):
                             # A pipeline ticket: only its recorded review, tied to this PR's head, decides.
-                            self._pipeline_result(*self.pipeline.sync_pr(k, pr_state, ordered=True))
+                            self._pipeline_result(*self.pipeline.sync_pr(
+                                k, self._with_base_merge(k, p["repo"], pr_state), ordered=True))
                         elif ready:
                             self._auto(k, ("IN_REVIEW",), "READY_TO_MERGE",
                                        f"PR #{n} approved, {'no CI checks' if ci == '–' else 'checks green'}, not draft")
@@ -4110,7 +4159,8 @@ class Daemon(LeadChat, HqDaemon):
                    else f"PR #{pr['number']} new head {sha}" if self.pipeline.review_head(owner)
                    else f"PR #{pr['number']} is open")
             self._auto(owner, ("IN_PROGRESS",), "IN_REVIEW", why)
-        self._pipeline_result(*self.pipeline.sync_pr(owner, st, ordered=True))
+        self._pipeline_result(*self.pipeline.sync_pr(
+            owner, self._with_base_merge(owner, ref.rsplit("#", 1)[0], st), ordered=True))
 
     # ---------- auto-merge (CC-025, docs/adr/0007-auto-merge-policy.md) ----------
 
@@ -4891,6 +4941,35 @@ class Daemon(LeadChat, HqDaemon):
                     project=project, ref=ticket, data={"kind": "ui_finding", "run": run, "decision": decision})
         return {"ok": True, "finding": finding, **d}
 
+    def _protected_paths(self, project):
+        """CC-193: the globs the project's policy profile says need Jay (target.self_protection.require_jay_for_paths):
+        a list, [] when the profile lists none, None when the profile is missing or the value is not a list of strings
+        (the gate then holds the PR). Read-only: the profile is the shadow engine's table, and this only adds a hold."""
+        try:
+            prof = self.policy.profile(project)
+        except Exception:      # noqa: BLE001 — an unreadable profile is "unknown", never "nothing protected"
+            return None
+        if prof is None:
+            return None
+        if not isinstance(prof, dict):
+            return None
+        target = prof.get("target")
+        if target is None:
+            return []
+        if not isinstance(target, dict):
+            return None
+        sp = target.get("self_protection")
+        if sp is None:
+            return []
+        if not isinstance(sp, dict):
+            return None
+        paths = sp.get("require_jay_for_paths")
+        if paths is None:
+            return []
+        if isinstance(paths, list) and all(isinstance(p, str) and p for p in paths):
+            return list(paths)
+        return None
+
     def _merge_hold(self, t, w):
         """Why a Ready to Merge ticket's user check does not count, with the way out, or None (CC-116: the one rule,
         flow.user_check_owed, behind merge_batch, act_merge and Slack's merge)."""
@@ -4898,7 +4977,9 @@ class Daemon(LeadChat, HqDaemon):
         code = flow_mod.user_check_owed(f, tuple(w["flow"]["route"]), head=w["review"].get("head"),
                                         ui=bool(pipeline_mod.policy(t).get("ui")))
         if not code:
-            return None
+            # CC-193: the user check counts; a protected-path PR also needs the security sign-off at this head.
+            sg = w.get("securityGate") or {}
+            return sg.get("reason") if sg.get("required") and not sg.get("signed") else None
         if not w.get("criteria"):
             way = "the lead has no criteria to pass: it replans the ticket (pipeline_cli replan) and adds one"
         else:

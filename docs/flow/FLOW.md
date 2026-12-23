@@ -34,7 +34,8 @@ a code review asking for changes sends it back to Build. Two rounds at most at e
 blocks the ticket for the lead (and Jay) to decide. For the user check and code review send-backs, round 1 is run by the lead alone: record rework (code review only; a failed user check
 already moves the ticket back), send the findings to the same developer, then a fresh user check (where the route has one) and code review on the new head; Jay hears only at ready to merge or blocked after round 2.
 
-Two rules keep an old approval from outliving what it approved (CC-116, one place: `Pipeline._settle`):
+Two rules keep an old approval from outliving what it approved (CC-116, one place: `Pipeline._settle`), and a third lets one
+unchanged-diff case through (CC-192):
 
 - **A scope edit drops the check, the approval and Jay's merge OK.** A real change of the criteria (ids or texts), the
   requirements or the size, by anyone and at any status, clears the user check, the code approval and `merge:<head>`
@@ -51,6 +52,17 @@ Two rules keep an old approval from outliving what it approved (CC-116, one plac
   merge with one `unreviewed_merge` alarm; one Jay returned to In Review by hand waits for his one move to Verifying
   (ccd never undoes a status he set), and a pinned ticket (`pin_merged` never records in Verifying) is freed by the
   same move; verify and close do not read the merge record.
+- **A base merge that changes no reviewed line keeps the check and the approval (CC-192).** Every other new PR head drops
+  the user check and the approval, as before. A head H1 keeps them only when ccd, from its own GitHub reads, proves all
+  three: (1) H1 has exactly two parents and the first is H0, the head the records are bound to; (2) the second parent
+  is in the base branch; (3) what the merge adds to H0 is exactly what the base changed (GitHub's compare of H0 against H1 equals H0 against the base, so a line moved elsewhere, or any change the base did not make, drops, and so does any change in a merge made when the base had not moved), and the PR's diff against its merge base is unchanged (GitHub's compare of the second parent
+  against H1 equals the one against H0, leaving out only `index` lines and hunk line numbers). Anything else, a gh error
+  or timeout, a diff of 300 or more files, over 5 MB, or with a binary file or a carriage return in it, drops them as before; the diffs are read as bytes and compared byte for byte, apart from file-header `index` lines and hunk line numbers. They move to H1 only **after real CI is
+  green on H1** (no checks reported is not green; a draft waits too); until then nothing is dropped and nothing
+  promotes (a Ready to Merge ticket returns to In Review, keeping both records at H0). Jay's merge OK never carries: a
+  new merge gate opens for H1. An approval that went through Verifying, one older than a scope edit, or a user check
+  owed for any reason but the head never carries. Each carry writes `pipeline.review_carried` (both heads, base, reason) to the
+  ticket and HQ Activity. A security pass at H0 counts at H1 only through that carry event (never rewritten, the latest security record wins, a fail never carries as a pass), and the check is made in the same poll.
 
 A Ready to Merge ticket that gets a `ui` label has a user check on its route and none done: Jay's merge OK, Merge ready
 and ccd's auto-merge refuse it, and the refusal names the way out: the lead's rework and a new commit, the user reviewer
@@ -269,7 +281,7 @@ alerts Jay: record each ticket by hand with `deployed`. Other projects, GYST inc
 | design-reviewer | `design-reviewer` (flow PR) | [design-reviewer](seats/design-reviewer.md) |
 | code-reviewer | `reviewer` | [code-reviewer](seats/code-reviewer.md) |
 | verifier | `verifier` | [verifier](seats/verifier.md) |
-| security-engineer | `security-engineer` (security record only, no stage; approves nothing, Jay approves merges) | [security-engineer](seats/security-engineer.md) |
+| security-engineer | `security-engineer` (security record only, no stage; approves nothing, Jay approves merges; CC-193: its `--head`-bound `--result pass` is what a protected-path PR waits for before Ready to Merge) | [security-engineer](seats/security-engineer.md) |
 
 First record yourself in your seat: `python -m ccd.pipeline_cli role KEY --role <role> --model <model>
 --session <your session>`. All commands run from `server/` on jay-server. Every write is
