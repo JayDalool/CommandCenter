@@ -1,0 +1,47 @@
+/* Agent registry (CC-205). Phone first, one column; two columns from 1000px. Tokens only, scoped to HQ like the other
+   pages. Targets are 44px and focus is drawn on every control (the frame's rule covers links and buttons only). */
+:root[data-ui="hq"] .reg-page { max-width: 1200px; }
+:root[data-ui="hq"] .reg-grid { display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr); align-items: start; }
+@media (min-width: 1000px) { :root[data-ui="hq"] .reg-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } }
+:root[data-ui="hq"] .reg-page :is(code, li, p, b, small) { overflow-wrap: anywhere; }
+
+:root[data-ui="hq"] .reg-btn { min-height: 44px; min-width: 44px; }
+:root[data-ui="hq"] .reg-btn:disabled { opacity: .55; cursor: not-allowed; }
+:root[data-ui="hq"] .reg-btn.is-danger { border-color: var(--hq-bad); color: var(--hq-bad); }
+:root[data-ui="hq"] .reg-page :is(input:not([type="checkbox"]), select) {
+  box-sizing: border-box; width: 100%; min-height: 44px; padding: 8px 10px; font: inherit; color: var(--hq-text);
+  background: var(--hq-panel-2); border: 1px solid var(--hq-line-2); border-radius: var(--hq-r-sm);
+}
+:root[data-ui="hq"] .reg-page :is(input, select, summary, button):focus-visible { outline: 2px solid var(--hq-focus); outline-offset: 2px; }
+:root[data-ui="hq"] .reg-field { display: grid; gap: 4px; }
+:root[data-ui="hq"] .reg-field label { font-weight: 600; font-size: var(--hq-fs-sm); color: var(--hq-text-strong); }
+:root[data-ui="hq"] .reg-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+:root[data-ui="hq"] .reg-steps { margin: 0; padding-left: 22px; display: grid; gap: 8px; }
+
+/* Problems and failures say "Problem:" or sit in an alert, so colour is never the only signal. */
+:root[data-ui="hq"] .reg-err { margin: 0; padding: 0; list-style: none; display: grid; gap: 2px; color: var(--hq-bad); font-size: var(--hq-fs-sm); }
+:root[data-ui="hq"] .reg-alert { margin: 0; padding: 10px 12px; border: 1px solid var(--hq-bad); border-radius: var(--hq-r-sm); color: var(--hq-text); }
+:root[data-ui="hq"] .reg-live:empty { display: none; }
+:root[data-ui="hq"] .reg-live { color: var(--hq-text-2); font-size: var(--hq-fs-sm); }
+
+:root[data-ui="hq"] .reg-warns { display: grid; gap: 4px; margin: 0; padding: 8px 12px; border: 1px solid var(--hq-warn); border-radius: var(--hq-r-sm); }
+:root[data-ui="hq"] .reg-warns legend { padding: 0 6px; font-weight: 600; }
+:root[data-ui="hq"] .reg-warns label { display: flex; gap: 10px; align-items: flex-start; min-height: 44px; padding: 6px 0; cursor: pointer; }
+:root[data-ui="hq"] .reg-warns input { flex: none; width: 24px; height: 24px; margin: 8px 0 0; }
+:root[data-ui="hq"] .reg-warns input:focus-visible { outline: 2px solid var(--hq-focus); outline-offset: 2px; }
+
+:root[data-ui="hq"] .reg-perms summary { min-height: 44px; display: flex; align-items: center; font-weight: 600; cursor: pointer; }
+:root[data-ui="hq"] .reg-perms ul { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 4px; }
+:root[data-ui="hq"] .reg-perms li { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) minmax(0, 1fr); gap: 8px; align-items: center; }
+@media (max-width: 600px) { :root[data-ui="hq"] .reg-perms li { grid-template-columns: minmax(0, 1fr); gap: 0; padding: 4px 0; } }
+
+:root[data-ui="hq"] .reg-list, :root[data-ui="hq"] .reg-rows { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+:root[data-ui="hq"] .reg-rows li { display: grid; gap: 2px; }
+:root[data-ui="hq"] .reg-agent {
+  display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; width: 100%; min-height: 44px; padding: 8px 12px; text-align: left;
+  font: inherit; color: var(--hq-text); background: var(--hq-tile); border: 1px solid var(--hq-line); border-radius: var(--hq-r-md); cursor: pointer;
+}
+:root[data-ui="hq"] .reg-agent:hover, :root[data-ui="hq"] .reg-agent.is-open { background: var(--hq-tile-on); border-color: var(--hq-line-2); }
+:root[data-ui="hq"] .reg-detail { display: grid; gap: 8px; margin-top: 10px; padding-top: 12px; border-top: 1px solid var(--hq-line); }
+:root[data-ui="hq"] .reg-detail > header { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
+:root[data-ui="hq"] .reg-detail h4, :root[data-ui="hq"] .reg-detail h5 { margin: 0; font-size: var(--hq-fs-base); color: var(--hq-text-strong); }

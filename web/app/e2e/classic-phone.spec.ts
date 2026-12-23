@@ -26,6 +26,14 @@ const fits = (page: Page) => page.evaluate(() => {
     width: main.getBoundingClientRect().width, out };
 });
 
+// CC-141: the heading must show whole, never "Ta…", and the top bar must keep every control inside the viewport.
+const heading = (page: Page) => page.evaluate(() => {
+  const t = document.querySelector<HTMLElement>(".page-title")!, top = document.querySelector<HTMLElement>(".top")!;
+  const controls = [...document.querySelectorAll<HTMLElement>(".top-right > *")].map((e) => e.getBoundingClientRect());
+  return { text: t.textContent, clipped: t.scrollWidth > t.clientWidth, top: Math.round(top.getBoundingClientRect().height),
+    controlsInside: controls.every((b) => b.left >= 0 && b.right <= innerWidth + 0.5) };
+});
+
 test.describe("390px", () => {
   test.beforeEach(async ({ page }) => { await page.setViewportSize({ width: 390, height: 844 }); });
 
@@ -125,6 +133,12 @@ test.describe("390px", () => {
     expect(f.page && f.main).toBe(true);
   });
 
+  test("CC-141: the Task Manager heading shows in full, with the top bar's controls still inside", async ({ page }) => {
+    await open(page, "tasks");
+    const h = await heading(page);
+    expect(h).toMatchObject({ text: "Task Manager", clipped: false, controlsInside: true });
+  });
+
   test("CC-136: Task Manager fits and shows full titles", async ({ page }) => {
     await open(page, "tasks");
     const table = page.locator('.tasks-list table[aria-label="Tasks"]');
@@ -196,6 +210,12 @@ test("CC-142: at 1280 the Task Manager table fits with every column and row in f
       hidden: [...list.querySelectorAll<HTMLElement>("th, td")].filter((e) => e.getBoundingClientRect().width === 0).length };
   });
   expect(m).toEqual({ sideways: false, page: false, clipped: 0, hidden: 0 });
+});
+
+test("CC-141: at 1280 the heading and the 48px top bar are as before", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await open(page, "tasks");
+  expect(await heading(page)).toMatchObject({ text: "Task Manager", clipped: false, top: 48, controlsInside: true });
 });
 
 test("CC-137: desktop Escape still closes the ticket", async ({ page }) => {

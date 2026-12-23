@@ -811,3 +811,33 @@ export interface QcCard {
   result: "open" | "pass" | "fail"; note: string; sent: boolean; closed: boolean;
 }
 export interface QcState { live: { stamp: string | null; sha: string | null }; cards: QcCard[] }
+
+// Agent registry (CC-205): the /api/onboarding records. Records only: nothing here grants, issues or starts anything.
+export type OnbGrant = "deny" | "approval" | "allow";
+export interface OnbModel { provider: string; model: string; reasoning?: string }
+/** What an agent draft holds (server onboarding.py AGENT_KEYS); the form fills the ones it shows. */
+export interface OnbAgentBody {
+  id?: string; name?: string; title?: string; template?: string; model?: OnbModel; requested?: Record<string, OnbGrant>;
+  projects?: string[]; reportsTo?: string;
+}
+export interface OnbIssue { field: string; code: string; message: string }
+export interface OnbValidation { ok: boolean; errors: OnbIssue[]; warnings: OnbIssue[] }
+export interface OnbRole {
+  id: string; title: string; scope: "project" | "company"; seat: string | null; model: OnbModel;
+  requested: Record<string, OnbGrant>; reportsTo: string;
+}
+export interface OnbState {
+  enabled: boolean; mode: string; agents: { registered: number; retired: number }; drafts: Record<string, number>;
+  permissions: { id: string; ceiling: OnbGrant }[]; note: string;
+}
+export interface OnbDraft {
+  id: string; kind: "agent" | "project"; state: "open" | "registered" | "discarded"; body: OnbAgentBody; bodySha: string;
+  revision: number; createdAt: number; updatedAt: number; closedAt: number | null; result: string | null; validation?: OnbValidation;
+}
+export interface OnbAgentRow {
+  id: string; name: string; status: "registered" | "retired"; createdAt: number; retiredAt: number | null;
+  fromDraft: string | null; version: number; active: false; credentials: null;
+}
+export interface OnbEvent { id: number; subject: string; at: number; kind: string; actor: string; data: Record<string, unknown> }
+export interface OnbVersion { version: number; config: Record<string, unknown>; configSha: string; createdAt: number; createdBy: string; note: string }
+export interface OnbAgent extends OnbAgentRow { versions: OnbVersion[]; events: OnbEvent[] }
