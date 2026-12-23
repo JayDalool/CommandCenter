@@ -316,6 +316,7 @@ class VerifyAndDeployKeepThePlanGate(tf.Base):
         self.assertEqual((self.status(k), self.pl.work(k)["gate"]), ("VERIFYING", "plan"))
         (e,) = self.flags(k)
         self.assertTrue(e["planGate"])
+        self.assertIn("plan gate", [x["trigger"] for x in self.ts.get(k)["timeline"] if x["kind"] == "pipeline.unreviewed_merge"][0])
 
     def test_6b_a_pinned_merge_with_no_approval_names_the_gate_once(self):
         k = self.approved()
@@ -328,6 +329,7 @@ class VerifyAndDeployKeepThePlanGate(tf.Base):
                 self.pl.pin_merged(k, ref, tf.HEAD, "f" * 40)
         (e,) = self.flags(k)
         self.assertTrue(e["planGate"])
+        self.assertIn("plan gate", [x["trigger"] for x in self.ts.get(k)["timeline"] if x["kind"] == "pipeline.unreviewed_merge"][0])
         self.assertEqual(self.status(k), "IN_REVIEW")
 
     def test_7_a_verify_pass_with_the_plan_gate_open_waits_then_confirm_plan_opens_the_deploy_gate(self):
