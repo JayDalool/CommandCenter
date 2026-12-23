@@ -130,6 +130,32 @@ class Hold(GateBase):
                          head=HEAD, result=bad)
         self.assertEqual(len(self.pl.work(k)["securitySignoffs"]), before)
 
+    def test_cc202_a_result_without_a_head_is_refused_and_writes_nothing(self):
+        k = self.reviewed()
+        self.pl.role(k, "security-engineer", SEC, session="sec-1")
+        before = len(self.pl.work(k)["securitySignoffs"])
+        for res in ("pass", "fail"):
+            self.refused(400, self.pl.evidence, k, "note", "security-signoff", "x", SEC, session="sec-1", result=res)
+        self.assertEqual(len(self.pl.work(k)["securitySignoffs"]), before)
+
+    def test_cc202_a_pinned_pr_in_another_repo_follows_its_own_repos_rule(self):
+        seen = []
+        self.pl.protected_paths = lambda project: (seen.append(project), PROTECTED)[1]
+        k = self.reviewed()
+        # A registered project's repo: that project's rule is read, and the reason names the repo.
+        pr = dict(self.pr(), ref="JayDalool/GauzeMate#7")
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-2", pr=pr)
+        why = self.pl.security_owed(self.ts._id_of(k), self.ts.get(k), HEAD)
+        self.assertIn("gauzemate", seen)
+        self.assertIn("JayDalool/GauzeMate: the PR changes protected paths", why)
+
+    def test_cc202_a_pinned_pr_in_an_unregistered_repo_holds_and_says_so(self):
+        k = self.reviewed()
+        pr = dict(self.pr(), ref="JayDalool/jay-dev#3")
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-2", pr=pr)
+        why = self.pl.security_owed(self.ts._id_of(k), self.ts.get(k), HEAD)
+        self.assertIn("JayDalool/jay-dev, which is no registered project's repository", why)
+
     def test_head_must_be_a_commit_sha_and_other_seats_cannot_sign_off(self):
         k = self.reviewed()
         self.pl.role(k, "security-engineer", SEC, session="sec-1")
