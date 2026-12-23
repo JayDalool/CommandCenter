@@ -259,6 +259,29 @@ class Replay(unittest.TestCase):
         res = replay.actions(replay.open_snapshot(self.db), 0, cache)
         self.assertEqual([u["pr"] for u in res["unverified"]], ["o/r#1"])
 
+    def test_a_carried_merge_is_judged_at_the_carried_head(self):
+        # CC-192: a base-merge carry moves the approval to a new head. Jay confirmed the merge for that head, so the
+        # merge of the new head is his; reading only pipeline.review would call it a head he did not confirm.
+        self.add((5000, "ccd", "pipeline.review", {"verdict": "APPROVE", "head": "a" * 40}),
+                 (5001, "ccd", "pipeline.review_carried", {"from": "a" * 40, "to": "b" * 40, "records": ["approval", "user_check"]}),
+                 (5002, "jay", "pipeline.gate_confirmed", {"gate": "merge"}),
+                 (5003, "ccd", "pipeline.merged", {"pr": "o/r#1"}))
+        res = replay.actions(replay.open_snapshot(self.db), 0, {"o/r#1": {"headRefOid": "b" * 40}})
+        self.assertEqual(res["unverified"], [])
+        res = replay.actions(replay.open_snapshot(self.db), 0, {"o/r#1": {"headRefOid": "a" * 40}})
+        self.assertEqual([u["pr"] for u in res["unverified"]], ["o/r#1"], "the old head is no longer the confirmed one")
+
+    def test_history_reads_the_carried_head_as_the_review_head(self):
+        # CC-192: the merge decision after a carry is judged against the head the approval moved to.
+        db = sqlite3.connect(self.db)
+        tid = db.execute("SELECT id FROM tickets WHERE key=?", (self.keys[0],)).fetchone()[0]
+        db.execute("INSERT INTO ticket_events (ticket_id, at, actor, kind, data) VALUES (?, 1150, 'ccd', "
+                   "'pipeline.review_carried', ?)", (tid, json.dumps({"from": HEAD, "to": "b" * 40, "records": ["approval"]})))
+        db.commit()
+        db.close()
+        merge = replay.history(replay.open_snapshot(self.db))[1]
+        self.assertEqual((merge["facts"]["review_head"], merge["facts"]["review_at_head"]), ("b" * 40, True))
+
     def test_out_inside_the_live_folder_is_refused_before_anything_is_made(self):
         home = os.path.join(self.tmp, "home")
         target = os.path.join(home, "newdir")
