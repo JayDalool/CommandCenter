@@ -2,6 +2,7 @@
 
 Screens Jay must check. Newest first. Delete a line when it's done.
 
+- [ ] CC-205 · HQ Agent registry: off shows Not enabled with your steps; no form · http://127.0.0.1:7777/#/registry
 - [ ] CC-138 · HQ Seats: a Not sized ticket shows Technical review, not skipped · http://127.0.0.1:7777/#/hq
 - [ ] CC-087 · Budgets: Recent changes names the CTO's cited message, opens the CTO conversation and shows the moved shares on desktop and phone · http://127.0.0.1:7777/#/budgets
 - [ ] CC-139 · Settings: after a key rotation the switch says it cannot be verified, On works · http://127.0.0.1:7777/#/settings?tab=profiles
