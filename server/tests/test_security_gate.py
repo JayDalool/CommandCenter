@@ -39,10 +39,11 @@ class GateBase(Base):
     def setUp(self):
         super().setUp()
         self.files, self.complete = SAFE, True
+        self.ref = "JayDalool/CommandCenter#1"
         self.pl.protected_paths = lambda project: PROTECTED if project == "commandcenter" else []
 
     def pr(self, head=HEAD):
-        return {"ref": "JayDalool/CommandCenter#1", "head": head, "ciGreen": True, "draft": False,
+        return {"ref": self.ref, "head": head, "ciGreen": True, "draft": False,
                 "files": self.files, "filesComplete": self.complete}
 
     def kinds(self, k, kind):
@@ -213,6 +214,7 @@ class Hold(GateBase):
         self.assertEqual(self.kinds(k, "pipeline.security_owed"), [])
         self.assertEqual(self.gate(k)["required"], False)
         # SamVision's profile lists no protected paths: server/ccd/x.py means nothing there.
+        self.ref = "JayDalool/SamVisionAI#1"      # CC-202: the PR must be in SamVision's own repo to follow its rule
         k2 = self.reviewed([{"path": "server/ccd/x.py", "changeType": "MODIFIED"}], project="samvision")
         self.assertEqual(self.status(k2), "READY_TO_MERGE")
         self.assertEqual(self.kinds(k2, "pipeline.security_owed"), [])
