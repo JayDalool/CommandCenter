@@ -1083,7 +1083,7 @@ class Daemon(LeadChat, HqDaemon):
                     fact = await asyncio.wait_for(asyncio.to_thread(basemerge.facts, self.gh_raw_cli, p["repo"], base, c[1], h1),
                                                   self.BASE_MERGE_WAIT)
                 except (Exception, asyncio.TimeoutError):  # noqa: BLE001 - any failure is "no carry", cached below
-                    fact = basemerge.decide(c[1], h1, None, False, None, None)
+                    fact = basemerge.refused(c[1], h1)
                 self._bm_cache[key] = dict(fact, baseBranch=base)
                 while len(self._bm_cache) > self.BASE_MERGE_CACHE:
                     self._bm_cache.pop(next(iter(self._bm_cache)))

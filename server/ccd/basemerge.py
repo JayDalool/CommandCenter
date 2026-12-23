@@ -90,6 +90,11 @@ def decide(h0, h1, parents, base_contains, added_digest, base_digest, reviewed_d
     return {"ok": True, "from": h0, "to": h1, "base": b1, "reason": "base_merge_same_diff", "diff": new_digest}
 
 
+def refused(h0, h1, reason="diff unavailable"):
+    """A no-carry result for a read that failed or timed out (the daemon caches it like any other result)."""
+    return {"ok": False, "from": h0, "to": h1, "base": None, "reason": reason, "diff": None}
+
+
 def facts(run, repo, base_branch, h0, h1):
     """Read GitHub (6 `gh api` calls at most) and decide. `run(args) -> (code, stdout, stderr)` is bounded by its own
     timeout. Any error, a diff over the cap or a malformed answer gives a refusal, never a carry."""

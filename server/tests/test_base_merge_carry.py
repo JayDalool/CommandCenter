@@ -251,7 +251,7 @@ class DaemonBase(unittest.IsolatedAsyncioTestCase):
         pr = {"number": 7, "title": "Add tests", "headRefName": "cc-7", "headRefOid": head, "baseRefName": "main",
               "statusCheckRollup": rollup, "isDraft": False, "reviewDecision": None, "files": DOCS_ONLY["files"],
               "filesComplete": True}
-        self.daemon.gh["commandcenter"] = {"data": {"prs": [pr], "merged": []},
+        self.daemon.gh["commandcenter"] = {"data": {"prs": [pr], "merged": [], "issues": [], "closed": [], "ci": []},
                                            "asOf": seen or time.time() + 1 + len(self.gh.calls) / 1000, "error": None}
 
     async def cycle(self, **kw):
@@ -403,6 +403,27 @@ else:
         await self.cycle()
         self.assertIsNone(self.pl.work(k)["review"]["verdict"])
         self.assertEqual(next(iter(self.daemon._bm_cache.values()))["reason"], "merge adds more than the base")
+
+    async def test_a_facts_error_or_timeout_is_cached_as_no_carry_and_the_board_keeps_refreshing(self):
+        # The handler used to call basemerge.decide with too few arguments: a TypeError, nothing cached, every refresh
+        # failed. An OSError from facts() and a read that outlives the wait must both end as a cached "no carry".
+        from unittest import mock
+        import time as _time
+        for name, boom in (("error", mock.Mock(side_effect=OSError("gh gone"))),
+                           ("timeout", lambda *a, **kw: _time.sleep(0.5))):
+            with self.subTest(name):
+                self.daemon._bm_cache.clear()
+                k = self.ticket()
+                self.daemon.BASE_MERGE_WAIT = 0.05
+                with mock.patch("ccd.daemon.basemerge.facts", boom):
+                    self.poll()
+                    await self.daemon._base_merge_facts()          # rederive() awaits this: it must not raise
+                    self.daemon._ticket_automation()
+                fact = next(iter(self.daemon._bm_cache.values()))
+                self.assertEqual((fact["ok"], fact["reason"]), (False, "diff unavailable"))
+                self.assertEqual(self.carried_events(), [])
+                self.assertIsNone(self.pl.work(k)["review"]["verdict"], "no carry: dropped as before")
+                self.tickets.update(k, {"status": "CANCELLED"}, "jay")
 
     async def test_a_gh_error_drops_and_is_cached_too(self):
         k = self.ticket()
