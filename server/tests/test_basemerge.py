@@ -50,7 +50,8 @@ class Digest(unittest.TestCase):
 
 class Decide(unittest.TestCase):
     def ok(self, **over):
-        a = dict(h0=H0, h1=H1, parents=[H0, B1], base_contains=True, reviewed_digest="d", new_digest="d")
+        a = dict(h0=H0, h1=H1, parents=[H0, B1], base_contains=True, added_digest="a", base_digest="a",
+                 reviewed_digest="d", new_digest="d")
         a.update(over)
         return basemerge.decide(**a)
 
@@ -63,6 +64,8 @@ class Decide(unittest.TestCase):
                           ({"parents": [B1, H0]}, "first parent is not the reviewed head"),
                           ({"base_contains": False}, "merged branch is not the base"),
                           ({"new_digest": "e"}, "PR diff changed"),
+                          ({"added_digest": "x"}, "merge adds more than the base"),
+                          ({"base_digest": None}, "diff unavailable"),
                           ({"new_digest": None}, "diff unavailable"), ({"parents": None}, "diff unavailable"),
                           ({"files": 300}, "diff too large")]:
             r = self.ok(**over)
@@ -70,23 +73,33 @@ class Decide(unittest.TestCase):
             self.assertEqual(r["reason"], why, over)
 
 
+BASE_CHANGE = "diff --git a/lib.py b/lib.py\nindex 5..6 100644\n--- a/lib.py\n+++ b/lib.py\n@@ -1 +1 @@\n-old\n+base change\n"
+
+
 class Stub:
     """The gh api calls the facts read, keyed by what they ask for."""
 
-    def __init__(self, parents=(H0, B1), status="ahead", d0=DIFF, d1=None, fail=()):
+    def __init__(self, parents=(H0, B1), status="ahead", d0=DIFF, d1=None, fail=(), added=BASE_CHANGE, basech=None):
         self.parents, self.status, self.d0, self.d1, self.fail, self.calls = list(parents), status, d0, d1 if d1 is not None else shifted(DIFF), set(fail), []
+        self.added, self.basech = added, added if basech is None else basech
 
     def __call__(self, args):
         self.calls.append(list(args))
         path = next(a for a in args if a.startswith("repos/"))
-        kind = "commit" if "/commits/" in path else "base" if path.endswith("...main") else "d0" if path.endswith(f"...{H0}") else "d1"
+        left, _, right = path.split("/compare/")[-1].partition("...") if "/compare/" in path else ("", "", "")
+        if "/commits/" in path:
+            kind = "commit"
+        elif right == "main":
+            kind = "base"
+        else:
+            kind = {(H0, H1): "added", (H0, B1): "basech", (B1, H0): "d0", (B1, H1): "d1"}[(left, right)]
         if kind in self.fail:
             return 1, "", "gh: boom"
         if kind == "commit":
             return 0, json.dumps(self.parents), ""
         if kind == "base":
             return 0, self.status + "\n", ""
-        return 0, self.d0 if kind == "d0" else self.d1, ""
+        return 0, getattr(self, kind), ""
 
 
 class Facts(unittest.TestCase):
@@ -99,7 +112,7 @@ class Facts(unittest.TestCase):
         self.assertTrue(r["ok"], r)
         self.assertEqual(r["base"], B1)
         self.assertTrue(all(c[0] == "gh" and c[1] == "api" for c in s.calls))
-        self.assertEqual(len(s.calls), 4)
+        self.assertEqual(len(s.calls), 6)
 
     def test_extra_change_hidden_in_the_merge_drops(self):
         self.assertEqual(self.run_facts(Stub(d1=DIFF + "@@ -50,1 +60,2 @@\n a\n+b\n"))["reason"], "PR diff changed")
@@ -116,7 +129,7 @@ class Facts(unittest.TestCase):
         self.assertEqual(self.run_facts(Stub(parents=(H0, B1, "e" * 40)))["reason"], "not a merge")
 
     def test_any_gh_error_fails_closed(self):
-        for kind in ("commit", "base", "d0", "d1"):
+        for kind in ("commit", "base", "added", "basech", "d0", "d1"):
             r = self.run_facts(Stub(fail=[kind]))
             self.assertFalse(r["ok"], kind)
 
@@ -195,6 +208,26 @@ class Facts(unittest.TestCase):
         for call in s.calls:
             for a in call:
                 self.assertNotRegex(a, r"(?i)(^|[?&])(w|ignore|find|renames)=?")
+
+    def test_a_merge_that_moves_a_reviewed_line_does_not_carry(self):
+        # Security review round 4: the PR adds require_admin(user) in delete_all(); a hand-built merge puts it in read().
+        # With line numbers dropped, B1...H0 and B1...H1 look the same; what the merge adds to H0 is not what the base
+        # changed, which is the primary check.
+        moved = ("diff --git a/api.py b/api.py\nindex 1..2 100644\n--- a/api.py\n+++ b/api.py\n"
+                 "@@ -40,4 +40,3 @@ def delete_all():\n a\n-    require_admin(user)\n b\n"
+                 "@@ -9,3 +8,4 @@ def read():\n a\n+    require_admin(user)\n b\n")
+        r = self.run_facts(Stub(added=moved, basech=BASE_CHANGE))
+        self.assertEqual((r["ok"], r["reason"]), (False, "merge adds more than the base"))
+
+    def test_a_merge_made_when_the_base_had_not_moved_cannot_add_anything(self):
+        # B1 is already in H0: compare H0...B1 is empty, so any change the merge makes is more than the base's.
+        r = self.run_facts(Stub(added=BASE_CHANGE, basech=""))
+        self.assertEqual(r["reason"], "merge adds more than the base")
+        self.assertTrue(self.run_facts(Stub(added="", basech=""))["ok"], "an empty merge adds nothing")
+
+    def test_the_base_changes_must_match_exactly_not_just_in_part(self):
+        self.assertFalse(self.run_facts(Stub(added=BASE_CHANGE + BASE_CHANGE.replace("lib.py", "other.py"), basech=BASE_CHANGE))["ok"])
+        self.assertFalse(self.run_facts(Stub(added=BASE_CHANGE.replace("base change", "base chang3"), basech=BASE_CHANGE))["ok"])
 
     def test_a_malformed_sha_never_reaches_gh(self):
         s = Stub()

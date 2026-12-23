@@ -55,7 +55,7 @@ unchanged-diff case through (CC-192):
 - **A base merge that changes no reviewed line keeps the check and the approval (CC-192).** Every other new PR head drops
   the user check and the approval, as before. A head H1 keeps them only when ccd, from its own GitHub reads, proves all
   three: (1) H1 has exactly two parents and the first is H0, the head the records are bound to; (2) the second parent
-  is in the base branch; (3) the PR's diff against its merge base is unchanged (GitHub's compare of the second parent
+  is in the base branch; (3) what the merge adds to H0 is exactly what the base changed (GitHub's compare of H0 against H1 equals H0 against the base, so a line moved elsewhere, or any change the base did not make, drops, and so does any change in a merge made when the base had not moved), and the PR's diff against its merge base is unchanged (GitHub's compare of the second parent
   against H1 equals the one against H0, leaving out only `index` lines and hunk line numbers). Anything else, a gh error
   or timeout, a diff of 300 or more files, over 5 MB, or with a binary file or a carriage return in it, drops them as before; the diffs are read as bytes and compared byte for byte, apart from file-header `index` lines and hunk line numbers. They move to H1 only **after real CI is
   green on H1** (no checks reported is not green; a draft waits too); until then nothing is dropped and nothing

@@ -276,6 +276,7 @@ class BaseMergeGh(FakeGh):
         self.d1 = self.DIFF0.replace("@@ -1,2 +1,3 @@", "@@ -9,2 +9,3 @@")
         self.d0 = self.DIFF0
         self.fail = False
+        self.added = self.basech = "diff --git a/lib.py b/lib.py\n--- a/lib.py\n+++ b/lib.py\n@@ -1 +1 @@\n-o\n+n\n"
 
     def __call__(self, args):
         self.calls.append(list(args))
@@ -288,7 +289,10 @@ class BaseMergeGh(FakeGh):
             return 0, json.dumps(self.parents), ""
         if path.endswith("...main"):
             return 0, self.status + "\n", ""
-        return 0, self.d0 if path.endswith(f"...{HEAD}") else self.d1, ""
+        left, _, right = path.split("/compare/")[-1].partition("...")
+        if left == HEAD:                       # what the merge adds to H0, and what the base changed: the same here
+            return 0, self.added if right == HEAD2 else self.basech, ""
+        return 0, self.d0 if right == HEAD else self.d1, ""
 
 
 class Daemon192(DaemonBase):
@@ -337,6 +341,8 @@ if "/commits/" in path:
     out.write(b'["{HEAD}", "{B1}"]')
 elif path.endswith("...main"):
     out.write(b"ahead\\n")
+elif path.split("/compare/")[-1].startswith("{HEAD}..."):
+    out.write(b"diff --git a/lib.py b/lib.py\\n--- a/lib.py\\n+++ b/lib.py\\n@@ -1 +1 @@\\n-o\\n+n\\n")
 elif path.endswith("...{HEAD}"):
     out.write({d0.encode()!r})
 else:
@@ -363,7 +369,7 @@ else:
         self.ticket()
         await self.cycle()
         n = len(self.gh.calls)
-        self.assertGreaterEqual(n, 4)
+        self.assertGreaterEqual(n, 6)
         await self.cycle()
         await self.cycle()
         self.assertEqual(len(self.gh.calls), n, "no new gh call for the same (repo, head, head)")
@@ -390,6 +396,13 @@ else:
                 await self.cycle()
                 self.assertIsNone(self.pl.work(k)["review"]["verdict"], name)
                 self.tickets.update(k, {"status": "CANCELLED"}, "jay")
+
+    async def test_a_merge_that_adds_more_than_the_base_changed_drops(self):
+        k = self.ticket()
+        self.gh.added = "diff --git a/api.py b/api.py\n--- a/api.py\n+++ b/api.py\n@@ -1 +1 @@\n-x\n+moved line\n"
+        await self.cycle()
+        self.assertIsNone(self.pl.work(k)["review"]["verdict"])
+        self.assertEqual(next(iter(self.daemon._bm_cache.values()))["reason"], "merge adds more than the base")
 
     async def test_a_gh_error_drops_and_is_cached_too(self):
         k = self.ticket()

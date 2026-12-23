@@ -53,9 +53,16 @@ def has_binary(text):
     return any(line.startswith(("Binary files ", "GIT binary patch")) for line in text.split("\n"))
 
 
-def decide(h0, h1, parents, base_contains, reviewed_digest, new_digest, files=0, binary=False, cr=False):
+def decide(h0, h1, parents, base_contains, added_digest, base_digest, reviewed_digest, new_digest, files=0,
+           binary=False, cr=False):
     """The fact the pipeline reads: {ok, from, to, base, reason, diff}. `parents` None or a digest None means the
-    read failed; a refusal always says why."""
+    read failed; a refusal always says why.
+
+    The primary check is added_digest == base_digest: what the merge adds to H0 (compare H0...H1) is exactly what the
+    base changed (compare H0...B1). A merge that moves a reviewed line to an identical-looking spot, or adds anything
+    the base did not change, fails it, and so does a merge made when the base had not moved. The PR's own diff
+    (B1...H0 against B1...H1) must be unchanged too; line numbers are dropped from every compare, so the first check
+    is the one that pins where things are (CC-192 security review, round 4)."""
     b1 = parents[1] if isinstance(parents, list) and len(parents) == 2 else None
 
     def no(why):
@@ -68,7 +75,7 @@ def decide(h0, h1, parents, base_contains, reviewed_digest, new_digest, files=0,
         return no("first parent is not the reviewed head")
     if base_contains is not True:
         return no("merged branch is not the base")
-    if reviewed_digest is None or new_digest is None:
+    if None in (added_digest, base_digest, reviewed_digest, new_digest):
         return no("diff unavailable")
     if files >= MAX_FILES:
         return no("diff too large")
@@ -76,16 +83,18 @@ def decide(h0, h1, parents, base_contains, reviewed_digest, new_digest, files=0,
         return no("binary file in the diff")
     if cr:
         return no("carriage return in the diff")
+    if added_digest != base_digest:
+        return no("merge adds more than the base")
     if reviewed_digest != new_digest:
         return no("PR diff changed")
     return {"ok": True, "from": h0, "to": h1, "base": b1, "reason": "base_merge_same_diff", "diff": new_digest}
 
 
 def facts(run, repo, base_branch, h0, h1):
-    """Read GitHub (4 `gh api` calls at most) and decide. `run(args) -> (code, stdout, stderr)` is bounded by its own
+    """Read GitHub (6 `gh api` calls at most) and decide. `run(args) -> (code, stdout, stderr)` is bounded by its own
     timeout. Any error, a diff over the cap or a malformed answer gives a refusal, never a carry."""
     if not (_SHA.fullmatch(str(h0)) and _SHA.fullmatch(str(h1)) and re.fullmatch(r"[\w.-]+/[\w.-]+", str(repo))):
-        return decide(h0, h1, None, False, None, None)
+        return decide(h0, h1, None, False, None, None, None, None)
 
     def api(path, *more):
         code, out, _err = run(["gh", "api", *more, f"repos/{repo}/{path}"])
@@ -104,20 +113,22 @@ def facts(run, repo, base_branch, h0, h1):
     except ValueError:
         parents = None
     if parents is None or len(parents) != 2 or parents[0] != h0:
-        return decide(h0, h1, parents, False, None, None)
+        return decide(h0, h1, parents, False, None, None, None, None)
     b1 = parents[1]
     status = api(f"compare/{b1}...{quote(base_branch, safe='/')}", "--jq", ".status")
     contains = status is not None and status.strip() in ("ahead", "identical")
     if not contains:
-        return decide(h0, h1, parents, False, None, None)
+        return decide(h0, h1, parents, False, None, None, None, None)
+    # The four compares: what the merge adds (H0...H1) against what the base changed (H0...B1), and the PR's own
+    # diff against the new base before and after (B1...H0, B1...H1).
     diffs = []
-    for head in (h0, h1):
-        text = api(f"compare/{b1}...{head}", "-H", "Accept: application/vnd.github.diff")
+    for left, right in ((h0, h1), (h0, b1), (b1, h0), (b1, h1)):
+        text = api(f"compare/{left}...{right}", "-H", "Accept: application/vnd.github.diff")
         diffs.append(text if text is not None and len(text) <= MAX_DIFF else None)
     if None in diffs:
-        return decide(h0, h1, parents, True, None, None)
+        return decide(h0, h1, parents, True, None, None, None, None)
     # A CR is a line break to some readers and not to others; a diff that holds one is not proven (CC-192).
-    return decide(h0, h1, parents, True, diff_digest(diffs[0]), diff_digest(diffs[1]),
-                  cr="\r" in diffs[0] or "\r" in diffs[1],
-                  files=max(diff_files(diffs[0]), diff_files(diffs[1])),
-                  binary=has_binary(diffs[0]) or has_binary(diffs[1]))
+    d = [diff_digest(x) for x in diffs]
+    return decide(h0, h1, parents, True, d[0], d[1], d[2], d[3],
+                  cr=any("\r" in x for x in diffs), files=max(diff_files(x) for x in diffs),
+                  binary=any(has_binary(x) for x in diffs))
