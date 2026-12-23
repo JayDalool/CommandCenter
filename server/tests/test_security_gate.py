@@ -1,0 +1,364 @@
+"""CC-193: a PR that changes a protected path is held at In Review until the security engineer records a pass for the
+PR's current head. The one rule is Pipeline.security_owed; _ready, the poll's late gate, work() and the merge presses
+(Daemon._merge_hold) all ask it."""
+import asyncio
+import json
+import unittest
+
+from ccd import flow, hq, pipeline_cli, records
+from ccd.daemon import ActionError, Daemon
+from ccd.pipeline import Pipeline
+from ccd.store import Store
+from ccd.tasks import TaskStore
+
+from .helpers import cfg
+from .test_flow import HEAD, HEAD2, PROJECTS, Base
+
+SEC = "agent:security-engineer"
+PROTECTED = ["server/ccd/**", "scripts/**", "launcher/**", ".github/**", "policy/**", "web/app/src/**", ".claude/**",
+             "AGENTS.md", "CLAUDE.md"]
+SAFE = [{"path": "server/tests/test_x.py", "changeType": "MODIFIED"}, {"path": "docs/x.md", "changeType": "ADDED"}]
+HIT = [{"path": "server/ccd/pipeline.py", "changeType": "MODIFIED"}]
+
+
+def h7(h):
+    return h[:7]
+
+
+def owed_text(h, paths="server/ccd/pipeline.py"):
+    return (f"no security sign-off at {h7(h)}: the PR changes protected paths ({paths}); "
+            f"the security engineer records a pass with --head {h7(h)}")
+
+
+def unread_text(h):
+    return (f"no security sign-off at {h7(h)}: ccd has not read the PR's complete changed-file list, so protected "
+            f"paths cannot be ruled out; the security engineer records a pass with --head {h7(h)}")
+
+
+class GateBase(Base):
+    def setUp(self):
+        super().setUp()
+        self.files, self.complete = SAFE, True
+        self.pl.protected_paths = lambda project: PROTECTED if project == "commandcenter" else []
+
+    def pr(self, head=HEAD):
+        return {"ref": "JayDalool/CommandCenter#1", "head": head, "ciGreen": True, "draft": False,
+                "files": self.files, "filesComplete": self.complete}
+
+    def kinds(self, k, kind):
+        return [e for e in self.ts.get(k)["timeline"] if e.get("kind") == kind]
+
+    def reviewed(self, files=HIT, complete=True, project="commandcenter", head=HEAD):
+        """An approved CC ticket at `head`: user check passed, APPROVE recorded, sitting wherever the rule puts it."""
+        k = self.approved(project=project)
+        self.in_review(k)
+        # The user check is not what is under test and needs a readable file list; the rule's read is the review's.
+        self.files, self.complete = SAFE, True
+        self.passed(k, head)
+        self.files, self.complete = files, complete
+        self.pl.review(k, "APPROVE", head, "agent:reviewer", session="cr-1", pr=self.pr(head))
+        return k
+
+    def sign(self, k, head=HEAD, result="pass", note=None, session="sec-1"):
+        self.pl.role(k, "security-engineer", SEC, session=session)
+        return self.pl.evidence(k, "note", "security-signoff", note or f"{result}: scope, findings", SEC,
+                                session=session, head=head, result=result)
+
+    def poll(self, k, head=HEAD):
+        return self.pl.sync_pr(k, self.pr(head))
+
+    def gate(self, k):
+        return self.pl.work(k)["securityGate"]
+
+
+class Hold(GateBase):
+    def test_c1_unsigned_protected_pr_stays_in_review_with_one_event(self):
+        k = self.reviewed()
+        self.assertEqual(self.status(k), "IN_REVIEW")
+        self.assertEqual(self.kinds(k, "pipeline.ready_to_merge"), [])
+        ev = self.kinds(k, "pipeline.security_owed")
+        self.assertEqual(len(ev), 1)
+        self.assertIn(h7(HEAD), ev[0]["trigger"])
+        self.assertTrue(ev[0]["trigger"].startswith(f"held at {h7(HEAD)}: "))
+        self.poll(k)
+        self.poll(k)
+        self.assertEqual((self.status(k), len(self.kinds(k, "pipeline.security_owed"))), ("IN_REVIEW", 1))
+
+    def test_c1_a_pass_at_the_head_promotes_on_the_next_poll(self):
+        k = self.reviewed()
+        self.sign(k)
+        self.assertEqual(self.status(k), "IN_REVIEW")      # the seat's evidence never moves the status (CC-167)
+        self.poll(k)
+        self.assertEqual(self.status(k), "READY_TO_MERGE")
+        self.assertEqual(len(self.kinds(k, "pipeline.ready_to_merge")), 1)
+
+    def test_c1_latest_sign_off_wins_and_fail_holds_with_reason_d(self):
+        k = self.reviewed()
+        self.sign(k, result="pass")
+        self.sign(k, result="fail")
+        self.poll(k)
+        self.assertEqual(self.status(k), "IN_REVIEW")
+        self.assertEqual(self.gate(k)["reason"],
+                         f"the security sign-off at {h7(HEAD)} is a fail: the developer fixes it and the security "
+                         f"engineer signs off again at the new head")
+        self.sign(k, result="pass")
+        self.poll(k)
+        self.assertEqual(self.status(k), "READY_TO_MERGE")
+
+    def test_c1_a_sign_off_without_a_head_never_counts(self):
+        k = self.reviewed()
+        self.pl.role(k, "security-engineer", SEC, session="sec-1")
+        self.pl.evidence(k, "note", "security-signoff", "pass: ok", SEC, session="sec-1")
+        self.poll(k)
+        self.assertEqual(self.status(k), "IN_REVIEW")
+        self.assertEqual(self.gate(k)["reason"], owed_text(HEAD))
+
+    def test_result_comes_from_the_explicit_result_not_the_note(self):
+        k = self.reviewed()
+        self.pl.role(k, "security-engineer", SEC, session="sec-1")
+        # The seat template reads "pass|fail: ..."; a regex on the note would call this a pass.
+        self.pl.evidence(k, "note", "security-signoff", "pass|fail: scope, findings", SEC, session="sec-1",
+                         head=HEAD, result="fail")
+        self.poll(k)
+        self.assertEqual(self.status(k), "IN_REVIEW")
+        s = self.pl.work(k)["securitySignoffs"][-1]
+        self.assertEqual((s["head"], s["result"]), (HEAD, "fail"))
+        # A head-bound sign-off without a result, or with another word, is refused and nothing is written.
+        before = len(self.pl.work(k)["securitySignoffs"])
+        for bad in (None, "", "ok", "PASS "):
+            self.refused(400, self.pl.evidence, k, "note", "security-signoff", "pass", SEC, session="sec-1",
+                         head=HEAD, result=bad)
+        self.assertEqual(len(self.pl.work(k)["securitySignoffs"]), before)
+
+    def test_head_must_be_a_commit_sha_and_other_seats_cannot_sign_off(self):
+        k = self.reviewed()
+        self.pl.role(k, "security-engineer", SEC, session="sec-1")
+        for bad in ("abc", "x" * 40, HEAD[:39]):
+            self.refused(400, self.pl.evidence, k, "note", "security-signoff", "pass", SEC, session="sec-1",
+                         head=bad, result="pass")
+        for actor in ("agent:reviewer", "agent:coordinator", "agent:verifier"):
+            self.pl.evidence(k, "note", "security-signoff", "pass", actor, head=HEAD, result="pass")
+        self.poll(k)
+        self.assertEqual(self.status(k), "IN_REVIEW")
+        self.assertEqual(self.pl.work(k)["securitySignoffs"], [])
+
+    def test_fail_closed_cases_each_hold(self):
+        def f(path, change="MODIFIED"):
+            return {"path": path, "changeType": change}
+        cases = {
+            "empty list": ([], True, unread_text(HEAD)),
+            "list cut short": (SAFE, False, unread_text(HEAD)),
+            "100 files": ([f(f"docs/{i}.md") for i in range(100)], True, unread_text(HEAD)),
+            "renamed": (SAFE + [f("docs/y.md", "RENAMED")], True, unread_text(HEAD)),
+            "copied": (SAFE + [f("docs/y.md", "COPIED")], True, unread_text(HEAD)),
+            "deleted": (SAFE + [f("docs/y.md", "DELETED")], True, unread_text(HEAD)),
+            "no change type": (SAFE + [{"path": "docs/y.md"}], True, unread_text(HEAD)),
+            "plain string path": (SAFE + ["docs/y.md"], True, unread_text(HEAD)),
+            "unsafe path": (SAFE + [f("docs/../x.md")], True, unread_text(HEAD)),
+            "upper-case folder": ([f("Server/CCD/x.py")], True, owed_text(HEAD, "Server/CCD/x.py")),
+            "lower-case file": ([f("agents.md")], True, owed_text(HEAD, "agents.md")),
+        }
+        for name, (files, complete, reason) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                k = self.reviewed(files, complete)
+                self.assertEqual(self.status(k), "IN_REVIEW")
+                self.assertEqual(len(self.kinds(k, "pipeline.security_owed")), 1)
+                self.assertEqual(self.gate(k)["reason"], reason)
+                self.assertEqual(self.gate(k)["required"], True)
+
+    def test_a_protected_paths_reader_that_raises_or_answers_unknown_holds(self):
+        def boom(project):
+            raise RuntimeError("policy broke")
+        for name, reader in (("raises", boom), ("unknown", lambda project: None)):
+            with self.subTest(name):
+                self.setUp()
+                self.pl.protected_paths = reader
+                k = self.reviewed(SAFE)
+                self.assertEqual(self.status(k), "IN_REVIEW")
+                g = self.gate(k)             # work() must never raise: it feeds every board read
+                self.assertEqual((g["required"], g["signed"]), (True, False))
+                self.assertIn("policy profile is missing or invalid", g["reason"])
+                self.assertIn(f"--head {h7(HEAD)}", g["reason"])
+
+    def test_non_protected_prs_are_unaffected(self):
+        k = self.reviewed(SAFE)
+        self.assertEqual(self.status(k), "READY_TO_MERGE")
+        self.assertEqual(self.kinds(k, "pipeline.security_owed"), [])
+        self.assertEqual(self.gate(k)["required"], False)
+        # SamVision's profile lists no protected paths: server/ccd/x.py means nothing there.
+        k2 = self.reviewed([{"path": "server/ccd/x.py", "changeType": "MODIFIED"}], project="samvision")
+        self.assertEqual(self.status(k2), "READY_TO_MERGE")
+        self.assertEqual(self.kinds(k2, "pipeline.security_owed"), [])
+
+    def test_a_bare_pipeline_has_no_gate(self):
+        self.pl.protected_paths = None
+        k = self.reviewed()
+        self.assertEqual(self.status(k), "READY_TO_MERGE")
+        self.assertIsNone(self.gate(k)["reason"])
+
+    def test_c2_a_pass_at_an_older_head_does_not_count_for_a_newer_one(self):
+        k = self.reviewed()
+        self.sign(k, HEAD)
+        self.poll(k)
+        self.assertEqual(self.status(k), "READY_TO_MERGE")
+        self.poll(k, HEAD2)                            # a new commit: the approval and the user check go
+        self.assertEqual(self.status(k), "IN_REVIEW")
+        self.passed(k, HEAD2)
+        self.pl.review(k, "APPROVE", HEAD2, "agent:reviewer", session="cr-2", pr=self.pr(HEAD2))
+        self.assertEqual(self.status(k), "IN_REVIEW")
+        self.assertEqual(self.gate(k)["reason"], owed_text(HEAD2))
+        ev = self.kinds(k, "pipeline.security_owed")
+        self.assertIn(h7(HEAD2), ev[-1]["trigger"])
+        self.sign(k, HEAD2)
+        self.poll(k, HEAD2)
+        self.assertEqual(self.status(k), "READY_TO_MERGE")
+        tid = self.ts._id_of(k)
+        self.assertEqual(self.pl._signoff_heads(tid, HEAD2), {HEAD2})
+
+    def test_c3_the_board_shows_the_reason(self):
+        k = self.reviewed()
+        w = self.pl.work(k)
+        self.assertEqual(w["securityGate"], {"required": True, "head": HEAD, "signed": False, "reason": owed_text(HEAD)})
+        rows = [h for h in w["handoffs"] if h["note"] == flow.NOTES["security_owed"]]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["stage"], rows[0]["kind"], rows[0]["from"], rows[0]["to"]),
+                         ("codeReview", "blocked", "codeReviewer", None))
+        self.assertEqual(flow.NOTES["security_owed"],
+                         "Approved; held for a security sign-off at this head (protected paths changed)")
+        self.assertEqual(w["status"], "IN_REVIEW")
+        self.assertEqual(hq.PIPELINE_HIGHLIGHTS["pipeline.security_owed"], "waiting for a security sign-off")
+        self.assertEqual(records._SECTION["pipeline.security_owed"], "Review")
+        self.sign(k)
+        self.assertTrue(self.gate(k)["signed"])
+        self.assertIsNone(self.gate(k)["reason"])
+
+    def test_a_ticket_with_no_review_head_has_no_gate(self):
+        k = self.approved(project="commandcenter")
+        self.assertIsNone(self.pl.work(k)["securityGate"])
+
+
+class Legacy(GateBase):
+    """A row that was Ready before the gate existed stays Ready (answer 291); only the merge presses refuse it."""
+
+    def legacy_ready(self):
+        self.pl.protected_paths = None
+        k = self.reviewed(HIT)
+        self.assertEqual(self.status(k), "READY_TO_MERGE")
+        self.pl.protected_paths = lambda project: PROTECTED
+        return k
+
+    def test_first_poll_stores_the_read_and_keeps_the_row_ready_without_a_gate(self):
+        k = self.legacy_ready()
+        self.pl.sync_pr(k, self.pr())
+        w = self.pl.work(k)
+        self.assertEqual(self.status(k), "READY_TO_MERGE")
+        self.assertEqual(w["securityGate"]["reason"], owed_text(HEAD))
+        self.assertEqual(self.kinds(k, "pipeline.security_owed"), [])      # nothing demoted, nothing announced
+
+    def test_the_late_gate_is_not_opened_for_an_unsigned_row(self):
+        k = self.legacy_ready()
+        self.ts.db.execute("UPDATE ticket_work SET gate=NULL, gate_reason=NULL WHERE ticket_id=?", (self.ts._id_of(k),))
+        self.pl.sync_pr(k, self.pr())
+        self.assertIsNone(self.pl.work(k)["gate"])
+        self.sign(k)
+        self.pl.sync_pr(k, self.pr())
+        self.assertEqual(self.status(k), "READY_TO_MERGE")
+        self.assertEqual(self.pl.work(k)["securityGate"]["signed"], True)
+        self.assertEqual(self.pl.work(k)["gate"], "merge")      # the gate opens once the pass is on record
+
+
+class Merge(GateBase):
+    """The merge presses read the same rule: merge_batch, act_merge and Slack's merge refuse an unsigned Ready row."""
+
+    def setUp(self):
+        super().setUp()
+        self.store = Store(":memory:")
+        self.addCleanup(self.store.close)
+        self.d = Daemon(cfg(), self.store, None, tasks=self.ts)
+        self.addCleanup(self.ts.close)
+        self.d.pipeline = self.pl                     # the same ticket store and evidence folder
+        self.pl.protected_paths = self.d._protected_paths
+        self.d._open_prs = lambda t: [self.pr()]
+
+    def ready_unsigned(self):
+        self.pl.protected_paths = None
+        k = self.reviewed(HIT)
+        self.pl.protected_paths = self.d._protected_paths
+        self.assertEqual(self.status(k), "READY_TO_MERGE")
+        self.pl.sync_pr(k, self.pr())               # stores the read, as the first poll after the upgrade does
+        return k
+
+    def test_merge_batch_skips_the_row_with_the_exact_sentence(self):
+        k = self.ready_unsigned()
+        ready, skipped = self.d.merge_batch("commandcenter")
+        self.assertEqual([r["key"] for r in ready], [])
+        self.assertEqual(skipped, [{"key": k, "reason": owed_text(HEAD)}])
+        self.sign(k)
+        ready, skipped = self.d.merge_batch("commandcenter")
+        self.assertEqual(([r["key"] for r in ready], skipped), ([k], []))
+
+    def test_act_merge_and_slack_merge_refuse_it(self):
+        k = self.ready_unsigned()
+        for call in (lambda: self.d.act_merge("commandcenter", [{"key": k, "head": HEAD}], developer=True),
+                     # slack_merge is _reply_ticket plus exactly this call (Slack replies need a notifier here).
+                     lambda: self.d.act_merge("commandcenter", [{"key": k, "head": HEAD}], via="slack")):
+            with self.assertRaises(ActionError) as e:
+                asyncio.run(call())
+            self.assertEqual(e.exception.status, 409)
+            self.assertIn(owed_text(HEAD), str(e.exception.message))
+        self.assertNotIn(f"merge:{HEAD}", self.pl.work(k)["confirmed"])
+
+    def test_a_reader_that_raises_refuses_with_a_reason(self):
+        k = self.ready_unsigned()
+
+        def boom(project):
+            raise RuntimeError("x")
+        self.pl.protected_paths = boom
+        _ready, skipped = self.d.merge_batch("commandcenter")
+        self.assertEqual([s["key"] for s in skipped], [k])
+        self.assertIn("policy profile is missing or invalid", skipped[0]["reason"])
+
+
+class Wiring(unittest.TestCase):
+    def test_the_daemon_reads_the_profiles_protected_list(self):
+        d = Daemon(cfg(), Store(":memory:"), None, tasks=TaskStore(":memory:", PROJECTS))
+        self.addCleanup(d.store.close)
+        got = d.pipeline.protected_paths("commandcenter")
+        self.assertIn("server/ccd/**", got)
+        self.assertEqual(got, d.policy.profile("commandcenter")["target"]["self_protection"]["require_jay_for_paths"])
+        self.assertEqual(d.pipeline.protected_paths("samvision"), [])
+
+    def test_a_missing_invalid_or_odd_value_is_unknown(self):
+        class P:
+            def __init__(self, prof):
+                self.prof = prof
+
+            def profile(self, key):
+                return self.prof
+        for prof in (None, {"target": {"self_protection": {"require_jay_for_paths": "server/ccd/**"}}},
+                     {"target": {"self_protection": {"require_jay_for_paths": ["ok", 3]}}},
+                     {"target": "x"}, {"target": {"self_protection": []}}):
+            with self.subTest(prof=prof):
+                d = Daemon(cfg(), Store(":memory:"), None, tasks=TaskStore(":memory:", PROJECTS), policy=P(prof))
+                self.addCleanup(d.store.close)
+                self.assertIsNone(d.pipeline.protected_paths("commandcenter"))
+        # A profile with no self_protection at all lists nothing: unaffected.
+        d = Daemon(cfg(), Store(":memory:"), None, tasks=TaskStore(":memory:", PROJECTS), policy=P({"target": {}}))
+        self.addCleanup(d.store.close)
+        self.assertEqual(d.pipeline.protected_paths("samvision"), [])
+
+    def test_the_cli_sends_head_and_result_and_the_route_table_is_unchanged(self):
+        _m, _p, body, _a = pipeline_cli.build(["evidence", "CC-9", "--role", "security-engineer", "--kind", "note",
+                                               "--ref", "security-signoff", "--note", "scope", "--session", "sec-1",
+                                               "--head", HEAD, "--result", "pass"])
+        self.assertEqual((body["head"], body["result"]), (HEAD, "pass"))
+        _m, _p, body, _a = pipeline_cli.build(["evidence", "CC-9", "--role", "verifier", "--kind", "screenshot",
+                                               "--ref", "a.png"])
+        self.assertNotIn("head", body)
+        self.assertNotIn("result", body)
+        json.dumps(body)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -16,10 +16,10 @@ the planner's, the developer's or the ticket's own.
 ## Commands
 
     python -m ccd.pipeline_cli role KEY --role security-engineer --session <you>
-    python -m ccd.pipeline_cli evidence KEY --role security-engineer --kind note --ref security-signoff --note "pass|fail: scope, findings" --session <you>
+    python -m ccd.pipeline_cli evidence KEY --role security-engineer --kind note --ref security-signoff --note "scope, findings" --session <you> --head <the PR head sha> --result pass|fail
     python -m ccd.pipeline_cli finding KEY --role security-engineer --scope in --category auth --summary "..."
 
 ## You may never
 
 Move a stage, give a verdict, link a PR, merge, edit a ticket, ask Jay or write another seat's role. ccd refuses each (403).
-The sign-off gates nothing: the lead and Jay read it.
+CC-193: for a PR that changes a protected path (server/ccd/**, scripts/**, .github/**, policy/**, AGENTS.md and the rest of the project's list) your `--result pass` at the PR's exact `--head` is what lets the row reach Ready to Merge; the result is the `--result` word, never the note. A pass at an older head does not count: any new commit, a merge of main included, needs a fresh sign-off at the new head. The board names the head it waits for.
