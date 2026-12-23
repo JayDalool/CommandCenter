@@ -451,3 +451,19 @@ class SecurityCarry(SecBase):
         self.assertEqual(len(self.carried(k)), 1)
         self.sign(k, SHEAD)                              # a late pass for the head the carry already left
         self.assertFalse(self.gate(k)["signed"])
+
+    def test_a_fail_at_the_old_head_after_the_carry_still_holds(self):
+        # Security review: a fail recorded after the carry event must not be skipped, or the earlier pass still counts.
+        k = self.signed_ready()
+        self.go(k, fact(SHEAD, SHEAD2))
+        self.assertTrue(self.gate(k)["signed"])
+        self.sign(k, SHEAD, result="fail")
+        self.assertFalse(self.gate(k)["signed"])
+        self.assertIn("fail", self.owed(k, SHEAD2))
+
+    def test_a_carry_event_from_another_actor_widens_nothing(self):
+        k = self.signed_ready()
+        self.ts._audit(self.ts._id_of(k), "agent:developer", "pipeline.review_carried", data={
+            "from": SHEAD, "to": SHEAD2, "records": ["approval"]})
+        self.assertIsNotNone(self.owed(k, SHEAD2), "a forged carry does not bring the old pass over")
+        self.assertEqual(self.pl._signoff_heads(self.ts._id_of(k), SHEAD2), {SHEAD2})

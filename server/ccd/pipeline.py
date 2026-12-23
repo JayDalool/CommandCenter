@@ -749,14 +749,17 @@ class Pipeline:
         """{head: newest event id that still counts, or None} for the heads whose security sign-offs count for `head`.
         CC-193: the head itself. CC-192: a pass at H0 counts at H1 only through a pipeline.review_carried event
         (from H0, to H1, written by the proven base-merge carry); the sign-off record itself is never rewritten. Only
-        a sign-off recorded before that carry counts, and the latest sign-off on the heads still wins, so a fail never
+        a pass recorded before that carry counts (a fail counts whenever it was recorded), and the latest sign-off on the heads still wins, so a fail never
         carries as a pass. The carry being made in this very poll is not an event yet (the transaction writes it after
         the step), so `_carrying` stands for it and _ready sees the carry in the same poll."""
         heads = {head: None}
         if self._carrying and self._carrying[0] == tid and self._carrying[2] == head:
             heads[self._carrying[1]] = None
+        # Only ccd's own poll writes a carry; an event from any other actor (the evidence and event routes take
+        # caller text) must not widen what counts (CC-192 security review).
         for eid, data in self.db.execute("SELECT id, data FROM ticket_events WHERE ticket_id=? AND "
-                                         "kind='pipeline.review_carried' ORDER BY id DESC", (tid,)):
+                                         "kind='pipeline.review_carried' AND actor='system:automation' "
+                                         "ORDER BY id DESC", (tid,)):
             try:
                 d = json.loads(data or "{}")
             except ValueError:
@@ -828,7 +831,8 @@ class Pipeline:
             except ValueError:
                 continue
             if isinstance(d, dict) and d.get("seat") == "security-engineer" and d.get("head") in heads \
-                    and (heads[d["head"]] is None or eid < heads[d["head"]]) and d.get("result") in ("pass", "fail"):
+                    and d.get("result") in ("pass", "fail") \
+                    and (d["result"] == "fail" or heads[d["head"]] is None or eid < heads[d["head"]]):
                 last = d["result"]          # the latest sign-off wins: a fail after a pass holds
         if last == "pass":
             return dict(state, signed=True)
