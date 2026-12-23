@@ -10,6 +10,7 @@ import unittest
 from ccd import ask_hook, daemon as daemon_mod, notify
 from ccd import chat as chat_mod
 
+from .helpers import wait_sync
 from .test_api import ApiBase, JSON
 from .test_notify import FakeSlack
 
@@ -91,6 +92,14 @@ class Endpoint(ApiBase):
         self.daemon.chat.close()
         shutil.rmtree(self.base)
 
+    def add_session(self, pane_id, cwd, name):
+        """CC-200: wait until the daemon's own pane list holds the new agent, then settle. settle() alone only waits
+        for some re-derive, and one can finish before herdr_loop's next resync (reconcile_seconds=0.4 in tests) has read
+        the pane in, so the ask hook saw no session and answered {routed: None} with no 'error' key."""
+        self.fake.add_agent(pane_id, cwd, name=name)
+        wait_sync(lambda: any(p.get("pane_id") == pane_id for p in self.daemon.panes), what=f"{pane_id} in panes")
+        self.settle()
+
     def ask(self, session, questions=ASK):
         r = self.post("/api/hooks/ask", {"sessionId": session, "questions": questions})
         self.assertEqual(r.status_code, 200, r.text)
@@ -98,8 +107,7 @@ class Endpoint(ApiBase):
 
     def test_a_task_sessions_questions_become_the_tickets(self):
         t, _ = self.tickets.create("samvision", "Reports")
-        self.fake.add_agent("wE:p9", "/srv/server/apps/samvisionai", name=t["key"].lower())
-        self.settle()
+        self.add_session("wE:p9", "/srv/server/apps/samvisionai", name=t["key"].lower())
         r = self.ask("s-wE:p9")
         self.assertEqual((r["routed"], r["key"]), ("ticket", t["key"]))
         self.assertIn("End your turn now and wait", r["say"])
@@ -123,8 +131,7 @@ class Endpoint(ApiBase):
         root = os.path.join(self.base, "home")
         os.makedirs(root)
         self.daemon.cfg["chat_cto_root"] = root
-        self.fake.add_agent("wL:p1", root, name="cto")
-        self.settle()
+        self.add_session("wL:p1", root, name="cto")
         self.fake.tails["wL:p1"] = "done\n" + "─" * 20 + " cto ─\n❯ \n" + "─" * 30
         r = self.ask("s-wL:p1")
         self.assertEqual((r["routed"], r["conversation"]), ("lead", "cto"))
@@ -136,8 +143,7 @@ class Endpoint(ApiBase):
     def test_jays_question_back_reaches_the_task_session_and_its_reply_is_recorded(self):
         t, _ = self.tickets.create("samvision", "Reports")
         k = t["key"]
-        self.fake.add_agent("wE:p9", "/srv/server/apps/samvisionai", name=k.lower())
-        self.settle()
+        self.add_session("wE:p9", "/srv/server/apps/samvisionai", name=k.lower())
         r = self.client.portal.call(lambda: self.daemon.slack_ask_back(k, "Why not both?"))
         self.assertTrue(r["delivered"], r)
         sent = [p for m, p in self.fake.calls if m == "agent.prompt"]
@@ -167,14 +173,12 @@ class Endpoint(ApiBase):
 
     def test_any_other_session_keeps_claudes_own_prompt(self):
         self.assertEqual(self.ask("not-a-session")["routed"], None)
-        self.fake.add_agent("wE:p8", "/tmp", name="scratch")                          # a Claude that is no ticket's
-        self.settle()
+        self.add_session("wE:p8", "/tmp", name="scratch")
         self.assertEqual(self.ask("s-wE:p8")["routed"], None)
         self.assertEqual(self.ask("s-wE:p8", questions=[{"question": ""}])["routed"], None)
         t, _ = self.tickets.create("samvision", "Closed one")
         self.tickets.update(t["key"], {"status": "CANCELLED"}, "jay")
-        self.fake.add_agent("wE:p7", "/tmp", name=t["key"].lower())
-        self.settle()
+        self.add_session("wE:p7", "/tmp", name=t["key"].lower())
         r = self.ask("s-wE:p7")                                                       # a closed ticket takes none
         self.assertEqual(r["routed"], None)
         self.assertIn("open ticket", r["error"])
