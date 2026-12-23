@@ -509,6 +509,41 @@ def clean_criteria(raw, old=(), at=None, by=None, floor=0):
     return out
 
 
+def _protected_read(pr):
+    """CC-193: what ccd read of one PR's changed files, kept for the protected-path rule: {head, ref, paths, unknown,
+    unread}. `unknown` is True unless the list is complete (under gh's 100-file cap) and every file is plainly added or
+    modified at a safe path: a rename, copy or delete shows only one of its two paths, and a missing change type says
+    nothing, so each counts as possibly protected."""
+    pr = pr or {}
+    head = pr.get("head")
+    if not head:
+        return None
+    rec = {"head": head, "ref": pr.get("ref"), "paths": [], "unknown": False}
+    files = pr.get("files")
+    if not isinstance(files, list) or not files or pr.get("filesComplete") is not True or len(files) >= 100:
+        return dict(rec, unknown=True, unread=True)
+    from . import merge_policy      # here: merge_policy imports pipeline
+    for x in files:
+        path, change = (x.get("path"), x.get("changeType")) if isinstance(x, dict) else (x, None)
+        if not merge_policy.safe_path(path):
+            rec["unknown"] = True
+            continue
+        rec["paths"].append(path)
+        if change not in merge_policy.GOOD_CHANGES:
+            rec["unknown"] = True
+    return rec
+
+
+def _protected_hits(paths, patterns):
+    """The paths a protected glob matches. As the engine (autonomy._matches): a pattern with "/" is anchored at the
+    root, one without matches the name at any depth; CC-193 adds case-insensitivity, so Server/CCD/x.py and agents.md
+    cannot slip past on a case-insensitive checkout."""
+    from . import merge_policy      # here: merge_policy imports pipeline
+    rx = [re.compile((r"^" if "/" in p else r"^(?:.*/)?") + merge_policy._glob(p) + "$", re.IGNORECASE)
+          for p in patterns]
+    return [p for p in paths if any(r.match(p) for r in rx)]
+
+
 class Pipeline:
     """Ops over one TaskStore. Methods return (ticket, changes, events)."""
 
@@ -518,6 +553,11 @@ class Pipeline:
         # Whether ccd's auto-merge is switched on (config.json `auto_merge`, set by the daemon). While it is off,
         # a "low-risk" project behaves like "owner": a ready PR opens a merge gate for Jay.
         self.auto_merge = False
+        # CC-193: project -> the globs a PR may not change without a security sign-off at its head (set by the daemon from
+        # the policy profile). [] = the project lists none; None = unknown (missing or invalid profile: hold). The
+        # attribute None (a bare Pipeline) = no gate at all, so tests that do not set it behave as before.
+        self.protected_paths = None
+        self._carrying = None     # CC-192: (ticket id, H0, H1) while a base-merge carry is being applied in this poll
         # The release window (ccd/release.py, set by the daemon): a live project's live deploys wait for it.
         self.releases = None
         # CC-128: reads the auto-deploy switch (ccd/autodeploy.py Switch.read, set by the daemon). None = no policy,
@@ -671,6 +711,7 @@ class Pipeline:
         events = self._events(tid)
         out["planReviews"] = self._plan_reviews(events)
         out["securitySignoffs"] = self._security_signoffs(tid, events)
+        out["securityGate"] = self._security_gate(tid, t, (w.get("review") or {}).get("head"))
         out["flow"], out["handoffs"] = flow_mod.view(t, out, f, events, out["policy"],
                                                      len(self._children(tid)["open"]))
         # CC-140: receipts are events, never part of `deploy` (which resets on replan/rework and means "in progress").
@@ -682,7 +723,8 @@ class Pipeline:
 
     def _security_signoffs(self, tid, events):
         """CC-167: the security engineer's sign-offs, oldest first: its evidence note joined by row id to the event
-        that carries the seat and session. Read-only; nothing gates on it."""
+        that carries the seat and session. CC-193: head and result come from the event's data, never from the note
+        text; the gate (security_owed) reads the same events."""
         rows = {r[0]: r for r in self.db.execute(
             "SELECT id, stage, ref, note FROM ticket_evidence WHERE ticket_id=?", (tid,))}
         out = []
@@ -696,8 +738,139 @@ class Pipeline:
             r = rows.get(d.get("evidence"))
             if r:
                 out.append({"at": at, "seat": d.get("seat"), "session": d.get("session"),
-                            "stage": r[1], "ref": r[2], "note": r[3]})
+                            "stage": r[1], "ref": r[2], "note": r[3], "head": d.get("head"), "result": d.get("result")})
         return out
+
+    def _signoff_heads(self, tid, head):
+        """The set of heads whose security sign-offs count for `head` (CC-193's test pins the set)."""
+        return set(self._signoff_scope(tid, head))
+
+    def _signoff_scope(self, tid, head):
+        """{head: newest event id that still counts, or None} for the heads whose security sign-offs count for `head`.
+        CC-193: the head itself. CC-192: a pass at H0 counts at H1 only through a pipeline.review_carried event
+        (from H0, to H1, written by the proven base-merge carry); the sign-off record itself is never rewritten. Only
+        a pass recorded before that carry counts (a fail counts whenever it was recorded), and the latest sign-off on the heads still wins, so a fail never
+        carries as a pass. The carry being made in this very poll is not an event yet (the transaction writes it after
+        the step), so `_carrying` stands for it and _ready sees the carry in the same poll."""
+        heads = {head: None}
+        if self._carrying and self._carrying[0] == tid and self._carrying[2] == head:
+            heads[self._carrying[1]] = None
+        # Only ccd's own poll writes a carry; an event from any other actor (the evidence and event routes take
+        # caller text) must not widen what counts (CC-192 security review).
+        for eid, data in self.db.execute("SELECT id, data FROM ticket_events WHERE ticket_id=? AND "
+                                         "kind='pipeline.review_carried' AND actor='system:automation' "
+                                         "ORDER BY id DESC", (tid,)):
+            try:
+                d = json.loads(data or "{}")
+            except ValueError:
+                continue
+            to, frm = d.get("to"), d.get("from")
+            if isinstance(d, dict) and to in heads and isinstance(frm, str) and (heads[to] is None or eid < heads[to]):
+                heads[frm] = eid if heads.get(frm) is None else min(heads[frm], eid)
+        return heads
+
+    def _security_gate(self, tid, t, head):
+        """work()['securityGate']: {required, head, signed, reason}, or None while the ticket has no review head. Feeds
+        every board read, so it never raises: an error inside the rule holds (required, unsigned) with a reason."""
+        if not head:
+            return None
+        try:
+            st = self._security_state(tid, t, head)
+        except Exception:     # noqa: BLE001 — a bug here must hold the PR, never break work() (CC-193)
+            h = head[:7]
+            st = {"required": True, "signed": False,
+                  "reason": f"no security sign-off at {h}: ccd could not read the protected-path rule, so protected "
+                            f"paths cannot be ruled out; the security engineer records a pass with --head {h}"}
+        return {"required": st["required"], "head": head, "signed": st["signed"], "reason": st["reason"]}
+
+    def security_owed(self, tid, t, head):
+        """CC-193, the one rule: why this PR head may not be ready to merge for want of a security sign-off, or None.
+        _ready, the poll's late merge gate, work() and the merge presses (Daemon._merge_hold) all ask it."""
+        if not head:
+            return None
+        try:
+            st = self._security_state(tid, t, head)
+        except Exception:     # noqa: BLE001 — fail closed: an error holds the PR
+            h = head[:7]
+            return (f"no security sign-off at {h}: ccd could not read the protected-path rule, so protected paths "
+                    f"cannot be ruled out; the security engineer records a pass with --head {h}")
+        return st["reason"] if st["required"] and not st["signed"] else None
+
+    def _security_state(self, tid, t, head):
+        none = {"required": False, "signed": False, "reason": None, "hit": [], "unknown": False}
+        if self.protected_paths is None:
+            return none
+        h = head[:7]
+        tail = f"the security engineer records a pass with --head {h}"
+        try:
+            pats = self.protected_paths(t["project"])
+        except Exception:      # noqa: BLE001 — a broken policy reader means "cannot rule out", not "nothing protected"
+            pats = None
+        if pats is not None and not (isinstance(pats, (list, tuple)) and all(isinstance(p, str) and p for p in pats)):
+            pats = None
+        if pats is None:
+            return dict(none, required=True, unknown=True,
+                        reason=f"no security sign-off at {h}: {t['project']}'s policy profile is missing or invalid, "
+                               f"so protected paths cannot be ruled out; {tail}")
+        if not pats:
+            return none      # a valid profile that lists no protected paths: this project is unaffected
+        rec = (self._flow(tid)["rounds"] or {}).get("protected")
+        if not isinstance(rec, dict) or rec.get("head") != head:
+            rec = {"unknown": True, "paths": []}      # no read of this head yet: cannot rule it out
+        hit = _protected_hits(rec.get("paths") or [], pats)
+        unknown = rec.get("unknown") is not False
+        if not hit and not unknown:
+            return none
+        state = dict(none, required=True, hit=hit[:20], unknown=unknown)
+        last = None
+        heads = self._signoff_scope(tid, head)
+        for eid, data in self.db.execute("SELECT id, data FROM ticket_events WHERE ticket_id=? AND "
+                                         "kind='pipeline.evidence' AND actor=? ORDER BY id", (tid, SECURITY_ENGINEER)):
+            try:
+                d = json.loads(data or "{}")
+            except ValueError:
+                continue
+            if isinstance(d, dict) and d.get("seat") == "security-engineer" and d.get("head") in heads \
+                    and d.get("result") in ("pass", "fail") \
+                    and (d["result"] == "fail" or heads[d["head"]] is None or eid < heads[d["head"]]):
+                last = d["result"]          # the latest sign-off wins: a fail after a pass holds
+        if last == "pass":
+            return dict(state, signed=True)
+        if last == "fail":
+            return dict(state, reason=f"the security sign-off at {h} is a fail: the developer fixes it and the "
+                                      f"security engineer signs off again at the new head")
+        if hit:
+            return dict(state, reason=f"no security sign-off at {h}: the PR changes protected paths "
+                                      f"({', '.join(hit[:3])}); {tail}")
+        return dict(state, reason=f"no security sign-off at {h}: ccd has not read the PR's complete changed-file list, "
+                                  f"so protected paths cannot be ruled out; {tail}")
+
+    def _protected_store(self, tid, pr, at):
+        """CC-193: keep ccd's read of the PR's changed paths with the ticket (rounds.protected, no schema change), next
+        to _surface_store and written only when it differs. Only when a protected-path reader is wired."""
+        if self.protected_paths is None:
+            return
+        rec = _protected_read(pr)
+        if rec is None:
+            return
+        f = self._flow(tid)
+        cur = (f["rounds"] or {}).get("protected")
+        # As _surface_store: the files of one head never change, so a later poll that could not read them must not undo
+        # a complete read of the same head and PR.
+        if rec.get("unread") and isinstance(cur, dict) and not cur.get("unread") \
+                and (cur.get("head"), cur.get("ref")) == (rec["head"], rec["ref"]):
+            return
+        if cur != rec:
+            self._flow_set(tid, at, rounds=dict(f["rounds"], protected=rec))
+
+    def _security_owed_noted(self, tid, head):
+        """True when the newest pipeline.security_owed event is already for this head (a poll writes one per head)."""
+        r = self.db.execute("SELECT data FROM ticket_events WHERE ticket_id=? AND kind='pipeline.security_owed' "
+                            "ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
+        try:
+            return bool(r) and json.loads(r[0] or "{}").get("head") == head
+        except ValueError:
+            return False
 
     @staticmethod
     def _plan_reviews(events):
@@ -1555,6 +1728,7 @@ class Pipeline:
                 # for another head is never stored here.
                 if pr and pr.get("head") == head:
                     self._surface_store(tid, pr, at)
+                    self._protected_store(tid, pr, at)       # CC-193
                 f = self._flow(tid)
                 pol = self._pol(t, f)
                 rt = flow_mod.route(f["size"], pol, head=head)
@@ -1643,8 +1817,21 @@ class Pipeline:
             return {}, {}, []
         # CC-116: an approval does not promote a ticket whose user check no longer counts (scope edited, a label
         # put a check on its route): nothing is written, so the poll adds no event per tick.
-        if self._owed(self.ts._id_of(t["key"]), t, head=rv["head"]):
+        tid = self.ts._id_of(t["key"])
+        if self._owed(tid, t, head=rv["head"]):
             return {}, {}, []
+        # CC-193: a PR that changes a protected path needs the security engineer's pass at this exact head. The row
+        # stays at In Review; one event per head tells the board why (a poll adds nothing per tick).
+        why = self.security_owed(tid, t, rv["head"])
+        if why:
+            if self._security_owed_noted(tid, rv["head"]):
+                return {}, {}, []
+            try:
+                st = self._security_state(tid, t, rv["head"])
+            except Exception:     # noqa: BLE001 — the hold stands; only the event's detail is lost
+                st = {}
+            return {}, {}, [("pipeline.security_owed", f"held at {rv['head'][:7]}: {why}",
+                             {"head": rv["head"], "files": st.get("hit") or [], "unknown": bool(st.get("unknown"))})]
         # "–" (no checks configured) counts as ready, but the record must not call it green.
         none = bool(pr.get("ciNone"))
         work, events = {}, [("pipeline.ready_to_merge",
@@ -1709,6 +1896,118 @@ class Pipeline:
         self._tx(key, "system:automation", lambda tid, t, w, at: (out.append(self._poll_gate(tid, pr, at)), ({}, {}, []))[1])
         return out[0]
 
+    @staticmethod
+    def _no_carry_note(pr):
+        """CC-192: why a new head that the daemon looked at was not carried (the reason the proof gave)."""
+        bm = pr.get("baseMerge")
+        return f" (not carried: {str(bm['reason'])[:80]})" if isinstance(bm, dict) and bm.get("ok") is not True \
+            and bm.get("reason") else ""
+
+    def _bound(self, tid, w, f=None):
+        """The head the recorded approval (APPROVE) or, failing that, the passing user check is bound to."""
+        rv = w["review"]
+        if rv["verdict"] == "APPROVE" and rv.get("head"):
+            return rv["head"]
+        f = f if f is not None else self._flow(tid)
+        return self._passed_head(f)
+
+    @staticmethod
+    def _passed_head(f):
+        """The head a passing user check is bound to, or None. Whether it passes is asked of user_check_owed, the one
+        function that reads a stored check's result (test_only_the_one_function_reads_a_checks_result)."""
+        head = (f["userCheck"] or {}).get("head")
+        return head if head and flow_mod.user_check_owed(f, head=head) != "none" else None
+
+    def bound_head(self, key):
+        """CC-192: the head the ticket's records are bound to (read-only; the daemon asks before it reads GitHub)."""
+        tid = self.ts._id_of(key)
+        w = self._row(tid)
+        return self._bound(tid, w) if w else None
+
+    def carry_candidates(self):
+        """CC-192: {pr ref (lower case): (key, bound head)} for tickets in review whose records a base merge could carry."""
+        out = {}
+        for key, tid in self.db.execute("SELECT key, id FROM tickets WHERE status IN ('IN_REVIEW', 'READY_TO_MERGE') "
+                                        "AND archived=0").fetchall():
+            w = self._row(tid)
+            if not w:
+                continue
+            f = self._flow(tid)
+            head = self._bound(tid, w, f)
+            ref = w["review"].get("pr") or (f["userCheck"] or {}).get("pr")
+            if head and ref:
+                out[str(ref).lower()] = (key, head)
+        return out
+
+    def _base_merge_plan(self, tid, t, w, pr):
+        """CC-192: "carry", "hold" or None (today's rules). A carry needs the daemon's proof for exactly this head and
+        every guard below; "hold" is the same proof while CI on the new head is not real green yet."""
+        bm = pr.get("baseMerge")
+        if not isinstance(bm, dict) or bm.get("ok") is not True or t["status"] not in ("IN_REVIEW", "READY_TO_MERGE"):
+            return None
+        f = self._flow(tid)
+        h0 = self._bound(tid, w, f)
+        rv, uc = w["review"], f["userCheck"] or {}
+        ref = str(rv.get("pr") or uc.get("pr") or "").lower()
+        if not (h0 and pr.get("head") and bm.get("from") == h0 and bm.get("to") == pr["head"] and pr["head"] != h0
+                and ref and ref == str(pr.get("ref") or "").lower()):
+            return None
+        # What does not carry: an approval that went back through Verifying or is older than a scope edit, and a user
+        # check that is owed for any reason but the head (scope, criteria, proof, files), judged at the old head.
+        if self._spent(tid, w) or self._approval_predates_scope(tid, w) or self._owed_for_carry(tid, t, h0, pr["head"]):
+            return None
+        if not pr.get("ciGreen") or pr.get("ciNone") or pr.get("draft"):
+            return "hold"
+        return "carry"
+
+    def _owed_for_carry(self, tid, t, h0, h1):
+        """CC-192: user_check_owed for the check at the OLD head on the route the NEW head's files give. The poll stores
+        the new head's file read first, so asking _owed(head=h0) reads no files for h0 and puts a user check on the
+        route of a small ticket that has none (docs, tests, server code), which dropped its approval."""
+        f = self._flow(tid)
+        pol = self._pol(t, f)
+        return flow_mod.user_check_owed(f, flow_mod.route(f["size"], pol, head=h1), head=h0, ui=bool(pol.get("ui")))
+
+    def _base_merge_hold(self, t, w, pr):
+        """CC-192: a proven base merge whose CI is not green yet (red, pending, no checks, or a draft) keeps the
+        approval and the user check at the old head and promotes nothing. A READY_TO_MERGE ticket goes back to review
+        (Jay's merge OK was for the old head); a ticket already in review writes nothing per poll."""
+        dirty = t["status"] == "READY_TO_MERGE" or w["confirmed"] != _no_merge(w["confirmed"]) or w["gate"] == "merge"
+        if not dirty:
+            return {}, {}, []
+        work = {"confirmed": _no_merge(w["confirmed"])}
+        if w["gate"] == "merge":
+            work.update(gate=None, gate_reason=None)
+        status = {"status": "IN_REVIEW"} if t["status"] == "READY_TO_MERGE" else {}
+        events = [("pipeline.not_ready", f"back to review: waiting for green CI on a base merge (new head {pr['head'][:7]})",
+                   {"head": pr["head"]})] if status else []
+        return status, work, events
+
+    def _carry(self, tid, w, pr, at):
+        """CC-192: move the records bound to the old head to the new one. Returns the ticket_work columns and the audit
+        event; the user check and criteria (flow columns) are written here, inside the caller's transaction."""
+        rv, f = w["review"], self._flow(tid)
+        h0, h1 = pr["baseMerge"]["from"], pr["head"]
+        records, work = [], {"confirmed": _no_merge(w["confirmed"])}
+        if rv["verdict"] == "APPROVE" and rv.get("head") == h0:
+            work["review_head"] = h1
+            records.append("approval")
+        uc = f["userCheck"] or {}
+        if self._passed_head(f) == h0:
+            crit = [dict(c, head=h1) if isinstance(c, dict) and c.get("head") == h0 else c for c in f["criteria"]]
+            self._flow_set(tid, at, user_check=dict(uc, head=h1, carriedFrom=h0), criteria=crit)
+            records.append("user_check")
+        if w["gate"] == "merge":
+            work.update(gate=None, gate_reason=None)
+        if any(sg.get("head") == h0 for sg in self._security_signoffs(tid, self._events(tid))):
+            records.append("security")     # counts at h1 through this event (_signoff_heads); the record is untouched
+        bm = pr["baseMerge"]
+        base = str(bm.get("base") or "")
+        return work, [("pipeline.review_carried",
+                       f"checks carried from {h0[:7]} to {h1[:7]}: merge of the base at {base[:7]}, PR diff unchanged, CI green",
+                       {"from": h0, "to": h1, "base": base, "baseBranch": bm.get("baseBranch"), "reason": bm["reason"], "records": records,
+                        "diff": bm.get("diff")})]
+
     def sync_pr(self, key, pr, ordered=False):
         """ccd's GitHub poll, per linked PR: promote a covered approval, or invalidate a stale one. A user check that
         passed on another head of the same PR is cleared: the new commits are checked again. `ordered`: the caller ran
@@ -1728,7 +2027,25 @@ class Pipeline:
                 return {}, {}, []
             if not (rv0.get("pr") and pr.get("ref") != rv0["pr"]):
                 self._surface_store(tid, pr, at)
-            status, work, events = inner(tid, t, w, at)
+                self._protected_store(tid, pr, at)           # CC-193
+            # CC-192: a head proven to be only a merge of the base into the reviewed head keeps the records, once CI is
+            # green on it. Until then nothing is dropped and nothing is bound to the new head.
+            plan = self._base_merge_plan(tid, t, w, pr)
+            carry_work, carry_events = {}, []
+            if plan == "hold":
+                return self._base_merge_hold(t, w, pr)
+            if plan == "carry":
+                carry_work, carry_events = self._carry(tid, w, pr, at)
+                w = dict(w, review=dict(w["review"], head=carry_work.get("review_head", w["review"]["head"])),
+                         confirmed=carry_work["confirmed"], gate=carry_work.get("gate", w["gate"]),
+                         gateReason=carry_work.get("gate_reason", w["gateReason"]))
+            self._carrying = (tid, pr["baseMerge"]["from"], pr["head"]) if plan == "carry" else None
+            try:
+                status, work, events = inner(tid, t, w, at)
+            finally:
+                self._carrying = None
+            work = dict(carry_work, **work)
+            events = carry_events + events
             f = self._flow(tid)
             uc = f["userCheck"] or {}
             # `pr.get("head") and`: a poll node without a head must never clear a good pass (CC-116 condition 4).
@@ -1736,8 +2053,8 @@ class Pipeline:
                     and (not uc.get("pr") or uc["pr"] == pr.get("ref")):
                 self._flow_set(tid, at, user_check=None)
                 events = events + [("pipeline.user_check_stale",
-                                    f"new PR head {pr['head'][:7]}; the user check was for {str(uc.get('head'))[:7]}",
-                                    {"head": pr["head"]})]
+                                    f"new PR head {pr['head'][:7]}; the user check was for {str(uc.get('head'))[:7]}"
+                                    f"{self._no_carry_note(pr)}", {"head": pr["head"]})]
             return status, work, events
 
         def inner(tid, t, w, at):
@@ -1752,7 +2069,8 @@ class Pipeline:
                         "gate": None if w["gate"] == "merge" else w["gate"],
                         "gate_reason": None if w["gate"] == "merge" else w["gateReason"]}
                 return {"status": "IN_REVIEW"}, work, [("pipeline.review_stale",
-                                                        f"new PR head {pr['head'][:7]}; approval was for {rv['head'][:7]}",
+                                                        f"new PR head {pr['head'][:7]}; approval was for {rv['head'][:7]}"
+                                                        f"{self._no_carry_note(pr)}",
                                                         {"head": pr["head"]})]
             if t["status"] == "READY_TO_MERGE" and rv["verdict"] == "APPROVE" and (not pr.get("ciGreen") or pr.get("draft")):
                 why = "checks are not green" if not pr.get("ciGreen") else "the PR is a draft again"
@@ -1760,7 +2078,8 @@ class Pipeline:
                 return {"status": "IN_REVIEW"}, work, [("pipeline.not_ready", f"back to review: {why}", {})]
             if t["status"] == "READY_TO_MERGE" and rv["verdict"] == "APPROVE" and pr.get("head") == rv["head"] \
                     and not w["gate"] and self._gate_due(t, w, rv["head"]) \
-                    and not self._owed(tid, t, head=rv["head"]) and not self._approval_predates_scope(tid, w):
+                    and not self._owed(tid, t, head=rv["head"]) and not self._approval_predates_scope(tid, w) \
+                    and not self.security_owed(tid, t, rv["head"]):     # CC-193: no merge gate for an unsigned row
                 # Ready before the rules changed (or before auto-merge was switched off): the merge gate that
                 # `_ready` opens only on the IN_REVIEW → READY_TO_MERGE move is opened now, so it is in Needs Jay.
                 none = bool(pr.get("ciNone"))
@@ -1957,6 +2276,9 @@ class Pipeline:
                 work.update(gate=None, gate_reason=None)
             events = [("pipeline.merged", f"{pr_ref} merged", {"pr": pr_ref, "sha": sha, "head": head, "allowedBy": allowed})]
             missing = []
+            plan_open = w["gate"] == "plan"
+            if plan_open:
+                missing.append("while Jay's plan gate was open (it stays open)")
             if rv["verdict"] != "APPROVE":
                 missing.append("without a recorded approval")
             if allowed == "nobody":
@@ -1965,7 +2287,8 @@ class Pipeline:
                 missing.append("with no head from GitHub, so Jay's OK could not be checked")
             if missing and not self._merge_flagged(tid, pr_ref, head):
                 events.append(("pipeline.unreviewed_merge", f"{pr_ref} merged " + " and ".join(missing),
-                               {"pr": pr_ref, "head": head, "allowedBy": allowed, "reviewed": reviewed}))
+                               dict({"pr": pr_ref, "head": head, "allowedBy": allowed, "reviewed": reviewed},
+                                    **({"planGate": True} if plan_open else {}))))
             return {}, work, events
         t = self.ts.get(key)
         tid = self.ts._id_of(key)
@@ -2002,13 +2325,16 @@ class Pipeline:
                     return {}, {}, []
                 why = (f"while its user check was owed ({flow_mod.OWED.get(owed, owed)})" if owed
                        else "without an approval of that PR at that head")
+                plan_open = w["gate"] == "plan"
+                if plan_open:
+                    why += " while Jay's plan gate was open (it stays open)"
                 # CC-104 plan step 6: a merge that outran an owed check is Jay's to move, not the lead's.
                 who = "only Jay moves" if owed else "the lead moves"
                 return {}, {}, [("pipeline.unreviewed_merge",
                                  f"{pin} merged at {head[:7]} {why}; {who} {t['key']} by hand",
                                  {"pr": pin, "head": head, "allowedBy": self._merge_allowed_by(tid, w, pin, head),
                                   "reviewed": str(rv.get("pr") or "").lower() == pin.lower() and rv["head"] == head
-                                  and rv["verdict"] == "APPROVE"})]
+                                  and rv["verdict"] == "APPROVE", **({"planGate": True} if plan_open else {})})]
             # CC-075: this merge was approved at this head, so it becomes the anchor (a later reviewed fix replaces an older one).
             allowed = self._merge_allowed_by(tid, w, pin, head)
             work = {"merge": {"pr": pin, "sha": sha, "at": at, "reviewed": True,
@@ -2016,10 +2342,14 @@ class Pipeline:
             if w["gate"] == "merge":
                 work.update(gate=None, gate_reason=None)
             events = [("pipeline.merged", f"{pin} merged", {"pr": pin, "sha": sha, "head": head, "allowedBy": allowed})]
-            if allowed == "nobody" and not self._merge_flagged(tid, pin, head):
-                events.append(("pipeline.unreviewed_merge",
-                               f"{pin} merged at {head[:7]} with no recorded Jay OK for that PR at that head",
-                               {"pr": pin, "head": head, "allowedBy": allowed, "reviewed": True}))
+            plan_open = w["gate"] == "plan"
+            if (allowed == "nobody" or plan_open) and not self._merge_flagged(tid, pin, head):
+                note = " ".join(x for x in (
+                    "with no recorded Jay OK for that PR at that head" if allowed == "nobody" else "",
+                    "while Jay's plan gate was open (it stays open)" if plan_open else "") if x)
+                events.append(("pipeline.unreviewed_merge", f"{pin} merged at {head[:7]} {note}",
+                               dict({"pr": pin, "head": head, "allowedBy": allowed, "reviewed": True},
+                                    **({"planGate": True} if plan_open else {}))))
             return {"status": "VERIFYING"}, work, events
         return self._tx(key, "system:automation", fn)
 
@@ -2042,7 +2372,7 @@ class Pipeline:
                     "roles": self._role(w, "verifier", model, session, at)}
             if result == "fail":
                 reason = f"verification failed: {evidence}"[:300]
-                work.update(gate="failure", gate_reason=reason, blocked={"stage": "VERIFY", "reason": reason, "at": at})
+                work.update(gate="failure", gate_reason=reason, blocked=_keep_plan_gate(w, {"stage": "VERIFY", "reason": reason, "at": at}))
                 # CC-075: verify="fail" is what lets a fix PR on this ticket through the post-merge guard.
                 return {"status": "BLOCKED"}, work, [("pipeline.blocked", reason, {"stage": "VERIFY", "verify": "fail"})]
             status, more, events = self._after_verify(t, w)
@@ -2117,7 +2447,7 @@ class Pipeline:
             if result == "fail":
                 work = {"deploy": dict(d, approvedAt=None)}
                 reason = f"live deployment failed: {evidence}"[:300]
-                work.update(gate="failure", gate_reason=reason, blocked={"stage": "VERIFY", "reason": reason, "at": at})
+                work.update(gate="failure", gate_reason=reason, blocked=_keep_plan_gate(w, {"stage": "VERIFY", "reason": reason, "at": at}))
                 return {"status": "BLOCKED"}, work, events + [("pipeline.blocked", reason, {"stage": "VERIFY"})]
             work = {"deploy": d}
             # CC-128 review (P2): a stored deploy gate (opened by verify or by a live request) is satisfied by this
@@ -2132,6 +2462,10 @@ class Pipeline:
         return self._tx(key, "system:auto-deploy", fn)
 
     def _after_verify(self, t, w):
+        # CC-187: Jay's plan gate is still owed (CC-179 raise after review). A verify, deployed or automatic pass must
+        # not replace it with a ui/deploy gate or close the ticket; confirm(plan) runs this once he answers.
+        if w["gate"] == "plan":
+            return {}, {}, []
         pol = policy(t)
         f = self._flow(t["id"])
         risky = f["size"] in flow_mod.SIZES and flow_mod.effective_size(f["size"], pol) == "risky"
@@ -2330,6 +2664,11 @@ class Pipeline:
                 # Review finding: a merge outside Merge ready leaves VERIFYING with the gate open, so only the
                 # statuses before a plan exists move to READY_TO_IMPLEMENT; any later status keeps itself.
                 if t["status"] not in ("INBOX", "PROPOSED", "RESEARCHING"):
+                    # CC-187: a ticket verified while the gate was open waits in VERIFYING; do what the pass skipped.
+                    if t["status"] == "VERIFYING" and (w["verification"] or {}).get("result") == "pass":
+                        status, more, ev = self._after_verify(t, dict(w, gate=None, confirmed=confirmed))
+                        work.update(more)
+                        return status, work, events + ev
                     return {}, work, events
                 return {"status": "READY_TO_IMPLEMENT"}, work, events
             if gate == "failure":
@@ -2687,7 +3026,7 @@ class Pipeline:
                                                       {"from": t["status"], "prs": prs})]
         return self._tx(key, actor, fn)
 
-    def evidence(self, key, kind, ref, note, actor, stage=None, session=None):
+    def evidence(self, key, kind, ref, note, actor, stage=None, session=None, head=None, result=None):
         if kind not in self.EVIDENCE_KINDS:
             raise TaskError(400, f"kind must be one of {', '.join(self.EVIDENCE_KINDS)}")
         ref = _text(ref, 500, "ref", multiline=False)
@@ -2704,6 +3043,12 @@ class Pipeline:
             for field, val in (("session", session), ("note", note)):
                 if val and redact(str(val))[1]:
                     raise TaskError(400, f"the {field} has text the secret filter would hide: reword it")
+            # CC-193: a sign-off counts only for the head it names, and its pass or fail is the explicit result: the
+            # seat template's note "pass|fail: ..." would read as a pass to any regex on the note.
+            if head is not None and not (isinstance(head, str) and SHA_RE.match(head)):
+                raise TaskError(400, "head must be the PR head commit SHA")
+            if (head is not None or result is not None) and result not in ("pass", "fail"):
+                raise TaskError(400, "a security sign-off with a head needs --result pass or --result fail")
 
         def fn(tid, t, w, at):
             st = stage or stage_of(t["status"]) or (w.get("blocked") or {}).get("stage")
@@ -2725,6 +3070,8 @@ class Pipeline:
                                   (tid, at, actor, st, kind, ref, note))
             if signoff:
                 data.update(seat="security-engineer", session=sess, evidence=cur.lastrowid)
+                if head is not None:
+                    data.update(head=head, result=result)
             return {}, {}, [("pipeline.evidence", f"{kind} evidence: {ref}"[:200], data)]
         return self._tx(key, actor, fn)
 
@@ -2912,7 +3259,7 @@ class Pipeline:
                 # A failed deployment needs a fresh request and, for live, Jay's fresh approval for the next try.
                 work["deploy"] = dict(d, approvedAt=None)
                 reason = f"{env} deployment failed: {evidence}"[:300]
-                work.update(gate="failure", gate_reason=reason, blocked={"stage": "VERIFY", "reason": reason, "at": at})
+                work.update(gate="failure", gate_reason=reason, blocked=_keep_plan_gate(w, {"stage": "VERIFY", "reason": reason, "at": at}))
                 return {"status": "BLOCKED"}, work, [("pipeline.blocked", reason, {"stage": "VERIFY"})]
             events = [("pipeline.deployed", f"{env} deployment done and verified", {"env": env})]
             if (w["verification"] or {}).get("result") == "pass":

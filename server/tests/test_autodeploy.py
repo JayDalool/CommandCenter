@@ -499,6 +499,29 @@ class AutoDeployedTests(Base):
         self.pl.auto_deployed(k, "pass", self.release(self.on), audit=self.audit_fn())
         self.assertEqual(self.pl.work(k)["gate"], "ui")
 
+
+    def _plan_gated(self):
+        # CC-187: risky, merged, VERIFYING, with Jay's plan gate (a CC-179 raise after review) still open.
+        k = self.ticket(sha=TO, size="risky")
+        self.pl._tx(k, "system:automation", lambda tid, tk, w, at: (
+            {}, {"gate": "plan", "gate_reason": "risky: plan approval"}, []))
+        return k
+
+    def test_cc187_a_failed_automatic_deploy_keeps_the_plan_gate_and_confirm_failure_restores_it(self):
+        k = self._plan_gated()
+        self.pl.auto_deployed(k, "fail", self.release(self.on), audit=self.audit_fn())
+        w = self.pl.work(k)
+        self.assertEqual((self.ts.get(k)["status"], w["gate"]), ("BLOCKED", "failure"))
+        self.assertTrue(w["blocked"].get("planGate"))
+        self.pl.confirm(k, "failure", "jay")
+        self.assertEqual((self.ts.get(k)["status"], self.pl.work(k)["gate"]), ("VERIFYING", "plan"))
+
+    def test_cc187_an_automatic_pass_after_a_verify_pass_keeps_the_plan_gate(self):
+        k = self._plan_gated()
+        self.pl.verify(k, "pass", "checked it", "agent:verifier")
+        self.pl.auto_deployed(k, "pass", self.release(self.on), audit=self.audit_fn())
+        self.assertEqual((self.ts.get(k)["status"], self.pl.work(k)["gate"]), ("VERIFYING", "plan"))
+
     def test_the_live_record_is_clean_and_a_manual_pass_after_off_needs_a_fresh_approval(self):
         for env in ("preview", "dev"):
             k = self.ticket(sha=TO if env == "preview" else "7" * 40)

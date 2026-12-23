@@ -333,7 +333,9 @@ NOTES = {
     "changes": "Code review asked for changes", "ready": "Code review approved; ready to merge",
     "not_ready": "Back to code review", "merged": "Merged", "done": "Closed", "blocked": "Blocked",
     "resumed": "Jay cleared the blocker", "rework": "Back to build", "replan": "Back to investigation",
-    "moved": "Moved by hand", "scope_changed": "Scope changed: checked and reviewed again",
+    "security_owed": "Approved; held for a security sign-off at this head (protected paths changed)",
+    "moved": "Moved by hand", "carried": "Base merged in, PR diff unchanged: checks carried to the new head",
+    "scope_changed": "Scope changed: checked and reviewed again",
 }
 
 
@@ -423,11 +425,19 @@ def handoffs(events, rt, created_at=None):
                 add(at, "sentBack", "build", actor, "user_fail", "userCheck")
         elif kind == "pipeline.user_check_stale":
             add(at, "sentBack", "userCheck", actor, "user_stale")
+        elif kind == "pipeline.review_carried":
+            # CC-192: the stage does not change (nothing was sent back), so the note stands at the current stage, as
+            # CC-161's user pass at Ready to Merge does.
+            out.append({"at": at, "stage": cur, "kind": "advanced", "from": seat(cur), "to": seat(cur), "by": actor,
+                        "note": NOTES["carried"]})
         elif kind == "pipeline.review" and d.get("verdict") == "REQUEST_CHANGES" and not d.get("blocked"):
             out.append({"at": at, "stage": "codeReview", "kind": "sentBack", "from": "codeReviewer",
                         "to": "developer", "by": actor, "note": NOTES["changes"]})
         elif kind == "pipeline.ready_to_merge":
             add(at, "advanced", "merge", actor, "ready")
+        elif kind == "pipeline.security_owed":
+            # CC-193: the stage stays code review; this row only says why the approval has not moved it on.
+            add(at, "blocked", None, actor, "security_owed", "codeReview")
         elif kind == "pipeline.not_ready" and d.get("spent"):
             continue
         elif kind == "pipeline.not_ready" and d.get("scope"):
