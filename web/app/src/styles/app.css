@@ -741,5 +741,6 @@ a.ctx-item { text-decoration: none; }
 .us-total { margin: 0; padding: 8px var(--pad-x) 10px; }
 /* CC-142: at 1280 the Task Manager table was 1103px in a 1068px list, so it scrolled sideways. The title was
    no-wrap with a one-line clamp, so the longest title (325px) set the column's width. Let it wrap instead: the
-   column shrinks to the room left and that one row takes a second line. Nothing is clipped or hidden. */
-.tasks:not(.is-embedded) .tbl[aria-label="Tasks"] td.is-title .t { display: block; white-space: normal; overflow: visible; overflow-wrap: anywhere; }
+   column shrinks to the room left and that one row takes a second line. Nothing is clipped or hidden.
+   List view only: with a ticket open the pane narrows the list and wrapped titles made rows tall (SV-056). */
+.tasks:not(.is-embedded) .tasks-body:not(.has-detail) .tbl[aria-label="Tasks"] td.is-title .t { display: block; white-space: normal; overflow: visible; overflow-wrap: anywhere; }
