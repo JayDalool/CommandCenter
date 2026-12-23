@@ -739,3 +739,7 @@ a.ctx-item { text-decoration: none; }
 .au-issued { margin: 6px var(--pad-x) !important; border: 1px solid var(--line, #ccc); border-radius: 6px; padding: 8px 10px; margin: 6px 0; }
 .au-token { display: inline-block; max-width: 100%; overflow-wrap: anywhere; user-select: all; padding: 2px 4px; }
 .us-total { margin: 0; padding: 8px var(--pad-x) 10px; }
+/* CC-142: at 1280 the Task Manager table was 1103px in a 1068px list, so it scrolled sideways. The title was
+   no-wrap with a one-line clamp, so the longest title (325px) set the column's width. Let it wrap instead: the
+   column shrinks to the room left and that one row takes a second line. Nothing is clipped or hidden. */
+.tasks:not(.is-embedded) .tbl[aria-label="Tasks"] td.is-title .t { display: block; white-space: normal; overflow: visible; overflow-wrap: anywhere; }
