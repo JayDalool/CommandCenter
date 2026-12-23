@@ -1,7 +1,9 @@
 """CC-179 PR 1: the lead raises a size up to Ready to Merge (never lowers it), and a raise to risky after the technical
 review opens Jay's plan gate. The gate holds start, handoff and Ready to Merge until he answers; a block, a third
 code-review send-back or a third failed user check must never clear it (confirm(failure) reopens it)."""
+import json
 import unittest
+from unittest import mock
 
 from ccd.tasks import TaskError
 from tests import test_flow as tf
@@ -237,6 +239,129 @@ class SizeRaiseGate(tf.Base):
         self.pl.block(k, "stuck", LEAD)
         self.pl.confirm(k, "failure", "jay")
         self.assertIsNone(self.pl.work(k)["gate"])
+
+
+class VerifyAndDeployKeepThePlanGate(tf.Base):
+    """CC-187: a risky plan gate raised after review (CC-179) survives the verify, deploy and auto-deploy outcomes, and a
+    merge while it is open names it. Same ticket shape as SizeRaiseGate: raise at IN_REVIEW, then the daemon moves it."""
+
+    def verifying(self):
+        k = self.approved()
+        self.in_review(k)
+        self.pl.define(k, LEAD, size="risky")
+        self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="merged outside Merge ready")
+        self.assertEqual(self.pl.work(k)["gate"], "plan")
+        return k
+
+    def flags(self, k):
+        return [json.loads(d or "{}") for (d,) in self.pl.db.execute(
+            "SELECT data FROM ticket_events WHERE ticket_id=? AND kind='pipeline.unreviewed_merge' ORDER BY id",
+            (self.ts._id_of(k),))]
+
+    def count(self, k, kind):
+        return self.pl.db.execute("SELECT COUNT(*) FROM ticket_events WHERE ticket_id=? AND kind=?",
+                                  (self.ts._id_of(k), kind)).fetchone()[0]
+
+    def assert_failure_restores(self, k):
+        w = self.pl.work(k)
+        self.assertEqual((self.status(k), w["gate"]), ("BLOCKED", "failure"))
+        self.assertTrue(w["blocked"].get("planGate"))
+        self.pl.confirm(k, "failure", "jay")
+        self.assertEqual((self.status(k), self.pl.work(k)["gate"]), ("VERIFYING", "plan"))
+
+    def test_1_a_failed_verify_keeps_the_plan_gate_and_confirm_failure_restores_it(self):
+        k = self.verifying()
+        self.pl.merged(k, self.pr()["ref"], "f" * 40)
+        self.pl.verify(k, "fail", "broke", "agent:verifier")
+        self.assert_failure_restores(k)
+
+    def test_2_a_failed_live_deploy_keeps_the_plan_gate(self):
+        k = self.verifying()
+        # deploy_request refuses while a plan gate is open, so seed an approved request the way a later gate would leave it.
+        self.pl._tx(k, "system:automation", lambda tid, t, w, at: ({}, {"deploy": {
+            "env": "live", "what": "x", "verification": "y", "requestedAt": at, "requestedBy": "agent:verifier",
+            "approvedAt": at, "approvedBy": "jay", "result": None}}, []))
+        self.pl.deployed(k, "live", "fail", "health check red", "agent:verifier")
+        self.assert_failure_restores(k)
+
+    def test_4_rework_from_that_verify_block_reopens_the_plan_gate(self):
+        k = self.verifying()
+        self.pl.verify(k, "fail", "broke", "agent:verifier")
+        self.pl.rework(k, "fix it", LEAD)
+        self.assertEqual((self.status(k), self.pl.work(k)["gate"]), ("IN_PROGRESS", "plan"))
+
+    def test_5_a_key_linked_merge_with_the_plan_gate_open_keeps_it_and_names_it_once(self):
+        k = self.verifying()
+        self.pl.merged(k, self.pr()["ref"], "f" * 40, head=tf.HEAD)
+        self.assertEqual(self.pl.work(k)["gate"], "plan")
+        (e,) = self.flags(k)
+        self.assertTrue(e["planGate"])
+        text = [x["trigger"] for x in self.ts.get(k)["timeline"] if x["kind"] == "pipeline.unreviewed_merge"]
+        self.assertIn("plan gate", text[0])
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="reopened")
+        self.pl._tx(k, "system:automation", lambda tid, t, w, at: ({"status": "VERIFYING"}, {"merge": None}, []))
+        self.pl.merged(k, self.pr()["ref"], "f" * 40, head=tf.HEAD)
+        self.assertEqual(len(self.flags(k)), 1)
+
+    def test_6_a_pinned_merge_approved_at_the_head_with_the_plan_gate_open_names_the_gate(self):
+        k = self.approved()
+        self.in_review(k)
+        self.pl.define(k, LEAD, size="risky")
+        self.passed(k)
+        self.pl.review(k, "APPROVE", tf.HEAD, "agent:reviewer", session="cr-1", pr=self.pr())
+        ref = self.pr()["ref"]
+        with mock.patch.object(self.pl, "_pin_of", return_value=ref), \
+                mock.patch.object(self.pl, "pins", return_value={ref.lower(): k}):
+            self.pl.pin_merged(k, ref, tf.HEAD, "f" * 40)
+        self.assertEqual((self.status(k), self.pl.work(k)["gate"]), ("VERIFYING", "plan"))
+        (e,) = self.flags(k)
+        self.assertTrue(e["planGate"])
+        self.assertIn("plan gate", [x["trigger"] for x in self.ts.get(k)["timeline"] if x["kind"] == "pipeline.unreviewed_merge"][0])
+
+    def test_6b_a_pinned_merge_with_no_approval_names_the_gate_once(self):
+        k = self.approved()
+        self.in_review(k)
+        self.pl.define(k, LEAD, size="risky")
+        ref = self.pr()["ref"]
+        for _ in range(2):
+            with mock.patch.object(self.pl, "_pin_of", return_value=ref), \
+                    mock.patch.object(self.pl, "pins", return_value={ref.lower(): k}):
+                self.pl.pin_merged(k, ref, tf.HEAD, "f" * 40)
+        (e,) = self.flags(k)
+        self.assertTrue(e["planGate"])
+        self.assertIn("plan gate", [x["trigger"] for x in self.ts.get(k)["timeline"] if x["kind"] == "pipeline.unreviewed_merge"][0])
+        self.assertEqual(self.status(k), "IN_REVIEW")
+
+    def test_7_a_verify_pass_with_the_plan_gate_open_waits_then_confirm_plan_opens_the_deploy_gate(self):
+        k = self.verifying()
+        opened = self.count(k, "pipeline.gate_opened")
+        self.pl.verify(k, "pass", "all good", "agent:verifier")
+        self.assertEqual((self.status(k), self.pl.work(k)["gate"]), ("VERIFYING", "plan"))
+        self.assertEqual(self.count(k, "pipeline.gate_opened"), opened)
+        self.pl.confirm(k, "plan", "jay")
+        w = self.pl.work(k)
+        self.assertEqual((self.status(k), w["gate"]), ("VERIFYING", "deploy"))
+
+    def test_7b_confirm_plan_before_any_verification_opens_nothing(self):
+        k = self.verifying()
+        self.pl.confirm(k, "plan", "jay")
+        self.assertEqual((self.status(k), self.pl.work(k)["gate"]), ("VERIFYING", None))
+
+    def test_8_a_deployed_pass_keeps_the_plan_gate(self):
+        k = self.verifying()
+        self.pl.verify(k, "pass", "all good", "agent:verifier")
+        self.pl._tx(k, "system:automation", lambda tid, t, w, at: ({}, {"deploy": {
+            "env": "live", "what": "x", "verification": "y", "requestedAt": at, "requestedBy": "agent:verifier",
+            "approvedAt": at, "approvedBy": "jay", "result": None}}, []))
+        self.pl.deployed(k, "live", "pass", "live and healthy", "agent:verifier")
+        self.assertEqual((self.status(k), self.pl.work(k)["gate"]), ("VERIFYING", "plan"))
+
+    def test_9_close_keeps_the_plan_gate_and_deploy_request_stays_refused(self):
+        k = self.verifying()
+        self.pl.verify(k, "pass", "all good", "agent:verifier")
+        self.pl.close(k, "note", LEAD)
+        self.assertEqual((self.status(k), self.pl.work(k)["gate"]), ("VERIFYING", "plan"))
+        self.refused(409, self.pl.deploy_request, k, "live", "x", "y", "agent:verifier")
 
 
 if __name__ == "__main__":

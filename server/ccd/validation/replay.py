@@ -139,9 +139,18 @@ def actions(db, since, cache=None, jay_logins=("JayDalool",)):
             merged_head = (pr or {}).get("headRefOid")
             if conf and isinstance(merged_head, str) and merged_head:
                 # Jay confirms a merge for one head: the head reviewed before the confirmation must be the one merged
-                rev = db.execute("SELECT data FROM ticket_events WHERE ticket_id = ? AND id < ? AND kind = "
-                                 "'pipeline.review' ORDER BY id DESC LIMIT 1", (tid, conf[-1])).fetchone()
-                head = _obj(rev[0]).get("head") if rev else None
+                # CC-192: a base-merge carry moves the approval to the new head (its `to`), so it counts as a review here.
+                head = None
+                for rk, rd in db.execute("SELECT kind, data FROM ticket_events WHERE ticket_id = ? AND id < ? AND kind IN "
+                                         "('pipeline.review', 'pipeline.review_carried') ORDER BY id DESC",
+                                         (tid, conf[-1])):
+                    rd = _obj(rd)
+                    if rk == "pipeline.review":
+                        head = rd.get("head")
+                        break
+                    if "approval" in (rd.get("records") or []):     # a carry of the user check alone moved no approval
+                        head = rd.get("to")
+                        break
                 if head != merged_head:
                     out["unverified"].append(dict(item, pr=d.get("pr"), why=f"Jay confirmed head {str(head)[:12]}, "
                                                                            f"the PR merged {merged_head[:12]}"))
@@ -230,6 +239,9 @@ def history(db, github_cache=None):
         for kind, _t, d in events:
             if kind == "pipeline.review" and isinstance(d, dict):
                 review[tid] = d
+            elif kind == "pipeline.review_carried" and isinstance(d, dict) and tid in review \
+                    and review[tid].get("head") == d.get("from") and "approval" in (d.get("records") or []):
+                review[tid] = dict(review[tid], head=d.get("to"))    # CC-192: the approval moved to the merged head
             elif kind in ("pipeline.review_stale", "pipeline.rework", "pipeline.replan"):
                 review.pop(tid, None)          # the approval no longer covers the PR
                 if kind == "pipeline.replan":
