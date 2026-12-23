@@ -160,6 +160,91 @@ class SizeRaiseGate(tf.Base):
         self.refused(409, self.pl.define, k, "jay", size="risky", developer=True)
         self.assertEqual(self.pl.work(k)["gate"], "failure")
 
+    # CC-199: Jay's raise of an UNSIZED blocked ticket skipped the sized-only refusal and recorded no gate, so
+    # confirm(failure) let a risky ticket build with no plan approval. The gate is now kept inside `blocked`.
+    def unsized_blocked(self, status="IN_PROGRESS", label=None):
+        k = self.ticket(**({"labels": [label]} if label else {}))
+        self.ts.update(k, {"status": status}, "system:automation", trigger="legacy row")
+        self.pl.block(k, "stuck", LEAD)
+        return k
+
+    def jay_raise(self, k, size="risky"):
+        return self.pl.define(k, "jay", size=size, developer=True)
+
+    def test_unsized_blocked_raise_records_the_plan_gate_and_opens_it_when_the_block_clears(self):
+        k = self.unsized_blocked()
+        before = self.kinds_of(k, "pipeline.gate_opened")
+        blocked_before = self.pl.work(k)["blocked"]
+        self.jay_raise(k)
+        w = self.pl.work(k)
+        self.assertEqual(self.pl._flow(self.ts._id_of(k))["size"], "risky")
+        self.assertEqual((self.status(k), w["gate"]), ("BLOCKED", "failure"))
+        self.assertTrue(w["blocked"]["planGate"])
+        self.assertEqual({a: b for a, b in w["blocked"].items() if a != "planGate"}, blocked_before)
+        self.assertIn("owner:plan", w["confirmed"])
+        self.assertEqual(self.kinds_of(k, "pipeline.gate_opened"), before)
+        self.assert_gate_survives(k, "IN_PROGRESS")
+
+    def test_unsized_blocked_raise_by_status_the_block_came_from(self):
+        with self.subTest("READY_TO_IMPLEMENT"):
+            k = self.unsized_blocked("READY_TO_IMPLEMENT")
+            self.jay_raise(k)
+            self.pl.confirm(k, "failure", "jay")
+            self.assertEqual(self.pl.work(k)["gate"], "plan")
+            self.refused(409, self.pl.start, k, f"{k}-x", tf.WT + k, LEAD)
+            self.assertEqual(self.status(k), "READY_TO_IMPLEMENT")
+        with self.subTest("rework"):
+            k = self.at_status("IN_REVIEW")          # a legacy ticket: an accepted plan, but no stored size
+            self.pl._flow_set(self.ts._id_of(k), 0, size=None)
+            self.pl.block(k, "stuck", LEAD)
+            self.jay_raise(k)
+            self.assertTrue(self.pl.work(k)["blocked"]["planGate"])
+            self.pl.rework(k, "fix it", LEAD)
+            self.assertEqual((self.status(k), self.pl.work(k)["gate"]), ("IN_PROGRESS", "plan"))
+            self.refused(409, self.pl.handoff, k, {"done": "x"}, "agent:implementer")
+
+    def test_unsized_blocked_raise_boundaries_stay_as_before(self):
+        for status in ("RESEARCHING", "VERIFYING"):
+            with self.subTest(status):
+                k = self.unsized_blocked(status)
+                self.jay_raise(k)
+                self.assertFalse(self.pl.work(k)["blocked"].get("planGate"))
+                self.assertEqual(self.pl._flow(self.ts._id_of(k))["size"], "risky")
+        with self.subTest("lead"):
+            k = self.unsized_blocked()
+            self.refused(409, self.pl.define, k, LEAD, size="risky")
+            self.assertFalse(self.pl.work(k)["blocked"].get("planGate"))
+        with self.subTest("jay without unlock"):
+            k = self.unsized_blocked()
+            self.refused(403, self.pl.define, k, "jay", size="risky")
+            self.assertFalse(self.pl.work(k)["blocked"].get("planGate"))
+        with self.subTest("sized"):
+            k = self.at_status("IN_PROGRESS")
+            self.pl.block(k, "stuck", LEAD)
+            self.refused(409, self.pl.define, k, "jay", size="risky", developer=True)
+            self.assertFalse(self.pl.work(k)["blocked"].get("planGate"))
+        with self.subTest("policy risky"):
+            k = self.unsized_blocked(label="security")
+            self.jay_raise(k)
+            self.assertFalse(self.pl.work(k)["blocked"].get("planGate"))
+        with self.subTest("raise to standard"):
+            k = self.unsized_blocked()
+            self.jay_raise(k, "standard")
+            self.assertFalse(self.pl.work(k)["blocked"].get("planGate"))
+        with self.subTest("planGate already held"):
+            k = self.unsized_blocked()
+            self.jay_raise(k)
+            reason = self.pl.work(k)["blocked"]["planGate"]
+            self.pl.define(k, "jay", size="risky", developer=True)
+            self.assertEqual(self.pl.work(k)["blocked"]["planGate"], reason)
+
+    def test_a_hand_moved_blocked_ticket_owes_no_gate_so_the_raise_is_refused(self):
+        k = self.ticket()
+        self.ts.update(k, {"status": "BLOCKED"}, "jay")
+        self.refused(409, self.pl.define, k, "jay", size="risky", developer=True)
+        self.assertIsNone(self.pl._flow(self.ts._id_of(k))["size"])
+        self.assertIsNone(self.pl.work(k)["gate"])
+
     # The tech review's requirement: a block must not clear a risky plan gate (one gate slot).
     def assert_gate_survives(self, k, status):
         self.assertEqual(self.status(k), "BLOCKED")
