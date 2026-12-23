@@ -2272,6 +2272,9 @@ class Pipeline:
                 work.update(gate=None, gate_reason=None)
             events = [("pipeline.merged", f"{pr_ref} merged", {"pr": pr_ref, "sha": sha, "head": head, "allowedBy": allowed})]
             missing = []
+            plan_open = w["gate"] == "plan"
+            if plan_open:
+                missing.append("while Jay's plan gate was open (it stays open)")
             if rv["verdict"] != "APPROVE":
                 missing.append("without a recorded approval")
             if allowed == "nobody":
@@ -2280,7 +2283,8 @@ class Pipeline:
                 missing.append("with no head from GitHub, so Jay's OK could not be checked")
             if missing and not self._merge_flagged(tid, pr_ref, head):
                 events.append(("pipeline.unreviewed_merge", f"{pr_ref} merged " + " and ".join(missing),
-                               {"pr": pr_ref, "head": head, "allowedBy": allowed, "reviewed": reviewed}))
+                               dict({"pr": pr_ref, "head": head, "allowedBy": allowed, "reviewed": reviewed},
+                                    **({"planGate": True} if plan_open else {}))))
             return {}, work, events
         t = self.ts.get(key)
         tid = self.ts._id_of(key)
@@ -2317,13 +2321,16 @@ class Pipeline:
                     return {}, {}, []
                 why = (f"while its user check was owed ({flow_mod.OWED.get(owed, owed)})" if owed
                        else "without an approval of that PR at that head")
+                plan_open = w["gate"] == "plan"
+                if plan_open:
+                    why += " while Jay's plan gate was open (it stays open)"
                 # CC-104 plan step 6: a merge that outran an owed check is Jay's to move, not the lead's.
                 who = "only Jay moves" if owed else "the lead moves"
                 return {}, {}, [("pipeline.unreviewed_merge",
                                  f"{pin} merged at {head[:7]} {why}; {who} {t['key']} by hand",
                                  {"pr": pin, "head": head, "allowedBy": self._merge_allowed_by(tid, w, pin, head),
                                   "reviewed": str(rv.get("pr") or "").lower() == pin.lower() and rv["head"] == head
-                                  and rv["verdict"] == "APPROVE"})]
+                                  and rv["verdict"] == "APPROVE", **({"planGate": True} if plan_open else {})})]
             # CC-075: this merge was approved at this head, so it becomes the anchor (a later reviewed fix replaces an older one).
             allowed = self._merge_allowed_by(tid, w, pin, head)
             work = {"merge": {"pr": pin, "sha": sha, "at": at, "reviewed": True,
@@ -2331,10 +2338,14 @@ class Pipeline:
             if w["gate"] == "merge":
                 work.update(gate=None, gate_reason=None)
             events = [("pipeline.merged", f"{pin} merged", {"pr": pin, "sha": sha, "head": head, "allowedBy": allowed})]
-            if allowed == "nobody" and not self._merge_flagged(tid, pin, head):
-                events.append(("pipeline.unreviewed_merge",
-                               f"{pin} merged at {head[:7]} with no recorded Jay OK for that PR at that head",
-                               {"pr": pin, "head": head, "allowedBy": allowed, "reviewed": True}))
+            plan_open = w["gate"] == "plan"
+            if (allowed == "nobody" or plan_open) and not self._merge_flagged(tid, pin, head):
+                note = " ".join(x for x in (
+                    "with no recorded Jay OK for that PR at that head" if allowed == "nobody" else "",
+                    "while Jay's plan gate was open (it stays open)" if plan_open else "") if x)
+                events.append(("pipeline.unreviewed_merge", f"{pin} merged at {head[:7]} {note}",
+                               dict({"pr": pin, "head": head, "allowedBy": allowed, "reviewed": True},
+                                    **({"planGate": True} if plan_open else {}))))
             return {"status": "VERIFYING"}, work, events
         return self._tx(key, "system:automation", fn)
 
@@ -2357,7 +2368,7 @@ class Pipeline:
                     "roles": self._role(w, "verifier", model, session, at)}
             if result == "fail":
                 reason = f"verification failed: {evidence}"[:300]
-                work.update(gate="failure", gate_reason=reason, blocked={"stage": "VERIFY", "reason": reason, "at": at})
+                work.update(gate="failure", gate_reason=reason, blocked=_keep_plan_gate(w, {"stage": "VERIFY", "reason": reason, "at": at}))
                 # CC-075: verify="fail" is what lets a fix PR on this ticket through the post-merge guard.
                 return {"status": "BLOCKED"}, work, [("pipeline.blocked", reason, {"stage": "VERIFY", "verify": "fail"})]
             status, more, events = self._after_verify(t, w)
@@ -2432,7 +2443,7 @@ class Pipeline:
             if result == "fail":
                 work = {"deploy": dict(d, approvedAt=None)}
                 reason = f"live deployment failed: {evidence}"[:300]
-                work.update(gate="failure", gate_reason=reason, blocked={"stage": "VERIFY", "reason": reason, "at": at})
+                work.update(gate="failure", gate_reason=reason, blocked=_keep_plan_gate(w, {"stage": "VERIFY", "reason": reason, "at": at}))
                 return {"status": "BLOCKED"}, work, events + [("pipeline.blocked", reason, {"stage": "VERIFY"})]
             work = {"deploy": d}
             # CC-128 review (P2): a stored deploy gate (opened by verify or by a live request) is satisfied by this
@@ -2447,6 +2458,10 @@ class Pipeline:
         return self._tx(key, "system:auto-deploy", fn)
 
     def _after_verify(self, t, w):
+        # CC-187: Jay's plan gate is still owed (CC-179 raise after review). A verify, deployed or automatic pass must
+        # not replace it with a ui/deploy gate or close the ticket; confirm(plan) runs this once he answers.
+        if w["gate"] == "plan":
+            return {}, {}, []
         pol = policy(t)
         f = self._flow(t["id"])
         risky = f["size"] in flow_mod.SIZES and flow_mod.effective_size(f["size"], pol) == "risky"
@@ -2645,6 +2660,11 @@ class Pipeline:
                 # Review finding: a merge outside Merge ready leaves VERIFYING with the gate open, so only the
                 # statuses before a plan exists move to READY_TO_IMPLEMENT; any later status keeps itself.
                 if t["status"] not in ("INBOX", "PROPOSED", "RESEARCHING"):
+                    # CC-187: a ticket verified while the gate was open waits in VERIFYING; do what the pass skipped.
+                    if t["status"] == "VERIFYING" and (w["verification"] or {}).get("result") == "pass":
+                        status, more, ev = self._after_verify(t, dict(w, gate=None, confirmed=confirmed))
+                        work.update(more)
+                        return status, work, events + ev
                     return {}, work, events
                 return {"status": "READY_TO_IMPLEMENT"}, work, events
             if gate == "failure":
@@ -3235,7 +3255,7 @@ class Pipeline:
                 # A failed deployment needs a fresh request and, for live, Jay's fresh approval for the next try.
                 work["deploy"] = dict(d, approvedAt=None)
                 reason = f"{env} deployment failed: {evidence}"[:300]
-                work.update(gate="failure", gate_reason=reason, blocked={"stage": "VERIFY", "reason": reason, "at": at})
+                work.update(gate="failure", gate_reason=reason, blocked=_keep_plan_gate(w, {"stage": "VERIFY", "reason": reason, "at": at}))
                 return {"status": "BLOCKED"}, work, [("pipeline.blocked", reason, {"stage": "VERIFY"})]
             events = [("pipeline.deployed", f"{env} deployment done and verified", {"env": env})]
             if (w["verification"] or {}).get("result") == "pass":
