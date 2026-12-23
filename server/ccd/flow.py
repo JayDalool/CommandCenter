@@ -292,8 +292,21 @@ def user_check_owed(f, rt=None, head=None, pin=None, ui=None):
     return None
 
 
-def current(t, w, f, rt):
-    """The stage key the ticket is in now (or was in when it got blocked), or None for DENIED / CANCELLED."""
+def polled_head(surface, uc):
+    """CC-198: the head of ccd's last poll of the check's PR, or None when that read says nothing about it (no read,
+    no head, or a read of another PR). The CC-192 base-merge hold keeps a pass at the old head on purpose, so the
+    stage must be judged against this head, not left to the stored pass alone."""
+    if not isinstance(surface, dict) or not surface.get("head"):
+        return None
+    pr = (uc or {}).get("pr")
+    if pr and str(surface.get("ref") or "").lower() != str(pr).lower():
+        return None
+    return surface["head"]
+
+
+def current(t, w, f, rt, head=None):
+    """The stage key the ticket is in now (or was in when it got blocked), or None for DENIED / CANCELLED.
+    `head` (CC-198) is the last polled head of the PR; None keeps the answer that ignores the head."""
     st = t["status"]
     if st in ("DENIED", "CANCELLED"):
         return None
@@ -313,7 +326,7 @@ def current(t, w, f, rt):
     if st in ("READY_TO_IMPLEMENT", "IN_PROGRESS"):
         return "build"
     if st == "IN_REVIEW":
-        return "userCheck" if user_check_owed(f, rt) else "codeReview"
+        return "userCheck" if user_check_owed(f, rt, head=head) else "codeReview"
     return {"READY_TO_MERGE": "merge", "VERIFYING": "release", "DONE": "done"}.get(st)
 
 
@@ -496,11 +509,20 @@ def view(t, w, f, events, pol, open_children=0, now=None):
     # user_check accepts after a new head was polled (a review head from an older commit must not decide it).
     rt = route(f.get("size"), pol)
     hs, entered, left = handoffs(events, rt, t.get("createdAt"))
-    cur = current(t, w, f, rt)
+    uc = f.get("userCheck")
+    head = polled_head((f.get("rounds") or {}).get("surface"), uc)
+    cur = current(t, w, f, rt, head)
     since = entered.get(cur) if cur else None
     if cur and since is None:
         since = t.get("createdAt")
+    # CC-198: owed only because the PR moved on (a CC-192 hold keeps the old pass). The user-reviewer role was written
+    # in the same op as that pass, so it must not read as holding the new head: only a seat taken after it does.
+    held = cur == "userCheck" and user_check_owed(f, rt) is None and isinstance(uc, dict)
+    if held and uc.get("at") is not None:
+        since = max(since or 0, uc["at"])
     hold = holder(cur, w.get("roles"), since) if cur and t["status"] not in ("BLOCKED",) + CLOSED else None
+    if held and hold and uc.get("at") is not None and hold["since"] <= uc["at"]:
+        hold = None
     gate = w.get("gate")
     v = w.get("verification") or {}
     d = w.get("deploy") or {}

@@ -1562,6 +1562,45 @@ class TechReview(Base):
 
 
 class UserCheck(Base):
+    def cc198_view(self, k, surface):
+        """flow.view over the stored records with a chosen last-poll read of the PR (CC-198)."""
+        tid = self.ts._id_of(k)
+        f = self.pl._flow(tid)
+        f["rounds"] = dict(f["rounds"] or {}, surface=surface)
+        t = self.ts.get(k)
+        return flow.view(t, self.pl.work(k), f, self.pl._events(tid), pipeline.policy(t))[0]
+
+    def test_cc198_a_pass_at_an_older_polled_head_is_not_done_and_nobody_holds_it(self):
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        ref = self.pr()["ref"]
+        same = self.cc198_view(k, {"head": HEAD, "ref": ref})
+        self.assertEqual(same["stage"], "codeReview")
+        moved = self.cc198_view(k, {"head": HEAD2, "ref": ref.lower()})
+        self.assertEqual((moved["stage"], moved["waitingOn"], moved["holder"]), ("userCheck", "reviewer", None))
+        # A user-reviewer seat taken after the check holds the new head's check.
+        later = self.pl.work(k)["userCheck"]["at"] + 5
+        with mock.patch.object(pipeline, "_now", return_value=later):
+            self.pl.role(k, "user-reviewer", "agent:user-reviewer", session="ur-2")
+        again = self.cc198_view(k, {"head": HEAD2, "ref": ref})
+        self.assertEqual(again["holder"]["session"], "ur-2")
+
+    def test_cc198_no_read_or_a_read_of_another_pr_judges_the_pass_as_before(self):
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        for surface in (None, {}, {"head": HEAD2, "ref": "JayDalool/SamVisionAI#9"}, {"ref": self.pr()["ref"]}):
+            self.assertEqual(self.cc198_view(k, surface)["stage"], "codeReview", surface)
+
+    def test_cc198_the_code_reviewer_stays_holder_after_a_fresh_pass(self):
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)
+        self.pl.role(k, "reviewer", "agent:reviewer", session="cr-1")
+        v = self.cc198_view(k, {"head": HEAD, "ref": self.pr()["ref"]})
+        self.assertEqual((v["stage"], v["holder"]["seat"], v["holder"]["session"]), ("codeReview", "codeReviewer", "cr-1"))
+
     def test_code_review_approves_only_after_the_user_check_on_that_head(self):
         k = self.approved()
         self.in_review(k)

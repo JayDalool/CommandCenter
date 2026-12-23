@@ -115,6 +115,50 @@ class Carry(Gate):
         self.assertEqual(self.status(k), "READY_TO_MERGE")
         self.assertEqual(self.pl.work(k)["review"]["head"], HEAD2)
 
+    def board_stage(self, k):
+        t = self.ts.get(k)
+        return self.pl.list_marks(t, self.pl.compact([t["id"]])[t["id"]])["stage"]
+
+    def test_cc198_a_held_old_pass_does_not_show_the_new_head_as_checked(self):
+        # CC-198 c1/c3: the hold keeps the pass at the old head on purpose, but the view must not call it done at
+        # the new head the poll just stored.
+        k = self.ready()
+        before = self.pl.work(k)
+        self.poll_bm(k, fact(), ciGreen=False)
+        w = self.pl.work(k)
+        fl = w["flow"]
+        st = {x["stage"]: x["state"] for x in fl["stages"]}
+        self.assertEqual((fl["stage"], st["userCheck"], st["codeReview"]), ("userCheck", "active", "todo"))
+        self.assertIsNone(fl["holder"], "the reviewer who passed the old head does not hold the new one")
+        self.assertEqual(fl["waitingOn"], "reviewer")
+        self.assertEqual(self.board_stage(k), "userCheck")
+        self.assertEqual(self.status(k), "IN_REVIEW")
+        # Recording does not change: the pass and the approval stay at the old head, nothing is marked stale.
+        self.assertEqual((w["userCheck"]["head"], w["review"]["verdict"], w["review"]["head"]),
+                         (HEAD, "APPROVE", HEAD))
+        self.assertEqual(w["userCheck"], before["userCheck"])
+        self.assertEqual(self.kinds(k, "pipeline.user_check_stale"), [])
+
+    def test_cc198_green_ci_after_the_hold_carries_and_the_check_is_done(self):
+        k = self.ready()
+        self.poll_bm(k, fact(), ciGreen=False)
+        self.poll_bm(k, fact())
+        fl = self.pl.work(k)["flow"]
+        st = {x["stage"]: x["state"] for x in fl["stages"]}
+        self.assertEqual(st["userCheck"], "done")
+        self.assertNotEqual(fl["stage"], "userCheck")
+        self.assertNotEqual(self.board_stage(k), "userCheck")
+
+    def test_cc198_no_surface_read_or_another_prs_read_behaves_as_before(self):
+        k = self.ready()
+        self.poll_bm(k, fact(), ciGreen=False)
+        tid = self.ts._id_of(k)
+        rounds = self.pl._flow(tid)["rounds"]
+        for label, surface in (("none", None), ("other PR", dict(rounds["surface"], ref="JayDalool/SamVisionAI#9"))):
+            self.pl._flow_set(tid, time.time(), rounds=dict(rounds, surface=surface))
+            self.assertNotEqual(self.pl.work(k)["flow"]["stage"], "userCheck", label)
+            self.assertNotEqual(self.board_stage(k), "userCheck", label)
+
     def test_no_checks_and_a_draft_wait_for_green_instead_of_dropping(self):
         for over in ({"ciNone": True}, {"draft": True}):
             k = self.ready()

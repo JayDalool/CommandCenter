@@ -353,7 +353,7 @@ click, ccd's GitHub poll. Nothing here lets an agent approve, merge or deploy.
 | 2 | `investigate` | `investigator` | RESEARCHING, no plan waiting for review |
 | 3 | `techReview` | `techReviewer` | RESEARCHING, plan recorded, not yet approved (or waiting for Jay's plan gate) |
 | 4 | `build` | `developer` | READY_TO_IMPLEMENT, IN_PROGRESS |
-| 5 | `userCheck` | `userReviewer` (+ `designReviewer`) | IN_REVIEW, user check not passed on the current head |
+| 5 | `userCheck` | `userReviewer` (+ `designReviewer`) | IN_REVIEW, user check not passed on the current head (CC-198: the head of ccd's last poll of the check's PR, so a pass held at an older head by a CC-192 base-merge hold shows as owed until CI is green and it carries) |
 | 6 | `codeReview` | `codeReviewer` | IN_REVIEW, user check passed (or not on the route) |
 | 7 | `merge` | `jay` | READY_TO_MERGE |
 | 8 | `release` | `verifier` | VERIFYING |
