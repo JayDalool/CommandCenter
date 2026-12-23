@@ -107,7 +107,7 @@ function answer(path: string): unknown {
 /** Routes a server with its switch off answers 404, as ccd does: /api/onboarding/* while the onboarding groundwork is off
  *  (config.json "onboarding_groundwork"). The page is expected to say Not enabled; the browser's own console line for
  *  that 404 is not a problem. */
-const OFF = new Set(["/api/onboarding/budgets"]);
+const OFF = new Set(["/api/onboarding", "/api/onboarding/budgets"]);
 
 /** What went wrong in the browser context (every page, pop-outs and popups included), collected as it happens. */
 export interface Watch {

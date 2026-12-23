@@ -119,6 +119,7 @@ export function Teams() {
       <p>{mode === "seats" ? "Each project's seats and the tickets in flight. Open a ticket for its stages, who is on it and its live session."
         : "Who works on each project, from the sessions herdr reports. Open a session for its details, Open and Focus."}</p></div>
       <div className="hq-teams-tools">
+        <a className="hq-link" href={href("registry")}>Agent registry</a>
         {stale && <Pill tone="warn">Feed not live · status unknown</Pill>}
         <div className="hq-seg" role="group" aria-label="View">
           {([["seats", "Seats", "desk"], ["chart", "Org chart", "users"], ["list", "List", "list"]] as const).map(([k, label, icon]) =>

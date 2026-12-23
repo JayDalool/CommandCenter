@@ -29,6 +29,7 @@ const MORE: { title: string; rows: Row[] }[] = [
     { id: "revenue", label: "Revenue", sub: "Not connected", icon: "chart" },
     { id: "budgets", label: "Budgets", sub: "Model spend against its limits", icon: "receipt" },
     { id: "qc", label: "QC", sub: "Shipped features to check", icon: "check" },
+    { id: "registry", label: "Agent registry", sub: "Register and retire agents", icon: "users" },
   ] },
   { title: "Work", rows: [
     { id: "workspace", label: "Workspace", sub: "Files, editor and terminals", icon: "terminal" },
