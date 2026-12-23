@@ -62,7 +62,7 @@ unchanged-diff case through (CC-192):
   promotes (a Ready to Merge ticket returns to In Review, keeping both records at H0). Jay's merge OK never carries: a
   new merge gate opens for H1. An approval that went through Verifying, one older than a scope edit, or a user check
   owed for any reason but the head never carries. Each carry writes `pipeline.review_carried` (both heads, base, reason) to the
-  ticket and HQ Activity. A security pass at H0 counts at H1 only through that carry event (never rewritten, latest sign-off wins, a fail never carries as a pass), and the check is made in the same poll.
+  ticket and HQ Activity. A security pass at H0 counts at H1 only through that carry event (never rewritten, the latest security record wins, a fail never carries as a pass), and the check is made in the same poll.
 
 A Ready to Merge ticket that gets a `ui` label has a user check on its route and none done: Jay's merge OK, Merge ready
 and ccd's auto-merge refuse it, and the refusal names the way out: the lead's rework and a new commit, the user reviewer
