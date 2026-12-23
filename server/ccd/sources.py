@@ -35,6 +35,19 @@ def _run(args, timeout=25, cwd=None):
         return 124, "", f"{args[0]} timed out"
 
 
+def _run_bytes(args, timeout=25, cwd=None):
+    """_run without newline translation: stdout comes back as the bytes gh wrote. CC-192: text mode turns each CR into
+    a newline, which let a CR plus an `index` line hide inside a diff line the basemerge proof ignores."""
+    CALLS[args[0]] += 1
+    try:
+        r = subprocess.run(args, capture_output=True, timeout=timeout, cwd=cwd)
+        return r.returncode, r.stdout, r.stderr.decode("utf-8", "replace")
+    except FileNotFoundError:
+        return 127, b"", f"{args[0]} not installed"
+    except subprocess.TimeoutExpired:
+        return 124, b"", f"{args[0]} timed out"
+
+
 def _fixture(name):
     p = Path(FIXTURES) / name
     return json.loads(p.read_text()) if p.exists() else None
