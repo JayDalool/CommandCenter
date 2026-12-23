@@ -742,7 +742,11 @@ class Pipeline:
         return out
 
     def _signoff_heads(self, tid, head):
-        """The heads whose security sign-offs count for `head`, as {head: newest event id that still counts, or None}.
+        """The set of heads whose security sign-offs count for `head` (CC-193's test pins the set)."""
+        return set(self._signoff_scope(tid, head))
+
+    def _signoff_scope(self, tid, head):
+        """{head: newest event id that still counts, or None} for the heads whose security sign-offs count for `head`.
         CC-193: the head itself. CC-192: a pass at H0 counts at H1 only through a pipeline.review_carried event
         (from H0, to H1, written by the proven base-merge carry); the sign-off record itself is never rewritten. Only
         a sign-off recorded before that carry counts, and the latest sign-off on the heads still wins, so a fail never
@@ -816,7 +820,7 @@ class Pipeline:
             return none
         state = dict(none, required=True, hit=hit[:20], unknown=unknown)
         last = None
-        heads = self._signoff_heads(tid, head)
+        heads = self._signoff_scope(tid, head)
         for eid, data in self.db.execute("SELECT id, data FROM ticket_events WHERE ticket_id=? AND "
                                          "kind='pipeline.evidence' AND actor=? ORDER BY id", (tid, SECURITY_ENGINEER)):
             try:
