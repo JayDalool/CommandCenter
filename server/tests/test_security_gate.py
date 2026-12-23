@@ -157,6 +157,17 @@ class Hold(GateBase):
         why = self.pl.security_owed(self.ts._id_of(k), self.ts.get(k), HEAD)
         self.assertIn("JayDalool/jay-dev, which is no registered project's repository", why)
 
+    def test_cc202_a_stored_read_of_an_older_head_does_not_decide_the_repo_for_the_current_head(self):
+        k = self.reviewed()
+        tid = self.ts._id_of(k)
+        # An older head's read named another registered repo, whose rule lists nothing protected. It must not choose
+        # the repo for the current head; the ticket's own rule applies and the unread head is held.
+        old = dict(ref="JayDalool/GauzeMate#7", head="e" * 40, paths=[], unknown=False)
+        self.pl._flow_set(tid, 9.0, rounds=dict(self.pl._flow(tid)["rounds"] or {}, protected=old))
+        why = self.pl.security_owed(tid, self.ts.get(k), HEAD)
+        self.assertTrue(why)
+        self.assertNotIn("GauzeMate", why)
+
     def test_head_must_be_a_commit_sha_and_other_seats_cannot_sign_off(self):
         k = self.reviewed()
         self.pl.role(k, "security-engineer", SEC, session="sec-1")

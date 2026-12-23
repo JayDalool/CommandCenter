@@ -805,7 +805,11 @@ class Pipeline:
         rule_project, where = t["project"], ""
         # CC-202: a pinned PR may live in another repo (CC-071). Its protected paths are that repo's project rule, not
         # this ticket's project's; when no registered project owns the repo the rule is unknown, so the PR holds.
-        pr_repo = str(((self._flow(tid)["rounds"] or {}).get("protected") or {}).get("ref") or "").rpartition("#")[0]
+        # The stored read names the repo only for the head it was taken at: a read of an older head must not decide
+        # the repo for this one (it could name the ticket's own repo and skip the hold).
+        stored = (self._flow(tid)["rounds"] or {}).get("protected")
+        stored = stored if isinstance(stored, dict) and stored.get("head") == head else {}
+        pr_repo = str(stored.get("ref") or "").rpartition("#")[0]
         own = registry.github_of(t["project"])
         if pr_repo and own and pr_repo.lower() != own.lower():
             rule_project = registry.project_of_repo(pr_repo)
