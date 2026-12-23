@@ -517,6 +517,28 @@ class InTheDaemon(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(e.exception.status, 400)
         self.assertEqual(d.onboarding_budgets()["enforced"], False)
 
+    async def test_turning_the_flag_off_and_on_again_keeps_the_records(self):
+        # CC-205 criterion 6: the switch hides the routes, it never deletes what was registered. A new Daemon on the
+        # same tasks.db stands for a ccd restart with config.json changed.
+        ts = tasks_db()
+        on = Daemon(cfg(meter={"enabled": False}, onboarding_groundwork=True), self.store, None, tasks=ts)
+        dr = on.act_onboarding("create", "jay", True, kind="agent", body=NOVA)
+        on.act_onboarding("register", "jay", True, id=dr["id"], revision=1, acknowledge=[])
+        before = on.onboarding_agent("agent:nova")
+        off = Daemon(cfg(meter={"enabled": False}), self.store, None, tasks=ts)
+        for fn in (off.onboarding_agents, lambda: off.onboarding_agent("agent:nova"),
+                   lambda: off.act_onboarding("retire", "jay", True, id="nova")):
+            with self.assertRaises(ActionError) as e:
+                fn()
+            self.assertEqual(e.exception.status, 404)
+        self.assertEqual(ts.db.execute("SELECT status FROM agent_registrations WHERE id='agent:nova'").fetchone()[0], "registered")
+        again = Daemon(cfg(meter={"enabled": False}, onboarding_groundwork=True), self.store, None, tasks=ts)
+        after = again.onboarding_agent("agent:nova")
+        self.assertEqual((after["status"], after["version"]), ("registered", 1))
+        self.assertEqual(after["versions"], before["versions"])
+        self.assertEqual(after["events"], before["events"])
+        self.assertEqual([e["kind"] for e in after["events"]], ["registered"])
+
     async def test_no_task_system(self):
         d = Daemon(cfg(onboarding_groundwork=True), self.store, None)
         with self.assertRaises(ActionError) as e:
