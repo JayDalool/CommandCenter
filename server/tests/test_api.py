@@ -43,6 +43,7 @@ ALLOWED = {
     ("GET", "/api/night-shift"), ("POST", "/api/night-shift/end"),
     ("POST", "/api/tasks/ui-test"), ("GET", "/api/ui-tests"), ("POST", "/api/ui-tests/decide"),
     ("GET", "/api/jay/merge"), ("POST", "/api/jay/merge"), ("POST", "/api/jay/go-live"),
+    ("POST", "/api/jay/update-branch"),
     # HQ QC (CC-122): read the cards; Jay AND Developer Unlock records a pass or fail (a fail also reaches the lead)
     ("GET", "/api/qc/cards"), ("POST", "/api/qc/decide"),
     ("GET", "/api/tasks/{key}"), ("PATCH", "/api/tasks/{key}"), ("GET", "/api/tasks/{key}/context"),
@@ -97,7 +98,7 @@ ALLOWED = {
     ("GET", "/api/briefing"), ("GET", "/api/projects/logos"), ("PUT", "/api/projects/{project}/logo"),
     ("GET", "/api/projects/{project}/logo"), ("DELETE", "/api/projects/{project}/logo"),
 }
-JAY_PRESSES = {"/api/jay/merge", "/api/jay/go-live"}
+JAY_PRESSES = {"/api/jay/merge", "/api/jay/go-live", "/api/jay/update-branch"}
 FORBIDDEN_WORDS = ("merge", "deploy", "prod", "docker", "secret", "config", "rule", "git", "apply", "exec", "push",
                    "reset", "force", "sudo",
                    "shell", "run", "kill", "restart", "delete", "worktree", "settings")
@@ -293,7 +294,7 @@ class Surface(NoLiveData, ApiBase):
         # Merge and Go Live (2026-10-09, Jay): Jay + Developer Unlock approve exactly what is listed and ask the
         # coordinator to act by the repo's workflow; ccd merges and deploys nothing. Nothing else may join them.
         self.assertEqual({p for _, p in ALLOWED if p.startswith("/api/jay/")}, JAY_PRESSES)
-        for path in ("/api/jay/merge", "/api/jay/go-live"):
+        for path in ("/api/jay/merge", "/api/jay/go-live", "/api/jay/update-branch"):
             self.assertEqual(self.post(path, {"project": "samvision"}).status_code, 403, path)
 
     def test_unknown_paths_404_and_wrong_methods_405(self):

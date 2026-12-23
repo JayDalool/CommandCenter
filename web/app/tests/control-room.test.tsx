@@ -700,6 +700,25 @@ describe("merge ready", () => {
   });
 });
 
+describe("update from main", () => {
+  it("lists a PR behind main and sends its head only after a second Yes", async () => {
+    act(() => developer.set({ active: true, expiresAt: null, error: null }));
+    const head = "d4".repeat(20);
+    vi.spyOn(app.api, "mergeReady").mockResolvedValue({ projects: {
+      commandcenter: { paused: null, skipped: [], ready: [], behind: [
+        { key: "CC-199", pr: "JayDalool/CommandCenter#252", head, branch: "CC-199-x" }] } } });
+    const update = vi.spyOn(app.api, "updateBranch").mockResolvedValue({ ok: true, key: "CC-199", pr: "JayDalool/CommandCenter#252", from: head });
+    render(<MergeDialog onClose={() => {}} />);
+    expect(await screen.findByText("Behind main")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Update from main" }));
+    expect(update).not.toHaveBeenCalled();
+    expect(screen.getByText(/Ready to Merge ticket goes back to review/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Yes, update" }));
+    await waitFor(() => expect(update).toHaveBeenCalledWith("commandcenter", "CC-199", head));
+    expect(await screen.findByText(/main merged into the PR; CI is running again/)).toBeInTheDocument();
+  });
+});
+
 describe("UI tests", () => {
   const run = { run: "2026-10-10-0930", status: "complete" as const, report: "Status: complete", summary: { features: 3, passed: 9, failed: 2 },
     findings: [

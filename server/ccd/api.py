@@ -964,7 +964,8 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
         out = {}
         for p in daemon._projects():
             ready, skipped = daemon.merge_batch(p["key"])
-            out[p["key"]] = {"ready": ready, "skipped": skipped, "paused": registry.paused(p["key"])}
+            out[p["key"]] = {"ready": ready, "skipped": skipped, "paused": registry.paused(p["key"]),
+                             "behind": daemon.behind_list(p["key"])}
         return {"projects": out}
 
     async def merge(request, body):
@@ -976,6 +977,11 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
         dev = gate is not None and gate.check(request.headers.get(DEV_HEADER) or "")
         return await daemon.act_go_live(str(body.get("project") or ""), request.state.actor, developer=dev,
                                         keys=body.get("keys"))
+
+    async def update_branch(request, body):
+        dev = gate is not None and gate.check(request.headers.get(DEV_HEADER) or "")
+        return await daemon.act_update_branch(str(body.get("project") or ""), body.get("key"), body.get("head"),
+                                              request.state.actor, developer=dev)
 
     async def task_record(request, _):
         return daemon.task_record(request.path_params["key"])
@@ -1719,6 +1725,7 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
         Route("/api/jay/merge", guarded(merge_ready), methods=["GET"]),
         Route("/api/jay/merge", guarded(merge), methods=["POST"]),
         Route("/api/jay/go-live", guarded(go_live), methods=["POST"]),
+        Route("/api/jay/update-branch", guarded(update_branch), methods=["POST"]),
         Route("/api/tasks/{key}", guarded(get_task), methods=["GET"]),
         Route("/api/tasks/{key}", guarded(patch_task), methods=["PATCH"]),
         Route("/api/tasks/{key}/context", guarded(task_context), methods=["GET"]),
