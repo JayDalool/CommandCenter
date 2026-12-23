@@ -3597,7 +3597,10 @@ class Pipeline:
                         ("pipeline.blocked", reason, {"stage": "PLAN"})]
                 return {}, work, [("pipeline.plan_reviewed", f"plan sent back (round {rounds['techReview']})",
                                    dict(kept, verdict=verdict, rounds=rounds["techReview"]))]
-            if new == "risky" or tier_no == 2:
+            # CC-207: "owner:plan" is sticky on sized tickets too, as plan() keeps it on unsized ones. Without this
+            # Jay could clear the label, lower the size (Developer Unlock) and get a new plan past the gate with no press.
+            sticky = "owner:plan" in w["confirmed"]
+            if new == "risky" or tier_no == 2 or sticky:
                 # The existing plan gate: Jay approves a risky plan, or a Tier 2 plan (CC-082), after the technical
                 # review. Tier 2 changes no size and adds no stage: the same gate, nothing after it.
                 self._flow_set(tid, at, **cols)
@@ -3605,8 +3608,10 @@ class Pipeline:
                     reason = "technical review approved; risky: " + (", ".join(pol["planReasons"]) or "sized risky")
                     if tier_no == 2:
                         reason += f" · Tier 2: {tier_why}"
-                else:
+                elif tier_no == 2:
                     reason = f"Tier 2: {tier_why}"
+                else:
+                    reason = "technical review approved; this ticket's plan needed Jay before"
                 work.update(gate="plan", gate_reason=reason[:300], plan_state="proposed",
                             confirmed=sorted(set(w["confirmed"]) | {"owner:plan"}))
                 return {}, work, [("pipeline.plan_reviewed", "plan approved; Jay approves risky and Tier 2 plans",
