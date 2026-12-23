@@ -27,6 +27,12 @@
   :root:not([data-ui="hq"]) .top { gap: 8px; }
   :root:not([data-ui="hq"]) .top-right { gap: 6px; }
   :root:not([data-ui="hq"]) .top-right .kbd { display: none; }
+  /* CC-141: at 390px the four right-hand controls (248px) squeezed the heading to 50px of its 117px, so it showed
+     "Ta…". The heading keeps its width; the controls wrap onto a second row and the bar grows to fit them. */
+  :root:not([data-ui="hq"]) .main { grid-template-rows: auto auto minmax(0, 1fr); }
+  :root:not([data-ui="hq"]) .top { min-height: var(--top-h); padding-block: 4px; }
+  :root:not([data-ui="hq"]) .top-title { flex: none; }
+  :root:not([data-ui="hq"]) .top-right { flex-wrap: wrap; justify-content: flex-end; min-width: 0; row-gap: 2px; }
 
   /* Dashboard header wraps instead of running 892px wide. */
   :root:not([data-ui="hq"]) .dash { min-width: 0; }

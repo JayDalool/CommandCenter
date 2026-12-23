@@ -1,4 +1,5 @@
-import type { QcState, ReleaseState, WorkModeState } from "./types";
+import type { QcState, ReleaseState, WorkModeState, OnbAgent, OnbAgentBody, OnbAgentRow, OnbDraft, OnbRole, OnbState,
+  OnbValidation } from "./types";
 import { getToken } from "./auth";
 import { askReenter, devExpired, devSession } from "./developer";
 import type { AnswersResult, CoordinatorState, GoLiveResult, MergeReady, MergeResult, NightShiftState, UiTestsState, TaskCheckResult, TaskRecord, TicketWork,
@@ -178,6 +179,23 @@ export class Api {
   budgets() {
     return this.req<BudgetsState>("GET", "/api/onboarding/budgets");
   }
+  // Agent registry (CC-205). All answer 404 while the onboarding groundwork is off. The writes need Developer Unlock
+  // (the developer header req() adds); no actor header is sent, so ccd's own check (Jay + Unlock) is the guard.
+  onboardingState() { return this.req<OnbState>("GET", "/api/onboarding"); }
+  onboardingAgents() { return this.req<{ agents: OnbAgentRow[] }>("GET", "/api/onboarding/agents"); }
+  onboardingAgent(id: string) { return this.req<OnbAgent>("GET", `/api/onboarding/agents/${encodeURIComponent(id)}`); }
+  onboardingRoles() { return this.req<{ roles: OnbRole[] }>("GET", "/api/onboarding/roles"); }
+  onboardingDrafts() { return this.req<{ drafts: OnbDraft[] }>("GET", "/api/onboarding/drafts"); }
+  onboardingDraft(id: string) { return this.req<OnbDraft>("GET", `/api/onboarding/drafts/${encodeURIComponent(id)}`); }
+  validateOnboarding(body: OnbAgentBody) { return this.req<OnbValidation>("POST", "/api/onboarding/validate", { kind: "agent", body }); }
+  createOnboardingDraft(body: OnbAgentBody) { return this.req<OnbDraft>("POST", "/api/onboarding/drafts", { kind: "agent", body }); }
+  updateOnboardingDraft(id: string, body: OnbAgentBody, revision: number) {
+    return this.req<OnbDraft>("PUT", `/api/onboarding/drafts/${encodeURIComponent(id)}`, { body, revision });
+  }
+  registerOnboardingDraft(id: string, revision: number, acknowledge: string[]) {
+    return this.req<OnbAgent>("POST", `/api/onboarding/drafts/${encodeURIComponent(id)}/register`, { revision, acknowledge });
+  }
+  retireOnboardingAgent(id: string) { return this.req<OnbAgent>("POST", `/api/onboarding/agents/${encodeURIComponent(id)}/retire`, {}); }
   actors() {
     return this.req<ActorsState>("GET", "/api/actors");
   }

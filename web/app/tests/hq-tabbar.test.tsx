@@ -66,7 +66,7 @@ describe("HQ tab bar", () => {
     expect(sheet()).toHaveAttribute("role", "dialog");
     expect(document.activeElement).toBe(dlg.getByRole("button", { name: "Done" }));
     expect(dlg.getAllByRole("link").map((a) => a.getAttribute("href"))).toEqual(["#/agents", "#/projects", "#/tasks", "#/revenue",
-      "#/budgets", "#/qc", "#/workspace", "#/activity", "#/files", "#/settings", "#/settings?tab=help"]);
+      "#/budgets", "#/qc", "#/registry", "#/workspace", "#/activity", "#/files", "#/settings", "#/settings?tab=help"]);
 
     fireEvent.keyDown(sheet()!, { key: "Escape" });
     expect(sheet()).toBeNull();
@@ -74,6 +74,17 @@ describe("HQ tab bar", () => {
 
     fireEvent.click(more);
     fireEvent.click(within(sheet()!).getByRole("link", { name: /^Teams/ }));
+    expect(sheet()).toBeNull();
+  });
+
+  it("More lists Agent registry under Company, and the row opens #/registry (CC-205)", async () => {
+    load();
+    await show("#/dashboard");
+    fireEvent.click(bar().getByRole("button", { name: "More" }));
+    const company = within(sheet()!).getByRole("region", { name: "Company" });
+    const row = within(company).getByRole("link", { name: /^Agent registry/ });
+    expect(row).toHaveAttribute("href", "#/registry");
+    fireEvent.click(row);
     expect(sheet()).toBeNull();
   });
 
