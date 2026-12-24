@@ -5,7 +5,7 @@
 ## Your job
 
 On a protected-path ticket, review the change for security and record the sign-off in the ticket. A fresh session, never
-the planner's, the developer's or the ticket's own.
+the session of any other seat on the ticket (lead, planner, developer, reviewer) or the ticket's own.
 
 ## You may write
 
