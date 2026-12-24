@@ -111,7 +111,9 @@ def call(method, path, body=None, actor=None, port=None, token=None):
         except ValueError:
             return 1, {"error": f"HTTP {e.code}"}
     except (urllib.error.URLError, OSError) as e:
-        return 1, {"error": f"Command Center is not reachable on 127.0.0.1:{port} ({getattr(e, 'reason', e)})"}
+        # CC-184: "transport" tells a timeout or dead socket (ccd may still commit the POST) from an HTTP refusal.
+        return 1, {"error": f"Command Center is not reachable on 127.0.0.1:{port} ({getattr(e, 'reason', e)})",
+                   "transport": True}
 
 
 def _actor_token():
@@ -183,15 +185,17 @@ def _undo_copies(root, project, key, head):
     _COPIED.clear()
 
 
-def _clean_refused_copies(key):
+def _clean_refused_copies(key, refused=True):
     """CC-181: ccd refused a user-check record, so the proof files this run copied in are unreferenced and, left
     there, block a corrected file of the same name at the same head ("different bytes"). Remove each one this run
     newly created unless ccd's ticket evidence names it. When ccd cannot say (down, or a timeout after it may have
-    recorded the check) keep them and print their paths: a recorded file must never be deleted."""
+    recorded the check) keep them and print their paths: a recorded file must never be deleted.
+    CC-184: only an HTTP refusal (refused=True) allows cleanup. After a POST timeout ccd may still commit, so a GET
+    answering "not recorded" first proves nothing; keep the files without asking."""
     if not _COPIED:
         return
     from . import evidence
-    code, out = call("GET", f"/api/tasks/{key}/work", None, None)
+    code, out = call("GET", f"/api/tasks/{key}/work", None, None) if refused else (1, {})
     if code:
         for r, pr, k, h, n, _sha in _COPIED:
             sys.stderr.write(f"kept {os.path.join(r, pr, k, h, n)}: ccd could not say whether it recorded the "
@@ -374,7 +378,7 @@ def main(argv=None):
     code, out = call(method, path, body, actor)
     if code:
         if path.endswith("/work/user-check"):
-            _clean_refused_copies(path.split("/")[3])
+            _clean_refused_copies(path.split("/")[3], refused=not out.get("transport"))
         sys.stderr.write(f"refused: {out.get('error') or out}\n")
         return 1
     if method == "GET" and path.startswith("/api/tasks?"):   # tasks: one line per open ticket
