@@ -2,6 +2,7 @@
 every later technical-review approval, so clearing the label and lowering the size (Developer Unlock) no longer lets
 a new plan reach READY_TO_IMPLEMENT without Jay's press."""
 import pathlib
+import shutil
 import unittest
 
 from tests import test_flow as tf
@@ -17,6 +18,10 @@ class StickyPlanGate(tf.Base):
 
     def setUp(self):
         super().setUp()
+        # CC-207: tf.Base opens a TaskStore and never closes it; left to the garbage collector its ResourceWarning
+        # fires later, inside test_proof's stderr capture, and fails that test. Close it here, in this file only.
+        self.addCleanup(self.ts.close)
+        self.addCleanup(shutil.rmtree, self.pl.evidence_root, True)
         self.n = 10
 
     def replan_and_approve(self, k):
