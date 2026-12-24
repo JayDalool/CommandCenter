@@ -94,6 +94,10 @@ _SECRET_PATTERNS = [
     re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),  # JWT
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"),
     re.compile(r"(?i)\b(password|passwd|secret|token|api[_-]?key|authorization)\b(\s*[:=]\s*|\s+)(bearer\s+)?[^\s'\"]{6,}"),
+    # CC-213 (D-007): the line above misses "Authorization Basic <base64>" because the scheme word "Basic" is under its
+    # six-character floor (Bearer and Digest clear it). A base64 value is needed to tell a credential from prose: 8 or
+    # more characters with a digit, "+", "/" or an inner capital. A plain word ("header", "Authentication") has none.
+    re.compile(r"(?i:\bauthorization\b)\s*[:=]?\s*(?i:basic)\s+(?=[A-Za-z0-9+/]*(?:[0-9+/]|[a-z][A-Z]))[A-Za-z0-9+/]{8,}={0,2}"),
     re.compile(r"(?i)postgres(?:ql)?://[^\s:@/]+:[^\s@/]+@"),
     re.compile(r"https://ntfy\.sh/[A-Za-z0-9_-]{6,}"),
 ]

@@ -888,6 +888,17 @@ class Tokens(unittest.TestCase):
         self.assertEqual(n, 3)
         self.assertNotIn("abcdef123456", text)
 
+    def test_cc213_authorization_basic_with_a_value_is_redacted_with_and_without_a_colon(self):
+        """Placeholders only: base64 of the letters A to H and A to L."""
+        for line in ("Authorization: Basic QUJDREVGR0g=", "Authorization Basic QUJDREVGR0hJSktM",
+                     "authorization = basic QUJDREVGR0hJSktM"):
+            text, n = security.redact(line)
+            self.assertGreaterEqual(n, 1, line)
+            self.assertNotIn("QUJDREVG", text)
+        for line in ("Authorization Basic", "Authorization: Basic", "Authorization Basic header",
+                     "Authorization: Basic Authentication is refused"):
+            self.assertEqual(security.redact(line), (line, 0), line)
+
 
 if __name__ == "__main__":
     unittest.main()
