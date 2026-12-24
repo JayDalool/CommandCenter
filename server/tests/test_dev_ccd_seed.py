@@ -1,6 +1,7 @@
 """CC-196: the dev-ccd.py seed must run to the end on main."""
 import ast
 import os
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -20,6 +21,7 @@ class DevCcdSeed(unittest.TestCase):
         ns = {"os": os, "Path": Path}   # the module globals the function reads
         exec(compile(ast.Module([fn], []), "dev-ccd.py", "exec"), ns)
         ts = TaskStore(":memory:", task_projects(cfg()))
+        before = set(os.listdir(tempfile.gettempdir()))
         saved = registry.PIPELINE_DEFAULTS["jay_first"]
         registry.PIPELINE_DEFAULTS["jay_first"] = False
         try:
@@ -27,3 +29,5 @@ class DevCcdSeed(unittest.TestCase):
         finally:
             registry.PIPELINE_DEFAULTS["jay_first"] = saved
         self.assertTrue(ts.get("SV-071")["branch"])
+        # The seed writes no proof and no temp folder; a fixture must not fake a user check or leave files behind.
+        self.assertEqual(set(os.listdir(tempfile.gettempdir())), before)

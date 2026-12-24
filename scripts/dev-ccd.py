@@ -252,17 +252,7 @@ def _seed_control_room(ts):
     sized(k, "small")
     pl.start(k, f"{k}-assets", f"/srv/server/worktrees/gyst/{k}", "agent:coordinator", model="sonnet")
     ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="PR #33 is open")
-    # CC-196: a DESIGN ticket owes a real user check before code review may approve; made-up proof, no screen.
-    import tempfile
-    from tests.helpers import make_proof, seen_marks
-    proofs = tempfile.mkdtemp(prefix="ccd-dev-evidence-")
-    pl.evidence_root = Path(proofs)
-    os.chmod(proofs, 0o700)
-    gpr = {"ref": "JayDalool/gyst-lifeops#33", "head": head, "ciGreen": True, "draft": False}
-    pl.user_check(k, "pass", head, "agent:user-reviewer", "Fixture check, made-up data", seen_marks(["c1"]), pr=gpr,
-                  session="ur-0", proof=make_proof(proofs, "gyst", k, head, ui=True))
-    pl.review(k, "APPROVE", head, "agent:reviewer", session="review-1", pr={"ref": "JayDalool/gyst-lifeops#33", "head": head, "ciGreen": True, "draft": False,
-                                                                                "files": ["docs/fixture.md"], "filesComplete": True})
+    # CC-196: stops In Review, before the user check a DESIGN ticket owes: no proof or user check is faked here.
     k = mk("mfe", 18, "Receipt totals by category", type="FEATURE")
     pl.plan(k, {"summary": "Totals per category"}, "agent:planner", model="opus")
     k = mk("samvision", 52, "Old valuation PDF export")             # the task check: proposed as stale
