@@ -4978,8 +4978,9 @@ class Daemon(LeadChat, HqDaemon):
                                         ui=bool(pipeline_mod.policy(t).get("ui")))
         if not code:
             # CC-193: the user check counts; a protected-path PR also needs the security sign-off at this head.
-            sg = w.get("securityGate") or {}
-            return sg.get("reason") if sg.get("required") and not sg.get("signed") else None
+            # CC-210: asked at the approved head itself, never at work()'s securityGate, which now follows the newest
+            # head: a pass at a newer head must not release a row that is unsigned at the head Jay approved.
+            return self.pipeline.security_owed(t["id"], t, w["review"].get("head"))
         if not w.get("criteria"):
             way = "the lead has no criteria to pass: it replans the ticket (pipeline_cli replan) and adds one"
         else:

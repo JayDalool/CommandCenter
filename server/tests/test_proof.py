@@ -522,11 +522,41 @@ class Cli(unittest.TestCase):
 
     def test_a_refused_pass_keeps_the_file_when_ccd_cannot_say_and_names_its_path(self):
         root, src = self._setup()
-        calls = [(1, {"error": "timed out"}), (1, {"error": "not reachable"})]
+        calls = [(1, {"error": "HTTP 500"}), (1, {"error": "not reachable", "transport": True})]
         code, err = self._run(root, src, [("desktop", "desktop.png")], "pass", calls)
         self.assertEqual(code, 1)
         self.assertTrue((self._dir(root) / "desktop.png").exists())
         self.assertIn(str(self._dir(root) / "desktop.png"), err)
+
+    # CC-184: a POST that timed out may still commit after a GET answers "not recorded"; the CLI must not then delete
+    # a file the later-recorded check names. No transport failure of the POST ever allows cleanup.
+    def test_a_post_timeout_keeps_the_file_even_when_a_get_says_not_recorded(self):
+        root, src = self._setup()
+        calls = [(1, {"error": "Command Center is not reachable (timed out)", "transport": True}),
+                 (0, {"evidence": []})]
+        code, err = self._run(root, src, [("desktop", "desktop.png")], "pass", calls)
+        self.assertEqual(code, 1)
+        self.assertTrue((self._dir(root) / "desktop.png").exists())
+        self.assertIn(str(self._dir(root) / "desktop.png"), err)
+
+    def test_unreachable_ccd_keeps_the_copies_and_prints_their_paths(self):
+        root, src = self._setup()
+        code, err = self._run(root, src, [("desktop", "desktop.png")], "pass",
+                              [(1, {"error": "refused", "transport": True})])
+        self.assertEqual(code, 1)
+        self.assertTrue((self._dir(root) / "desktop.png").exists())
+        self.assertIn(str(self._dir(root) / "desktop.png"), err)
+
+    def test_call_marks_a_timeout_or_unreachable_as_transport_and_a_refusal_as_not(self):
+        import urllib.error
+        with mock.patch.object(pipeline_cli.urllib.request, "urlopen", side_effect=TimeoutError("timed out")):
+            code, out = pipeline_cli.call("POST", "/x", {}, None, port=1, token="t")
+        self.assertEqual(code, 1)
+        self.assertTrue(out.get("transport"))
+        err = urllib.error.HTTPError("u", 400, "bad", {}, __import__("io").BytesIO(b'{"error": "no"}'))
+        with mock.patch.object(pipeline_cli.urllib.request, "urlopen", side_effect=err):
+            code, out = pipeline_cli.call("POST", "/x", {}, None, port=1, token="t")
+        self.assertEqual((code, out), (1, {"error": "no"}))
 
     def test_a_refused_pass_never_removes_a_file_that_was_already_there(self):
         root, src = self._setup()
