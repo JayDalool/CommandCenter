@@ -347,6 +347,7 @@ NOTES = {
     "not_ready": "Back to code review", "merged": "Merged", "done": "Closed", "blocked": "Blocked",
     "resumed": "Jay cleared the blocker", "rework": "Back to build", "replan": "Back to investigation",
     "security_owed": "Approved; held for a security sign-off at this head (protected paths changed)",
+    "security_owed_risky": "Approved; held for a security sign-off at this head (risky ticket)",
     "moved": "Moved by hand", "carried": "Base merged in, PR diff unchanged: checks carried to the new head",
     "scope_changed": "Scope changed: checked and reviewed again",
 }
@@ -445,7 +446,8 @@ def handoffs(events, rt, created_at=None):
             add(at, "advanced", "merge", actor, "ready")
         elif kind == "pipeline.security_owed":
             # CC-193: the stage stays code review; this row only says why the approval has not moved it on.
-            add(at, "blocked", None, actor, "security_owed", "codeReview")
+            # CC-118: a risky ticket is held for its size, not only for the files it changed.
+            add(at, "blocked", None, actor, "security_owed_risky" if d.get("risky") else "security_owed", "codeReview")
         elif kind == "pipeline.not_ready" and d.get("spent"):
             continue
         elif kind == "pipeline.not_ready" and d.get("scope"):
