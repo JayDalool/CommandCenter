@@ -715,7 +715,7 @@ describe("update from main", () => {
     expect(screen.getByText(/Ready to Merge ticket goes back to review/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Yes, update" }));
     await waitFor(() => expect(update).toHaveBeenCalledWith("commandcenter", "CC-199", head));
-    expect(await screen.findByText(/main merged into the PR; CI is running again/)).toBeInTheDocument();
+    expect(await screen.findByText(/main merge requested; CI runs again once GitHub has merged it/)).toBeInTheDocument();
   });
 });
 

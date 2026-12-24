@@ -1,7 +1,9 @@
 """CC-204: the third Jay press, Update from main. A CC PR that is behind main gets main merged into its branch through
 GitHub's REST update-branch call, with the head Jay saw. The press writes no status; the CC-192 base-merge carry decides
 what happens to the records once CI is green on the merge commit."""
+import asyncio
 import json
+import threading
 import time
 import unittest
 from unittest import mock
@@ -250,12 +252,33 @@ class Press(DaemonBase):
         self.assertIn("merge conflict", cm.exception.message)
         self.assertEqual([e for e in self.tickets.get(self.k)["timeline"][n:]
                           if e["kind"] == "pipeline.branch_updated"], [])
+        sec = [e for e in self.store.since(0) if e["source"] == "security" and e["kind"] == "pr.update_branch"]
+        self.assertEqual([e["data"]["stage"] for e in sec], ["request", "refused"])
+        self.assertIn("merge conflict", sec[-1]["text"])
 
     async def test_a_second_press_while_one_is_in_flight_sends_nothing(self):
+        # Two real presses on one head: the first is held inside its fresh `gh pr view`, so the second meets the
+        # in-flight guard (CC-204 review: the old test planted the guard by hand).
         self.behind_poll()
-        self.daemon._branch_updating.add(self.k)
-        await self.refused(409, "already")
+        entered, release = threading.Event(), threading.Event()
+        inner = self.gh.__call__
 
+        def held(args):
+            if args[:3] == ["gh", "pr", "view"]:
+                entered.set()
+                release.wait(10)
+            return inner(args)
+        self.daemon.gh_cli = held
+        first = asyncio.create_task(self.press())
+        try:
+            self.assertTrue(await asyncio.to_thread(entered.wait, 5), "the first press reached GitHub")
+            await self.refused(409, "already running")
+        finally:
+            release.set()
+        out = await first
+        self.assertTrue(out["ok"])
+        self.assertEqual(len(self.gh.puts()), 1, "only the first press sent the update")
+        self.assertNotIn(self.k, self.daemon._branch_updating)
 
 if __name__ == "__main__":
     unittest.main()

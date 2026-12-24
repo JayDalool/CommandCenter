@@ -66,7 +66,7 @@ export function MergeDialog({ onClose }: { onClose: () => void }) {
     try {
       // The head Jay saw goes with the press: ccd refuses it when the PR moved since.
       await app.api.updateBranch(u.project, u.key, u.head);
-      setUpdRes((m) => ({ ...m, [u.key]: { ok: true, text: "main merged into the PR; CI is running again" } }));
+      setUpdRes((m) => ({ ...m, [u.key]: { ok: true, text: "main merge requested; CI runs again once GitHub has merged it" } }));
     } catch (e) {
       setUpdRes((m) => ({ ...m, [u.key]: { ok: false, text: (e as Error).message } }));
     }
