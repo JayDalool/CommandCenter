@@ -359,6 +359,166 @@ class Merge(GateBase):
         self.assertIn("policy profile is missing or invalid", skipped[0]["reason"])
 
 
+HEAD3 = "fedcba0987654321fedcba0987654321fedcba09"
+HEAD4 = "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567"
+
+
+class GateHead(GateBase):
+    """CC-210: securityGate.head is the newest of the latest review or carry, the latest handoff that names a head and
+    ccd's last poll head change; a merge press still judges the approved head."""
+
+    def review_at(self, k, head, verdict="APPROVE", session="cr-2"):
+        """A review at `head`, which needs the user check passed at that head first (the PR's files are safe then)."""
+        files, complete = self.files, self.complete
+        self.files, self.complete = SAFE, True
+        self.passed(k, head)
+        self.files, self.complete = files, complete
+        self.pl.review(k, verdict, head, "agent:reviewer", session=session, pr=self.pr(head))
+
+    def seen(self, k):
+        return (self.pl._flow(self.ts._id_of(k))["rounds"] or {}).get("headSeen")
+
+    def test_c3_pass_at_the_old_head_poll_to_a_new_head_pass_at_the_new_head(self):
+        k = self.reviewed()
+        self.sign(k)
+        self.poll(k)
+        self.assertEqual(self.status(k), "READY_TO_MERGE")
+        g = self.gate(k)
+        self.assertEqual((g["head"], g["signed"]), (HEAD, True))
+        self.poll(k, HEAD2)
+        self.assertEqual(self.status(k), "IN_REVIEW")
+        g = self.gate(k)
+        self.assertEqual((g["head"], g["required"], g["signed"]), (HEAD2, True, False))
+        self.assertIn(h7(HEAD2), g["reason"])
+        self.sign(k, head=HEAD2)
+        g = self.gate(k)
+        self.assertEqual((g["head"], g["signed"], g["reason"]), (HEAD2, True, None))
+        self.assertEqual(self.status(k), "IN_REVIEW")           # no new APPROVE: the pass alone releases nothing
+
+    def test_a_review_at_a_newer_head_than_the_stored_poll_shows_the_review_head(self):
+        k = self.reviewed()
+        self.poll(k, HEAD2)
+        self.review_at(k, HEAD3)
+        self.assertEqual(self.gate(k)["head"], HEAD3)
+
+    def test_a_handoff_head_shows_at_once_and_a_later_poll_wins_over_it(self):
+        k = self.reviewed()
+        self.poll(k, HEAD2)
+        self.pl.handoff(k, {"done": "pushed", "head": HEAD3}, "agent:implementer")
+        self.assertEqual(self.gate(k)["head"], HEAD3)
+        self.poll(k, HEAD4)
+        self.assertEqual(self.gate(k)["head"], HEAD4)
+
+    def test_a_handoff_without_a_head_changes_nothing_and_one_before_the_review_is_ignored(self):
+        k = self.reviewed()
+        self.pl.handoff(k, {"done": "no head here"}, "agent:implementer")
+        self.assertEqual(self.gate(k)["head"], HEAD)
+        k2 = self.approved(project="commandcenter")
+        self.in_review(k2)
+        self.pl.handoff(k2, {"done": "pushed", "head": HEAD2}, "agent:implementer")
+        self.files, self.complete = SAFE, True
+        self.passed(k2, HEAD)
+        self.files, self.complete = HIT, True
+        self.pl.review(k2, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr=self.pr(HEAD))
+        self.assertEqual(self.gate(k2)["head"], HEAD)
+
+    def test_a_handoff_head_the_poll_has_not_read_holds_as_unread(self):
+        k = self.reviewed()
+        self.pl.handoff(k, {"done": "pushed", "head": HEAD2}, "agent:implementer")
+        g = self.gate(k)
+        self.assertEqual((g["head"], g["required"], g["signed"], g["reason"]), (HEAD2, True, False, unread_text(HEAD2)))
+
+    def test_a_poll_head_left_from_before_a_rework_never_beats_the_next_review(self):
+        k = self.reviewed()
+        self.poll(k, HEAD2)
+        self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", session="cr-3", pr=self.pr(HEAD))
+        self.pl.handoff(k, {"done": "fixed", "head": HEAD3}, "agent:implementer")
+        self.review_at(k, HEAD3, session="cr-4")
+        self.assertEqual(self.gate(k)["head"], HEAD3)
+
+    def test_a_poll_for_another_pr_or_outside_review_does_not_move_the_gate(self):
+        k = self.reviewed()
+        other = dict(self.pr(HEAD2), ref="JayDalool/CommandCenter#2")
+        self.pl.sync_pr(k, other)
+        self.assertIsNone(self.seen(k))
+        self.assertEqual(self.gate(k)["head"], HEAD)
+        self.poll(k, HEAD2)
+        self.ts.update(k, {"status": "BLOCKED"}, "system:automation", trigger="x")
+        self.assertEqual(self.gate(k)["head"], HEAD)
+
+    def test_a_project_without_protected_paths_shows_the_polled_head_not_required(self):
+        k = self.reviewed()
+        self.pl.protected_paths = lambda project: []
+        self.poll(k, HEAD2)
+        g = self.gate(k)
+        self.assertEqual((g["head"], g["required"]), (HEAD2, False))
+
+    def test_head_seen_is_written_on_a_change_only_and_again_after_an_older_review(self):
+        k = self.reviewed()
+        self.poll(k, HEAD2)
+        first = self.seen(k)
+        self.assertEqual((first["head"], first["ref"]), (HEAD2, self.ref))
+        self.poll(k, HEAD2)
+        self.assertEqual(self.seen(k), first)                    # same head and ref: no new write
+        self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", session="cr-5", pr=self.pr(HEAD))
+        self.assertEqual(self.gate(k)["head"], HEAD)             # the review is newer than the poll
+        self.poll(k, HEAD2)                                      # the push the review missed is seen again
+        again = self.seen(k)
+        self.assertGreater(again["at"], first["at"])
+        self.assertEqual(self.gate(k)["head"], HEAD2)
+        self.poll(k, HEAD2)
+        self.assertEqual(self.seen(k), again)                    # once more, not on every poll
+
+    def test_a_review_head_with_no_review_event_does_not_raise_and_a_newer_head_wins(self):
+        k = self.approved(project="commandcenter")
+        self.in_review(k)
+        # A legacy row: a review head on the work record and no review event behind it.
+        self.ts.db.execute("UPDATE ticket_work SET review_head=?, review_verdict='APPROVE' WHERE ticket_id=?",
+                           (HEAD, self.ts._id_of(k)))
+        self.assertEqual(self.gate(k)["head"], HEAD)
+        self.poll(k, HEAD2)
+        self.assertEqual(self.gate(k)["head"], HEAD2)
+
+
+class GateHeadMerge(Merge):
+    """c2: the merge presses judge the approved head, never the gate head (CC-210)."""
+
+    def test_c2a_a_pass_at_a_newer_head_does_not_release_the_row_unsigned_at_its_approved_head(self):
+        k = self.ready_unsigned()
+        self.sign(k, head=HEAD2)
+        self.pl.handoff(k, {"done": "pushed", "head": HEAD2}, "agent:implementer")
+        w = self.pl.work(k)
+        self.assertEqual((w["securityGate"]["head"], w["securityGate"]["signed"]), (HEAD2, True))
+        self.assertEqual(self.d._merge_hold(self.ts.get(k), w), owed_text(HEAD))
+        _ready, skipped = self.d.merge_batch("commandcenter")
+        self.assertEqual(skipped, [{"key": k, "reason": owed_text(HEAD)}])
+        # c2d: both presses refuse it, and no merge confirmation is written.
+        for kw in ({"developer": True}, {"via": "slack"}):
+            with self.assertRaises(ActionError) as e:
+                asyncio.run(self.d.act_merge("commandcenter", [{"key": k, "head": HEAD}], **kw))
+            self.assertEqual(e.exception.status, 409)
+            self.assertIn(owed_text(HEAD), str(e.exception.message))
+        self.assertNotIn(f"merge:{HEAD}", self.pl.work(k)["confirmed"])
+
+    def test_c2b_a_pass_at_the_approved_head_holds_nothing_while_a_newer_head_is_unsigned(self):
+        k = self.ready_unsigned()
+        self.sign(k, head=HEAD)
+        self.pl.handoff(k, {"done": "pushed", "head": HEAD2}, "agent:implementer")
+        w = self.pl.work(k)
+        self.assertEqual((w["securityGate"]["head"], w["securityGate"]["signed"]), (HEAD2, False))
+        self.assertIsNone(self.d._merge_hold(self.ts.get(k), w))
+
+    def test_c2c_a_fail_at_the_approved_head_holds_despite_a_pass_at_a_newer_head(self):
+        k = self.ready_unsigned()
+        self.sign(k, head=HEAD, result="fail")
+        self.sign(k, head=HEAD2, result="pass")
+        self.pl.handoff(k, {"done": "pushed", "head": HEAD2}, "agent:implementer")
+        w = self.pl.work(k)
+        self.assertEqual(self.d._merge_hold(self.ts.get(k), w),
+                         f"the security sign-off at {h7(HEAD)} is a fail: the developer fixes it and the security "
+                         f"engineer signs off again at the new head")
+
+
 class Wiring(unittest.TestCase):
     def test_the_daemon_reads_the_profiles_protected_list(self):
         d = Daemon(cfg(), Store(":memory:"), None, tasks=TaskStore(":memory:", PROJECTS))

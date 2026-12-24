@@ -711,7 +711,8 @@ class Pipeline:
         events = self._events(tid)
         out["planReviews"] = self._plan_reviews(events)
         out["securitySignoffs"] = self._security_signoffs(tid, events)
-        out["securityGate"] = self._security_gate(tid, t, (w.get("review") or {}).get("head"))
+        out["securityGate"] = self._security_gate(tid, t, (w.get("review") or {}).get("head"),
+                                                  self._gate_head(t, w, f, events))
         out["flow"], out["handoffs"] = flow_mod.view(t, out, f, events, out["policy"],
                                                      len(self._children(tid)["open"]))
         # CC-140: receipts are events, never part of `deploy` (which resets on replan/rework and means "in progress").
@@ -769,11 +770,48 @@ class Pipeline:
                 heads[frm] = eid if heads.get(frm) is None else min(heads[frm], eid)
         return heads
 
-    def _security_gate(self, tid, t, head):
+    def _gate_head(self, t, w, f, events):
+        """CC-210: the head the security gate shows: the newest of (a) the latest review or base-merge carry, (b) the
+        latest handoff that names a head, (c) ccd's last poll head change of the reviewed PR (rounds.headSeen, only
+        while In Review or Ready). The newest by time wins and a tie goes to the review head, so a poll or handoff
+        older than the latest review or carry never shows (a leftover poll head from before a rework must not beat
+        the review that followed). None while there is no review head. Display only: the merge presses ask
+        security_owed at the approved head, never this one."""
+        rh = (w.get("review") or {}).get("head")
+        if not rh:
+            return None
+        best = (-1.0, 2, rh)       # a review head with no review event (a legacy row) ranks oldest
+        rev_at = None
+        for e in events:
+            if e[2] == "pipeline.review" or (e[2] == "pipeline.review_carried" and e[1] == "system:automation"):
+                rev_at = e[0]
+        if rev_at is not None:
+            best = (rev_at, 2, rh)
+        for e in reversed(events):
+            if e[2] != "pipeline.handoff":
+                continue
+            try:
+                hh = (json.loads(e[6] or "{}") or {}).get("head")
+            except ValueError:
+                hh = None
+            if isinstance(hh, str) and SHA_RE.match(hh):
+                best = max(best, (e[0], 1, hh), key=lambda c: (c[0], c[1]))
+                break
+        if t["status"] in ("IN_REVIEW", "READY_TO_MERGE"):
+            seen = (f.get("rounds") or {}).get("headSeen")
+            ph = flow_mod.polled_head(seen, {"pr": (w.get("review") or {}).get("pr") or (f.get("userCheck") or {}).get("pr")})
+            if ph and isinstance(seen.get("at"), (int, float)):
+                best = max(best, (seen["at"], 0, ph), key=lambda c: (c[0], c[1]))
+        return best[2]
+
+    def _security_gate(self, tid, t, head, gate_head=None):
         """work()['securityGate']: {required, head, signed, reason}, or None while the ticket has no review head. Feeds
-        every board read, so it never raises: an error inside the rule holds (required, unsigned) with a reason."""
+        every board read, so it never raises: an error inside the rule holds (required, unsigned) with a reason.
+        CC-210: state and head are those of `gate_head` (the newest head ccd knows, see _gate_head), not only the
+        reviewed one."""
         if not head:
             return None
+        head = gate_head or head
         try:
             st = self._security_state(tid, t, head)
         except Exception:     # noqa: BLE001 — a bug here must hold the PR, never break work() (CC-193)
@@ -785,7 +823,8 @@ class Pipeline:
 
     def security_owed(self, tid, t, head):
         """CC-193, the one rule: why this PR head may not be ready to merge for want of a security sign-off, or None.
-        _ready, the poll's late merge gate, work() and the merge presses (Daemon._merge_hold) all ask it."""
+        _ready, the poll's late merge gate and the merge presses (Daemon._merge_hold) ask it at the approved review
+        head; work() shows the state at the newest head instead (CC-210, _gate_head)."""
         if not head:
             return None
         try:
@@ -860,6 +899,26 @@ class Pipeline:
                                       f"({', '.join(hit[:3])}); {tail}")
         return dict(state, reason=f"no security sign-off at {h}: ccd has not read the PR's complete changed-file list, "
                                   f"so protected paths cannot be ruled out; {tail}")
+
+    def _head_seen_store(self, tid, pr, at, review_head):
+        """CC-210: when ccd's poll last saw the PR move to a head (rounds.headSeen {head, ref, at}, no schema change),
+        so the security gate can tell a poll newer than the latest review from an older one (rounds.surface has no
+        time). Written only when head or ref changes, and once more when a review or carry was recorded after that
+        write at an older head while the poll still sees the newer one: otherwise the gate would keep showing the
+        reviewed head until the next review."""
+        head, ref = pr.get("head"), pr.get("ref")
+        if not head:
+            return
+        f = self._flow(tid)
+        cur = (f["rounds"] or {}).get("headSeen")
+        if isinstance(cur, dict) and (cur.get("head"), cur.get("ref")) == (head, ref):
+            if head == review_head:
+                return
+            row = self.db.execute("SELECT MAX(at) FROM ticket_events WHERE ticket_id=? AND "
+                                  "kind IN ('pipeline.review','pipeline.review_carried')", (tid,)).fetchone()
+            if row[0] is None or not isinstance(cur.get("at"), (int, float)) or cur["at"] >= row[0]:
+                return
+        self._flow_set(tid, at, rounds=dict(f["rounds"], headSeen={"head": head, "ref": ref, "at": at}))
 
     def _protected_store(self, tid, pr, at):
         """CC-193: keep ccd's read of the PR's changed paths with the ticket (rounds.protected, no schema change), next
@@ -2040,6 +2099,7 @@ class Pipeline:
             if not (rv0.get("pr") and pr.get("ref") != rv0["pr"]):
                 self._surface_store(tid, pr, at)
                 self._protected_store(tid, pr, at)           # CC-193
+                self._head_seen_store(tid, pr, at, rv0.get("head"))     # CC-210
             # CC-192: a head proven to be only a merge of the base into the reviewed head keeps the records, once CI is
             # green on it. Until then nothing is dropped and nothing is bound to the new head.
             plan = self._base_merge_plan(tid, t, w, pr)
