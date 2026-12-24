@@ -802,15 +802,31 @@ class Pipeline:
             return none
         h = head[:7]
         tail = f"the security engineer records a pass with --head {h}"
+        rule_project, where = t["project"], ""
+        # CC-202: a pinned PR may live in another repo (CC-071). Its protected paths are that repo's project rule, not
+        # this ticket's project's; when no registered project owns the repo the rule is unknown, so the PR holds.
+        # The stored read names the repo only for the head it was taken at: a read of an older head must not decide
+        # the repo for this one (it could name the ticket's own repo and skip the hold).
+        stored = (self._flow(tid)["rounds"] or {}).get("protected")
+        stored = stored if isinstance(stored, dict) and stored.get("head") == head else {}
+        pr_repo = str(stored.get("ref") or "").rpartition("#")[0]
+        own = registry.github_of(t["project"])
+        if pr_repo and own and pr_repo.lower() != own.lower():
+            rule_project = registry.project_of_repo(pr_repo)
+            where = f"{pr_repo}: "
+            if rule_project is None:
+                return dict(none, required=True, unknown=True,
+                            reason=f"no security sign-off at {h}: the PR is in {pr_repo}, which is no registered "
+                                   f"project's repository, so its protected-path rule is unknown; {tail}")
         try:
-            pats = self.protected_paths(t["project"])
+            pats = self.protected_paths(rule_project)
         except Exception:      # noqa: BLE001 — a broken policy reader means "cannot rule out", not "nothing protected"
             pats = None
         if pats is not None and not (isinstance(pats, (list, tuple)) and all(isinstance(p, str) and p for p in pats)):
             pats = None
         if pats is None:
             return dict(none, required=True, unknown=True,
-                        reason=f"no security sign-off at {h}: {t['project']}'s policy profile is missing or invalid, "
+                        reason=f"no security sign-off at {h}: {where}{rule_project}'s policy profile is missing or invalid, "
                                f"so protected paths cannot be ruled out; {tail}")
         if not pats:
             return none      # a valid profile that lists no protected paths: this project is unaffected
@@ -840,7 +856,7 @@ class Pipeline:
             return dict(state, reason=f"the security sign-off at {h} is a fail: the developer fixes it and the "
                                       f"security engineer signs off again at the new head")
         if hit:
-            return dict(state, reason=f"no security sign-off at {h}: the PR changes protected paths "
+            return dict(state, reason=f"no security sign-off at {h}: {where}the PR changes protected paths "
                                       f"({', '.join(hit[:3])}); {tail}")
         return dict(state, reason=f"no security sign-off at {h}: ccd has not read the PR's complete changed-file list, "
                                   f"so protected paths cannot be ruled out; {tail}")
@@ -3045,6 +3061,11 @@ class Pipeline:
                 raise TaskError(400, "head must be the PR head commit SHA")
             if (head is not None or result is not None) and result not in ("pass", "fail"):
                 raise TaskError(400, "a security sign-off with a head needs --result pass or --result fail")
+            # CC-202: a --result with no --head was stored as a plain note that counts for nothing (the CC-193
+            # security review, LOW 2); refuse it so the seat learns at once that its pass or fail was not recorded.
+            if result is not None and head is None:
+                raise TaskError(400, "a security sign-off with --result needs --head: a result counts only for the "
+                                     "PR head it names")
 
         def fn(tid, t, w, at):
             st = stage or stage_of(t["status"]) or (w.get("blocked") or {}).get("stage")
