@@ -39,10 +39,11 @@ class GateBase(Base):
     def setUp(self):
         super().setUp()
         self.files, self.complete = SAFE, True
+        self.ref = "JayDalool/CommandCenter#1"
         self.pl.protected_paths = lambda project: PROTECTED if project == "commandcenter" else []
 
     def pr(self, head=HEAD):
-        return {"ref": "JayDalool/CommandCenter#1", "head": head, "ciGreen": True, "draft": False,
+        return {"ref": self.ref, "head": head, "ciGreen": True, "draft": False,
                 "files": self.files, "filesComplete": self.complete}
 
     def kinds(self, k, kind):
@@ -130,6 +131,43 @@ class Hold(GateBase):
                          head=HEAD, result=bad)
         self.assertEqual(len(self.pl.work(k)["securitySignoffs"]), before)
 
+    def test_cc202_a_result_without_a_head_is_refused_and_writes_nothing(self):
+        k = self.reviewed()
+        self.pl.role(k, "security-engineer", SEC, session="sec-1")
+        before = len(self.pl.work(k)["securitySignoffs"])
+        for res in ("pass", "fail"):
+            self.refused(400, self.pl.evidence, k, "note", "security-signoff", "x", SEC, session="sec-1", result=res)
+        self.assertEqual(len(self.pl.work(k)["securitySignoffs"]), before)
+
+    def test_cc202_a_pinned_pr_in_another_repo_follows_its_own_repos_rule(self):
+        seen = []
+        self.pl.protected_paths = lambda project: (seen.append(project), PROTECTED)[1]
+        k = self.reviewed()
+        # A registered project's repo: that project's rule is read, and the reason names the repo.
+        pr = dict(self.pr(), ref="JayDalool/GauzeMate#7")
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-2", pr=pr)
+        why = self.pl.security_owed(self.ts._id_of(k), self.ts.get(k), HEAD)
+        self.assertIn("gauzemate", seen)
+        self.assertIn("JayDalool/GauzeMate: the PR changes protected paths", why)
+
+    def test_cc202_a_pinned_pr_in_an_unregistered_repo_holds_and_says_so(self):
+        k = self.reviewed()
+        pr = dict(self.pr(), ref="JayDalool/jay-dev#3")
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-2", pr=pr)
+        why = self.pl.security_owed(self.ts._id_of(k), self.ts.get(k), HEAD)
+        self.assertIn("JayDalool/jay-dev, which is no registered project's repository", why)
+
+    def test_cc202_a_stored_read_of_an_older_head_does_not_decide_the_repo_for_the_current_head(self):
+        k = self.reviewed()
+        tid = self.ts._id_of(k)
+        # An older head's read named another registered repo, whose rule lists nothing protected. It must not choose
+        # the repo for the current head; the ticket's own rule applies and the unread head is held.
+        old = dict(ref="JayDalool/GauzeMate#7", head="e" * 40, paths=[], unknown=False)
+        self.pl._flow_set(tid, 9.0, rounds=dict(self.pl._flow(tid)["rounds"] or {}, protected=old))
+        why = self.pl.security_owed(tid, self.ts.get(k), HEAD)
+        self.assertTrue(why)
+        self.assertNotIn("GauzeMate", why)
+
     def test_head_must_be_a_commit_sha_and_other_seats_cannot_sign_off(self):
         k = self.reviewed()
         self.pl.role(k, "security-engineer", SEC, session="sec-1")
@@ -187,6 +225,7 @@ class Hold(GateBase):
         self.assertEqual(self.kinds(k, "pipeline.security_owed"), [])
         self.assertEqual(self.gate(k)["required"], False)
         # SamVision's profile lists no protected paths: server/ccd/x.py means nothing there.
+        self.ref = "JayDalool/SamVisionAI#1"      # CC-202: the PR must be in SamVision's own repo to follow its rule
         k2 = self.reviewed([{"path": "server/ccd/x.py", "changeType": "MODIFIED"}], project="samvision")
         self.assertEqual(self.status(k2), "READY_TO_MERGE")
         self.assertEqual(self.kinds(k2, "pipeline.security_owed"), [])
