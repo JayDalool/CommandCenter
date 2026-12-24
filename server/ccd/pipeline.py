@@ -3614,7 +3614,12 @@ class Pipeline:
                     reason = "technical review approved; this ticket's plan needed Jay before"
                 work.update(gate="plan", gate_reason=reason[:300], plan_state="proposed",
                             confirmed=sorted(set(w["confirmed"]) | {"owner:plan"}))
-                return {}, work, [("pipeline.plan_reviewed", "plan approved; Jay approves risky and Tier 2 plans",
+                # CC-207: say when the sticky mark alone opened the gate, so the event log explains a gate on a
+                # ticket that is no longer risky. The board's gate reason above stays as it was.
+                why = ("plan approved; Jay approves risky and Tier 2 plans"
+                       if new == "risky" or tier_no == 2
+                       else "plan approved; the sticky owner:plan mark (a plan that needed Jay before) opened the plan gate")
+                return {}, work, [("pipeline.plan_reviewed", why,
                                    dict(kept, verdict=verdict, gate=True)),
                                   ("pipeline.gate_opened", "plan gate: " + reason[:200], {"gate": "plan"})]
             cols["review_due"] = None

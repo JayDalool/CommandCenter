@@ -78,6 +78,16 @@ class StickyPlanGate(tf.Base):
         self.assertEqual((w["gate"], self.status(k)), (None, "READY_TO_IMPLEMENT"))
         self.assertNotIn("owner:plan", w["confirmed"])
 
+    def test_c4b_a_replanned_ticket_holding_owner_accept_is_not_gated(self):
+        # owner:accept is a different mark; only owner:plan is sticky.
+        k = self.approved()
+        self.pl.replan(k, "scope changed", LEAD)       # replan() records owner:accept
+        self.assertIn("owner:accept", self.pl.work(k)["confirmed"])
+        self.replan_and_approve(k)
+        w = self.pl.work(k)
+        self.assertEqual((w["gate"], self.status(k)), (None, "READY_TO_IMPLEMENT"))
+        self.assertNotIn("owner:plan", w["confirmed"])
+
     def test_c5_an_unsized_ticket_gated_once_stays_gated_after_the_label_goes(self):
         k = self.ticket(labels=["security"])
         self.pl.plan(k, tf.PLAN, "agent:planner", session="inv-1")
