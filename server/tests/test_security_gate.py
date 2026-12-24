@@ -395,6 +395,39 @@ class GateHead(GateBase):
         self.assertEqual((g["head"], g["signed"], g["reason"]), (HEAD2, True, None))
         self.assertEqual(self.status(k), "IN_REVIEW")           # no new APPROVE: the pass alone releases nothing
 
+    def go(self, k, head, **over):
+        bm = {"ok": True, "from": HEAD, "to": head, "base": "c" * 40, "reason": "base_merge_same_diff", "diff": "d" * 64}
+        return self.pl.sync_pr(k, dict(self.pr(head), baseMerge=bm, **over))
+
+    def test_base_merge_hold_shows_h1_unsigned_then_the_carry_signs_it_from_the_h0_pass(self):
+        # Review cycle 1: a held base merge (red CI) must show the new head as unsigned, and the carry that follows
+        # must make the same head signed through the H0 pass, with no new sign-off row.
+        k = self.reviewed()
+        self.sign(k, HEAD)
+        self.poll(k)
+        self.assertEqual(self.status(k), "READY_TO_MERGE")
+        self.go(k, HEAD2, ciGreen=False)
+        self.assertEqual(self.kinds(k, "pipeline.review_carried"), [])
+        g = self.gate(k)
+        self.assertEqual((g["head"], g["required"], g["signed"]), (HEAD2, True, False))
+        self.assertIn(h7(HEAD2), g["reason"])
+        self.go(k, HEAD2)
+        self.assertEqual(len(self.kinds(k, "pipeline.review_carried")), 1)
+        g = self.gate(k)
+        self.assertEqual((g["head"], g["signed"], g["reason"]), (HEAD2, True, None))
+
+    def test_a_handoff_naming_h0_before_the_carry_leaves_the_gate_at_h1_and_the_h0_pass_counts(self):
+        # The handoff names the reviewed head, which is older than the carry head: the newest by time wins, so the gate
+        # stays at H1 and the carried H0 pass counts there.
+        k = self.reviewed()
+        self.sign(k, HEAD)
+        self.poll(k)
+        self.pl.handoff(k, {"done": "pushed", "head": HEAD}, "agent:implementer")
+        self.go(k, HEAD2)
+        self.assertEqual(len(self.kinds(k, "pipeline.review_carried")), 1)
+        g = self.gate(k)
+        self.assertEqual((g["head"], g["signed"], g["reason"]), (HEAD2, True, None))
+
     def test_a_review_at_a_newer_head_than_the_stored_poll_shows_the_review_head(self):
         k = self.reviewed()
         self.poll(k, HEAD2)
