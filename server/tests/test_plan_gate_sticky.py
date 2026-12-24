@@ -40,6 +40,12 @@ class StickyPlanGate(tf.Base):
         w = self.pl.work(k)
         self.assertEqual((w["gate"], w["planState"], self.status(k)), ("plan", "proposed", "RESEARCHING"))
         self.assertIn("needed Jay before", w["gateReason"])
+        # The event log must say the sticky mark, not size or labels, opened the gate (the board's reason stays as is).
+        row = self.pl.db.execute("SELECT trigger, to_value, data FROM ticket_events WHERE ticket_id=? AND "
+                                 "kind='pipeline.plan_reviewed' ORDER BY id DESC LIMIT 1",
+                                 (self.ts._id_of(k),)).fetchone()
+        self.assertIn("plan approved", " ".join(str(c) for c in row))
+        self.assertIn("sticky owner:plan mark", " ".join(str(c) for c in row))
         self.refused(409, self.pl.start, k, f"{k}-x", tf.WT + k, LEAD)
 
     def test_c1_label_gate_then_label_removed_and_size_lowered_gates_the_next_approval(self):
@@ -87,6 +93,18 @@ class StickyPlanGate(tf.Base):
         w = self.pl.work(k)
         self.assertEqual((w["gate"], self.status(k)), (None, "READY_TO_IMPLEMENT"))
         self.assertNotIn("owner:plan", w["confirmed"])
+
+    def test_c4c_send_back_keeps_the_sticky_mark_and_the_next_approval_is_still_gated(self):
+        k = self.gated_by_label()
+        self.pl.confirm(k, "plan", "jay")
+        self.jay_clears_label_and_lowers(k)
+        self.pl.replan(k, "scope changed", LEAD)
+        self.pl.plan(k, tf.PLAN, "agent:planner", session="inv-a")
+        self.pl.plan_review(k, "SEND_BACK", "agent:tech-reviewer", "no", session="tr-a")
+        self.assertIn("owner:plan", self.pl.work(k)["confirmed"])     # a send-back never clears the mark
+        self.assertIsNone(self.pl.work(k)["gate"])
+        self.replan_and_approve(k)
+        self.assert_gated_again(k)
 
     def test_c5_an_unsized_ticket_gated_once_stays_gated_after_the_label_goes(self):
         k = self.ticket(labels=["security"])
