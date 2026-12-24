@@ -158,6 +158,7 @@ class Press(DaemonBase):
         added = self.tickets.get(self.k)["timeline"][n:]
         self.assertEqual([e["kind"] for e in added], ["pipeline.branch_updated"])
         self.assertIn(HEAD[:7], added[0]["trigger"])
+        self.assertIn("requested", added[0]["trigger"])
         self.assertEqual(self.gh.of("merge"), [], "no gh pr merge call")
         self.assertEqual(self.daemon.merge_batch("commandcenter"), ready_before)
         sec = [e for e in self.store.since(0) if e["source"] == "security" and e["kind"] == "pr.update_branch"]

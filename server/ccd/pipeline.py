@@ -2150,7 +2150,7 @@ class Pipeline:
         the merge commit's CI is green (CC-192)."""
         return self._tx(key, "jay", lambda tid, t, w, at: (
             {}, {}, [("pipeline.branch_updated",
-                      f"main merge into {pr_ref} requested at {str(head)[:7]} by Jay; records carry once CI is green",
+                      f"main merge into {pr_ref} requested at {str(head)[:7]} by Jay; the base-merge carry decides once CI is green",
                       {"pr": pr_ref, "head": head})]))
 
     def approved_at_head(self, key, head, pr_ref):
