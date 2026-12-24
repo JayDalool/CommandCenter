@@ -777,8 +777,7 @@ class UiLabelDeadEnd(Gate):
 
     def small_ready(self):
         k = self.sized("small")
-        with legacy_start():
-            self.pl.start(k, f"{k}-x", "/srv/w/x", "agent:coordinator")
+        self.pl.start(k, f"{k}-x", "/srv/w/x", "agent:coordinator")
         self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="PR #1 is open")
         self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr=self.pr())
         self.assertEqual(self.status(k), "READY_TO_MERGE")
@@ -840,8 +839,7 @@ class ReadyTicketWaitingForItsCheck(UiLabelDeadEnd):
 
     def small_in_review(self):
         k = self.sized("small")
-        with legacy_start():
-            self.pl.start(k, f"{k}-x", "/srv/w/x", "agent:coordinator")
+        self.pl.start(k, f"{k}-x", "/srv/w/x", "agent:coordinator")
         self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="PR #1 is open")
         return k
 
