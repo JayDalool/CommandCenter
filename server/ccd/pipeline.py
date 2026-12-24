@@ -984,7 +984,7 @@ class Pipeline:
         pol = policy(dict(t, userSurface=f.get("surface")))
         rt = flow_mod.route(f.get("size"), pol)
         w = {"gate": m.get("gate"), "blocked": m.get("blocked"), "planState": m.get("planState")}
-        stage = flow_mod.current(t, w, f, rt)
+        stage = flow_mod.current(t, w, f, rt, flow_mod.polled_head(f.get("surface"), f.get("userCheck")))
         waiting = "jay" if m.get("gate") or m.get("openQuestions") else None
         idle = m.get("idleSince") or t.get("createdAt")
         now = time.time() if now is None else now
