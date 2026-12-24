@@ -149,7 +149,7 @@ rounds.
 | Part | Written by |
 |---|---|
 | Description: the problem or request in plain words | lead or Jay |
-| Acceptance criteria: up to 20 lines that must be true when it is done | lead or Jay (only Jay edits them after Investigate, except CC-190: the lead edits the criteria alone of a small ticket still at Ready to Implement with no plan, plan review, gate, branch or worktree) |
+| Acceptance criteria: up to 20 lines that must be true when it is done | lead or Jay (only Jay edits them after Investigate, except CC-190: the lead edits the criteria alone of a small ticket still at Ready to Implement with no plan, plan review, gate, branch or worktree, no pin or PR link, no recorded user check and no review head or verdict) |
 | Requirements: what must not change, what it depends on | lead |
 | Size, parent | lead |
 | Priority (urgent, high, medium, low) and due date | lead at intake, and at any stage while the ticket is open; Jay any time. No due date given: the ticket's own, even a past one (it shows overdue; priority and due date no longer order the lead's work, see Work mode), else 2, 5 or 10 days from intake for small, standard or risky |

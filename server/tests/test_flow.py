@@ -1107,6 +1107,15 @@ class Criteria(Base):
                            (json.dumps({"result": "pass", "head": HEAD}), tid))
         self.refused(409, self.pl.define, k, "agent:coordinator", criteria=["y"])
 
+    def test_a_blocked_small_ticket_refuses_the_lead_criteria_edit(self):
+        # CC-190 tech review: the lead's criteria edit is only for READY_TO_IMPLEMENT; a BLOCKED ticket must be
+        # unblocked first, and the refusal says the ticket is past investigation.
+        k = self.sized("small")
+        self.pl.block(k, "stuck", "agent:coordinator")
+        self.assertEqual(self.status(k), "BLOCKED")
+        self.assertIn("past investigation", self.refused(409, self.pl.define, k, "agent:coordinator", criteria=["x"]))
+        self.assertEqual([c["text"] for c in self.pl.work(k)["criteria"]], ["Five comps show", "Sold dates are used"])
+
     def test_an_open_gate_on_a_small_ticket_still_refuses_the_lead(self):
         k = self.sized("small")
         self.pl.db.execute("UPDATE ticket_work SET gate='plan' WHERE ticket_id=?", (self.ts._id_of(k),))
