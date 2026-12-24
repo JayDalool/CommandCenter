@@ -3425,7 +3425,15 @@ class Pipeline:
             fresh_small = (t["status"] == "READY_TO_IMPLEMENT" and f["size"] == "small"
                            and flow_mod.effective_size(f["size"], pol) == "small" and not w["plan"]
                            and not f["planReview"] and not f["reviewDue"] and not w["gate"] and not w["worktree"]
-                           and not t.get("branch"))
+                           and not t.get("branch")
+                           # The tech reviewer's narrowing: a pin or PR link, a recorded user check, or a review head
+                           # or verdict means the work is already being judged against these criteria, so only Jay
+                           # (with Developer Unlock) may move them. Without this a lead could pin a small ticket to a PR
+                           # at Ready to Implement and still rewrite its criteria.
+                           and not self._pin_of(tid) and not f["userCheck"]
+                           and not w["review"]["verdict"] and not w["review"]["head"]
+                           and not self.db.execute("SELECT 1 FROM ticket_links WHERE ticket_id=? AND kind='pr'",
+                                                   (tid,)).fetchone())
             lead_criteria = (fresh_small and actor != "jay" and criteria is not None and requirements is None
                              and size is None)
             if (scope and actor != "jay" and not early and not lead_criteria
