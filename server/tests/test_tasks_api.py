@@ -483,6 +483,22 @@ class DevelopmentView(ApiBase):
 
 
 class TaskCreateInProgress(ApiBase):
+    DEV = "d" * 43
+
+    def equip(self, daemon):
+        from ccd import security
+        daemon.dev_gate = security.DeveloperGate(self.DEV)
+
+    def test_create_with_in_progress_is_refused_for_jay_even_with_developer_unlock_cc197(self):
+        # CC-197 (Low finding of the CC-183 review): daemon.py says "Create has no Developer Unlock", so the
+        # owner override that PATCH honours must not open this path either.
+        sid = self.client.post("/api/developer/unlock", content=json.dumps({"token": self.DEV}), headers=JSON).json()["session"]
+        r = self.post("/api/tasks", {"project": "commandcenter", "title": "x", "status": "IN_PROGRESS"},
+                      dict(JSON, **{"x-ccd-actor": "jay", "x-ccd-developer": sid}))
+        self.assertEqual(r.status_code, 409, r.text)
+        self.assertIn("only through start", r.json()["error"])
+        self.assertEqual(self.get("/api/tasks").json()["tickets"], [])
+
     def test_create_with_in_progress_is_refused_for_every_actor_cc183(self):
         for actor in ("jay", "agent:coordinator"):
             r = self.post("/api/tasks", {"project": "commandcenter", "title": "x", "status": "IN_PROGRESS"},
