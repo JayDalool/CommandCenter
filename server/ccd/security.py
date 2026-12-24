@@ -97,7 +97,9 @@ _SECRET_PATTERNS = [
     # CC-213 (D-007): the line above misses "Authorization Basic <base64>" because the scheme word "Basic" is under its
     # six-character floor (Bearer and Digest clear it). A base64 value is needed to tell a credential from prose: 8 or
     # more characters with a digit, "+", "/" or an inner capital. A plain word ("header", "Authentication") has none.
-    re.compile(r"(?i:\bauthorization\b)\s*[:=]?\s*(?i:basic)\s+(?=[A-Za-z0-9+/]*(?:[0-9+/]|[a-z][A-Z]))[A-Za-z0-9+/]{8,}={0,2}"),
+    # The separator is the one the line above uses: "\s*[:=]?\s*" went quadratic on a long run of spaces after the word
+    # (32,000 spaces took 5.4 s) and redact() runs on pane tails and Slack text.
+    re.compile(r"(?i:\bauthorization\b)(?:\s*[:=]\s*|\s+)(?i:basic)\s+(?=[A-Za-z0-9+/]*(?:[0-9+/]|[a-z][A-Z]))[A-Za-z0-9+/]{8,}={0,2}"),
     re.compile(r"(?i)postgres(?:ql)?://[^\s:@/]+:[^\s@/]+@"),
     re.compile(r"https://ntfy\.sh/[A-Za-z0-9_-]{6,}"),
 ]

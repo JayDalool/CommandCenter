@@ -888,6 +888,20 @@ class Tokens(unittest.TestCase):
         self.assertEqual(n, 3)
         self.assertNotIn("abcdef123456", text)
 
+    def test_cc213_a_long_run_of_spaces_after_authorization_does_not_stall_redact(self):
+        """The first CC-213 separator was quadratic here (5.4 s for 32,000 spaces); linear is a few milliseconds."""
+        import re
+        import time
+        for text in ("Authorization" + " " * 32000 + "x", "Authorization" + " : " * 16000 + "x",
+                     "Authorization" + " Basic " * 16000 + "x"):
+            start = time.monotonic()
+            security.redact(text)
+            self.assertLess(time.monotonic() - start, 0.5, text[:30])
+        # CTO: no pattern may put an optional separator between two whitespace quantifiers (the quadratic shape).
+        nested = re.compile(r"\\s[*+]\[[^\]]*\][?*]\\s[*+]")
+        for pat in security._SECRET_PATTERNS:
+            self.assertIsNone(nested.search(pat.pattern), pat.pattern)
+
     def test_cc213_authorization_basic_with_a_value_is_redacted_with_and_without_a_colon(self):
         """Placeholders only: base64 of the letters A to H and A to L."""
         for line in ("Authorization: Basic QUJDREVGR0g=", "Authorization Basic QUJDREVGR0hJSktM",
