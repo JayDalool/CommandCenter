@@ -120,6 +120,74 @@ class SignOff(Base):
         self.assertEqual(self.pl.work(k)["securitySignoffs"], [])
 
 
+class ApprovedProse(Base):
+    """CC-208: the four approved phrases pass in a sign-off note; every secret-shaped value is still refused."""
+    PHRASES = ("token handling was reviewed", "secret handling was reviewed",
+               "password handling was reviewed", "Authorization header was reviewed")
+
+    def setUp(self):
+        super().setUp()
+        self.k = self.approved()
+        self.pl.start(self.k, f"{self.k}-x", "/srv/server/worktrees/sv/" + self.k, "agent:coordinator")
+        self.pl.role(self.k, "security-engineer", SEC, session="sec-1")
+
+    def ok(self, note):
+        return self.pl.evidence(self.k, "note", "security-signoff", note, SEC)
+
+    def no(self, note):
+        self.refused(400, self.pl.evidence, self.k, "note", "security-signoff", note, SEC)
+
+    def test_a_phrases_pass_at_the_end_and_before_a_sentence_break(self):
+        for p in self.PHRASES:
+            self.ok(f"pass: {p}")
+            self.ok(f"pass: {p}.")
+            self.ok(f"pass: {p}. Nothing else")
+            self.ok(f"pass: {p}; no findings")
+            self.ok(p)
+
+    def test_b_after_a_sentence_break_the_rest_is_checked_on_its_own(self):
+        # The one behaviour change: main refused the keyword plus a long word; the break now ends it.
+        self.ok("token handling was reviewed. Nothing else")
+        self.no("token handling was reviewed. password " + "x9" * 6)
+
+    def test_c_a_phrase_followed_by_a_newline_tab_or_crlf_then_a_value_is_refused(self):
+        value = "ghp_" + "a1" * 12
+        for sep in ("\n", "\t", "\r\n"):
+            self.no(f"token handling was reviewed.{sep}{value}")
+            self.no(f"token handling was reviewed{sep}{value}")
+            self.no(f"Authorization header was reviewed;{sep}token {value}")
+
+    def test_d_mains_refusals_are_unchanged(self):
+        for note in ("token: " + "ab12" * 3, "secret = " + "ab12" * 3, "password " + "ab12" * 3,
+                     "api_key=" + "ab12" * 3, "Authorization: Bearer " + "ab12" * 3,
+                     "ghp_" + "a1" * 12, "sk-ant-" + "a1" * 12, "sk-" + "a1" * 12,
+                     "postgres://user:" + "pw" * 4 + "@host/db"):
+            self.no(note)
+            self.no(f"pass: {note}")
+
+    def test_e_a_phrase_followed_by_a_real_value_is_refused(self):
+        for p in self.PHRASES:
+            self.no(f"{p}: token " + "ab12" * 3)
+            self.no(f"{p}. token " + "ab12" * 3)
+            self.no(f"{p}; ghp_" + "a1" * 12)
+            self.no(f"{p} ghp_" + "a1" * 12)
+
+    def test_f_forms_that_are_not_whole_phrases_are_refused(self):
+        for note in ("token handling was reviewed, ok", "token handling was reviewed: ok",
+                     "token handling was reviewed ok", "Token handling was reviewed",
+                     "token handling was reviewed's",
+                     "token handling was reviewed.ok", 'token handling was reviewed"'):
+            self.no(note)
+
+    def test_g_the_session_keeps_mains_check_and_long_notes_stay_bounded(self):
+        self.refused(400, self.pl.evidence, self.k, "note", "s", "pass: ok", SEC, session="token handling was reviewed")
+        import time
+        t = time.monotonic()
+        self.ok("token handling was reviewed; " * 60 + "ok")
+        self.no("token handling was reviewed " * 60)
+        self.assertLess(time.monotonic() - t, 2)
+
+
 class Daemon403(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.store = Store(new_db())
