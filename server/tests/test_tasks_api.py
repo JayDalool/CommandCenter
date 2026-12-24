@@ -2206,6 +2206,15 @@ class PinnedPr(Automation):
         ready, skipped = self.daemon.merge_batch("commandcenter")
         self.assertEqual(ready, [])
         self.assertEqual(skipped, [])         # CC-202: held at In Review, so it is not even a merge candidate
+        # CC-202: a pass alone does not lift the hold: JayDalool/jay-dev is no project's repository, so its protected-path
+        # rule is unknown and the row cannot reach Ready to Merge (the "another repository" skip is tested below).
+        self.assertEqual(self.step("role", {"role": "security-engineer", "session": "sec-1"}, "agent:security-engineer").status_code, 200)
+        r = self.step("evidence", {"kind": "note", "ref": "security-signoff", "note": "pass: scope, findings",
+                                   "session": "sec-1", "head": self.H1, "result": "pass"}, "agent:security-engineer")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self.approve(self.H1).json()["status"], "IN_REVIEW")
+        ready, skipped = self.daemon.merge_batch("commandcenter")
+        self.assertEqual((ready, skipped), ([], []))
         self.jd(merged=[{"number": 10, "title": "jay-dev change", "url": "u", "mergedAt": "x", "headRefOid": self.H1,
                          "mergeCommit": {"oid": "e" * 40}}])
         self.assertEqual(self.status(), "VERIFYING")
@@ -2226,6 +2235,22 @@ class PinnedPr(Automation):
         self.assertEqual(self.status(), "VERIFYING")
         w = self.work()
         self.assertEqual((w["merge"]["pr"], w["merge"]["sha"], w["merge"]["head"]), (self.JD, None, self.H1))
+
+    def test_cc202_merge_ready_still_skips_a_jay_dev_pr_when_no_gate_holds_it(self):
+        """CC-202: the c5 test above holds a jay-dev PR at In Review, so it can no longer reach the "another repository"
+        skip. With no protected-path reader wired (the gate off) the row is Ready, and Merge ready must still say
+        merge it by hand: the one place that skip is proved."""
+        self.lane(7, "commandcenter")
+        self.assertEqual(self.pin(self.JD).status_code, 200)
+        self.step("start", {"branch": "fix-thing", "worktree": "/srv/server/worktrees/x/CC-007"})
+        self.jd(opened=[(10, "fix-thing", self.H1)])
+        self.assertEqual(self.user_pass(self.H1).status_code, 200)
+        self.daemon.pipeline.protected_paths = None
+        self.assertEqual(self.approve(self.H1).json()["status"], "READY_TO_MERGE")
+        ready, skipped = self.daemon.merge_batch("commandcenter")
+        self.assertEqual(ready, [])
+        self.assertEqual([s["key"] for s in skipped], [self.key])
+        self.assertIn("another repository", skipped[0]["reason"])
 
     def test_an_approved_own_repo_pin_is_merge_ready_with_its_full_ref(self):
         self.cc_polled()
