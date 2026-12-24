@@ -29,6 +29,7 @@ import unicodedata
 import zoneinfo
 
 from . import autorelease as autorelease_mod
+from . import basemerge
 from . import evidence as evidence_mod
 from . import flow as flow_mod
 from . import github
@@ -557,7 +558,7 @@ class Pipeline:
         # the policy profile). [] = the project lists none; None = unknown (missing or invalid profile: hold). The
         # attribute None (a bare Pipeline) = no gate at all, so tests that do not set it behave as before.
         self.protected_paths = None
-        self._carrying = None     # CC-192: (ticket id, H0, H1) while a base-merge carry is being applied in this poll
+        self._carrying = None     # CC-192: (ticket id, H0, Hn, via heads) while a base-merge carry is being applied in this poll
         # The release window (ccd/release.py, set by the daemon): a live project's live deploys wait for it.
         self.releases = None
         # CC-128: reads the auto-deploy switch (ccd/autodeploy.py Switch.read, set by the daemon). None = no policy,
@@ -755,6 +756,8 @@ class Pipeline:
         heads = {head: None}
         if self._carrying and self._carrying[0] == tid and self._carrying[2] == head:
             heads[self._carrying[1]] = None
+            for v in self._carrying[3]:          # CC-211: the heads between H0 and Hn count too, so a fail at H1 holds
+                heads[v] = None
         # Only ccd's own poll writes a carry; an event from any other actor (the evidence and event routes take
         # caller text) must not widen what counts (CC-192 security review).
         for eid, data in self.db.execute("SELECT id, data FROM ticket_events WHERE ticket_id=? AND "
@@ -764,9 +767,18 @@ class Pipeline:
                 d = json.loads(data or "{}")
             except ValueError:
                 continue
+            if not isinstance(d, dict):
+                continue
             to, frm = d.get("to"), d.get("from")
-            if isinstance(d, dict) and to in heads and isinstance(frm, str) and (heads[to] is None or eid < heads[to]):
-                heads[frm] = eid if heads.get(frm) is None else min(heads[frm], eid)
+            # CC-211: a chain carry names the heads it crossed (`via`); they get the same cutoff as `from`, so a fail
+            # at any of them holds Hn and a pass counts only if recorded before the carry. A via that is not a short
+            # list of strings makes the whole event widen nothing.
+            via = d.get("via", [])
+            if not (isinstance(via, list) and len(via) <= basemerge.MAX_HOPS - 1 and all(isinstance(v, str) for v in via)):
+                continue
+            if to in heads and isinstance(frm, str) and (heads[to] is None or eid < heads[to]):
+                for h in [frm, *via]:
+                    heads[h] = eid if heads.get(h) is None else min(heads[h], eid)
         return heads
 
     def _security_gate(self, tid, t, head):
@@ -2054,13 +2066,14 @@ class Pipeline:
             records.append("user_check")
         if w["gate"] == "merge":
             work.update(gate=None, gate_reason=None)
-        if any(sg.get("head") == h0 for sg in self._security_signoffs(tid, self._events(tid))):
+        via = pr["baseMerge"].get("via") or []
+        if any(sg.get("head") in [h0, *via] for sg in self._security_signoffs(tid, self._events(tid))):
             records.append("security")     # counts at h1 through this event (_signoff_heads); the record is untouched
         bm = pr["baseMerge"]
         base = str(bm.get("base") or "")
         return work, [("pipeline.review_carried",
-                       f"checks carried from {h0[:7]} to {h1[:7]}: merge of the base at {base[:7]}, PR diff unchanged, CI green",
-                       {"from": h0, "to": h1, "base": base, "baseBranch": bm.get("baseBranch"), "reason": bm["reason"], "records": records,
+                       f"checks carried from {h0[:7]} to {h1[:7]}: {len(via) + 1} merge{'s' if via else ''} of the base (last at {base[:7]}), PR diff unchanged, CI green",
+                       {"from": h0, "to": h1, "via": list(via), "base": base, "baseBranch": bm.get("baseBranch"), "reason": bm["reason"], "records": records,
                         "diff": bm.get("diff")})]
 
     def sync_pr(self, key, pr, ordered=False):
@@ -2094,7 +2107,7 @@ class Pipeline:
                 w = dict(w, review=dict(w["review"], head=carry_work.get("review_head", w["review"]["head"])),
                          confirmed=carry_work["confirmed"], gate=carry_work.get("gate", w["gate"]),
                          gateReason=carry_work.get("gate_reason", w["gateReason"]))
-            self._carrying = (tid, pr["baseMerge"]["from"], pr["head"]) if plan == "carry" else None
+            self._carrying = (tid, pr["baseMerge"]["from"], pr["head"], tuple(pr["baseMerge"].get("via") or ())) if plan == "carry" else None
             try:
                 status, work, events = inner(tid, t, w, at)
             finally:
