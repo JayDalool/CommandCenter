@@ -112,6 +112,11 @@ class Base(unittest.IsolatedAsyncioTestCase):
             pl.start(k, f"{k}-tests", f"/srv/server/worktrees/x/{k}", "agent:coordinator")
         self.tickets.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger=f"PR #{number} is open")
         self.tickets.link(k, "github", "pr", ref, None, "x", "system:automation")
+        if pl._is_risky(self.tickets._id_of(k), self.tickets.get(k)):
+            # CC-118: a ticket the labels make risky waits for a security pass at its head before it is Ready.
+            pl.role(k, "security-engineer", "agent:security-engineer", session="sec-fixture")
+            pl.evidence(k, "note", "security-signoff", "pass: fixture", "agent:security-engineer",
+                        session="sec-fixture", head=head, result="pass")
         pl.review(k, "APPROVE", head, "agent:reviewer", session="review-1",
                   pr=dict(DOCS_ONLY, ref=ref, head=head, ciGreen=True, ciNone=True, draft=False))
         if cache:
