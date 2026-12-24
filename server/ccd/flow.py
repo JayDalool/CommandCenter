@@ -108,6 +108,8 @@ USER_VISIBLE = re.compile(r"^server/ccd/(notify|leadchat|releasemail|chat|hq|dae
                           re.IGNORECASE)
 # Test files for the exemption: a test directory or a test suffix. A bare test_*.py is not enough (server/ccd/test_mode.py
 # is a server module).
+# CC-186: build-image files by file name at any depth (Dockerfile, Dockerfile.prod, app.Dockerfile, .dockerignore).
+BUILD_FILES = re.compile(r"(^|/)(Dockerfile(\.[\w.-]+)?|[\w.-]+\.Dockerfile|\.dockerignore)$")
 SURFACE_TESTS = re.compile(r"^(tests?/.*|.*/tests?/.*|.*/e2e/.*|.*\.(test|spec)\.[jt]sx?|.*_test\.(py|go))$")
 
 
@@ -136,6 +138,10 @@ def surface_read(pr):
             rec["why"] = f"{path} is served to people"
             return rec
         if SURFACE_TESTS.match(path):
+            continue
+        # CC-186: a Dockerfile or .dockerignore changes how the image is built, not a screen, so it owes no 1280/375
+        # PNGs unless the ticket says ui=true (pol["ui"] still forces the check in route()).
+        if BUILD_FILES.search(path):
             continue
         # A .md under web/ is content, not a doc; under docs/ only prose counts, not a script or a page.
         if not UI_PATHS.search(path) and (DOC_FILES.search(path) or (DOC_DIRS.match(path) and DOC_PROSE.search(path))):
