@@ -103,6 +103,38 @@ class Triage(Base):
         self.assertEqual(got, [True, False])
 
 
+class HandoffLinksPr(Base):
+    """CC-194: a handoff that names its PR pins it in the same call."""
+
+    def started(self):
+        key = self.ticket()
+        self.pl.plan(key, PLAN, "agent:planner")
+        with legacy_start():
+            self.pl.start(key, f"{key}-valuation", f"/srv/server/worktrees/sv/{key}", "agent:coordinator")
+        return key
+
+    def test_a_handoff_with_pr_pins_it_and_leaves_the_status_alone(self):
+        key = self.started()
+        self.pl.handoff(key, {"done": "PR open", "pr": "jaydalool/samvisionai#7"}, "agent:implementer")
+        self.assertEqual(self.pl.pins()["jaydalool/samvisionai#7"], key)
+        self.assertEqual(self.pl.work(key)["handoff"]["done"], "PR open")
+        self.assertEqual(self.ts.get(key)["status"], "IN_PROGRESS")
+
+    def test_a_handoff_without_pr_pins_nothing(self):
+        key = self.started()
+        self.pl.handoff(key, {"done": "PR open"}, "agent:implementer")
+        self.assertNotIn(key, self.pl.pins().values())
+
+    def test_a_refused_pin_refuses_the_whole_handoff(self):
+        key, other = self.started(), self.started()
+        self.pl.link(other, "JayDalool/SamVisionAI#7", "agent:coordinator")
+        for pr in ("JayDalool/SamVisionAI#7", "someone/else#1", "not a ref"):
+            with self.assertRaises(TaskError):
+                self.pl.handoff(key, {"done": "PR open", "pr": pr}, "agent:implementer")
+        self.assertIsNone(self.pl.work(key)["handoff"])
+        self.assertNotIn(key, self.pl.pins().values())
+
+
 class CliBuild(unittest.TestCase):
     """CC-076: the CLI maps --next-owner onto the existing work route."""
 
@@ -123,6 +155,11 @@ class CliBuild(unittest.TestCase):
         self.assertEqual(body, {"done": "fix pushed", "head": head})
         _m, _p, body, _a = pipeline_cli.build(["handoff", "CC-9", "--role", "implementer", "--done", "x"])
         self.assertNotIn("head", body)
+
+    def test_handoff_puts_pr_in_the_body(self):
+        _m, _p, body, _a = pipeline_cli.build(["handoff", "CC-9", "--role", "implementer", "--done", "x",
+                                               "--pr", "JayDalool/CommandCenter#5"])
+        self.assertEqual(body, {"done": "x", "pr": "JayDalool/CommandCenter#5"})
 
     def test_tasks_marks_a_blocked_ticket_that_needs_triage_whatever_work_mode_says(self):
         import contextlib

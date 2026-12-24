@@ -241,7 +241,7 @@ def build(argv):
     p.add_argument("--session")
     p.add_argument("--plan-file")
     p.add_argument("--branch")
-    p.add_argument("--pr", help="link: the ticket's PR as owner/repo#N")
+    p.add_argument("--pr", help="link, handoff: the ticket's PR as owner/repo#N")
     p.add_argument("--worktree")
     p.add_argument("--verdict", choices=("APPROVE", "REQUEST_CHANGES", "SEND_BACK"))
     p.add_argument("--head")
@@ -313,7 +313,8 @@ def build(argv):
         "verify": lambda: {"result": a.result, "evidence": a.evidence, **meta},
         "handoff": lambda: {**{k: getattr(a, k) for k in ("done", "decisions", "next", "blockers") if getattr(a, k)},
                             **({"owner": a.next_owner} if a.next_owner else {}),
-                            **({"head": a.head} if a.head else {})},
+                            **({"head": a.head} if a.head else {}),
+                            **({"pr": a.pr} if a.pr else {})},
         "block": lambda: {"reason": a.reason, **{k: getattr(a, k) for k in ("what", "why", "action", "impact", "technical")
                                                    if getattr(a, k)},
                           **({"owner": a.next_owner} if a.next_owner else {})},

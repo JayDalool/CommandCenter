@@ -1637,6 +1637,38 @@ class Pipeline:
         self._flow_set(tid, at, review_due=at, plan_review=None)
         return {}, work, [("pipeline.plan", "plan recorded for technical review", {"owner": False, "review": True})]
 
+    def _pin(self, tid, t, at, actor, ref):
+        """The pin itself, inside the caller's transaction: link's body, shared with handoff (CC-194). Returns the
+        events to write ([] when the ticket is already pinned to this PR)."""
+        project = t["project"]
+        if registry.paused(project):
+            raise TaskError(409, f"{project} is paused; nothing is pinned there, not even by Jay")
+        self._need(t, PIN_STATUSES, "link")
+        if not self.participating(t["key"]):
+            raise TaskError(409, f"{t['key']} is not in the pipeline yet (it needs an accepted plan)")
+        if not isinstance(ref, str) or not PR_REF_RE.fullmatch(ref):
+            raise TaskError(400, "pr must be owner/repo#N (N without a leading zero)")
+        allowed = {a.lower(): a for a in registry.link_repos(project)}
+        slug, _, num = ref.rpartition("#")
+        if slug.lower() not in allowed:
+            raise TaskError(400, f"{slug} is not on {project}'s list of repositories a ticket may be pinned to "
+                                 f"({', '.join(sorted(allowed.values())) or 'none'})")
+        canon = f"{allowed[slug.lower()]}#{num}"
+        owner = self.pins().get(canon.lower())
+        if owner and owner != t["key"]:
+            raise TaskError(409, f"{canon} is pinned to {owner}; one PR belongs to one open ticket")
+        previous = self._pin_of(tid)
+        if previous and previous.lower() == canon.lower():
+            return []
+        # A display row only: the pin is the event. Never updated or promoted, and not added when a row with
+        # another spelling of the same PR is there (links are unique by exact spelling).
+        if not self.db.execute("SELECT 1 FROM ticket_links WHERE ticket_id=? AND provider='github' AND kind='pr' "
+                               "AND lower(ref)=lower(?)", (tid, canon)).fetchone():
+            self.db.execute("INSERT INTO ticket_links(ticket_id, provider, kind, ref, url, title, created_at, "
+                            "created_by) VALUES (?,?,?,?,?,?,?,?)",
+                            (tid, "github", "pr", canon, github.pr_ref_url(canon), "", at, actor))
+        return [("pipeline.linked", f"pinned to {canon}", {"pr": canon, "previous": previous})]
+
     def link(self, key, ref, actor):
         """CC-071: the lead (or Jay) pins the ticket to the one PR (`owner/repo#N`) that may move it, be reviewed,
         be user-checked and count as its merge. Needed when the PR's branch does not lead with the key (SamVision's
@@ -1645,34 +1677,7 @@ class Pipeline:
         self._lead(actor, "link")
 
         def fn(tid, t, w, at):
-            project = t["project"]
-            if registry.paused(project):
-                raise TaskError(409, f"{project} is paused; nothing is pinned there, not even by Jay")
-            self._need(t, PIN_STATUSES, "link")
-            if not self.participating(t["key"]):
-                raise TaskError(409, f"{t['key']} is not in the pipeline yet (it needs an accepted plan)")
-            if not isinstance(ref, str) or not PR_REF_RE.fullmatch(ref):
-                raise TaskError(400, "pr must be owner/repo#N (N without a leading zero)")
-            allowed = {a.lower(): a for a in registry.link_repos(project)}
-            slug, _, num = ref.rpartition("#")
-            if slug.lower() not in allowed:
-                raise TaskError(400, f"{slug} is not on {project}'s list of repositories a ticket may be pinned to "
-                                     f"({', '.join(sorted(allowed.values())) or 'none'})")
-            canon = f"{allowed[slug.lower()]}#{num}"
-            owner = self.pins().get(canon.lower())
-            if owner and owner != t["key"]:
-                raise TaskError(409, f"{canon} is pinned to {owner}; one PR belongs to one open ticket")
-            previous = self._pin_of(tid)
-            if previous and previous.lower() == canon.lower():
-                return {}, {}, []
-            # A display row only: the pin is the event. Never updated or promoted, and not added when a row with
-            # another spelling of the same PR is there (links are unique by exact spelling).
-            if not self.db.execute("SELECT 1 FROM ticket_links WHERE ticket_id=? AND provider='github' AND kind='pr' "
-                                   "AND lower(ref)=lower(?)", (tid, canon)).fetchone():
-                self.db.execute("INSERT INTO ticket_links(ticket_id, provider, kind, ref, url, title, created_at, "
-                                "created_by) VALUES (?,?,?,?,?,?,?,?)",
-                                (tid, "github", "pr", canon, github.pr_ref_url(canon), "", at, actor))
-            return {}, {}, [("pipeline.linked", f"pinned to {canon}", {"pr": canon, "previous": previous})]
+            return {}, {}, self._pin(tid, t, at, actor, ref)
         return self._tx(key, actor, fn)
 
     def parent(self, key, parent, actor):
@@ -2858,11 +2863,16 @@ class Pipeline:
             if not isinstance(head, str) or not SHA_RE.match(head):
                 raise TaskError(400, "head must be the full 40-character lowercase PR head commit SHA")
             h["head"] = head
+        pr = body.get("pr")
         def fn(tid, t, w, at):
             if w["gate"] == "plan":     # CC-179: nothing moves on until Jay approves the raised plan
                 raise TaskError(409, f"{t['key']} waits for Jay's plan approval; a handoff comes after he confirms it")
-            return {}, {"handoff": dict(h, at=at, by=actor)}, [("pipeline.handoff", "handoff updated",
-                                                                {"head": head} if head else {})]
+            # CC-194: a handoff that names its PR pins it in the same transaction. Before, the pin was a separate
+            # lead-only step, so a handed-off ticket sat in IN_PROGRESS with no PR link until someone ran it. A pin
+            # refusal (wrong repo, PR owned by another ticket) refuses the whole handoff, nothing written.
+            pinned = self._pin(tid, t, at, actor, pr) if pr is not None else []
+            return {}, {"handoff": dict(h, at=at, by=actor)}, pinned + [("pipeline.handoff", "handoff updated",
+                                                                         {"head": head} if head else {})]
         return self._tx(key, actor, fn)
 
     EXPLAIN = ("what", "why", "action", "impact", "technical")
