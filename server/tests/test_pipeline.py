@@ -194,7 +194,7 @@ class HandoffLinksPr(Base):
         before = self.state(key)
         self.hand(key)
         self.assertEqual(self.pl.pin_of(key), self.REF)
-        self.assertEqual(self.pl.pin_record(key), (self.REF, "agent:coordinator"))
+        self.assertEqual(self.pl.pin_record(key), (self.REF, "agent:coordinator", True))
         self.assertEqual(self.pl.work(key)["handoff"]["done"], "PR open")
         self.assertEqual(self.state(key)[0], before[0])
 
@@ -218,10 +218,25 @@ class HandoffLinksPr(Base):
         key = self.started()
         self.assertIsNone(self.pl.pin_record(key))
         self.hand(key)
-        self.assertEqual(self.pl.pin_record(key), (self.REF, "agent:implementer"))
+        self.assertEqual(self.pl.pin_record(key), (self.REF, "agent:implementer", False))
         key2 = self.started()
         self.pl.link(key2, "JayDalool/SamVisionAI#9", "agent:coordinator")
-        self.assertEqual(self.pl.pin_record(key2), ("JayDalool/SamVisionAI#9", "agent:coordinator"))
+        self.assertEqual(self.pl.pin_record(key2), ("JayDalool/SamVisionAI#9", "agent:coordinator", True))
+        # CC-216: a lead's pin that a developer's pin row later replaced still counts as lead-pinned.
+        key3 = self.started()
+        self.pl.link(key3, "JayDalool/SamVisionAI#10", "agent:coordinator")
+        self.pl._tx(key3, "agent:implementer", lambda tid, t, w, at: (
+            {}, {}, [("pipeline.linked", "pinned", {"pr": self.REF})]))
+        self.assertEqual(self.pl.pin_record(key3), (self.REF, "agent:implementer", True))
+
+    def test_pin_record_writes_nothing(self):
+        key = self.started()
+        self.hand(key)
+        before = self.state(key)
+        work = self.pl.work(key)
+        self.pl.pin_record(key)
+        self.assertEqual(self.state(key), before)
+        self.assertEqual(self.pl.work(key)["handoff"], work["handoff"])
 
     def test_limit_a_only_the_tickets_own_repository(self):
         key = self.started()
