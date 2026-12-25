@@ -2251,8 +2251,9 @@ class Daemon(LeadChat, HqDaemon):
                 pr_seen = await asyncio.to_thread(
                     self._gh_json, ["gh", "pr", "view", num, "--repo", canon.rpartition("#")[0], "--json",
                                     "state,headRefOid,headRefName,title,isCrossRepository"])
-            except (OSError, ValueError) as e:
-                raise ActionError(503, f"could not read {canon} from GitHub ({str(e)[:120]}); nothing was written: "
+            except (OSError, ValueError):
+                # No error text in the reply: this function is under the notify error-text guard (CC-106).
+                raise ActionError(503, f"could not read {canon} from GitHub; nothing was written: "
                                        f"hand off again, or without --pr")
             if not isinstance(pr_seen, dict):
                 raise ActionError(503, f"GitHub gave no PR for {canon}; nothing was written")
