@@ -184,6 +184,35 @@ class HandoffLinksPr(Base):
         self.hand(key)
         self.assertEqual(self.pl.work(key)["handoff"]["head"], HEAD)
 
+    def test_handoff_linked_head_mismatch_is_409_and_rolls_back(self):
+        # CC-178: the daemon passes the linked PR's head; a handoff head that is not it writes nothing.
+        key = self.started()
+        before = self.state(key)
+        for linked in ([{"ref": self.REF, "head": "1" * 40}], [{"ref": self.REF, "head": ""}],
+                       [{"ref": self.REF, "head": "1" * 40}, {"ref": "JayDalool/SamVisionAI#8", "head": "2" * 40}]):
+            with self.assertRaises(TaskError) as e:
+                self.pl.handoff(key, {"done": "fix pushed", "head": HEAD}, "agent:implementer", linked=linked)
+            self.assertEqual(e.exception.status, 409)
+            self.assertIn("nothing was written", e.exception.message)
+            self.assertIsNone(self.pl.work(key)["handoff"])
+            self.assertEqual(self.state(key), before)
+        self.pl.handoff(key, {"done": "fix pushed", "head": HEAD}, "agent:implementer",
+                        linked=[{"ref": self.REF, "head": "1" * 40}, {"ref": "JayDalool/SamVisionAI#8", "head": HEAD}])
+        self.assertEqual(self.pl.work(key)["handoff"]["head"], HEAD)
+
+    def test_handoff_with_pr_keeps_limit_b_and_skips_the_linked_check(self):
+        key = self.started()
+        self.assertIn("handoff names", self.refused(key, 409, headRefOid="1" * 40))   # CC-194 limit b, unchanged
+        self.pl.handoff(key, {"done": "PR open", "pr": self.REF, "head": HEAD}, "agent:implementer",
+                        pr_seen=self.seen(key), linked=[{"ref": self.REF, "head": "1" * 40}])
+        self.assertEqual(self.pl.pins()[self.REF.lower()], key)
+
+    def test_a_handoff_without_head_or_linked_is_not_checked(self):
+        key = self.started()
+        self.pl.handoff(key, {"done": "x"}, "agent:implementer", linked=[{"ref": self.REF, "head": "1" * 40}])
+        self.pl.handoff(key, {"done": "y", "head": HEAD}, "agent:implementer", linked=None)
+        self.assertEqual(self.pl.work(key)["handoff"]["head"], HEAD)
+
     def test_limit_c_the_branch_carries_the_key(self):
         key = self.started()
         self.refused(key, 409, headRefName="feature-x")

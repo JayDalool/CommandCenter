@@ -519,6 +519,19 @@ class PipelineApi(Automation):
     def equip(self, daemon):
         from ccd import security
         daemon.dev_gate = security.DeveloperGate(self.DEV)
+        # CC-178: a handoff head that differs from the poll's is confirmed with one `gh pr view`. Never the real gh;
+        # an unscripted read fails (503), so a test that expects none sees it.
+        self.gh_calls, self.gh_reply = [], (1, "", "not scripted")
+        daemon.gh_cli = lambda args: (self.gh_calls.append(list(args)), self.gh_reply)[1]
+
+    def view_says(self, head):
+        self.gh_reply = (0, json.dumps({"headRefOid": head}), "")
+
+    def handoff_rows(self):
+        """The handoff written so far and the number of pipeline.handoff events: what a refusal must leave alone."""
+        n = self.tickets.db.execute("SELECT COUNT(*) FROM ticket_events e JOIN tickets t ON t.id=e.ticket_id "
+                                    "WHERE t.key=? AND e.kind='pipeline.handoff'", (self.key,)).fetchone()[0]
+        return self.get(f"/api/tasks/{self.key}/work").json()["handoff"], n
 
     def step(self, op, body, actor="agent:coordinator", headers=None):
         h = dict(JSON, **{"x-ccd-actor": actor}, **(headers or {}))
@@ -914,13 +927,97 @@ class PipelineApi(Automation):
     def test_a_stale_handoff_head_does_not_move_a_reworked_ticket(self):
         a, b = "94" * 20, "95" * 20
         self.blocked_rework_at(a, b)
+        self.view_says(b)                       # GitHub agrees with the poll: a and 96.. are not the PR's head
+        before = self.handoff_rows()
         for stale in (a, "96" * 20):
-            self.assertEqual(self.handoff(stale).status_code, 200)
+            r = self.handoff(stale)
+            self.assertEqual(r.status_code, 409, r.text)      # CC-178: refused, no longer stored
+            self.assertEqual(self.handoff_rows(), before)
             self.poll()
             self.assertEqual(self.status(), "IN_PROGRESS")
-        self.handoff(b)                                             # the latest handoff counts
+        self.assertEqual(self.handoff(b).status_code, 200)    # the poll's own head: no read needed
         self.poll()
         self.assertEqual(self.status(), "IN_REVIEW")
+
+    def test_a_handoff_head_that_is_not_the_linked_pr_head_is_refused_and_writes_nothing(self):
+        a = "94" * 20
+        self.to_review_at(a)
+        self.view_says(a)
+        before = self.handoff_rows()
+        r = self.handoff("96" * 20)
+        self.assertEqual(r.status_code, 409, r.text)
+        self.assertIn("nothing was written", r.json()["error"] if "error" in r.json() else r.text)
+        self.assertEqual(self.handoff_rows(), before)
+        self.assertEqual(len(self.gh_calls), 1)
+
+    def test_a_handoff_at_the_linked_pr_head_is_accepted_without_a_github_read(self):
+        a = "94" * 20
+        self.to_review_at(a)
+        self.assertEqual(self.handoff(a).status_code, 200)
+        self.assertEqual(self.handoff_rows()[0]["head"], a)
+        self.assertEqual(self.gh_calls, [])
+
+    def test_a_just_pushed_head_the_poll_has_not_seen_is_accepted_after_one_fresh_read(self):
+        a, b = "94" * 20, "95" * 20
+        self.to_review_at(a)
+        self.view_says(b)
+        self.assertEqual(self.handoff(b).status_code, 200)
+        self.assertEqual(self.handoff_rows()[0]["head"], b)
+        self.assertEqual(self.gh_calls, [["gh", "pr", "view", "156", "--repo", self.gh_calls[0][5], "--json",
+                                          "headRefOid"]])
+
+    def test_a_failed_fresh_read_refuses_with_503_and_writes_nothing(self):
+        a = "94" * 20
+        self.to_review_at(a)
+        before = self.handoff_rows()
+        for reply in ((1, "", "gh: token ghp_SECRETTEXT"), (124, "", "timed out"), (0, "not json", ""),
+                      (0, "[]", ""), (0, "{}", ""), (0, json.dumps({"headRefOid": "ABC"}), "")):
+            with self.subTest(reply=reply):
+                self.gh_reply = reply
+                r = self.handoff("96" * 20)
+                self.assertEqual(r.status_code, 503, r.text)
+                self.assertNotIn("SECRETTEXT", r.text)        # CC-106: no gh text in the reply
+                self.assertEqual(self.handoff_rows(), before)
+
+    def test_a_handoff_head_with_no_linked_pr_is_unchanged(self):
+        self.key = "SV-056"
+        self.tickets.create("samvision", "feature", number=56, status="INBOX")
+        self.step("plan", {"plan": {"summary": "the feature", "tests": ["unit"]}}, "agent:planner")
+        self.step("start", {"branch": "SV-056-feature", "worktree": "/srv/server/worktrees/sv/SV-056"})
+        self.assertEqual(self.handoff("96" * 20).status_code, 200)
+        self.assertEqual(self.gh_calls, [])
+
+    def test_a_handoff_without_head_makes_no_check_and_no_read(self):
+        self.to_review_at("94" * 20)
+        r = self.step("handoff", {"done": "nothing pushed"}, "agent:implementer")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self.gh_calls, [])
+
+    def test_the_security_engineer_and_a_paused_project_are_refused_before_any_read(self):
+        a = "94" * 20
+        self.to_review_at(a)
+        before = self.handoff_rows()
+        r = self.step("handoff", {"done": "x", "head": "96" * 20}, "agent:security-engineer")
+        self.assertEqual(r.status_code, 403, r.text)
+        with mock.patch.object(registry, "paused", return_value="on hold"):
+            r = self.handoff("96" * 20)
+        self.assertEqual(r.status_code, 409, r.text)
+        self.assertEqual(self.gh_calls, [])
+        self.assertEqual(self.handoff_rows(), before)
+
+    def test_several_unpinned_prs_pass_any_of_their_heads_and_make_no_read(self):
+        a, c = "94" * 20, "97" * 20
+        self.to_review_at(a)
+        self.gh.data["samvision"]["prs"].append(
+            dict(pr(300, f"{self.key}: the second PR"), headRefName=f"{self.key}-second", headRefOid=c))
+        self.poll()
+        self.assertEqual(len(self.daemon._ticket_prs(self.tickets.get(self.key))), 2)
+        before = self.handoff_rows()
+        self.assertEqual(self.handoff("96" * 20).status_code, 409)
+        self.assertEqual(self.handoff_rows(), before)
+        self.assertEqual(self.handoff(c).status_code, 200)
+        self.assertEqual(self.handoff(a).status_code, 200)
+        self.assertEqual(self.gh_calls, [])
 
     def test_a_handoff_before_the_rework_does_not_count(self):
         a, b = "94" * 20, "95" * 20
@@ -1581,6 +1678,11 @@ class PinnedPr(Automation):
     H2 = "b2" * 20
     key = "SV-087"
 
+    def equip(self, daemon):
+        # CC-178: never the real gh; an unscripted read fails (503), so a test that expects none sees it.
+        self.gh_calls, self.gh_reply = [], (1, "", "not scripted")
+        daemon.gh_cli = lambda args: (self.gh_calls.append(list(args)), self.gh_reply)[1]
+
     def step(self, op, body, actor="agent:coordinator", key=None):
         h = dict(JSON, **{"x-ccd-actor": actor})
         with legacy_start() if op == "start" else contextlib.nullcontext():     # CC-138: lifts only the no-size refusal; lanes get their APPROVE
@@ -2180,6 +2282,34 @@ class PinnedPr(Automation):
         self.assertEqual(r.status_code, 200, r.text)
         self.sv_open((249, self.NATIVE, self.H2, "SV-118 x"))
         self.assertEqual(self.status(), "IN_REVIEW")
+
+    def test_a_handoff_on_a_pinned_ticket_checks_the_pin_head(self):
+        # CC-178: the pin is the linked PR; its head is the poll's, confirmed once when the handoff's differs.
+        self.started(87)
+        self.sv_open((249, self.NATIVE, self.H1, "SV-118 x"))
+        self.gh_reply = (0, json.dumps({"headRefOid": self.H1}), "")
+        r = self.step("handoff", {"done": "x", "head": self.H2}, "agent:implementer")
+        self.assertEqual(r.status_code, 409, r.text)
+        self.assertIn("re-pin with handoff --pr", r.text)     # a wrong pin is fixed by re-pinning (CC-178)
+        self.assertLess(r.text.index("re-pin with handoff --pr"), r.text.index("push first"))
+        self.assertEqual(len(self.gh_calls), 1)
+        self.assertIsNone(self.tickets_work()["handoff"])
+        r = self.step("handoff", {"done": "x", "head": self.H1}, "agent:implementer")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(len(self.gh_calls), 1)               # the pin's head matched: no second read
+
+    def test_a_handoff_on_a_pin_not_yet_seen_open_is_read_fresh_once(self):
+        self.started(87)                                       # no poll since start: ccd has not seen the pin open
+        self.gh_reply = (0, json.dumps({"headRefOid": self.H2}), "")
+        r = self.step("handoff", {"done": "x", "head": self.H1}, "agent:implementer")
+        self.assertEqual(r.status_code, 409, r.text)
+        self.assertEqual(len(self.gh_calls), 1)
+        r = self.step("handoff", {"done": "x", "head": self.H2}, "agent:implementer")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(len(self.gh_calls), 2)
+
+    def tickets_work(self):
+        return self.get(f"/api/tasks/{self.key}/work").json()
 
     def test_the_pin_matches_the_polled_slug_in_any_case(self):
         self.started(87)

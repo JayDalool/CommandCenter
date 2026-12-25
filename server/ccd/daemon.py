@@ -2099,7 +2099,7 @@ class Daemon(LeadChat, HqDaemon):
         prs = self._ticket_prs(ticket)
         return prs[0] if len(prs) == 1 else None
 
-    def task_work_op(self, key, op, body, actor="jay", developer=False, pr_seen=None):
+    def task_work_op(self, key, op, body, actor="jay", developer=False, pr_seen=None, linked=None):
         """One pipeline step. Owner gates (confirm) need Jay with Developer Unlock; the rest any token holder,
         recorded under the actor it states (X-CCD-Actor: agent:<role>)."""
         self._need_tasks()
@@ -2151,7 +2151,7 @@ class Daemon(LeadChat, HqDaemon):
             r = self._wrap(pl.confirm, key, body.get("gate"), actor,
                            "gate" if body.get("gate") == "deploy" else None, urgent=body.get("urgent") is True)
         elif op == "handoff":
-            r = self._wrap(pl.handoff, key, body, actor, pr_seen=pr_seen)
+            r = self._wrap(pl.handoff, key, body, actor, pr_seen=pr_seen, linked=linked)
         elif op == "block":
             explain = body.get("explain") if isinstance(body.get("explain"), dict) else \
                 {k: body.get(k) for k in pl.EXPLAIN if body.get(k)}
@@ -2258,7 +2258,12 @@ class Daemon(LeadChat, HqDaemon):
                                        f"hand off again, or without --pr")
             if not isinstance(pr_seen, dict):
                 raise ActionError(503, f"GitHub gave no PR for {canon}; nothing was written")
-        work = self.task_work_op(key, op, body, actor, developer, pr_seen=pr_seen)
+        linked = None
+        if op == "handoff" and isinstance(body, dict) and body.get("pr") is None and self.tasks is not None \
+                and self.tasks.exists(key) and isinstance(body.get("head"), str) \
+                and pipeline_mod.SHA_RE.match(body["head"]):
+            linked = await self._handoff_linked(key, body["head"], actor)
+        work = self.task_work_op(key, op, body, actor, developer, pr_seen=pr_seen, linked=linked)
         if op == "reply":
             # The agent's answer to Jay's question from Slack goes back to the thread he asked in.
             posted = False
@@ -2280,6 +2285,41 @@ class Daemon(LeadChat, HqDaemon):
             delivered, reason = await self._nudge_task(work["key"], text)
             work = dict(work, nudge={"delivered": delivered, "reason": reason})
         return work
+
+    async def _handoff_linked(self, key, head, actor):
+        """CC-178: the PRs a handoff's --head is checked against, as [{ref, head}] (None: nothing to check).
+
+        The poll's head can be up to a poll interval behind a push, and CC-210 expects a handoff head to arrive
+        before the poll, so a head that differs from the poll's is confirmed with ONE fresh gh read and only a
+        head GitHub also disagrees with is refused. Several unpinned PRs get no fresh read: any of their heads
+        passes. The refusals that need no GitHub data run first, as for CC-194."""
+        if actor == pipeline_mod.SECURITY_ENGINEER:
+            raise ActionError(403, "the security engineer records a sign-off; it cannot hand off")
+        ticket = self.tasks.get(key)
+        self._not_paused(ticket["project"], "agent work")
+        prs = self._ticket_prs(ticket)
+        pin = self.pipeline.pin_of(key) if self.pipeline is not None else None
+        if not prs and pin:
+            prs = [{"ref": pin, "head": ""}]     # pinned, not seen open since restart: the pin is still the target
+        targets = [{"ref": p["ref"], "head": p.get("head") or ""} for p in prs]
+        if len(targets) != 1 or targets[0]["head"] == head:
+            return targets or None
+        ref = targets[0]["ref"]
+        try:
+            seen = await asyncio.to_thread(
+                self._gh_json, ["gh", "pr", "view", ref.rpartition("#")[2], "--repo", ref.rpartition("#")[0],
+                                "--json", "headRefOid"])
+        except (OSError, ValueError):
+            # CC-178: no gh/OS error text may reach the reply (CC-106 concern: it can quote command output). Safe
+            # because the exception is never bound and the 503 text is fixed; the CC-106 guard only scans
+            # task_work_op_async, so test_a_failed_fresh_read_refuses_with_503_and_writes_nothing is what proves it.
+            raise ActionError(503, f"could not read {ref} from GitHub; nothing was written: "
+                                   f"hand off again, or without --head")
+        fresh = seen.get("headRefOid") if isinstance(seen, dict) else None
+        if not isinstance(fresh, str) or not pipeline_mod.SHA_RE.match(fresh):
+            raise ActionError(503, f"GitHub gave no head for {ref}; nothing was written: "
+                                   f"hand off again, or without --head")
+        return [{"ref": ref, "head": fresh}]
 
     # ---------- the delivery flow (ccd/flow.py) ----------
 
