@@ -356,6 +356,36 @@ class Leftovers(RunBase):                                                       
         self.assertEqual(self.kinds(), ["backspaced"])
         self.assertEqual(self.fake.submitted, [])                                          # and no second /clear
 
+    def opener_marker(self):
+        self.due()
+        self.fake.agent(LEAD)["agent_session"]["value"] = NEW_SID
+        self.fake.pane(LEAD)["agent_session"]["value"] = NEW_SID
+        self.sync()
+        self.store.put("leadreset:sent:samvision", {"sessionId": SID, "paneId": LEAD, "phase": "opener_typed",
+                                                    "boxSession": NEW_SID, "at": 1})
+        return OPENER.format(name=registry.name_of("samvision"))
+
+    def test_restart_with_the_opener_typed_but_not_entered_removes_exactly_it(self):
+        text = self.opener_marker()
+        self.fake.boxes[LEAD]["text"] = text
+        self.run_at()
+        self.assertEqual(self.box(), "")
+        self.assertEqual(self.keys(), [["Backspace"] * len(text)])
+        self.assertEqual(self.fake.submitted, [])
+        self.assertEqual(self.kinds(), ["backspaced"])
+
+    def test_restart_with_the_opener_plus_other_text_or_other_text_is_left_alone_with_one_item(self):
+        for content in (OPENER.format(name=registry.name_of("samvision")) + " and more", "something else"):
+            with self.subTest(content=content):
+                self.opener_marker()
+                self.fake.boxes[LEAD]["text"] = content
+                self.run_at()
+                self.assertEqual(self.writes(), [])
+                self.assertEqual(self.box(), content)
+                self.assertEqual(len(self.needs_attention()), 1)
+                self.tearDown()
+                self.setUp()
+
     def test_restart_with_phase_entered_sends_nothing_and_no_opener(self):
         self.due()
         self.store.put("leadreset:sent:samvision", {"sessionId": SID, "paneId": LEAD, "phase": "entered", "at": 1})

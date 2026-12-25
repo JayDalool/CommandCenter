@@ -719,14 +719,15 @@ class LeadReset:
             return
         self._mark(key, sid, pid, "confirmed", box=new["sessionId"])
 
-        name = registry.name_of(key)
-        text = OPENER.format(name=name) if len(OPENER.format(name=name)) <= OPENER_MAX else OPENER.format(name=key)[:OPENER_MAX]
+        text = self._opener(key)
         st.update(typed=False, entered=False, text=text, box=new["sessionId"])
         if not await self._dyn(proj, pid, new["sessionId"]):
             return
         screen = await d.herdr.read_tail(pid, 40)
         if nightshift_mod.box_text(screen["text"], named_border=self._named()) != "":
             return                      # not typed over anything
+        # Marker before the keystroke, as for /clear: a restart before Enter finds it and cleans the opener out of the box.
+        self._mark(key, sid, pid, "opener_typed", box=new["sessionId"])
         st["typed"] = True
         await self._send(key, pid, "opener", text=text)
         await self._read_back(key, pid, text, raw=False)
@@ -773,18 +774,27 @@ class LeadReset:
             kind = "backspaced" if result == "backspaced" else "aborted"
             self._ev(key, pid, kind, f"lead reset {kind} for {key}")
 
+    def _opener(self, key):
+        name = registry.name_of(key)
+        full = OPENER.format(name=name)
+        return full if len(full) <= OPENER_MAX else OPENER.format(name=key)[:OPENER_MAX]
+
     async def _recover(self, proj):
         """A marker still at phase "typed" at the start of a tick is a /clear typed by a ccd that stopped before it
         knew what happened to it (restart, crash). Under both locks, look at the box once: exactly /clear -> remove it;
         entered or later -> nothing (never a second /clear for that session)."""
         d, key = self.d, proj["key"]
         mark = self._kv(f"leadreset:sent:{key}") or {}
-        if mark.get("phase") != "typed":
+        phase = mark.get("phase")
+        if phase not in ("typed", "opener_typed"):
             return
         pid = mark.get("paneId")
         lead = self._lead(proj, list(d.panes))
-        st = {"typed": True, "entered": False, "text": CLEAR, "sid": mark.get("sessionId"), "box": mark.get("sessionId")}
-        if lead is None or lead["paneId"] != pid or lead["sessionId"] != mark.get("sessionId"):
+        # "opener_typed": the opener went into the NEW session's box (boxSession); same exact-match cleanup (CC-070).
+        box = mark.get("sessionId") if phase == "typed" else mark.get("boxSession")
+        st = {"typed": True, "entered": False, "text": CLEAR if phase == "typed" else self._opener(key),
+              "sid": mark.get("sessionId"), "box": box}
+        if lead is None or lead["paneId"] != pid or lead["sessionId"] != box:
             self._mark(key, st["sid"], pid, "aborted")           # the session moved on: nothing to look at
             return
         lock = d.pane_lock(pid)
