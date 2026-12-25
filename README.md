@@ -42,8 +42,14 @@ own; when ccd is down, it builds locally exactly as before.
   **Lead reset alerts** (CC-077, `lead_reset_alerts`, off until Jay turns it on): ccd works out when a project lead
   should be cleared (a ticket reached DONE with its closing note, evidence and the lead's notes saved, or the lead's
   context passed `lead_context_reset_tokens`, 200000) and the lead is idle with an empty input line, then saves
-  "reset due" and raises one Needs Jay item. Alert only: Jay types `/clear` by hand and ccd types or sends nothing
-  into any pane (`server/ccd/leadreset.py`).
+  "reset due" and raises one Needs Jay item. Alert only unless `lead_auto_reset` is also on.
+  **Lead auto reset** (CC-070, `lead_auto_reset`, off until Jay turns it on; needs
+  `lead_reset_alerts`; only a JSON `true` counts): ccd clears the idle lead itself, once per session. This is a
+  fourth, deliberate exception to "ccd types nothing", and it is not `agent.prompt`: it types `/clear` WITHOUT Enter
+  (`pane.send_text`), reads the input box back, and presses Enter only when the box holds exactly `/clear` with
+  `/clear` highlighted in the slash menu; then it sends one fixed opener the same way. Anything else in the box (a
+  draft of Jay's) means no Enter and no Backspace, and one Needs Jay item. Every ccd write into a pane takes the
+  pane's lock, so Jay's presses get 409 "lead reset in progress" while it runs (`server/ccd/leadreset.py`).
   **Messages** (Jay's answers C1-C8): Jay's message to a project lead or the CTO is stored, and the idle lead gets one
   fixed nudge to read it with `scripts/cc-inbox` (never Jay's words in the pane). The one place ccd STARTS a Claude:
   Jay's Start in Messages, while `chat_start_leads` is true, after a budget check (`herdr workspace create` +

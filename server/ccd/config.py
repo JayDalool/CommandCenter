@@ -80,6 +80,10 @@ DEFAULTS = {
     # 2026-12-20: 200k), and the lead is idle with an empty input line. Jay types /clear; ccd types nothing. Off until
     # Jay sets it true; read at start.
     "lead_reset_alerts": False,
+    # CC-070: with lead_reset_alerts also on, ccd clears the idle lead itself instead of waiting for Jay: it types
+    # /clear without Enter, reads the input box back and presses Enter only when the box holds exactly /clear, then
+    # sends one fixed opener. Off until Jay sets it true (strict `is True`, so the string "true" stays off); read at start.
+    "lead_auto_reset": False,
     # CC-176: night-shift, work-mode and lead-reset checks also accept a named lead's input box (`claude -n cto`).
     # Messages delivery always does. Off until Jay sets it true (strict `is True`); read at start.
     "named_lead_reminders": False,

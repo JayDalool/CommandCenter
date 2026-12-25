@@ -389,8 +389,12 @@ class Daemon(LeadChat, HqDaemon):
             if self.pipeline is not None else None
         # Work mode: per project, Jay's switch for reminding an idle lead of tickets it can move (ccd/workmode.py).
         self.work = workmode_mod.WorkMode(cfg.get("work_mode_path") or STATE_DIR / "work-mode.json")
-        # CC-077: alert-only lead reset (ccd/leadreset.py). Reads and records; never types into a pane.
+        # CC-077: lead reset (ccd/leadreset.py). Reads and records; types into a pane only with lead_auto_reset (CC-070).
         self.leadreset = leadreset_mod.LeadReset(self)
+        # CC-070: one lock per pane for every ccd write into a pane (_pane_send), and the panes a lead reset holds.
+        # Lock order: LeadReset.lock first, then a pane lock, never the reverse.
+        self._pane_locks = {}
+        self._resetting = set()
         # Auto-merge (CC-025): the config switch is read once, here. `gh_cli(args) -> (code, stdout, stderr)` is the
         # only way ccd writes to GitHub; tests give it a fake. The stop file is checked before every merge.
         self.budget_holds_on = cfg.get("budget_holds") is True
@@ -1337,8 +1341,13 @@ class Daemon(LeadChat, HqDaemon):
                                 screen["text"], named_border=self.cfg.get("named_lead_reminders") is True) is not True:
                             self.night.skipped(key, "input line not empty or not recognised")
                             continue
+                        if agent["pane_id"] in self._resetting:      # CC-070: a lead reset holds the pane; skip uncounted
+                            continue
                         self._broker("pane.input", key, f"night-shift nudge -> pane {agent['pane_id']}")
-                        await self.herdr.prompt(agent["pane_id"], self.night.nudge_text(key))
+                        sent = await self._pane_send(agent["pane_id"], lambda: self.herdr.prompt(
+                            agent["pane_id"], self.night.nudge_text(key)), jay=False)
+                        if sent is self.PANE_SKIPPED:
+                            continue
                         self.night.nudged(key)               # counted only once it was delivered
                         self._event("action", "action.night_shift", f"night shift reminder → {coordinators.canonical(proj)}",
                                     project=key, agent_id=agent["pane_id"], data={"kind": "night_shift_nudge"})
@@ -1369,7 +1378,8 @@ class Daemon(LeadChat, HqDaemon):
                 log.warning(json.dumps({"msg": "lead reset tick failed", "error": type(e).__name__}))
 
     async def reset_tick(self, now=None):
-        """CC-077: save "lead reset due" or "blocked" where its guards say so. Alert only: no pane input."""
+        """CC-077: save "lead reset due" or "blocked" where its guards say so. Alert only: no pane input, unless
+        lead_auto_reset is also on (CC-070: LeadReset.run_reset)."""
         await self.leadreset.tick(now)
 
     def work_rows(self, project):
@@ -1441,8 +1451,13 @@ class Daemon(LeadChat, HqDaemon):
                                 screen["text"], named_border=self.cfg.get("named_lead_reminders") is True) is not True:
                     self.work.note(key, "input line not empty or not recognised")
                     continue
+                if agent["pane_id"] in self._resetting:      # CC-070: a lead reset holds the pane; skip uncounted
+                    continue
                 self._broker("pane.input", key, f"work-mode reminder -> pane {agent['pane_id']}")
-                await self.herdr.prompt(agent["pane_id"], workmode_mod.reminder_text(key, nxt, now, tri))
+                sent = await self._pane_send(agent["pane_id"], lambda: self.herdr.prompt(
+                    agent["pane_id"], workmode_mod.reminder_text(key, nxt, now, tri)), jay=False)
+                if sent is self.PANE_SKIPPED:
+                    continue
                 # Counted only once it was delivered; finding 3: only a delivered reminder marks its blocked
                 # tickets as named today, in the same save as the count.
                 self.work.nudged(key, now, triaged=[t["key"] for t in tri[:workmode_mod.TRIAGE_SHOW]])
@@ -1522,10 +1537,13 @@ class Daemon(LeadChat, HqDaemon):
                 try:
                     agent = await self._fresh_agent(r["paneId"])
                     # The message only, never Esc: an interrupt can leave a half-finished repository operation.
-                    if agent["status"] != "blocked":
+                    if agent["status"] != "blocked" and agent["pane_id"] not in self._resetting:
+                        # CC-070: the shift has already ended; while a lead reset holds the pane the message is not
+                        # sent (told=false) rather than failing Jay's press.
                         self._broker("pane.input", project, f"night-shift end -> pane {agent['pane_id']}")
-                        await self.herdr.prompt(agent["pane_id"], nightshift_mod.END_TEXT.format(project=project))
-                        told = True
+                        sent = await self._pane_send(agent["pane_id"], lambda: self.herdr.prompt(
+                            agent["pane_id"], nightshift_mod.END_TEXT.format(project=project)), jay=False)
+                        told = sent is not self.PANE_SKIPPED
                 except (ActionError, OSError, herdr_mod.HerdrError, asyncio.TimeoutError) as e:
                     log.warning(json.dumps({"msg": "night shift end message failed", "error": str(e)[:160]}))
         return {"ok": True, "project": project, "told": told}
@@ -4467,6 +4485,33 @@ class Daemon(LeadChat, HqDaemon):
         await self.resync("action")
         return {"ok": True, "coordinator": coordinators.public_resolution(r)}
 
+    PANE_SKIPPED = object()
+
+    def pane_lock(self, pid):
+        return self._pane_locks.setdefault(pid, asyncio.Lock())
+
+    def _reset_gate(self, pid):
+        """CC-070: Jay's presses get 409 at once while a lead reset holds the pane, before any action.* event or
+        broker row, so nothing is audited as sent that was not."""
+        if pid in self._resetting:
+            raise ActionError(409, "lead reset in progress")
+
+    async def _pane_send(self, pid, op, *, jay):
+        """CC-070: every ccd write into a pane goes through here, so a lead reset's /clear is never interleaved with
+        another keystroke. Jay's press gets 409; an automatic sender gets PANE_SKIPPED and does not count the tick."""
+        def held():
+            if pid not in self._resetting:
+                return None
+            if jay:
+                raise ActionError(409, "lead reset in progress")
+            return self.PANE_SKIPPED
+        if (r := held()) is not None:
+            return r
+        async with self.pane_lock(pid):
+            if (r := held()) is not None:       # a reset may have taken the pane while this waited for the lock
+                return r
+            return await op()
+
     async def _fresh_agent(self, ident):
         if not self.herdr_state["ok"]:
             raise ActionError(503, "herdr unreachable")
@@ -4484,12 +4529,13 @@ class Daemon(LeadChat, HqDaemon):
         if agent["status"] != "blocked":
             raise ActionError(409, f"agent is {agent['status']}, not blocked; nothing to answer")
         pid = agent["pane_id"]
+        self._reset_gate(pid)
         # Audit first. The answer's text is not stored, only its length.
         self._event("action", "action.answer", f"answer sent to {agent.get('agent_name') or pid}",
                     project=agent.get("project"), agent_id=pid, data={"count": len(text)})
         self._broker("pane.input", agent.get("project"), f"answer -> pane {pid}")
         try:
-            await self.herdr.send_answer(pid, text)
+            await self._pane_send(pid, lambda: self.herdr.send_answer(pid, text), jay=True)
         except (OSError, herdr_mod.HerdrError, asyncio.TimeoutError) as e:
             self._event("action", "action.failed", f"answer to {pid} failed", severity="warn", agent_id=pid,
                         data={"kind": "answer", "error": str(e)[:160]})
@@ -4512,11 +4558,12 @@ class Daemon(LeadChat, HqDaemon):
         if agent["status"] == "working":
             raise ActionError(409, "the agent is working; wait until it is idle, or interrupt it first")
         pid = agent["pane_id"]
+        self._reset_gate(pid)
         self._event("action", "action.prompt", f"message sent to {agent.get('agent_name') or pid}",
                     project=agent.get("project"), agent_id=pid, data={"count": len(text)})
         self._broker("pane.input", agent.get("project"), f"prompt -> pane {pid}")
         try:
-            await self.herdr.prompt(pid, text)
+            await self._pane_send(pid, lambda: self.herdr.prompt(pid, text), jay=True)
         except (OSError, herdr_mod.HerdrError, asyncio.TimeoutError) as e:
             raise ActionError(502, f"herdr refused: {e}")
         return {"ok": True, "agentId": pid}
@@ -4561,6 +4608,7 @@ class Daemon(LeadChat, HqDaemon):
         if agent["status"] not in ("idle", "done"):
             raise ActionError(409, "The project lead is not idle. Wait until it is idle and try again.")
 
+        self._reset_gate(pid)
         lead, key = coordinators.canonical(proj), ticket.lower()
         text = (f"Start the Claude task session for {ticket}. "
                 f"Start Claude in a new herdr pane, then name that new agent {key} (herdr agent rename <new pane> {key}); "
@@ -4572,7 +4620,7 @@ class Daemon(LeadChat, HqDaemon):
                     ref=ticket, agent_id=pid, data={"count": len(text)})
         self._broker("pane.input", project, f"task room {ticket} -> coordinator pane {pid}")
         try:
-            await self.herdr.prompt(pid, text)
+            await self._pane_send(pid, lambda: self.herdr.prompt(pid, text), jay=True)
         except (OSError, herdr_mod.HerdrError, asyncio.TimeoutError) as e:
             # CC-130: a failed delivery is logged as action.failed, as _to_coordinator does (the audit trail must show it).
             self._event("action", "action.failed", f"task room ask to {lead} failed", severity="warn",
@@ -4591,11 +4639,13 @@ class Daemon(LeadChat, HqDaemon):
         self._throttle(f"key:{ident}", 0.3)
         agent = await self._fresh_agent(ident)
         pid = agent["pane_id"]
+        self._reset_gate(pid)       # CC-070: Esc too: it would cancel the /clear the reset is about to confirm
         self._event("action", "action.key", f"{k} sent to {agent.get('agent_name') or pid}",
                     project=agent.get("project"), agent_id=pid, data={"key": k})
         self._broker("pane.input", agent.get("project"), f"key {k} -> pane {pid}")
         try:
-            await self.herdr.call("pane.send_keys", {"pane_id": pid, "keys": [k]})
+            await self._pane_send(pid, lambda: self.herdr.call("pane.send_keys", {"pane_id": pid, "keys": [k]}),
+                                  jay=True)
         except (OSError, herdr_mod.HerdrError, asyncio.TimeoutError) as e:
             raise ActionError(502, f"herdr refused: {e}")
         return {"ok": True, "agentId": pid}
@@ -4700,11 +4750,12 @@ class Daemon(LeadChat, HqDaemon):
         agent = await self._fresh_agent(r["paneId"])
         if agent["status"] not in ("idle", "done"):
             raise ActionError(409, f"{name} is {agent['status']}; the {what.replace('-', ' ')} goes only to an idle coordinator")
+        self._reset_gate(agent["pane_id"])
         self._event("action", f"action.{what.replace('-', '_')}", f"{what.replace('-', ' ')} → {name}", project=project,
                     agent_id=agent["pane_id"], data={"kind": what.replace("-", "_"), **data})
         self._broker("pane.input", project, f"{what} -> coordinator pane {agent['pane_id']}")
         try:
-            await self.herdr.prompt(agent["pane_id"], text)
+            await self._pane_send(agent["pane_id"], lambda: self.herdr.prompt(agent["pane_id"], text), jay=True)
         except (OSError, herdr_mod.HerdrError, asyncio.TimeoutError) as e:
             self._event("action", "action.failed", f"{what.replace('-', ' ')} to {name} failed", severity="warn",
                         project=project, data={"kind": what.replace("-", "_"), "error": str(e)[:160]})
@@ -5481,11 +5532,12 @@ class Daemon(LeadChat, HqDaemon):
             raise ActionError(409, f"{name} is {agent['status']}; dispatch only goes to an idle coordinator")
         plan = self._plan_for(task) or "none – plan it first per your workflow"
         text = DISPATCH_TEMPLATE.format(verb=verb, task=task, plan=plan, note=note.replace('"', "'"))
+        self._reset_gate(agent["pane_id"])
         self._event("action", "action.dispatch", f"{verb} {task} → {name}", project=project, agent_id=agent["pane_id"],
                     ref=task, data={"kind": verb})
         self._broker("pane.input", project, f"dispatch {verb} {task} -> coordinator pane {agent['pane_id']}")
         try:
-            await self.herdr.prompt(agent["pane_id"], text)
+            await self._pane_send(agent["pane_id"], lambda: self.herdr.prompt(agent["pane_id"], text), jay=True)
         except (OSError, herdr_mod.HerdrError, asyncio.TimeoutError) as e:
             self._event("action", "action.failed", f"dispatch to {name} failed", severity="warn",
                         project=project, data={"kind": "dispatch", "error": str(e)[:160]})
