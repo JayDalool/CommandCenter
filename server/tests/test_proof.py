@@ -522,11 +522,41 @@ class Cli(unittest.TestCase):
 
     def test_a_refused_pass_keeps_the_file_when_ccd_cannot_say_and_names_its_path(self):
         root, src = self._setup()
-        calls = [(1, {"error": "timed out"}), (1, {"error": "not reachable"})]
+        calls = [(1, {"error": "HTTP 500"}), (1, {"error": "not reachable", "transport": True})]
         code, err = self._run(root, src, [("desktop", "desktop.png")], "pass", calls)
         self.assertEqual(code, 1)
         self.assertTrue((self._dir(root) / "desktop.png").exists())
         self.assertIn(str(self._dir(root) / "desktop.png"), err)
+
+    # CC-184: a POST that timed out may still commit after a GET answers "not recorded"; the CLI must not then delete
+    # a file the later-recorded check names. No transport failure of the POST ever allows cleanup.
+    def test_a_post_timeout_keeps_the_file_even_when_a_get_says_not_recorded(self):
+        root, src = self._setup()
+        calls = [(1, {"error": "Command Center is not reachable (timed out)", "transport": True}),
+                 (0, {"evidence": []})]
+        code, err = self._run(root, src, [("desktop", "desktop.png")], "pass", calls)
+        self.assertEqual(code, 1)
+        self.assertTrue((self._dir(root) / "desktop.png").exists())
+        self.assertIn(str(self._dir(root) / "desktop.png"), err)
+
+    def test_unreachable_ccd_keeps_the_copies_and_prints_their_paths(self):
+        root, src = self._setup()
+        code, err = self._run(root, src, [("desktop", "desktop.png")], "pass",
+                              [(1, {"error": "refused", "transport": True})])
+        self.assertEqual(code, 1)
+        self.assertTrue((self._dir(root) / "desktop.png").exists())
+        self.assertIn(str(self._dir(root) / "desktop.png"), err)
+
+    def test_call_marks_a_timeout_or_unreachable_as_transport_and_a_refusal_as_not(self):
+        import urllib.error
+        with mock.patch.object(pipeline_cli.urllib.request, "urlopen", side_effect=TimeoutError("timed out")):
+            code, out = pipeline_cli.call("POST", "/x", {}, None, port=1, token="t")
+        self.assertEqual(code, 1)
+        self.assertTrue(out.get("transport"))
+        err = urllib.error.HTTPError("u", 400, "bad", {}, __import__("io").BytesIO(b'{"error": "no"}'))
+        with mock.patch.object(pipeline_cli.urllib.request, "urlopen", side_effect=err):
+            code, out = pipeline_cli.call("POST", "/x", {}, None, port=1, token="t")
+        self.assertEqual((code, out), (1, {"error": "no"}))
 
     def test_a_refused_pass_never_removes_a_file_that_was_already_there(self):
         root, src = self._setup()
@@ -560,11 +590,12 @@ class Cli(unittest.TestCase):
         self.assertEqual((d / "other.png").read_bytes(), png_bytes(999))
         self.assertEqual(sorted(x.name for x in d.iterdir()), ["other.png", "phone.png"])
 
-    def test_a_fail_result_copies_no_proof(self):
+    def test_a_fail_result_copies_its_proof(self):
+        # CC-203 (QA report): failure evidence could not carry files; a fail keeps its proof as a pass does.
         root, src = self._setup()
         code, _ = self._run(root, src, [("desktop", "desktop.png")], "fail", [(0, {})])
         self.assertEqual(code, 0)
-        self.assertFalse(self._dir(root).exists())                                          # ccd ignores proof on fail
+        self.assertEqual((self._dir(root) / "desktop.png").read_bytes(), png_bytes(1156))
 
 
 class Sources(unittest.TestCase):
@@ -672,6 +703,20 @@ class Pass(Base):
         self.assertEqual(len(ev), 1)
         self.assertTrue(ev[0][1].startswith(HEAD + "/"))
         self.assertIn("sha256", ev[0][2])
+
+    def test_a_fail_keeps_its_proof_file_as_a_pass_does(self):
+        # CC-203 (QA report): user_check dropped proof on a fail, so failure evidence carried no files.
+        self.call(result="fail", marks=["c1=fail"])
+        uc = self.pl.work(self.k)["userCheck"]
+        self.assertEqual(uc["result"], "fail")
+        self.assertEqual(len(uc["proof"]), 1)
+        ev = self.ts.db.execute("SELECT ref, note FROM ticket_evidence").fetchall()
+        self.assertEqual(len(ev), 1)
+        self.assertTrue(ev[0][0].startswith(HEAD + "/"))
+
+    def test_a_fail_with_no_proof_still_needs_none(self):
+        self.call(result="fail", marks=["c1=fail"], proof=[])
+        self.assertNotIn("proof", self.pl.work(self.k)["userCheck"])
 
     def test_no_proof_or_unreadable_proof_is_refused_cleanly(self):
         self.refused_clean(409, "needs proof files", proof=[])

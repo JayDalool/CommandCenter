@@ -21,6 +21,8 @@ At intake: a plain-words description, the size, the priority (urgent, high, medi
 know one (otherwise ccd sets 2, 5 or 10 days from today for small, standard or risky), 1 to 20 acceptance criteria
 (each one testable by a person in a browser or by a test), the requirements (what must not change, what it depends
 on), and the parent if it has one. An older ticket without a priority or due date: set them with `criteria`.
+A small ticket sits at Ready to Implement straight from intake: you may still fix its criteria alone with `criteria` (CC-190)
+until a plan, plan review, gate, branch, worktree, pin or PR link, user check, or review head or verdict exists; after that, and for requirements or size, only Jay edits them.
 At the end: the closing note.
 
 ## Commands

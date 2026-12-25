@@ -60,6 +60,19 @@ class SignOff(Base):
                          ("security-engineer", "sec-1", "security-signoff", "pass: no findings"))
         self.assertEqual(w["evidence"][-1]["actor"], SEC)
 
+    def test_cc213_a_basic_credential_in_a_signoff_note_is_refused_and_a_plain_word_is_kept(self):
+        """CC-213 (D-007): Authorization Basic with a credential-shaped value is refused like Bearer and Digest; Basic
+        alone or with a plain word still stores. Values are placeholders: base64 of the letters A to H and A to L."""
+        k = self.building()
+        self.pl.role(k, "security-engineer", SEC, session="sec-1")
+        before = self.counts(k)
+        for bad in ("pass: Authorization: Basic QUJDREVGR0g=", "pass: Authorization Basic QUJDREVGR0hJSktM"):
+            self.refused(400, self.pl.evidence, k, "note", "security-signoff", bad, SEC)
+        self.assertEqual(self.counts(k), before)
+        for ok in ("pass: Authorization Basic", "pass: Authorization: Basic", "pass: Authorization Basic header",
+                   "pass: Authorization: Basic Authentication is refused"):
+            self.pl.evidence(k, "note", "security-signoff", ok, SEC)
+
     def test_b_a_review_finding_is_allowed(self):
         k = self.building()
         self.pl.finding(k, {"scope": "in", "category": "auth", "summary": "x"}, SEC, "review")

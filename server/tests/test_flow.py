@@ -1040,6 +1040,102 @@ class Criteria(Base):
                        developer=True)
         self.assertEqual(self.pl.work(k)["criteria"][1]["text"], "XLSX export")
 
+    # CC-190: intake sends a small ticket straight to READY_TO_IMPLEMENT, so "early" never held for it. The lead keeps
+    # its criteria until something is planned, reviewed or started; every other edit past investigation stays refused.
+    def test_the_lead_edits_criteria_of_a_fresh_small_ticket_at_ready_to_implement(self):
+        k = self.sized("small")
+        self.assertEqual(self.status(k), "READY_TO_IMPLEMENT")
+        _, _, events = self.pl.define(k, "agent:coordinator",
+                                      criteria=[{"id": "c1", "text": "Five comps show"}, "New one"], priority="LOW")
+        w = self.pl.work(k)
+        self.assertEqual([(c["id"], c["text"]) for c in w["criteria"]], [("c1", "Five comps show"), ("c3", "New one")])
+        self.assertEqual(events[0][0], "pipeline.criteria")
+        self.assertEqual(events[0][1], "criteria updated: priority low, c3 added, c2 removed")
+        self.assertEqual((self.status(k), self.ts.get(k)["priority"]), ("READY_TO_IMPLEMENT", "LOW"))
+        self.assertEqual(w["flow"]["stage"], "build")                        # the edit moves nothing: it stays in build
+        self.refused(403, self.pl.define, k, "jay", criteria=["x"])            # Jay still needs Developer Unlock
+        self.pl.define(k, "jay", criteria=["Jay's edit"], developer=True)
+        self.assertEqual(self.pl.work(k)["criteria"][0]["text"], "Jay's edit")
+
+    def test_a_small_ticket_with_a_plan_recorded_still_refuses_the_lead(self):
+        k = self.ticket()                                    # unsized: the legacy plan path accepts a plan
+        self.pl.role(k, "planner", "agent:planner", session="inv-1")
+        self.pl.plan(k, PLAN, "agent:planner", session="inv-1")
+        self.ts.update(k, {"status": "INBOX"}, "jay")
+        self.pl.intake(k, "small", ["Five comps show"], "agent:coordinator", priority="MEDIUM")
+        self.assertEqual(self.status(k), "READY_TO_IMPLEMENT")
+        self.assertTrue(self.pl.work(k)["plan"])
+        self.assertIn("past investigation", self.refused(409, self.pl.define, k, "agent:coordinator", criteria=["x"]))
+
+    def test_standard_and_risky_tickets_still_refuse_the_lead_at_ready_to_implement(self):
+        k = self.approved()
+        self.assertEqual(self.status(k), "READY_TO_IMPLEMENT")
+        self.refused(409, self.pl.define, k, "agent:coordinator", criteria=["x"])
+        r = self.planned("risky")
+        self.pl.plan_review(r, "APPROVE", "agent:tech-reviewer", "risky", blast="all", tests=["unit"], session="tr-1")
+        self.refused(409, self.pl.define, r, "agent:coordinator", criteria=["x"])
+
+    def test_the_lead_still_cannot_change_requirements_or_size_of_a_fresh_small_ticket(self):
+        k = self.sized("small")
+        self.refused(409, self.pl.define, k, "agent:coordinator", criteria=["x"], requirements=["y"])
+        self.refused(409, self.pl.define, k, "agent:coordinator", requirements=["y"])
+        self.refused(409, self.pl.define, k, "agent:coordinator", size="standard")
+        self.assertEqual([c["text"] for c in self.pl.work(k)["criteria"]], ["Five comps show", "Sold dates are used"])
+
+    def test_a_pinned_or_pr_linked_small_ticket_still_refuses_the_lead(self):
+        # CC-190 review: a lead could pin a small ticket to a PR at Ready to Implement and still edit its criteria.
+        k = self.sized("small")
+        self.pl.link(k, "JayDalool/SamVisionAI#1", "agent:coordinator")
+        self.assertEqual(self.status(k), "READY_TO_IMPLEMENT")
+        self.assertIn("past investigation", self.refused(409, self.pl.define, k, "agent:coordinator", criteria=["x"]))
+        j = self.sized("small")                              # a plain PR link (never a pin) counts too
+        self.pl.db.execute("INSERT INTO ticket_links(ticket_id, provider, kind, ref, url, title, created_at, "
+                           "created_by) VALUES (?,?,?,?,?,?,?,?)",
+                           (self.ts._id_of(j), "github", "pr", "JayDalool/SamVisionAI#2", "", "", 1.0, "x"))
+        self.refused(409, self.pl.define, j, "agent:coordinator", criteria=["x"])
+
+    def test_a_recorded_review_or_user_check_still_refuses_the_lead(self):
+        k = self.sized("small")
+        tid = self.ts._id_of(k)
+        self.pl.db.execute("UPDATE ticket_work SET review_verdict='REQUEST_CHANGES' WHERE ticket_id=?", (tid,))
+        self.refused(409, self.pl.define, k, "agent:coordinator", criteria=["x"])
+        self.pl.db.execute("UPDATE ticket_work SET review_verdict=NULL, review_head=? WHERE ticket_id=?", (HEAD, tid))
+        self.refused(409, self.pl.define, k, "agent:coordinator", criteria=["x"])
+        self.pl.db.execute("UPDATE ticket_work SET review_head=NULL WHERE ticket_id=?", (tid,))
+        self.pl.define(k, "agent:coordinator", criteria=["x"])        # the control: nothing recorded, so it is allowed
+        self.pl.db.execute("UPDATE ticket_flow SET user_check=? WHERE ticket_id=?",
+                           (json.dumps({"result": "pass", "head": HEAD}), tid))
+        self.refused(409, self.pl.define, k, "agent:coordinator", criteria=["y"])
+
+    def test_a_blocked_small_ticket_refuses_the_lead_criteria_edit(self):
+        # CC-190 tech review: the lead's criteria edit is only for READY_TO_IMPLEMENT; a BLOCKED ticket must be
+        # unblocked first, and the refusal says the ticket is past investigation.
+        k = self.sized("small")
+        self.pl.block(k, "stuck", "agent:coordinator")
+        self.assertEqual(self.status(k), "BLOCKED")
+        self.assertIn("past investigation", self.refused(409, self.pl.define, k, "agent:coordinator", criteria=["x"]))
+        self.assertEqual([c["text"] for c in self.pl.work(k)["criteria"]], ["Five comps show", "Sold dates are used"])
+
+    def test_an_open_gate_on_a_small_ticket_still_refuses_the_lead(self):
+        k = self.sized("small")
+        self.pl.db.execute("UPDATE ticket_work SET gate='plan' WHERE ticket_id=?", (self.ts._id_of(k),))
+        self.refused(409, self.pl.define, k, "agent:coordinator", criteria=["x"])
+
+    def test_the_lead_cannot_pair_criteria_with_a_size_change_or_empty_them(self):
+        k = self.sized("small")
+        self.refused(409, self.pl.define, k, "agent:coordinator", criteria=["x"], size="standard")
+        self.refused(409, self.pl.define, k, "agent:coordinator", criteria=["x"], size="small")
+        self.refused(400, self.pl.define, k, "agent:coordinator", criteria=[])
+        self.assertEqual([c["text"] for c in self.pl.work(k)["criteria"]], ["Five comps show", "Sold dates are used"])
+
+    def test_a_small_ticket_dragged_back_after_start_still_refuses_the_lead(self):
+        k = self.sized("small")
+        self.pl.start(k, f"{k}-valuation", WT + k, "agent:coordinator")
+        self.refused(409, self.pl.define, k, "agent:coordinator", criteria=["x"])
+        self.ts.update(k, {"status": "READY_TO_IMPLEMENT"}, "jay")
+        self.assertEqual(self.status(k), "READY_TO_IMPLEMENT")
+        self.refused(409, self.pl.define, k, "agent:coordinator", criteria=["x"])
+
     def test_an_edited_criterion_is_open_again(self):
         k = self.approved()
         self.in_review(k)
