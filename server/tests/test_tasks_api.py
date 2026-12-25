@@ -2290,6 +2290,8 @@ class PinnedPr(Automation):
         self.gh_reply = (0, json.dumps({"headRefOid": self.H1}), "")
         r = self.step("handoff", {"done": "x", "head": self.H2}, "agent:implementer")
         self.assertEqual(r.status_code, 409, r.text)
+        self.assertIn("re-pin with handoff --pr", r.text)     # a wrong pin is fixed by re-pinning (CC-178)
+        self.assertLess(r.text.index("re-pin with handoff --pr"), r.text.index("push first"))
         self.assertEqual(len(self.gh_calls), 1)
         self.assertIsNone(self.tickets_work()["handoff"])
         r = self.step("handoff", {"done": "x", "head": self.H1}, "agent:implementer")
