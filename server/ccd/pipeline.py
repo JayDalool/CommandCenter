@@ -1288,8 +1288,9 @@ class Pipeline:
         return (json.loads(r[0] or "{}").get("pr") or None) if r else None
 
     def pin_of(self, key):
-        """The one PR (`owner/repo#N`) the lead pinned the ticket to, or None (CC-071). A pin is the ticket's latest
-        pipeline.linked event, written only by `link`: the plain links route and ccd's own key-led linking never
+        """The one PR (`owner/repo#N`) the ticket is pinned to, or None (CC-071). A pin is the ticket's latest
+        pipeline.linked event, written by `link` (the lead or Jay) or by `handoff` with `pr` (the implementer or a
+        lead, CC-194, after the handoff's own checks): the plain links route and ccd's own key-led linking never
         pin. There is no unpin; a re-pin replaces it."""
         r = self.db.execute("SELECT id FROM tickets WHERE key=?", (str(key).upper(),)).fetchone()
         return self._pin_of(r[0]) if r else None
@@ -1672,8 +1673,8 @@ class Pipeline:
     def link(self, key, ref, actor):
         """CC-071: the lead (or Jay) pins the ticket to the one PR (`owner/repo#N`) that may move it, be reviewed,
         be user-checked and count as its merge. Needed when the PR's branch does not lead with the key (SamVision's
-        SV-118-*) or lives in another allow-listed repository (jay-dev). Only this step pins; the plain links route
-        never does. The actor is self-asserted (X-CCD-Actor), the same strength as intake."""
+        SV-118-*) or lives in another allow-listed repository (jay-dev). Besides this step only a handoff with `pr`
+        pins (CC-194: own repo, head and branch checked); the plain links route never does. The actor is self-asserted (X-CCD-Actor), the same strength as intake."""
         self._lead(actor, "link")
 
         def fn(tid, t, w, at):
@@ -2847,7 +2848,30 @@ class Pipeline:
             return {}, work, events
         return self._tx(key, actor, fn)
 
-    def handoff(self, key, body, actor):
+    @staticmethod
+    def handoff_pr_precheck(actor, body, project):
+        """CC-194: the checks on a handoff's `pr` that need no GitHub data, run before the daemon's one read and again
+        inside handoff. Returns (canonical ref, PR number) or None when the handoff names no PR. A pin decides which
+        PR moves, is reviewed and merged, so (CC-073) only the implementer and the leads may write one this way."""
+        pr = body.get("pr") if isinstance(body, dict) else None
+        if pr is None:
+            return None
+        if actor != "agent:implementer" and actor not in LEADS:
+            raise TaskError(403, "handoff --pr is the developer's or the lead's")
+        if not isinstance(pr, str) or not PR_REF_RE.fullmatch(pr):
+            raise TaskError(400, "pr must be owner/repo#N (N without a leading zero)")
+        if body.get("head") is None:
+            raise TaskError(400, "pr needs head: the PR head commit this handoff is about (--head)")
+        own = registry.github_of(project)
+        slug, _, num = pr.rpartition("#")
+        # Limit a: a handoff pins only the ticket's own repository. Extra link_repos (jay-dev) stay link-only: a
+        # cross-repo pin is the lead's decision (CC-071) and such a PR has no poll record to check it against.
+        if not own or slug.lower() != own.lower():
+            raise TaskError(400, f"{slug} is not {project}'s own repository ({own or 'none'}); "
+                                 f"a handoff pins only a PR there, the lead pins others with link")
+        return f"{own}#{num}", num
+
+    def handoff(self, key, body, actor, pr_seen=None):
         if not isinstance(body, dict):
             raise TaskError(400, "handoff must be an object")
         h = {k: _text(body.get(k), 2000, k) for k in ("done", "decisions", "next", "blockers")}
@@ -2864,16 +2888,43 @@ class Pipeline:
                 raise TaskError(400, "head must be the full 40-character lowercase PR head commit SHA")
             h["head"] = head
         pr = body.get("pr")
+
         def fn(tid, t, w, at):
             if w["gate"] == "plan":     # CC-179: nothing moves on until Jay approves the raised plan
                 raise TaskError(409, f"{t['key']} waits for Jay's plan approval; a handoff comes after he confirms it")
-            # CC-194: a handoff that names its PR pins it in the same transaction. Before, the pin was a separate
-            # lead-only step, so a handed-off ticket sat in IN_PROGRESS with no PR link until someone ran it. A pin
-            # refusal (wrong repo, PR owned by another ticket) refuses the whole handoff, nothing written.
-            pinned = self._pin(tid, t, at, actor, pr) if pr is not None else []
+            pinned = []
+            if pr is not None:
+                # CC-194: a handoff that names its PR pins it in the same transaction, but only a PR that is provably
+                # this ticket's. Any refusal refuses the whole handoff and _tx rolls everything back.
+                canon, _num = self.handoff_pr_precheck(actor, body, t["project"])
+                if not isinstance(pr_seen, dict):
+                    raise TaskError(409, "handoff --pr needs the PR read from GitHub; none was given")
+                if t["status"] not in PIN_STATUSES:
+                    raise TaskError(409, f"{t['key']} is {t['status']}; its PR may already be linked: "
+                                         f"hand off without --pr")
+                self._check_pr_is_this_ticket(tid, t, canon, head, pr_seen)
+                pinned = self._pin(tid, t, at, actor, canon)
             return {}, {"handoff": dict(h, at=at, by=actor)}, pinned + [("pipeline.handoff", "handoff updated",
                                                                          {"head": head} if head else {})]
         return self._tx(key, actor, fn)
+
+    def _check_pr_is_this_ticket(self, tid, t, canon, head, seen):
+        """CC-194 limits b, c and d on the PR as GitHub reports it (the daemon's one `gh pr view`)."""
+        if seen.get("state") != "OPEN" or seen.get("isCrossRepository") is not False:
+            raise TaskError(409, f"{canon} is not an open PR from this repository's own branch")
+        if seen.get("headRefOid") != head:      # b: the PR must be at the head this handoff is about
+            raise TaskError(409, f"PR head is {str(seen.get('headRefOid'))[:12]}, handoff names {head[:12]}")
+        branch, title = str(seen.get("headRefName") or ""), str(seen.get("title") or "")
+        if t["key"] not in self.ts.pr_keys("", branch):     # c: the branch carries this ticket's key
+            raise TaskError(409, f"branch {branch[:80]} does not carry {t['key']}")
+        others = [k for k in self.ts.pr_keys(title, branch) if k != t["key"]]
+        if not others:      # d: the poll would link a PR led by another key to that ticket
+            row = self.db.execute("SELECT t.key FROM ticket_links l JOIN tickets t ON t.id=l.ticket_id "
+                                  "WHERE l.provider='github' AND l.kind='pr' AND lower(l.ref)=lower(?) "
+                                  "AND t.archived=0 AND l.ticket_id<>? LIMIT 1", (canon, tid)).fetchone()
+            others = [row[0]] if row else []
+        if others:
+            raise TaskError(409, f"{canon} belongs to {others[0]}; one PR belongs to one ticket")
 
     EXPLAIN = ("what", "why", "action", "impact", "technical")
 

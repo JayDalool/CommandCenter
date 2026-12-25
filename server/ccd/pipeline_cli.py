@@ -241,7 +241,7 @@ def build(argv):
     p.add_argument("--session")
     p.add_argument("--plan-file")
     p.add_argument("--branch")
-    p.add_argument("--pr", help="link, handoff: the ticket's PR as owner/repo#N")
+    p.add_argument("--pr", help="link, handoff: the ticket's PR as owner/repo#N (handoff: your own repo, needs --head)")
     p.add_argument("--worktree")
     p.add_argument("--verdict", choices=("APPROVE", "REQUEST_CHANGES", "SEND_BACK"))
     p.add_argument("--head")
