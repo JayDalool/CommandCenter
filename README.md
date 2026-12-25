@@ -59,9 +59,9 @@ own; when ccd is down, it builds locally exactly as before.
   for production, secrets, Docker, destructive git, or config/rule changes. Jay decides every merge and
   the project's lead runs it only on his "merge it"; ccd cannot stop a merge typed by hand and does not record a
   word typed in a pane. A deploy is done by an agent under the pipeline's gates; ccd only records it, and a
-  LIVE deploy cannot be recorded before Jay approved it. Two **Jay presses**
+  LIVE deploy cannot be recorded before Jay approved it. Three **Jay presses**
   (`/api/jay/…`, Jay with Developer Unlock, a second confirm in the UI) are the
-  only exceptions, and a test keeps it to these two: **Merge ready** approves
+  only exceptions, and a test keeps it to these three: **Merge ready** approves
   exactly the reviewed, green PR heads and asks each repo's coordinator to merge
   them one at a time (CI on main between merges), each with its own command carrying the approved full SHA as
   `--match-head-commit`, so GitHub refuses any other head; **Go Live** **prepares only**
@@ -69,7 +69,10 @@ own; when ccd is down, it builds locally exactly as before.
   asks its coordinator to prepare the deploy (runbook steps, checks, rollback
   plan) and wait. Jay confirms the deploy himself in the coordinator's pane. The
   message orders no deploy, but the approval it records is a full live-deploy
-  approval, so that wait rests on the message text, not on ccd (ADR 0006). Merge
+  approval, so that wait rests on the message text, not on ccd (ADR 0006).
+  **Update from main** (CC-204, `POST /api/jay/update-branch`) asks GitHub to merge main into a Command Center
+  PR branch that is behind it, with the head Jay saw; never a rebase or force, and it writes no status: the
+  CC-192 carry decides about the records once CI is green on the merge commit. Merge
   ready is a convenience, not a bypass: a ticket with any open gate other than
   the merge gate, no APPROVE at the PR's current head, red CI or a draft PR is
   listed as skipped and never sent. The per-ticket **Approve live deploy**

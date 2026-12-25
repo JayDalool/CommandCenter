@@ -29,10 +29,14 @@ export function MergeDialog({ onClose }: { onClose: () => void }) {
   const [res, setRes] = useState<Record<string, Result>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<string[] | null>(null);
+  // CC-204: Update from main, one ticket at a time, each with its own confirm (it re-runs CI on the PR).
+  const [upd, setUpd] = useState<{ project: string; key: string; head: string } | null>(null);
+  const [updRes, setUpdRes] = useState<Record<string, Result>>({});
+  const [updBusy, setUpdBusy] = useState<string | null>(null);
   useEffect(() => { app.api.mergeReady().then(setData).catch((e) => setErr((e as Error).message)); }, []);
 
   const rows = byProjectOrder(taskProjects).map((p) => ({ p, d: data?.projects[p.key] }))
-    .filter(({ d }) => d && (d.ready.length || d.skipped.length || d.paused));
+    .filter(({ d }) => d && (d.ready.length || d.skipped.length || d.paused || d.behind?.length));
   const mergeable = rows.filter(({ d }) => d && !d.paused && d.ready.length).map(({ p }) => p.key);
   const count = (keys: string[]) => keys.reduce((n, k) => n + (data?.projects[k]?.ready.length ?? 0), 0);
 
@@ -55,10 +59,24 @@ export function MergeDialog({ onClose }: { onClose: () => void }) {
     setBusy(null);
   };
 
+  const update = async (u: { project: string; key: string; head: string }) => {
+    if (!devOr(() => void update(u))) return;
+    setUpd(null);
+    setUpdBusy(u.key);
+    try {
+      // The head Jay saw goes with the press: ccd refuses it when the PR moved since.
+      await app.api.updateBranch(u.project, u.key, u.head);
+      setUpdRes((m) => ({ ...m, [u.key]: { ok: true, text: "main merge requested; CI runs again once GitHub has merged it" } }));
+    } catch (e) {
+      setUpdRes((m) => ({ ...m, [u.key]: { ok: false, text: (e as Error).message } }));
+    }
+    setUpdBusy(null);
+  };
+
   return <Dialog title="Merge ready" onClose={onClose}>
     <p className="text2">Each repository's Claude merges its PRs <b>one at a time, in this order</b>: it checks the head is still
       the reviewed one and CI is green, merges the way that repo merges, waits for CI on main, and stops if main goes red.
-      It never rebases or pushes to a branch, and <b>nothing is deployed</b> — that stays Go Live.</p>
+      It never rebases or pushes to a branch (Update from main asks GitHub to merge main into a PR branch, only when you press it), and <b>nothing is deployed</b> — that stays Go Live.</p>
     {err && <p className="tc-bad mono-xs">{err}</p>}
     {!data && !err && <p className="muted">Loading…</p>}
     {data && !rows.length && <p className="muted">Nothing is ready to merge.</p>}
@@ -81,9 +99,32 @@ export function MergeDialog({ onClose }: { onClose: () => void }) {
             {d!.skipped.map((x) => <li key={x.key} className="is-skip"><span className="key">{x.key}</span>
               <span className="muted trunc">not mergeable: {x.reason}</span></li>)}
           </ol>}
+          {!d!.paused && !!d!.behind?.length && <div className="mg-behind">
+            <b className="mono-xs">Behind main</b>
+            <ul className="mg-list">
+              {d!.behind!.map((b) => {
+                const u = updRes[b.key];
+                return <li key={b.key}><a className="key" href={taskHref(b.key, null, false)}>{b.key}</a>
+                  <span className="mono-xs muted">{b.pr.replace(/^.*#/, "#")} · {b.head.slice(0, 7)}</span>
+                  {u && <span className={`mono-xs ${u.ok ? "tc-ok" : "tc-bad"}`}>{u.text}</span>}
+                  <button type="button" className="btn is-sm" disabled={updBusy !== null || !!u?.ok}
+                    onClick={() => setUpd({ project: p.key, key: b.key, head: b.head })}>
+                    {updBusy === b.key ? "Updating…" : u?.ok ? "Updated ✓" : "Update from main"}</button></li>;
+              })}
+            </ul>
+          </div>}
         </div>;
       })}
     </div>
+    {upd && <div className="night-confirm" role="alertdialog" aria-label="Confirm update from main">
+      <b>Update {upd.key} from main?</b>
+      <p className="text2">This merges main into the PR branch. CI runs again, a Ready to Merge ticket goes back to review
+        until CI is green, and your merge OK must be given again. Nothing is rebased or force-pushed.</p>
+      <div className="row">
+        <button type="button" className="btn is-primary" data-autofocus onClick={() => void update(upd)}>Yes, update</button>
+        <button type="button" className="btn is-quiet" onClick={() => setUpd(null)}>Cancel</button>
+      </div>
+    </div>}
     {confirm ? <div className="night-confirm" role="alertdialog" aria-label="Confirm merge">
       <b>Merge {count(confirm)} PR{count(confirm) === 1 ? "" : "s"} in {confirm.length} repositor{confirm.length === 1 ? "y" : "ies"}?</b>
       <p className="text2">You approve exactly the heads listed. Each repository merges one at a time and stops if main goes red.

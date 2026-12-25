@@ -2,7 +2,7 @@ import type { QcState, ReleaseState, WorkModeState, OnbAgent, OnbAgentBody, OnbA
   OnbValidation } from "./types";
 import { getToken } from "./auth";
 import { askReenter, devExpired, devSession } from "./developer";
-import type { AnswersResult, CoordinatorState, GoLiveResult, MergeReady, MergeResult, NightShiftState, UiTestsState, TaskCheckResult, TaskRecord, TicketWork,
+import type { AnswersResult, CoordinatorState, GoLiveResult, MergeReady, MergeResult, UpdateBranchResult, NightShiftState, UiTestsState, TaskCheckResult, TaskRecord, TicketWork,
   Attachment, DevCommits, PtySession, ScmDiff, ScmStatus, SearchResult, FileList, FileRead, LauncherInfo, SaveResult, UploadResult, WorkspaceProject,
   Development, ImportPreview, State, Tail, TaskList, Ticket, TicketDetail, CcdEvent, PolicyState, AutonomyState, LedgerState, InboxState, WorkersState, WorkerNode, AuditState, ActorsState, ActorToken, UsageState, BudgetsState, BudgetWeek, BudgetWeekSave, NotifyState, NotifySettings,
   ChatOverview, ChatMessage, ChatLead, ChatSendResult, ChatStartResult, ChatFile,
@@ -222,6 +222,10 @@ export class Api {
   /** What each project can merge now (reviewed head, PR open and green), in merge order. */
   mergeReady() {
     return this.req<MergeReady>("GET", "/api/jay/merge");
+  }
+  /** Update from main (Developer Unlock, CC-204): GitHub merges main into the PR branch; ccd writes no status. */
+  updateBranch(project: string, key: string, head: string) {
+    return this.req<UpdateBranchResult>("POST", "/api/jay/update-branch", { project, key, head });
   }
   /** Merge (Developer Unlock): approve exactly those heads; the coordinator merges them one at a time. */
   merge(project: string, items: { key: string; head: string }[]) {

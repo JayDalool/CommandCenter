@@ -2318,3 +2318,98 @@ class PinnedPr(Automation):
         self.tickets.link("CC-009", "github", "pr", self.SV, None, "x", "agent:implementer")
         self.sv_open((249, self.NATIVE, self.H1, "SV-118 x"))
         self.assertEqual(self.status("CC-009"), "IN_PROGRESS")
+
+
+class HandoffPrRead(__import__("unittest").IsolatedAsyncioTestCase):
+    """CC-194: a handoff with `pr` makes exactly one `gh pr view`, and a failed read refuses it with nothing written."""
+
+    HEAD = "a" * 40
+
+    async def asyncSetUp(self):
+        from ccd import registry
+        from ccd.config import task_projects
+        from ccd.daemon import Daemon
+        from ccd.store import Store
+        from ccd.tasks import TaskStore
+        from .helpers import cfg, new_db
+        self.tmp = tempfile.mkdtemp(prefix="hp-")
+        config = cfg(task_projects=[{"key": "commandcenter"}])
+        self.store = Store(new_db())
+        self.tickets = TaskStore(os.path.join(self.tmp, "tasks.db"), task_projects(config))
+        self.calls = []
+        self.reply = None
+        self.daemon = Daemon(config, self.store, None, tasks=self.tickets, gh_cli=self.gh)
+        pl = self.daemon.pipeline
+        t, _ = self.tickets.create("commandcenter", "Pin it")
+        self.key = t["key"]
+        self.ref = f"{registry.github_of('commandcenter')}#7"
+        pl.plan(self.key, {"summary": "s", "requirements": [], "approach": "a", "affected": [], "risk": "low",
+                           "tests": ["t"], "questions": []}, "agent:planner")
+        if pl.work(self.key)["gate"] == "plan":
+            pl.confirm(self.key, "plan", "jay")
+        from .helpers import legacy_start
+        with legacy_start():
+            pl.start(self.key, f"{self.key}-x", f"/srv/server/worktrees/x/{self.key}", "agent:coordinator")
+
+    async def asyncTearDown(self):
+        self.store.close()
+
+    def gh(self, args):
+        self.calls.append(list(args))
+        if self.reply is not None:
+            return self.reply
+        return 0, json.dumps({"state": "OPEN", "headRefOid": self.HEAD, "headRefName": f"{self.key}-x",
+                              "title": "t", "isCrossRepository": False}), ""
+
+    def body(self, **over):
+        return dict({"done": "PR open", "pr": self.ref, "head": self.HEAD}, **over)
+
+    def nothing_written(self):
+        self.assertIsNone(self.daemon.pipeline.work(self.key)["handoff"])
+        self.assertNotIn(self.key, self.daemon.pipeline.pins().values())
+        self.assertEqual(self.tickets.db.execute("SELECT COUNT(*) FROM ticket_links").fetchone()[0], 0)
+
+    async def test_one_read_with_gh_own_sign_in_then_the_pin(self):
+        await self.daemon.task_work_op_async(self.key, "handoff", self.body(), "agent:implementer")
+        self.assertEqual(self.calls, [["gh", "pr", "view", "7", "--repo", self.ref.split("#")[0], "--json",
+                                       "state,headRefOid,headRefName,title,isCrossRepository"]])
+        self.assertEqual(self.daemon.pipeline.pin_of(self.key), self.ref)
+
+    async def test_no_pr_no_read(self):
+        await self.daemon.task_work_op_async(self.key, "handoff", {"done": "x"}, "agent:reviewer")
+        self.assertEqual(self.calls, [])
+
+    async def test_a_refused_actor_or_other_repo_makes_no_read(self):
+        from ccd.daemon import ActionError
+        for who, body in (("agent:reviewer", self.body()), ("agent:security-engineer", self.body()),
+                          ("agent:implementer", self.body(pr="JayDalool/jay-dev#7"))):
+            with self.assertRaises(ActionError):
+                await self.daemon.task_work_op_async(self.key, "handoff", body, who)
+        self.assertEqual(self.calls, [])
+        self.nothing_written()
+
+    async def test_a_failed_timed_out_or_garbled_read_is_503_and_writes_nothing(self):
+        from ccd.daemon import ActionError
+        for reply in ((1, "", "gh: not logged in"), (124, "", "timed out after 25s"), (0, "not json", ""),
+                      (0, "[]", "")):
+            self.reply = reply
+            with self.assertRaises(ActionError) as e:
+                await self.daemon.task_work_op_async(self.key, "handoff", self.body(), "agent:implementer")
+            self.assertEqual(e.exception.status, 503)
+            self.nothing_written()
+
+    async def test_a_closed_pr_is_409(self):
+        from ccd.daemon import ActionError
+        self.reply = (0, json.dumps({"state": "MERGED", "headRefOid": self.HEAD, "headRefName": f"{self.key}-x",
+                                     "title": "t", "isCrossRepository": False}), "")
+        with self.assertRaises(ActionError) as e:
+            await self.daemon.task_work_op_async(self.key, "handoff", self.body(), "agent:implementer")
+        self.assertEqual(e.exception.status, 409)
+        self.nothing_written()
+
+    def test_the_sync_step_without_a_read_fails_closed(self):
+        from ccd.daemon import ActionError
+        with self.assertRaises(ActionError) as e:
+            self.daemon.task_work_op(self.key, "handoff", self.body(), "agent:implementer")
+        self.assertEqual(e.exception.status, 409)
+        self.nothing_written()

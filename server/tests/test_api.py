@@ -43,6 +43,7 @@ ALLOWED = {
     ("GET", "/api/night-shift"), ("POST", "/api/night-shift/end"),
     ("POST", "/api/tasks/ui-test"), ("GET", "/api/ui-tests"), ("POST", "/api/ui-tests/decide"),
     ("GET", "/api/jay/merge"), ("POST", "/api/jay/merge"), ("POST", "/api/jay/go-live"),
+    ("POST", "/api/jay/update-branch"),
     # HQ QC (CC-122): read the cards; Jay AND Developer Unlock records a pass or fail (a fail also reaches the lead)
     ("GET", "/api/qc/cards"), ("POST", "/api/qc/decide"),
     ("GET", "/api/tasks/{key}"), ("PATCH", "/api/tasks/{key}"), ("GET", "/api/tasks/{key}/context"),
@@ -97,7 +98,7 @@ ALLOWED = {
     ("GET", "/api/briefing"), ("GET", "/api/projects/logos"), ("PUT", "/api/projects/{project}/logo"),
     ("GET", "/api/projects/{project}/logo"), ("DELETE", "/api/projects/{project}/logo"),
 }
-JAY_PRESSES = {"/api/jay/merge", "/api/jay/go-live"}
+JAY_PRESSES = {"/api/jay/merge", "/api/jay/go-live", "/api/jay/update-branch"}
 FORBIDDEN_WORDS = ("merge", "deploy", "prod", "docker", "secret", "config", "rule", "git", "apply", "exec", "push",
                    "reset", "force", "sudo",
                    "shell", "run", "kill", "restart", "delete", "worktree", "settings")
@@ -293,7 +294,7 @@ class Surface(NoLiveData, ApiBase):
         # Merge and Go Live (2026-10-09, Jay): Jay + Developer Unlock approve exactly what is listed and ask the
         # coordinator to act by the repo's workflow; ccd merges and deploys nothing. Nothing else may join them.
         self.assertEqual({p for _, p in ALLOWED if p.startswith("/api/jay/")}, JAY_PRESSES)
-        for path in ("/api/jay/merge", "/api/jay/go-live"):
+        for path in ("/api/jay/merge", "/api/jay/go-live", "/api/jay/update-branch"):
             self.assertEqual(self.post(path, {"project": "samvision"}).status_code, 403, path)
 
     def test_unknown_paths_404_and_wrong_methods_405(self):
@@ -888,6 +889,31 @@ class Tokens(unittest.TestCase):
         text, n = security.redact("token=abcdef123456 and sk-ant-" + "x" * 30 + " and https://ntfy.sh/mytopic123")
         self.assertEqual(n, 3)
         self.assertNotIn("abcdef123456", text)
+
+    def test_cc213_a_long_run_of_spaces_after_authorization_does_not_stall_redact(self):
+        """The first CC-213 separator was quadratic here (5.4 s for 32,000 spaces); linear is a few milliseconds."""
+        import re
+        import time
+        for text in ("Authorization" + " " * 32000 + "x", "Authorization" + " : " * 16000 + "x",
+                     "Authorization" + " Basic " * 16000 + "x"):
+            start = time.monotonic()
+            security.redact(text)
+            self.assertLess(time.monotonic() - start, 0.5, text[:30])
+        # CTO: no pattern may put an optional separator between two whitespace quantifiers (the quadratic shape).
+        nested = re.compile(r"\\s[*+]\[[^\]]*\][?*]\\s[*+]")
+        for pat in security._SECRET_PATTERNS:
+            self.assertIsNone(nested.search(pat.pattern), pat.pattern)
+
+    def test_cc213_authorization_basic_with_a_value_is_redacted_with_and_without_a_colon(self):
+        """Placeholders only: base64 of the letters A to H and A to L."""
+        for line in ("Authorization: Basic QUJDREVGR0g=", "Authorization Basic QUJDREVGR0hJSktM",
+                     "authorization = basic QUJDREVGR0hJSktM"):
+            text, n = security.redact(line)
+            self.assertGreaterEqual(n, 1, line)
+            self.assertNotIn("QUJDREVG", text)
+        for line in ("Authorization Basic", "Authorization: Basic", "Authorization Basic header",
+                     "Authorization: Basic Authentication is refused"):
+            self.assertEqual(security.redact(line), (line, 0), line)
 
 
 if __name__ == "__main__":

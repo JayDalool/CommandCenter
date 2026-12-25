@@ -2959,6 +2959,30 @@ class SurfaceRoute(Base):
             rec = flow.surface_read(self.prf([{"path": path, "changeType": "MODIFIED"}]))
             self.assertFalse(rec["owed"], path)
 
+    def test_cc186_a_dockerfile_only_pr_owes_no_check_unless_ui_is_set(self):
+        files = [{"path": "Dockerfile", "changeType": "MODIFIED"},
+                 {"path": "server/Dockerfile.prod", "changeType": "ADDED"},
+                 {"path": ".dockerignore", "changeType": "MODIFIED"}]
+        self.assertFalse(flow.surface_read(self.prf(files))["owed"])
+        # a Dockerfile next to app code still owes it, and a look-alike name is not a build file
+        self.assertTrue(flow.surface_read(self.prf(files + self.APP))["owed"])
+        self.assertTrue(flow.surface_read(self.prf([{"path": "Dockerfile/page.tsx", "changeType": "MODIFIED"}]))["owed"])
+        k = self.small_in_review()
+        t, _, _ = self.approve(k, self.prf(files))
+        self.assertEqual(t["status"], "READY_TO_MERGE")
+        self.assertNotIn("userCheck", self.route(k))
+
+    def test_cc186_a_ui_file_named_like_a_dockerfile_still_owes_the_check(self):
+        for path in ("web/app/src/Dockerfile.tsx", "frontend/Dockerfile.js", "web/Dockerfile", "static/x.Dockerfile"):
+            rec = flow.surface_read(self.prf([{"path": path, "changeType": "MODIFIED"}]))
+            self.assertTrue(rec["owed"], path)
+
+    def test_cc186_ui_true_still_owes_the_check_on_a_dockerfile_only_pr(self):
+        k = self.small_in_review(labels=["ui"])
+        files = [{"path": "Dockerfile", "changeType": "MODIFIED"}]
+        self.refused(409, self.approve, k, self.prf(files))
+        self.assertIn("userCheck", self.route(k))
+
     def stored_head(self, k):
         return self.ts.get(k)["userSurface"]["head"]
 
