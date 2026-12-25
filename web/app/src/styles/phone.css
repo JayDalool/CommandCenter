@@ -31,8 +31,13 @@
      "Ta…". The heading keeps its width; the controls wrap onto a second row and the bar grows to fit them. */
   :root:not([data-ui="hq"]) .main { grid-template-rows: auto auto minmax(0, 1fr); }
   :root:not([data-ui="hq"]) .top { min-height: var(--top-h); padding-block: 4px; }
-  :root:not([data-ui="hq"]) .top-title { flex: none; }
-  :root:not([data-ui="hq"]) .top-right { flex-wrap: wrap; justify-content: flex-end; min-width: 0; row-gap: 2px; }
+  /* CC-155: flex:none let a long heading (a project name) run 323px and push the controls off the right edge. The bar
+     wraps instead: a heading that cannot share its row keeps the row to itself, shows in full over two lines, and
+     the controls drop below it. Short headings fit as before, so the bar stays one row for them. */
+  :root:not([data-ui="hq"]) .top { flex-wrap: wrap; }
+  :root:not([data-ui="hq"]) .top-title { flex: 0 1 auto; max-width: calc(100% - 52px); }
+  :root:not([data-ui="hq"]) .page-title { white-space: normal; overflow-wrap: anywhere; text-overflow: clip; }
+  :root:not([data-ui="hq"]) .top-right { flex-wrap: wrap; justify-content: flex-end; min-width: 160px; flex-grow: 1; flex-basis: 0; row-gap: 2px; }
 
   /* Dashboard header wraps instead of running 892px wide. */
   :root:not([data-ui="hq"]) .dash { min-width: 0; }
