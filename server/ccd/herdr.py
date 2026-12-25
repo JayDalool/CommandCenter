@@ -113,9 +113,11 @@ class Herdr:
             raise
         return reader, writer
 
-    async def read_tail(self, target, lines):
+    async def read_tail(self, target, lines, strip_ansi=True):
+        # CC-070: only the lead auto reset passes False: the slash menu's highlighted row is visible only in the styled
+        # text. Every other caller keeps the stripped text.
         result = await self.call("agent.read", {"target": target, "source": "recent",
-                                                "lines": int(lines), "strip_ansi": True})
+                                                "lines": int(lines), "strip_ansi": bool(strip_ansi)})
         read = result.get("read") or {}
         return {"text": read.get("text") or "", "pane_id": read.get("pane_id") or target,
                 "truncated": bool(read.get("truncated"))}

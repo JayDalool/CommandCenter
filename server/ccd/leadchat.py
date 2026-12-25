@@ -557,11 +557,16 @@ class LeadChat:
             return "queued"
         if nightshift_mod.input_is_empty(screen["text"], named_border=True) is not True:
             return "queued"      # never submit a half-typed draft of Jay's in that pane
+        if agent["pane_id"] in self._resetting:      # CC-070: a lead reset holds the pane; the message waits a tick
+            return "queued"
         self._broker("pane.input", self._proj_key(conv), f"messages nudge -> pane {agent['pane_id']}")
         try:
-            await self.herdr.prompt(agent["pane_id"], self.nudge_text(conv))
+            sent = await self._pane_send(agent["pane_id"], lambda: self.herdr.prompt(
+                agent["pane_id"], self.nudge_text(conv)), jay=False)
         except (OSError, herdr_mod.HerdrError, asyncio.TimeoutError) as e:
             log.warning(json.dumps({"msg": "messages nudge failed", "conversation": conv, "error": str(e)[:160]}))
+            return "queued"
+        if sent is self.PANE_SKIPPED:
             return "queued"
         self.chat.nudged(conv)
         self._event("action", "action.chat_nudge", f"messages {'reminder' if reminder else 'nudge'} → {lead['name']}",

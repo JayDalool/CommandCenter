@@ -92,6 +92,26 @@ def input_is_empty(text, named_border=False):
     return bool(BOTTOM_BORDER_RE.fullmatch(below))
 
 
+def box_text(text, named_border=False):
+    """CC-070: what the input box holds, as the same screen reading input_is_empty uses: the typed text of the last
+    prompt line ("" for an empty box), or None when the box cannot be told apart from a multi-line draft or a pasted
+    line. The line above the prompt must be the box's top rule and the next line below it its bottom rule: a draft
+    whose later line is only ">" or starts with ">" has draft text above or below, so it reads as None and the lead
+    reset never presses Enter or Backspace over it. The slash menu sits below the bottom rule, so it does not count."""
+    lines = str(text or "").splitlines()[-60:]
+    at = next((i for i in range(len(lines) - 1, -1, -1) if PROMPT_RE.match(lines[i])), None)
+    if at is None:
+        return None
+    above = next((line for line in reversed(lines[:at]) if line.strip().strip("│┃").strip()), None)
+    if above is None or not (TOP_BORDER_RE.fullmatch(above)
+                             or (named_border and NAMED_TOP_BORDER_RE.fullmatch(above))):
+        return None
+    below = next((line for line in lines[at + 1:] if line.strip().strip("│┃").strip()), "")
+    if not BOTTOM_BORDER_RE.fullmatch(below):
+        return None
+    return (PROMPT_RE.match(lines[at]).group(1) or "").strip()
+
+
 def cutoff_after(started, hhmm=CUTOFF_DEFAULT):
     """The first local HH:MM strictly after `started` (epoch s): the shift's morning cutoff."""
     m = CUTOFF_RE.match(str(hhmm or "")) or CUTOFF_RE.match(CUTOFF_DEFAULT)
