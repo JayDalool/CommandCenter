@@ -25,6 +25,7 @@
     python -m ccd.pipeline_cli deployed SV-056 --role coordinator --env live --result pass --evidence "…"
     python -m ccd.pipeline_cli stale    SV-056 --role coordinator --reason "superseded by SV-071 (plans/x.md)"
     python -m ccd.pipeline_cli tasks    samvision                  the project's open tasks (the task check)
+    python -m ccd.pipeline_cli pr-body  SV-056 --met c1="how it is met" [--met c2=…] [--test "what you ran"]   (prints the PR body)
 
 The delivery flow (docs/flow/FLOW.md). Each line runs as the seat named in brackets unless --role says otherwise:
 
@@ -225,6 +226,24 @@ def _questions(p, a):
     return [q]
 
 
+_PR_BODY = {}   # set by build() for pr-body: main() renders the fetched ticket with it
+
+
+def render_pr_body(work, met, tests):
+    """CC-195: AGENTS.md wants every acceptance criterion and how it is met in the PR body. Built from the ticket's own
+    criteria so the list cannot drift from what the checks mark; a criterion with no --met note is refused (None, missing
+    ids) so the body never ships a criterion unexplained. Read-only: no gate or ticket field changes."""
+    crit = work.get("criteria") or []
+    missing = [c["id"] for c in crit if not (met.get(c["id"]) or "").strip()]
+    if missing:
+        return None, missing
+    lines = [f"## Acceptance criteria ({work.get('key')})", ""]
+    lines += [f"- **{c['id']}** {c['text']}\n  - How met: {met[c['id']].strip()}" for c in crit]
+    if tests:
+        lines += ["", "## Tests run", ""] + [f"- {t}" for t in tests]
+    return "\n".join(lines) + "\n", []
+
+
 def build(argv):
     # CC-181 review: a successful run leaves its copies listed; a later refused record with no --proof in the same
     # process must not see them and discard files a recorded check may use.
@@ -233,7 +252,7 @@ def build(argv):
     p.add_argument("op", choices=("work", "plan", "start", "review", "verify", "handoff", "block", "role", "finding",
                                   "ask", "replan", "rework", "evidence", "writer", "deploy-request", "deployed", "stale",
                                   "tasks", "add", "intake", "criteria", "plan-review", "user-check", "close",
-                                  "deploy-plan", "reply", "link", "parent", "ui-review"))
+                                  "deploy-plan", "reply", "link", "parent", "ui-review", "pr-body"))
     p.add_argument("key")
     p.add_argument("decision", nargs="?", help="plan-review: APPROVE or SEND_BACK; user-check: pass or fail; ui-review: on or off")
     p.add_argument("--role", choices=ROLES)
@@ -286,8 +305,10 @@ def build(argv):
     p.add_argument("--blast", action="append")
     p.add_argument("--tier", choices=("1", "2", "unsure"), help="plan-review on GYST and Command Center: the approval tier")
     p.add_argument("--tier-reason", help="plan-review: why this tier (required for Tier 1)")
-    p.add_argument("--test", action="append")
+    p.add_argument("--test", action="append", help="plan-review: a required test; pr-body: a test you ran")
+    p.add_argument("--met", action="append", metavar="ID=TEXT", help="pr-body: how criterion ID is met")
     a = p.parse_args(argv)
+    _PR_BODY.clear()
     if a.op == "parent" and not a.parent:
         p.error("parent needs --parent KEY")
     if a.decision is not None and a.op not in ("plan-review", "user-check", "ui-review"):
@@ -300,7 +321,7 @@ def build(argv):
         p.error("--from-message is only for add")
     if a.op == "ui-review" and a.decision not in ("on", "off"):
         p.error("ui-review needs on or off")
-    if a.op not in ("work", "tasks") and not a.role and not from_message:
+    if a.op not in ("work", "tasks", "pr-body") and not a.role and not from_message:
         p.error("--role is required: every write is recorded as agent:<role>")
     meta = {k: v for k, v in (("model", a.model), ("session", a.session)) if v}
     body = {
@@ -355,6 +376,10 @@ def build(argv):
     }
     if a.op == "work":
         return "GET", f"/api/tasks/{key}/work", None, None
+    if a.op == "pr-body":
+        met = dict(m.split("=", 1) for m in (a.met or []) if "=" in m)
+        _PR_BODY.update(met=met, tests=a.test or [])
+        return "GET", f"/api/tasks/{key}/work", None, None
     if a.op == "tasks":
         return "GET", f"/api/tasks?project={key}", None, None
     if a.op == "add":
@@ -392,6 +417,13 @@ def main(argv=None):
                 # CC-076: a blocked ticket with no next step and owner is marked in every project, work mode or not.
                 print(f"{t['key']}\t{t['status']}\t{t['title']}" + ("\tTRIAGE TODAY" if t.get("needsTriage") else "")
                       + ("\tNOT SIZED" if _not_sized(t) else ""))
+        return 0
+    if _PR_BODY:
+        text, missing = render_pr_body(out, _PR_BODY["met"], _PR_BODY["tests"])
+        if text is None:
+            sys.stderr.write(f"refused: pr-body needs --met ID=text for: {', '.join(missing)}\n")
+            return 1
+        sys.stdout.write(text)
         return 0
     print(json.dumps(out, indent=2))
     return 0
