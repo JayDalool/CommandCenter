@@ -3291,7 +3291,8 @@ class Pipeline:
             raise TaskError(400, "checkpoint must be an object")
         cp = {k: _text(raw.get(k), 2000, k) for k in self.CHECKPOINT_TEXT}
         commit = raw.get("commit")
-        if commit not in (None, "") and (not isinstance(commit, str) or not re.match(r"^[0-9a-f]{7,40}$", commit)):
+        # CC-224: fullmatch, because "$" also matched before a final newline.
+        if commit not in (None, "") and (not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{7,40}", commit)):
             raise TaskError(400, "checkpoint commit must be a SHA")
         cp["commit"] = commit or ""
         cp["changed"] = _list(raw.get("changed"), "changed", 200, 300)
