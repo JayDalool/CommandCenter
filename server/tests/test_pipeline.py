@@ -161,6 +161,68 @@ class HandoffLinksPr(Base):
         self.refused(key, 400, pr="someone/else#1")
         self.refused(key, 400, pr="not a ref")
 
+    def test_cc217_an_implementer_handoff_never_replaces_the_leads_pin(self):
+        for n, lead in enumerate(("agent:coordinator", "jay")):
+            a, b = f"JayDalool/SamVisionAI#{50 + n}", f"JayDalool/SamVisionAI#{70 + n}"
+            with self.subTest(lead=lead):
+                key = self.started()
+                self.pl.link(key, a, lead)
+                before = self.state(key)
+                with self.assertRaises(TaskError) as e:
+                    self.hand(key.lower(), pr=b)
+                self.assertEqual(e.exception.status, 409)
+                self.assertEqual(e.exception.message, f"{key} is pinned to {a} by the lead or "
+                                                      f"Jay; hand off without --pr, or the lead re-pins with link")
+                self.assertEqual(self.pl.pin_of(key), a)
+                self.assertIsNone(self.pl.work(key)["handoff"])
+                self.assertEqual(self.state(key), before)
+
+    def test_cc217_a_leads_handoff_pin_is_kept_too(self):
+        for n, lead in enumerate(("agent:coordinator", "jay")):
+            a, b = f"JayDalool/SamVisionAI#{50 + n}", f"JayDalool/SamVisionAI#{70 + n}"
+            with self.subTest(lead=lead):
+                key = self.started()
+                self.hand(key, pr=a, actor=lead)
+                with self.assertRaises(TaskError) as e:
+                    self.hand(key, pr=b)
+                self.assertEqual(e.exception.status, 409)
+                self.assertEqual(self.pl.pin_of(key), a)
+
+    def test_cc217_the_same_pr_as_the_leads_pin_still_hands_off(self):
+        key = self.started()
+        self.pl.link(key, self.REF, "agent:coordinator")
+        before = self.state(key)
+        self.hand(key)
+        self.assertEqual(self.pl.pin_of(key), self.REF)
+        self.assertEqual(self.pl.pin_record(key), (self.REF, "agent:coordinator"))
+        self.assertEqual(self.pl.work(key)["handoff"]["done"], "PR open")
+        self.assertEqual(self.state(key)[0], before[0])
+
+    def test_cc217_the_lead_and_jay_still_change_the_pin(self):
+        key = self.started()
+        self.pl.link(key, "JayDalool/SamVisionAI#5", "agent:coordinator")
+        self.pl.link(key, "JayDalool/SamVisionAI#6", "jay")
+        self.assertEqual(self.pl.pin_of(key), "JayDalool/SamVisionAI#6")
+        self.hand(key, pr="JayDalool/SamVisionAI#9", actor="agent:coordinator")
+        self.assertEqual(self.pl.pin_of(key), "JayDalool/SamVisionAI#9")
+        self.hand(key, pr="JayDalool/SamVisionAI#10", actor="jay")
+        self.assertEqual(self.pl.pin_of(key), "JayDalool/SamVisionAI#10")
+
+    def test_cc217_an_implementer_still_replaces_its_own_pin(self):
+        key = self.started()
+        self.hand(key, pr="JayDalool/SamVisionAI#7")
+        self.hand(key, pr="JayDalool/SamVisionAI#8")
+        self.assertEqual(self.pl.pin_of(key), "JayDalool/SamVisionAI#8")
+
+    def test_pin_record_names_who_pinned(self):
+        key = self.started()
+        self.assertIsNone(self.pl.pin_record(key))
+        self.hand(key)
+        self.assertEqual(self.pl.pin_record(key), (self.REF, "agent:implementer"))
+        key2 = self.started()
+        self.pl.link(key2, "JayDalool/SamVisionAI#9", "agent:coordinator")
+        self.assertEqual(self.pl.pin_record(key2), ("JayDalool/SamVisionAI#9", "agent:coordinator"))
+
     def test_limit_a_only_the_tickets_own_repository(self):
         key = self.started()
         t, _ = self.ts.create("commandcenter", "Pin check")     # jay-dev is on Command Center's link_repos
@@ -176,6 +238,26 @@ class HandoffLinksPr(Base):
         key2 = self.started()
         self.refused(key2, 409, isCrossRepository=True)
         self.refused(key2, 409, state="MERGED")
+
+    def test_cc217_a_cross_repo_lead_pin_refuses_the_own_repo_handoff(self):
+        # CC-217: the lead's jay-dev pin is the main case; an implementer's own-repo PR must not replace it.
+        t, _ = self.ts.create("commandcenter", "Pin check")
+        cc = t["key"]
+        self.pl.plan(cc, PLAN, "agent:planner")
+        if self.pl.work(cc)["gate"] == "plan":
+            self.pl.confirm(cc, "plan", "jay")
+        with legacy_start():
+            self.pl.start(cc, f"{cc}-x", f"/srv/server/worktrees/cc/{cc}", "agent:coordinator")
+        self.pl.link(cc, "JayDalool/jay-dev#9", "agent:coordinator")
+        before = self.state(cc)
+        with self.assertRaises(TaskError) as e:
+            self.hand(cc, pr="JayDalool/CommandCenter#274")
+        self.assertEqual(e.exception.status, 409)
+        self.assertEqual(e.exception.message, f"{cc} is pinned to JayDalool/jay-dev#9 by the lead or "
+                                              f"Jay; hand off without --pr, or the lead re-pins with link")
+        self.assertEqual(self.pl.pin_of(cc), "JayDalool/jay-dev#9")
+        self.assertIsNone(self.pl.work(cc)["handoff"])
+        self.assertEqual(self.state(cc), before)
 
     def test_limit_b_the_pr_head_is_the_handoff_head(self):
         key = self.started()
