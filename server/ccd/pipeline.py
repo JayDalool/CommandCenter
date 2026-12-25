@@ -806,7 +806,7 @@ class Pipeline:
                 hh = (json.loads(e[6] or "{}") or {}).get("head")
             except ValueError:
                 hh = None
-            if isinstance(hh, str) and SHA_RE.match(hh):
+            if isinstance(hh, str) and SHA_RE.fullmatch(hh):
                 best = max(best, (e[0], 1, hh), key=lambda c: (c[0], c[1]))
                 break
         if t["status"] in ("IN_REVIEW", "READY_TO_MERGE"):
@@ -1278,7 +1278,7 @@ class Pipeline:
         """CC-164: True when the latest pipeline.handoff after the latest pipeline.rework names exactly `head`, and
         `head` is not the head of the latest failed user check (a failed check also writes a rework, and a handoff
         must not send the head that just failed back to review)."""
-        if not isinstance(head, str) or not SHA_RE.match(head):
+        if not isinstance(head, str) or not SHA_RE.fullmatch(head):
             return False
         k = str(key).upper()
         rw = self.db.execute("SELECT e.id FROM ticket_events e JOIN tickets t ON t.id=e.ticket_id "
@@ -1833,7 +1833,7 @@ class Pipeline:
     def review(self, key, verdict, head, actor, findings=(), model=None, session=None, pr=None):
         if verdict not in ("APPROVE", "REQUEST_CHANGES"):
             raise TaskError(400, "verdict must be APPROVE or REQUEST_CHANGES")
-        if not isinstance(head, str) or not SHA_RE.match(head):
+        if not isinstance(head, str) or not SHA_RE.fullmatch(head):
             raise TaskError(400, "head must be the PR head commit SHA")
         # CC-072: both verdicts name their reviewer session, refused before anything is written. Without it a
         # REQUEST_CHANGES skipped the own-work check below and could write a verdict and a cycle anonymously.
@@ -2404,7 +2404,7 @@ class Pipeline:
         """A linked PR merged (the GitHub poll moved the ticket to VERIFYING): record it, close the merge gate.
         CC-117: `head` is the PR head GitHub reports (not the merge commit `sha`); the row and the event record it
         with who allowed the merge, and a merge nobody allowed gets one warning."""
-        head = head.lower() if isinstance(head, str) and SHA_RE.match(head.lower()) else None
+        head = head.lower() if isinstance(head, str) and SHA_RE.fullmatch(head.lower()) else None
 
         def fn(tid, t, w, at):
             rv = w["review"]
@@ -2447,7 +2447,7 @@ class Pipeline:
         One transaction. A merge nobody approved leaves the status alone and writes one note per PR (the lead
         moves it by hand); a merge replayed after a reopen, or seen without its head (data stored before this
         field was fetched), is ignored."""
-        if not isinstance(head, str) or not SHA_RE.match(head):
+        if not isinstance(head, str) or not SHA_RE.fullmatch(head):
             return self.ts.get(key), [], []
 
         def fn(tid, t, w, at):
@@ -2906,7 +2906,7 @@ class Pipeline:
         # review (new_head). Checked after the text rule: a head alone is not a handoff.
         head = body.get("head")
         if head is not None:
-            if not isinstance(head, str) or not SHA_RE.match(head):
+            if not isinstance(head, str) or not SHA_RE.fullmatch(head):
                 raise TaskError(400, "head must be the full 40-character lowercase PR head commit SHA")
             h["head"] = head
         pr = body.get("pr")
@@ -3247,7 +3247,7 @@ class Pipeline:
                     raise TaskError(400, f"the {field} has text the secret filter would hide: reword it")
             # CC-193: a sign-off counts only for the head it names, and its pass or fail is the explicit result: the
             # seat template's note "pass|fail: ..." would read as a pass to any regex on the note.
-            if head is not None and not (isinstance(head, str) and SHA_RE.match(head)):
+            if head is not None and not (isinstance(head, str) and SHA_RE.fullmatch(head)):
                 raise TaskError(400, "head must be the PR head commit SHA")
             if (head is not None or result is not None) and result not in ("pass", "fail"):
                 raise TaskError(400, "a security sign-off with a head needs --result pass or --result fail")
@@ -3950,7 +3950,7 @@ class Pipeline:
             raise TaskError(403, "a user check is the user reviewer's (--role user-reviewer or design-reviewer)")
         if result not in ("pass", "fail"):
             raise TaskError(400, "result must be pass or fail")
-        if not isinstance(head, str) or not SHA_RE.match(head):
+        if not isinstance(head, str) or not SHA_RE.fullmatch(head):
             raise TaskError(400, "head must be the PR head commit SHA")
         note = _text(note, 2000, "note")
         if not note:

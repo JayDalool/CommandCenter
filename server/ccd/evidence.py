@@ -315,7 +315,7 @@ def open_proofs(root, project, key, head, refs):
     file's bytes are in memory at a time. Raises TaskError (409) for anything unusable; reads, never writes."""
     if not root:
         _refuse("ccd has no evidence folder (config evidence_root); a user check cannot pass without proof")
-    if not SHA_RE.match(str(head or "")):
+    if not SHA_RE.fullmatch(str(head or "")):
         _refuse("proof is bound to the full 40-character head")
     if not refs:
         _refuse(f"pass needs proof files in {key}'s evidence folder for {head[:7]} (--proof [desktop=|phone=]PATH)",
@@ -374,7 +374,7 @@ def copy_in(root, project, key, head, view, source, created=None):
     place only when complete, so ccd never sees a half-written proof. CC-181: when `created` is a list, a file this
     call newly linked into place is appended to it as (name, sha256), an identical one already there is not, so a
     caller can undo exactly its own copy (see discard)."""
-    if not SHA_RE.match(str(head or "")):
+    if not SHA_RE.fullmatch(str(head or "")):
         raise ValueError("--head must be the full 40-character commit SHA")
     # The key and project become folder names under the root: a slash or ".." would walk out of it (CC-104 review 1).
     if not KEY_RE.match(str(key or "")) or not NAME_RE.match(str(project or "")) or ".." in str(project):

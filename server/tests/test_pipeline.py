@@ -20,6 +20,16 @@ def store():
     return TaskStore(":memory:", PROJECTS)
 
 
+class ShaCheckGuard(unittest.TestCase):
+    def test_cc223_no_head_check_uses_match_on_a_dollar_pattern(self):
+        # $ matches before a final newline, so SHA_RE.match accepted "<40 hex>\n"; every head input uses fullmatch.
+        # (merge_policy.py and autonomy.py are D-007 rails, safe by their own equality checks, and not scanned.)
+        import pathlib
+        root = pathlib.Path(__file__).resolve().parent.parent / "ccd"
+        for name in ("pipeline.py", "evidence.py", "daemon.py", "pipeline_cli.py"):
+            self.assertNotIn("SHA_RE.match(", (root / name).read_text(), name)
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.ts = store()

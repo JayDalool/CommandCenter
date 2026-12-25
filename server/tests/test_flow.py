@@ -2265,7 +2265,7 @@ class AllowedBy(Base):
     def test_t18_an_invalid_pinned_head_writes_nothing(self):
         k = self.ready(confirm=False)
         before = self.pl.db.execute("SELECT COUNT(*) FROM ticket_events").fetchone()[0]
-        for head in ("main", HEAD[:39], None):
+        for head in ("main", HEAD[:39], None, HEAD + "\n"):    # CC-223: $ matched before a final newline
             self.pinned(k, self.A, head)
         self.assertEqual(self.pl.db.execute("SELECT COUNT(*) FROM ticket_events").fetchone()[0], before)
         self.assertEqual(self.status(k), "READY_TO_MERGE")

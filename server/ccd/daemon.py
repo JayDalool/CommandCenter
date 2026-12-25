@@ -5120,7 +5120,7 @@ class Daemon(LeadChat, HqDaemon):
             raise ActionError(409, "Update from main is for Command Center tickets only")
         if not isinstance(key, str) or not TICKET_KEY_RE.match(key) or not key.startswith("CC-"):
             raise ActionError(400, "key must be a Command Center ticket key")
-        if not isinstance(head, str) or not pipeline_mod.SHA_RE.match(head):
+        if not isinstance(head, str) or not pipeline_mod.SHA_RE.fullmatch(head):
             raise ActionError(400, "head must be the full 40-character head the board showed")
         if not self.tasks.exists(key) or self.tasks.get(key)["project"] != project:
             raise ActionError(404, "no such ticket in this project")
@@ -5224,7 +5224,7 @@ class Daemon(LeadChat, HqDaemon):
         self._not_paused(project, "merge")
         if not isinstance(items, list) or not items or len(items) > 50 or not all(
                 isinstance(i, dict) and isinstance(i.get("key"), str) and TICKET_KEY_RE.match(i["key"].upper())
-                and isinstance(i.get("head"), str) and pipeline_mod.SHA_RE.match(i["head"]) for i in items):
+                and isinstance(i.get("head"), str) and pipeline_mod.SHA_RE.fullmatch(i["head"]) for i in items):
             raise ActionError(400, "items must be the [{key, head}] pairs the confirm box listed")
         shown = {i["key"].upper(): i["head"] for i in items}
         listed, skipped = self.merge_batch(project, list(shown))
