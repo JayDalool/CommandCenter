@@ -10,7 +10,7 @@ from unittest import mock
 from ccd import pipeline_cli
 from ccd.config import task_projects
 from ccd.daemon import ActionError, Daemon
-from ccd.pipeline import SIGNOFF_OPS, SECURITY_ENGINEER
+from ccd.pipeline import APPROVED_SIGNOFF_PHRASES, SIGNOFF_OPS, SECURITY_ENGINEER
 from ccd.store import Store
 from ccd.tasks import TaskError, TaskStore
 
@@ -135,8 +135,13 @@ class SignOff(Base):
 
 class ApprovedProse(Base):
     """CC-208: the four approved phrases pass in a sign-off note; every secret-shaped value is still refused."""
-    PHRASES = ("token handling was reviewed", "secret handling was reviewed",
-               "password handling was reviewed", "Authorization header was reviewed")
+    # One list only: the code's own tuple, so this file cannot drift from it (CC-208 review, finding 1).
+    PHRASES = APPROVED_SIGNOFF_PHRASES
+
+    def rows(self):
+        tid = self.ts._id_of(self.k)
+        q = lambda t: self.ts.db.execute(f"SELECT COUNT(*) FROM {t} WHERE ticket_id=?", (tid,)).fetchone()[0]
+        return q("ticket_evidence"), q("ticket_events")
 
     def setUp(self):
         super().setUp()
@@ -199,6 +204,69 @@ class ApprovedProse(Base):
         self.ok("token handling was reviewed; " * 60 + "ok")
         self.no("token handling was reviewed " * 60)
         self.assertLess(time.monotonic() - t, 2)
+
+    def test_h_the_phrase_list_is_the_four_approved_and_the_api_doc_lists_the_same(self):
+        """Guard: a fifth phrase (or a changed one) fails here until Jay's four are re-approved and the doc matches."""
+        self.assertEqual(APPROVED_SIGNOFF_PHRASES, (
+            "token handling was reviewed", "secret handling was reviewed",
+            "password handling was reviewed", "Authorization header was reviewed"))
+        import re
+        doc = os.path.join(os.path.dirname(__file__), "..", "..", "docs", "API.md")
+        with open(doc, encoding="utf-8") as f:
+            rows = [ln for ln in f if "CC-208:" in ln]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(tuple(re.findall(r"`([^`]*was reviewed)`", rows[0])), APPROVED_SIGNOFF_PHRASES)
+
+    def test_i_a_keyword_before_a_phrase_does_not_lift_the_check(self):
+        v = "ab12" * 3
+        for p in self.PHRASES:
+            self.no(f"token {v} {p}")
+            self.no(f"password: {v}; {p}")
+            self.no(f"{p}. token {v}. {p}")
+
+    def test_j_prose_not_on_the_list_is_refused(self):
+        for note in ("token handling was checked", "secret handling was checked", "password handling was approved",
+                     "token handling was reviewed twice", "token handling was reviewed by me",
+                     "token handling was not reviewed", "the token handling was reviewed in full"):
+            with self.subTest(note=note):
+                self.no(note)
+
+    def test_k_only_the_note_gets_the_exemption(self):
+        before = self.rows()
+        for p in self.PHRASES:
+            self.refused(400, self.pl.evidence, self.k, "note", "s", "pass: ok", SEC, session=p + " " + "ab12" * 3)
+            self.refused(400, self.pl.evidence, self.k, "note", "s", "pass: ok", SEC, session="token " + "ab12" * 3)
+        self.assertEqual(self.rows(), before)
+
+    def test_l_the_stored_note_is_exactly_what_was_sent(self):
+        note = "pass: token handling was reviewed; Authorization header was reviewed."
+        self.ok(note)
+        self.assertEqual(self.pl.work(self.k)["securitySignoffs"][-1]["note"], note)
+        self.assertNotIn("reviewed reviewed", note)
+
+    def test_m_a_refusal_has_the_one_message_and_writes_no_row_and_no_event(self):
+        before = self.rows()
+        msg = self.refused(400, self.pl.evidence, self.k, "note", "security-signoff",
+                           "token handling was reviewed. token " + "ab12" * 3, SEC)
+        self.assertEqual(msg, "the note has text the secret filter would hide: reword it")
+        self.assertEqual(self.rows(), before)
+
+    def test_n_long_and_short_notes_are_decided_in_time(self):
+        import time
+        v = "ab12" * 3
+        cases = [
+            ("ok", "token handling was reviewed; " * 66 + "ok"),            # about 2000 characters, all phrases
+            ("no", ("token handling was reviewed " * 70)[:1990] + " " + v),  # 2000 characters, ends refused
+            ("no", "token " * 330 + v),                                      # keyword run, no phrase
+            ("ok", "token handling was reviewed; ok"),
+            ("no", ("token handling was reviewed " * 3)[:79] + "x"),         # 80 characters
+            ("no", "token handling was reviewed. ghp_" + "a1" * 12),         # near 80 characters
+        ]
+        for want, note in cases:
+            with self.subTest(note=note[:30], n=len(note)):
+                t = time.monotonic()
+                (self.ok if want == "ok" else self.no)(note[:2000])
+                self.assertLess(time.monotonic() - t, 2)
 
 
 class Daemon403(unittest.IsolatedAsyncioTestCase):
