@@ -932,6 +932,17 @@ accepts only the exact reply schema; an app that breaks the contract is listed a
 never its reply. The route answers only `jay` and `agent:cto`; `X-CCD-Actor` is self-asserted, so that is an honesty
 guard against another agent asking by accident, not authentication.
 
+## Disk cleanup report (CC-101, D-058)
+
+`scripts/cc-cleanup` (`ccd/cleanup.py`) is the CTO's disk report, run only in the CTO's shell. In this release it is
+read only: it has no delete path at all (a test rejects `os.remove`, `unlink`, `rmtree`, `shell=` and a `shutil`
+import), takes no argument but `--help`, no ccd module imports it, no route reaches it and nothing schedules it. Every
+command it runs must match a fixed read-only argv shape (`is_read_only`); docker runs with `DOCKER_HOST` pinned to the
+local socket and `DOCKER_CONTEXT` dropped. The report never lists MFE data as deletable (the MFE root, any container,
+image or volume named or labelled for MFE, MFE backups), nothing under `/srv/server/private`, a backup folder or any
+`*backup*` path (realpath checked), and no file name inside a project root; it shows top-level folders and sizes only.
+The saved reading is kept under `~/.cache/command-center/cleanup/` (0700, files 0600).
+
 ## Auto-deploy policy (CC-128, Jay's Dec 6 and Dec 7 decisions; off by default)
 
 What it is: one standing, revocable switch, **CommandCenter only**, that only Jay can set (Developer Unlock). With it on,
