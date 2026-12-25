@@ -3643,6 +3643,25 @@ class Pipeline:
                         # "owner:plan" is sticky, like plan() and plan_review write it.
                         gate_work = {"gate": "plan", "gate_reason": reason,
                                      "confirmed": sorted((set(w["confirmed"]) - {"plan"}) | {"owner:plan"})}
+                    # CC-199 (CTO decision: keep the gate inside `blocked`, as CC-179 does for a gate a block
+                    # replaced). An unsized BLOCKED ticket skips the sized-only refusal above, so Jay's raise to
+                    # risky would otherwise be written with no plan gate owed. The failure gate keeps the single slot
+                    # and no gate_opened event is emitted (autonomy acts on it, and nothing is open yet);
+                    # confirm(failure) and rework reopen blocked.planGate when the block clears. Every key blocked
+                    # already has stays (stage and fromStatus tell confirm where to resume).
+                    elif t["status"] == "BLOCKED" and flow_mod.effective_size(old, pol) != "risky" \
+                            and flow_mod.effective_size(new, pol) == "risky":
+                        b = w["blocked"]
+                        if w["gate"] != "failure" or not isinstance(b, dict):
+                            # A hand-moved BLOCKED ticket owes no failure gate to carry the plan gate in.
+                            raise TaskError(409, f"{t['key']} is blocked with no failure gate; clear the block "
+                                                 f"first, then raise the size")
+                        resume = b.get("fromStatus") or RESUME_STATUS.get(b.get("stage"))
+                        if not b.get("planGate") and resume in RAISE_STATUSES and resume != "RESEARCHING":
+                            reason = "size raised to risky while blocked: Jay approves the plan when the block clears"
+                            gate_work = {"blocked": dict(b, planGate=reason),
+                                         "confirmed": sorted((set(w["confirmed"]) - {"plan"}) | {"owner:plan"})}
+                            said.append("plan gate owed after the block")
             if cols:
                 self._flow_set(tid, at, **cols)
             data = {k: (len(v) if isinstance(v, list) else v) for k, v in cols.items()}
@@ -3657,7 +3676,7 @@ class Pipeline:
                 data.update({k: v for k, v in ids_changed.items() if v})
             # A priority or due date alone is no scope change, and the activity line says what it was.
             events = [("pipeline.criteria", ("criteria updated: " if scope else "updated: ") + ", ".join(said), data)]
-            if gate_work:
+            if gate_work.get("gate"):       # CC-199: a plan gate owed after a block opens nothing yet
                 events.append(("pipeline.gate_opened", "plan gate: " + gate_work["gate_reason"], {"gate": "plan"}))
             return fields, gate_work, events
         return self._tx(key, actor, fn, defer_work_init=True)
