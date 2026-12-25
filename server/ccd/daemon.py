@@ -2309,7 +2309,9 @@ class Daemon(LeadChat, HqDaemon):
                 self._gh_json, ["gh", "pr", "view", ref.rpartition("#")[2], "--repo", ref.rpartition("#")[0],
                                 "--json", "headRefOid"])
         except (OSError, ValueError):
-            # No error text in the reply: this function is under the notify error-text guard (CC-106).
+            # CC-178: no gh/OS error text may reach the reply (CC-106 concern: it can quote command output). Safe
+            # because the exception is never bound and the 503 text is fixed; the CC-106 guard only scans
+            # task_work_op_async, so test_a_failed_fresh_read_refuses_with_503_and_writes_nothing is what proves it.
             raise ActionError(503, f"could not read {ref} from GitHub; nothing was written: "
                                    f"hand off again, or without --head")
         fresh = seen.get("headRefOid") if isinstance(seen, dict) else None

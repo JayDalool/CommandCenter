@@ -2915,7 +2915,9 @@ class Pipeline:
                         what = f"{head[:7]} is not the head of {linked[0]['ref']} ({(linked[0].get('head') or 'unseen')[:7]})"
                     else:
                         what = f"{head[:7]} is not the head of any of the {len(linked)} open PRs linked to {t['key']}"
-                    raise TaskError(409, f"{what}; nothing was written: push first, or hand off with the PR head")
+                    raise TaskError(409, f"{what}; nothing was written: if the head is right but the linked or pinned PR is the wrong one "
+                                          f"(closed, or another ticket's), re-pin with handoff --pr naming the right PR; "
+                                          f"otherwise push first, or hand off with the PR head")
             if pr is not None:
                 # CC-194: a handoff that names its PR pins it in the same transaction, but only a PR that is provably
                 # this ticket's. Any refusal refuses the whole handoff and _tx rolls everything back.
