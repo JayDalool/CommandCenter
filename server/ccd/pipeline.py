@@ -3530,7 +3530,8 @@ class Pipeline:
     def define(self, key, actor, criteria=None, requirements=None, size=None, developer=False, priority=None,
                due=None, base=None):
         """Edit the acceptance criteria, requirements or size. The lead while the ticket is in intake or
-        investigation; Jay at any time while it is open. An edited criterion is open again. A size goes up freely;
+        investigation (CC-190: and the criteria alone of a small ticket still untouched at Ready to Implement); Jay at
+        any time while it is open. An edited criterion is open again. A size goes up freely;
         only Jay lowers a risky ticket, and a ticket the policy makes risky stays risky. Priority and due date change
         no scope: the lead sets them at any stage while the ticket is open (so older tickets get them too).
 
@@ -3559,7 +3560,25 @@ class Pipeline:
             # CC-179: the lead may raise (never lower) the size alone until Ready to Merge. A size raise is the lead's
             # safety brake: a ticket found risky after its technical review must not wait for Jay to notice it.
             size_only = size is not None and criteria is None and requirements is None
-            if scope and actor != "jay" and not early and not (size_only and t["status"] in RAISE_STATUSES):
+            # CC-190: intake sends a small ticket straight to READY_TO_IMPLEMENT, so "early" never held for it. Its
+            # criteria stay the lead's until anything is planned, reviewed or started; "early" itself is left alone
+            # because it also drives the size and empty-criteria rules. Jay's 403 below is unchanged on purpose.
+            fresh_small = (t["status"] == "READY_TO_IMPLEMENT" and f["size"] == "small"
+                           and flow_mod.effective_size(f["size"], pol) == "small" and not w["plan"]
+                           and not f["planReview"] and not f["reviewDue"] and not w["gate"] and not w["worktree"]
+                           and not t.get("branch")
+                           # The tech reviewer's narrowing: a pin or PR link, a recorded user check, or a review head
+                           # or verdict means the work is already being judged against these criteria, so only Jay
+                           # (with Developer Unlock) may move them. Without this a lead could pin a small ticket to a PR
+                           # at Ready to Implement and still rewrite its criteria.
+                           and not self._pin_of(tid) and not f["userCheck"]
+                           and not w["review"]["verdict"] and not w["review"]["head"]
+                           and not self.db.execute("SELECT 1 FROM ticket_links WHERE ticket_id=? AND kind='pr'",
+                                                   (tid,)).fetchone())
+            lead_criteria = (fresh_small and actor != "jay" and criteria is not None and requirements is None
+                             and size is None)
+            if (scope and actor != "jay" and not early and not lead_criteria
+                    and not (size_only and t["status"] in RAISE_STATUSES)):
                 raise TaskError(409, f"{t['key']} is past investigation; only Jay edits its criteria now")
             if scope and actor == "jay" and not early and not developer:
                 raise TaskError(403, "Developer Unlock required: changing a ticket past investigation is Jay's")
