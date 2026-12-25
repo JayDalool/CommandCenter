@@ -2141,10 +2141,38 @@ class Pipeline:
                        {"from": h0, "to": h1, "via": list(via), "base": base, "baseBranch": bm.get("baseBranch"), "reason": bm["reason"], "records": records,
                         "diff": bm.get("diff")})]
 
-    def sync_pr(self, key, pr, ordered=False):
+    def _named_pr(self, tid, w):
+        """The PR a ticket names: the reviewed one, else the one its user check passed on (CC-112 round 4, CC-174)."""
+        return w["review"].get("pr") or (self._flow(tid)["userCheck"] or {}).get("pr")
+
+    def named_pr(self, key):
+        """Read-only _named_pr for the daemon, which decides from one snapshot whether that PR is closed (CC-174)."""
+        tid = self.ts._id_of(key)
+        return self._named_pr(tid, self._row(tid) or self._empty_work())
+
+    @staticmethod
+    def _pr_number(ref):
+        m = re.fullmatch(r"([^#\s]+)#(\d+)", str(ref or "").strip())
+        return (m.group(1).lower(), int(m.group(2))) if m else None
+
+    def _replacement_ok(self, w, named, ref, replaces):
+        """CC-174: re-check the daemon's claim inside the transaction, so a forged or stale `replaces` is ignored: it
+        must be the named PR, in the same repo, older than this one, and not a PR this ticket already merged
+        (CC-075 post-merge guard)."""
+        a, b = self._pr_number(replaces), self._pr_number(ref)
+        if not (named and replaces and a and b and str(replaces).lower() == str(named).lower()
+                and a[0] == b[0] and b[1] > a[1]):
+            return False
+        m = w.get("merge") or {}
+        return not (str(self._anchor(w) or "").lower() == str(replaces).lower()
+                    or str(m.get("pr") or "").lower() == str(replaces).lower())
+
+    def sync_pr(self, key, pr, ordered=False, replaces=None):
         """ccd's GitHub poll, per linked PR: promote a covered approval, or invalidate a stale one. A user check that
         passed on another head of the same PR is cleared: the new commits are checked again. `ordered`: the caller ran
-        poll_fresh for this node already (CC-112 c2)."""
+        poll_fresh for this node already (CC-112 c2). `replaces` (CC-174): the daemon saw the named PR gone from a
+        complete open list and this newer PR open on the ticket's branch; the new PR's read is stored and an approval
+        or user check that was for the closed PR is dropped, never carried or promoted."""
         def fn(tid, t, w, at):
             # CC-112: the surface read comes first, so this poll's promotion below is decided on the files of the
             # head it is promoting. The poll node carries head and files together; a read for another PR on the
@@ -2153,18 +2181,19 @@ class Pipeline:
             # CC-112 round 4: a poll result that comes late for an older PR of the ticket changes nothing. The PR the
             # ticket names is the reviewed one, else the one its user check passed on; a result for any other PR
             # must not replace the stored read or clear the pass or approval.
-            cur_pr = rv0.get("pr") or (self._flow(tid)["userCheck"] or {}).get("pr")
-            if cur_pr and str(pr.get("ref") or "").lower() != str(cur_pr).lower():
+            cur_pr = self._named_pr(tid, w)
+            repl = self._replacement_ok(w, cur_pr, pr.get("ref"), replaces)     # CC-174
+            if cur_pr and not repl and str(pr.get("ref") or "").lower() != str(cur_pr).lower():
                 return {}, {}, []
             if not ordered and not self._poll_gate(tid, pr, at):
                 return {}, {}, []
-            if not (rv0.get("pr") and pr.get("ref") != rv0["pr"]):
+            if repl or not (rv0.get("pr") and pr.get("ref") != rv0["pr"]):
                 self._surface_store(tid, pr, at)
                 self._protected_store(tid, pr, at)           # CC-193
                 self._head_seen_store(tid, pr, at, rv0.get("head"))     # CC-210
             # CC-192: a head proven to be only a merge of the base into the reviewed head keeps the records, once CI is
             # green on it. Until then nothing is dropped and nothing is bound to the new head.
-            plan = self._base_merge_plan(tid, t, w, pr)
+            plan = None if repl else self._base_merge_plan(tid, t, w, pr)    # CC-174: nothing carries onto a new PR
             carry_work, carry_events = {}, []
             if plan == "hold":
                 return self._base_merge_hold(t, w, pr)
@@ -2175,13 +2204,21 @@ class Pipeline:
                          gateReason=carry_work.get("gate_reason", w["gateReason"]))
             self._carrying = (tid, pr["baseMerge"]["from"], pr["head"], tuple(pr["baseMerge"].get("via") or ())) if plan == "carry" else None
             try:
-                status, work, events = inner(tid, t, w, at)
+                status, work, events = inner(tid, t, w, at, repl)
             finally:
                 self._carrying = None
             work = dict(carry_work, **work)
             events = carry_events + events
             f = self._flow(tid)
             uc = f["userCheck"] or {}
+            # (subscript, not `.get("result")`: test_user_check_gate lets only flow.user_check_owed read a result that way.)
+            if repl and uc and uc["result"] == "pass" and str(uc.get("pr") or "").lower() == str(replaces).lower():
+                # CC-174: user_check_owed reads the head only, so a pass on the closed PR at the same head would count
+                # for the new PR. A check is never carried to another PR: cleared whatever the head.
+                self._flow_set(tid, at, user_check=None)
+                return status, work, events + [("pipeline.user_check_stale",
+                                                f"{replaces} closed; {pr.get('ref')} opened on the same branch; "
+                                                f"the user check was for {replaces}", {"head": pr.get("head")})]
             # `pr.get("head") and`: a poll node without a head must never clear a good pass (CC-116 condition 4).
             if pr.get("head") and flow_mod.user_check_owed(f, head=pr["head"]) == "head" \
                     and (not uc.get("pr") or uc["pr"] == pr.get("ref")):
@@ -2191,8 +2228,19 @@ class Pipeline:
                                     f"{self._no_carry_note(pr)}", {"head": pr["head"]})]
             return status, work, events
 
-        def inner(tid, t, w, at):
+        def inner(tid, t, w, at, repl=False):
             rv = w["review"]
+            if repl:
+                # CC-174: stop here, so _ready and the merge gate below never see the new PR: it needs a review of its
+                # own. Only an approval recorded for the closed PR goes; any other gate and reason stay.
+                if rv["verdict"] != "APPROVE":
+                    return {}, {}, []
+                work = {"review_verdict": None, "confirmed": _no_merge(w["confirmed"]),
+                        "gate": None if w["gate"] == "merge" else w["gate"],
+                        "gate_reason": None if w["gate"] == "merge" else w["gateReason"]}
+                return ({"status": "IN_REVIEW"} if t["status"] == "READY_TO_MERGE" else {}), work, \
+                    [("pipeline.review_stale", f"PR {replaces} closed; PR {pr.get('ref')} opened on the same branch; "
+                                               f"approval was for {replaces}", {"head": pr.get("head")})]
             if rv.get("pr") and pr.get("ref") != rv["pr"]:
                 return {}, {}, []
             if t["status"] == "READY_TO_MERGE" and rv["verdict"] == "APPROVE" and pr.get("head") \

@@ -3174,3 +3174,127 @@ class SurfaceRoute(Base):
         self.pl.sync_pr(k, self.prf(self.APP))
         w = self.pl.work(k)
         self.assertEqual((self.status(k), self.pl.merged_pr(k), w["review"]["verdict"]), ("VERIFYING", ref, "APPROVE"))
+
+
+class PrReplaced(Base):
+    """CC-174: the ticket names a PR that is closed and a newer one is open on its branch. The daemon passes `replaces`;
+    sync_pr stores the new PR's read and drops what was for the closed one. It never promotes, carries or opens a gate."""
+    A = "JayDalool/SamVisionAI#1"
+    B = "JayDalool/SamVisionAI#2"
+    DOCS = [{"path": "docs/API.md", "changeType": "MODIFIED"}, {"path": "server/tests/test_x.py", "changeType": "ADDED"}]
+    APP = [{"path": "web/app/src/App.tsx", "changeType": "MODIFIED"}]
+
+    def prf(self, ref, head=HEAD, files=None, seq=None, **kw):
+        out = dict({"ref": ref, "head": head, "ciGreen": True, "draft": False, "files": files or self.DOCS,
+                    "filesComplete": True}, **kw)
+        if seq is not None:
+            out["seq"] = seq
+        return out
+
+    def small_in_review(self):
+        k = self.sized("small")
+        self.in_review(k)
+        return k
+
+    def surface(self, k):
+        return (self.pl._flow(self.ts.get(k)["id"])["rounds"] or {}).get("surface") or {}
+
+    def events(self, k, kind):
+        return self.ts.db.execute("SELECT COUNT(*) FROM ticket_events WHERE ticket_id=? AND kind=?",
+                                  (self.ts._id_of(k), kind)).fetchone()[0]
+
+    def test_cc174_c1_a_newer_pr_on_the_branch_replaces_a_closed_reviewed_pr(self):
+        k = self.small_in_review()
+        self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", session="cr-1", pr=self.prf(self.A))
+        before = self.surface(k)
+        self.pl.sync_pr(k, self.prf(self.B, HEAD2, self.APP, seq=1))
+        self.assertEqual(self.surface(k), before, "without replaces a poll of #2 is ignored, as before")
+        self.pl.sync_pr(k, self.prf(self.B, HEAD2, self.APP, seq=2), replaces=self.A)
+        s = self.surface(k)
+        self.assertEqual((s.get("ref"), s.get("head")), (self.B, HEAD2))
+        self.assertIn("userCheck", self.pl.work(k)["flow"]["route"], "the route follows #2's files")
+        w = self.pl.work(k)
+        self.assertEqual((w["review"]["verdict"], w["review"]["cycles"], w["review"]["pr"]),
+                         ("REQUEST_CHANGES", 1, self.A))
+
+    def test_cc174_c1_an_approval_for_the_closed_pr_is_dropped_once(self):
+        k = self.small_in_review()
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr=self.prf(self.A))
+        self.assertEqual((self.status(k), self.pl.work(k)["gate"]), ("READY_TO_MERGE", "merge"))
+        self.pl.confirm(k, "merge", "jay")
+        self.pl.sync_pr(k, self.prf(self.B, seq=1), replaces=self.A)
+        w = self.pl.work(k)
+        self.assertEqual((self.status(k), w["review"]["verdict"], w["gate"]), ("IN_REVIEW", None, None))
+        self.assertFalse([c for c in w["confirmed"] if str(c).startswith("merge:")])
+        self.assertEqual(self.events(k, "pipeline.review_stale"), 1)
+        before = (self.events(k, "pipeline.review_stale"), self.pl.work(k)["review"], self.status(k))
+        self.pl.sync_pr(k, self.prf(self.B, seq=2), replaces=self.A)
+        self.assertEqual((self.events(k, "pipeline.review_stale"), self.pl.work(k)["review"], self.status(k)), before,
+                         "a second poll writes no event and changes no record")
+
+    def test_cc174_c1_a_user_check_on_the_closed_pr_is_cleared_for_the_new_pr_at_any_head(self):
+        # Requirement 2: user_check_owed reads the head only, so a pass on #1 at the same head would count for #2.
+        for head in (HEAD, HEAD2):
+            with self.subTest(head=head):
+                k = self.approved()
+                self.in_review(k)
+                self.passed(k)
+                self.assertEqual(self.pl.work(k)["userCheck"]["result"], "pass")
+                self.pl.sync_pr(k, self.prf(self.B, head, seq=1), replaces=self.A)
+                self.assertIsNone(self.pl.work(k)["userCheck"])
+                self.assertEqual(self.events(k, "pipeline.user_check_stale"), 1)
+                self.pl.sync_pr(k, self.prf(self.B, head, seq=2), replaces=self.A)
+                self.assertEqual(self.events(k, "pipeline.user_check_stale"), 1, "a second poll writes nothing")
+
+    def test_cc174_an_in_review_approve_on_the_closed_pr_is_not_promoted_on_the_new_one(self):
+        k = self.small_in_review()
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr=self.prf(self.A))
+        self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="back")
+        self.pl.sync_pr(k, self.prf(self.B, seq=1), replaces=self.A)
+        self.assertEqual((self.status(k), self.pl.work(k)["review"]["verdict"]), ("IN_REVIEW", None))
+        self.pl.sync_pr(k, self.prf(self.B, seq=2), replaces=self.A)
+        self.assertEqual(self.status(k), "IN_REVIEW")
+        opened = self.events(k, "pipeline.gate_opened")
+        self.pl.sync_pr(k, self.prf(self.B, seq=3), replaces=self.A)
+        self.assertEqual(self.events(k, "pipeline.gate_opened"), opened, "no gate opens for #2")
+        self.assertIsNone(self.pl.work(k)["gate"])
+
+    def test_cc174_a_gate_other_than_merge_is_kept(self):
+        k = self.small_in_review()
+        self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr=self.prf(self.A))
+        tid = self.ts._id_of(k)
+        self.ts.db.execute("UPDATE ticket_work SET gate='ui', gate_reason='Jay to look' WHERE ticket_id=?", (tid,))
+        self.ts.db.commit()
+        self.pl.sync_pr(k, self.prf(self.B, seq=1), replaces=self.A)
+        w = self.pl.work(k)
+        self.assertEqual((w["review"]["verdict"], w["gate"], w["gateReason"]), (None, "ui", "Jay to look"))
+
+    def test_cc174_c2_an_older_closed_pr_changes_nothing(self):
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k, head=HEAD)
+        self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", session="cr-1", pr=self.prf(self.B))
+        before = (self.surface(k), self.pl.work(k)["userCheck"], self.status(k))
+        late = self.prf(self.A, HEAD2, self.APP, seq=9)
+        for repl in (None, self.B):         # a forged `replaces` cannot make #1 newer than #2
+            self.pl.sync_pr(k, late, replaces=repl)
+            self.assertEqual((self.surface(k), self.pl.work(k)["userCheck"], self.status(k)), before)
+
+    def test_cc174_c2_replaces_is_refused_unless_it_is_the_named_pr_newer_same_repo_and_unmerged(self):
+        for why, ref, repl in (("not the named PR", self.B, "JayDalool/SamVisionAI#7"),
+                               ("another repo", "Other/Repo#2", self.A),
+                               ("lower number", "JayDalool/SamVisionAI#0", self.A)):
+            with self.subTest(why):
+                k = self.small_in_review()
+                self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr=self.prf(self.A))
+                before = (self.surface(k), self.pl.work(k)["review"], self.status(k))
+                self.pl.sync_pr(k, self.prf(ref, HEAD2, self.APP, seq=5), replaces=repl)
+                self.assertEqual((self.surface(k), self.pl.work(k)["review"], self.status(k)), before)
+        with self.subTest("A already merged"):
+            k = self.small_in_review()
+            self.pl.review(k, "APPROVE", HEAD, "agent:reviewer", session="cr-1", pr=self.prf(self.A))
+            self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="PR #1 merged")
+            self.pl.merged(k, self.A, "f" * 40)
+            before = (self.surface(k), self.pl.work(k)["review"], self.status(k))
+            self.pl.sync_pr(k, self.prf(self.B, HEAD2, self.APP, seq=5), replaces=self.A)
+            self.assertEqual((self.surface(k), self.pl.work(k)["review"], self.status(k)), before)

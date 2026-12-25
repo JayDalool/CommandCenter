@@ -31,7 +31,7 @@ GRAPHQL = {"data": {"repository": {
 class Reshape(unittest.TestCase):
     def test_graphql_becomes_the_legacy_five_keys(self):
         r = sources.reshape(GRAPHQL)
-        self.assertEqual(set(r) - {"truncated"}, {"issues", "prs", "merged", "closed", "ci"})
+        self.assertEqual(set(r) - {"truncated", "prsTruncated"}, {"issues", "prs", "merged", "closed", "ci"})
         self.assertEqual(r["issues"][0]["labels"], [{"name": "status:ready"}, {"name": "risk:not-agent-eligible"}])
         self.assertEqual(r["prs"][0]["statusCheckRollup"], [{"state": "SUCCESS"}])
         self.assertEqual(r["ci"][0]["conclusion"], "failure")
