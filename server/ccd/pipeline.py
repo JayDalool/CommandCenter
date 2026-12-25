@@ -2282,6 +2282,15 @@ class Pipeline:
             {}, {}, [("pipeline.auto_merged", f"{pr_ref} merged by ccd at {str(head)[:7]} ({checks})",
                       {"head": head, "pr": pr_ref, "ci": ci})]))
 
+    def branch_updated(self, key, pr_ref, head):
+        """CC-204: Jay pressed Update from main and GitHub accepted it. One timeline note and nothing else: no status,
+        review, gate or confirmation changes here. What happens to the records is the base-merge carry's decision once
+        the merge commit's CI is green (CC-192)."""
+        return self._tx(key, "jay", lambda tid, t, w, at: (
+            {}, {}, [("pipeline.branch_updated",
+                      f"main merge into {pr_ref} requested at {str(head)[:7]} by Jay; the base-merge carry decides once CI is green",
+                      {"pr": pr_ref, "head": head})]))
+
     def approved_at_head(self, key, head, pr_ref):
         """CC-110: "approved" for the base-change alert (tech review, round 2): the ticket's recorded review is APPROVE
         for this PR (review.pr) at this head, the same test pin_merged makes."""
