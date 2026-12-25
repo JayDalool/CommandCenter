@@ -41,13 +41,13 @@ The delivery flow (docs/flow/FLOW.md). Each line runs as the seat named in brack
                                                                                                                 [user-reviewer]
     python -m ccd.pipeline_cli close       SV-056 --note "what was done, what to know next time"             [lead]
 
-`--proof PATH` (user-check pass, CC-104) copies your file into ccd's private evidence folder for this ticket and the
+`--proof PATH` (user-check pass or fail, CC-104, CC-203) copies your file into ccd's private evidence folder for this ticket and the
 full --head, then names it to ccd, which opens it itself; a link or a name alone is not proof. A change with no screen needs just `--proof PATH`, one plain text file. UI work needs
 `desktop=PATH` (1280 wide PNG) and `phone=PATH` (375 wide PNG); SamVision's two views are text files you write, first
 line the full head, made-up data or counts only. Each criterion you pass needs its own `ID=pass:what you did and saw`.
-This command never creates the evidence folder; ccd does at startup. CC-181: a pass ccd refuses removes the files that
-run copied in (unless ccd's ticket evidence names them), so the corrected file can go in under the same name; a fail
-copies nothing.
+This command never creates the evidence folder; ccd does at startup. CC-181: a pass or fail ccd refuses removes the files
+that run copied in (unless ccd's ticket evidence names them), so the corrected file can go in under the same name; a
+fail's proof is kept as a pass's is (CC-203).
 
 `link` (CC-071) is the lead's, or Jay's: it pins the ticket to exactly one PR (owner/repo#N), the only PR that can move,
 review or merge it. Use it when the PR's branch does not lead with the ticket key (SamVision's SV-118-*) or lives in
@@ -279,7 +279,7 @@ def build(argv):
     p.add_argument("--criterion", action="append",
                    help="intake/criteria: a criterion's text; user-check: ID=pass|fail[:what you did and saw]")
     p.add_argument("--proof", action="append",
-                   help="user-check pass: a file showing the change at --head. No screen: PATH (one plain text file). "
+                   help="user-check pass or fail: a file showing the change at --head. No screen: PATH (one plain text file). "
                         "Screen: desktop=PNG and phone=PNG (repeatable)")
     p.add_argument("--requirement", action="append")
     p.add_argument("--parent")
@@ -348,9 +348,9 @@ def build(argv):
         "user-check": lambda: {"result": a.decision or a.result, "head": a.head, "note": a.note,
                                "criteria": a.criterion or [], **meta,
                                **({"proof": _proofs(p, a)}
-                                  # CC-181: ccd ignores proof on a fail, so copying it only left files that
-                                  # blocked a later pass under the same name.
-                                  if a.proof and (a.decision or a.result) == "pass" else {})},
+                                  # CC-203 (QA report): a fail keeps its proof too (CC-181 dropped it because ccd
+                                  # ignored it then); a refused record's copies are still cleaned up, as for a pass.
+                                  if a.proof else {})},
         "close": lambda: {"note": a.note},
     }
     if a.op == "work":
