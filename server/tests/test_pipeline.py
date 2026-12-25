@@ -103,6 +103,125 @@ class Triage(Base):
         self.assertEqual(got, [True, False])
 
 
+class HandoffLinksPr(Base):
+    """CC-194: a handoff that names its PR pins it in the same call, only when the PR is provably this ticket's."""
+
+    REF = "JayDalool/SamVisionAI#7"
+
+    def started(self):
+        key = self.ticket()
+        self.pl.plan(key, PLAN, "agent:planner")
+        with legacy_start():
+            self.pl.start(key, f"{key}-valuation", f"/srv/server/worktrees/sv/{key}", "agent:coordinator")
+        return key
+
+    @staticmethod
+    def seen(key, **over):
+        return dict({"state": "OPEN", "headRefOid": HEAD, "headRefName": f"{key}-valuation", "title": "Valuation",
+                     "isCrossRepository": False}, **over)
+
+    def hand(self, key, pr=None, actor="agent:implementer", seen=True, head=HEAD, **seen_over):
+        body = {"done": "PR open", "pr": pr or self.REF}
+        if head is not None:
+            body["head"] = head
+        return self.pl.handoff(key, body, actor, pr_seen=self.seen(key, **seen_over) if seen else None)
+
+    def state(self, key):
+        tid = self.ts._id_of(key)
+        return (self.ts.db.execute("SELECT COUNT(*) FROM ticket_links WHERE ticket_id=?", (tid,)).fetchone()[0],
+                self.ts.db.execute("SELECT COUNT(*) FROM ticket_events WHERE ticket_id=?", (tid,)).fetchone()[0])
+
+    def refused(self, key, status, **kw):
+        """The refusal has this status and wrote nothing: no handoff, no pin, no link row, no event."""
+        before = self.state(key)
+        with self.assertRaises(TaskError) as e:
+            self.hand(key, **kw)
+        self.assertEqual(e.exception.status, status, e.exception.message)
+        self.assertIsNone(self.pl.work(key)["handoff"])
+        self.assertNotIn(key, self.pl.pins().values())
+        self.assertEqual(self.state(key), before)
+        return e.exception.message
+
+    def test_a_handoff_with_pr_pins_it_and_leaves_the_status_alone(self):
+        key = self.started()
+        self.hand(key, pr="jaydalool/samvisionai#7")
+        self.assertEqual(self.pl.pins()["jaydalool/samvisionai#7"], key)
+        self.assertEqual(self.pl.work(key)["handoff"]["done"], "PR open")
+        self.assertEqual(self.ts.get(key)["status"], "IN_PROGRESS")
+
+    def test_a_handoff_without_pr_pins_nothing_and_needs_no_read(self):
+        key = self.started()
+        self.pl.handoff(key, {"done": "PR open"}, "agent:reviewer")
+        self.assertNotIn(key, self.pl.pins().values())
+
+    def test_a_refused_pin_refuses_the_whole_handoff(self):
+        key, other = self.started(), self.started()
+        self.pl.link(other, self.REF, "agent:coordinator")
+        self.refused(key, 409)                              # another ticket's pin
+        self.refused(key, 400, pr="someone/else#1")
+        self.refused(key, 400, pr="not a ref")
+
+    def test_limit_a_only_the_tickets_own_repository(self):
+        key = self.started()
+        t, _ = self.ts.create("commandcenter", "Pin check")     # jay-dev is on Command Center's link_repos
+        cc = t["key"]
+        self.pl.plan(cc, PLAN, "agent:planner")
+        if self.pl.work(cc)["gate"] == "plan":
+            self.pl.confirm(cc, "plan", "jay")
+        with legacy_start():
+            self.pl.start(cc, f"{cc}-x", f"/srv/server/worktrees/cc/{cc}", "agent:coordinator")
+        self.refused(cc, 400, pr="JayDalool/jay-dev#9")     # on link_repos, link-only
+        self.pl.link(cc, "JayDalool/jay-dev#9", "agent:coordinator")
+        self.assertEqual(self.pl.pin_of(cc), "JayDalool/jay-dev#9")
+        key2 = self.started()
+        self.refused(key2, 409, isCrossRepository=True)
+        self.refused(key2, 409, state="MERGED")
+
+    def test_limit_b_the_pr_head_is_the_handoff_head(self):
+        key = self.started()
+        self.assertIn("handoff names", self.refused(key, 409, headRefOid="1" * 40))
+        self.refused(key, 400, head=None)
+        self.hand(key)
+        self.assertEqual(self.pl.work(key)["handoff"]["head"], HEAD)
+
+    def test_limit_c_the_branch_carries_the_key(self):
+        key = self.started()
+        self.refused(key, 409, headRefName="feature-x")
+        self.refused(key, 409, headRefName="CC-999-x")
+        self.hand(key, headRefName=f"{key}-x")
+        key2 = self.started()
+        self.hand(key2, pr="JayDalool/SamVisionAI#8", headRefName=f"claude/{key2}")
+        self.assertEqual(self.pl.pins()["jaydalool/samvisionai#8"], key2)
+
+    def test_limit_d_a_pr_for_another_ticket_is_refused(self):
+        key, other = self.started(), self.started()
+        self.ts.link(other, "github", "pr", self.REF.upper().replace("JAYDALOOL/SAMVISIONAI", "JayDalool/samvisionai"),
+                     None, "x", "system:automation")
+        self.refused(key, 409)                               # a link row, other spelling
+        third = self.started()
+        self.refused(third, 409, title=f"{other}: x")        # the poll would link it to `other` by its title
+        fourth = self.started()
+        self.pl.link(other, "JayDalool/SamVisionAI#9", "agent:coordinator")
+        self.refused(fourth, 409, pr="JayDalool/SamVisionAI#9")
+
+    def test_only_the_implementer_and_the_leads_hand_off_with_pr(self):
+        for who in ("agent:reviewer", "agent:user-reviewer", "agent:verifier", "agent:planner"):
+            key = self.started()
+            self.refused(key, 403, actor=who)
+        for n, who in enumerate(("agent:implementer", "agent:coordinator", "jay"), 20):
+            key = self.started()
+            self.hand(key, pr=f"JayDalool/SamVisionAI#{n}", actor=who)
+            self.assertEqual(self.pl.pin_of(key), f"JayDalool/SamVisionAI#{n}")
+
+    def test_no_read_fails_closed(self):
+        self.refused(self.started(), 409, seen=False)
+
+    def test_a_ticket_already_in_review_hands_off_without_pr(self):
+        key = self.started()
+        self.ts.update(key, {"status": "IN_REVIEW"}, "system:automation", trigger="PR #1 is open")
+        self.assertIn("without --pr", self.refused(key, 409))
+
+
 class CliBuild(unittest.TestCase):
     """CC-076: the CLI maps --next-owner onto the existing work route."""
 
@@ -113,6 +232,9 @@ class CliBuild(unittest.TestCase):
         _m, _p, body, _a = pipeline_cli.build(["handoff", "CC-9", "--role", "coordinator", "--next", "Wait",
                                                "--next-owner", "lead"])
         self.assertEqual(body, {"next": "Wait", "owner": "lead"})
+        _m, _p, body, _a = pipeline_cli.build(["handoff", "CC-9", "--role", "implementer", "--done", "x", "--pr",
+                                               "JayDalool/CommandCenter#9", "--head", HEAD])
+        self.assertEqual((body["pr"], body["head"]), ("JayDalool/CommandCenter#9", HEAD))
         with self.assertRaises(SystemExit):
             pipeline_cli.build(["handoff", "CC-9", "--role", "coordinator", "--next", "x", "--next-owner", "nobody"])
 
@@ -123,6 +245,11 @@ class CliBuild(unittest.TestCase):
         self.assertEqual(body, {"done": "fix pushed", "head": head})
         _m, _p, body, _a = pipeline_cli.build(["handoff", "CC-9", "--role", "implementer", "--done", "x"])
         self.assertNotIn("head", body)
+
+    def test_handoff_puts_pr_in_the_body(self):
+        _m, _p, body, _a = pipeline_cli.build(["handoff", "CC-9", "--role", "implementer", "--done", "x",
+                                               "--pr", "JayDalool/CommandCenter#5"])
+        self.assertEqual(body, {"done": "x", "pr": "JayDalool/CommandCenter#5"})
 
     def test_tasks_marks_a_blocked_ticket_that_needs_triage_whatever_work_mode_says(self):
         import contextlib
@@ -630,6 +757,26 @@ class Cli(unittest.TestCase):
         for argv in (["confirm", "SV-056", "--role", "coordinator"], ["review", "SV-056", "--verdict", "APPROVE"]):
             with self.assertRaises(SystemExit):
                 pipeline_cli.build(argv)
+
+    def test_pr_body_lists_each_criterion_with_its_how_met_note(self):
+        # CC-195: the body comes from the ticket's criteria; a criterion with no note is refused, nothing is written.
+        import contextlib
+        import io
+        work = {"key": "CC-9", "criteria": [{"id": "c1", "text": "Body is generated"}, {"id": "c2", "text": "No gate changes"}]}
+        real, pipeline_cli.call = pipeline_cli.call, lambda *a, **kw: (0, work)
+        try:
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                self.assertEqual(pipeline_cli.main(["pr-body", "CC-9", "--met", "c1=new op", "--test", "unit"]), 1)
+                self.assertEqual(out.getvalue(), "")
+                self.assertIn("c2", err.getvalue())
+                self.assertEqual(pipeline_cli.main(["pr-body", "CC-9", "--met", "c1=new op", "--met", "c2=read only",
+                                                    "--test", "unit"]), 0)
+        finally:
+            pipeline_cli.call = real
+        self.assertEqual(out.getvalue(), "## Acceptance criteria (CC-9)\n\n- **c1** Body is generated\n  - How met: new op\n"
+                                         "- **c2** No gate changes\n  - How met: read only\n\n## Tests run\n\n- unit\n")
+        self.assertEqual(pipeline_cli.build(["pr-body", "CC-9"])[:2], ("GET", "/api/tasks/CC-9/work"))
 
     def test_link_pins_a_ticket_to_a_pr_as_the_lead(self):
         m, path, body, actor = pipeline_cli.build(["link", "SV-087", "--pr", "JayDalool/SamVisionAI#249"])

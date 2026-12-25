@@ -1054,7 +1054,7 @@ class Daemon(LeadChat, HqDaemon):
         self.snap = snap
 
     BASE_MERGE_CACHE = 200      # (repo, H0, H1) results kept; commits are immutable, so a result never goes stale
-    BASE_MERGE_WAIT = 120       # seconds for one pair's gh reads (each gh call also has its own 25 s timeout)
+    BASE_MERGE_WAIT = 120       # seconds for one chain's gh reads (CC-211: up to ~23 serial reads) (each gh call also has its own 25 s timeout)
 
     async def _base_merge_facts(self):
         """CC-192: for each open PR whose head differs from the head a ticket's approval or user check is bound to, work
@@ -1080,7 +1080,7 @@ class Daemon(LeadChat, HqDaemon):
                 if key in self._bm_cache:
                     continue
                 try:
-                    fact = await asyncio.wait_for(asyncio.to_thread(basemerge.facts, self.gh_raw_cli, p["repo"], base, c[1], h1),
+                    fact = await asyncio.wait_for(asyncio.to_thread(basemerge.chain, self.gh_raw_cli, p["repo"], base, c[1], h1),
                                                   self.BASE_MERGE_WAIT)
                 except (Exception, asyncio.TimeoutError):  # noqa: BLE001 - any failure is "no carry", cached below
                     fact = basemerge.refused(c[1], h1)
@@ -2098,7 +2098,7 @@ class Daemon(LeadChat, HqDaemon):
         prs = self._ticket_prs(ticket)
         return prs[0] if len(prs) == 1 else None
 
-    def task_work_op(self, key, op, body, actor="jay", developer=False):
+    def task_work_op(self, key, op, body, actor="jay", developer=False, pr_seen=None):
         """One pipeline step. Owner gates (confirm) need Jay with Developer Unlock; the rest any token holder,
         recorded under the actor it states (X-CCD-Actor: agent:<role>)."""
         self._need_tasks()
@@ -2150,7 +2150,7 @@ class Daemon(LeadChat, HqDaemon):
             r = self._wrap(pl.confirm, key, body.get("gate"), actor,
                            "gate" if body.get("gate") == "deploy" else None, urgent=body.get("urgent") is True)
         elif op == "handoff":
-            r = self._wrap(pl.handoff, key, body, actor)
+            r = self._wrap(pl.handoff, key, body, actor, pr_seen=pr_seen)
         elif op == "block":
             explain = body.get("explain") if isinstance(body.get("explain"), dict) else \
                 {k: body.get(k) for k in pl.EXPLAIN if body.get(k)}
@@ -2236,7 +2236,28 @@ class Daemon(LeadChat, HqDaemon):
         return None
 
     async def task_work_op_async(self, key, op, body, actor="jay", developer=False):
-        work = self.task_work_op(key, op, body, actor, developer)
+        pr_seen = None
+        if op == "handoff" and isinstance(body, dict) and body.get("pr") is not None and self.tasks is not None \
+                and self.tasks.exists(key):
+            # CC-194: the one GitHub read a handoff with `pr` makes, after the checks that need no GitHub data. A
+            # failed or timed-out read refuses the pin (503) before anything is written; the developer resends
+            # without --pr. gh runs with its own sign-in in a worker thread, never with ccd's token.
+            if actor == pipeline_mod.SECURITY_ENGINEER:
+                raise ActionError(403, "the security engineer records a sign-off; it cannot pin a PR")
+            project = self.tasks.get(key)["project"]
+            self._not_paused(project, "agent work")
+            canon, num = self._wrap(pipeline_mod.Pipeline.handoff_pr_precheck, actor, body, project)
+            try:
+                pr_seen = await asyncio.to_thread(
+                    self._gh_json, ["gh", "pr", "view", num, "--repo", canon.rpartition("#")[0], "--json",
+                                    "state,headRefOid,headRefName,title,isCrossRepository"])
+            except (OSError, ValueError):
+                # No error text in the reply: this function is under the notify error-text guard (CC-106).
+                raise ActionError(503, f"could not read {canon} from GitHub; nothing was written: "
+                                       f"hand off again, or without --pr")
+            if not isinstance(pr_seen, dict):
+                raise ActionError(503, f"GitHub gave no PR for {canon}; nothing was written")
+        work = self.task_work_op(key, op, body, actor, developer, pr_seen=pr_seen)
         if op == "reply":
             # The agent's answer to Jay's question from Slack goes back to the thread he asked in.
             posted = False
@@ -4978,8 +4999,9 @@ class Daemon(LeadChat, HqDaemon):
                                         ui=bool(pipeline_mod.policy(t).get("ui")))
         if not code:
             # CC-193: the user check counts; a protected-path PR also needs the security sign-off at this head.
-            sg = w.get("securityGate") or {}
-            return sg.get("reason") if sg.get("required") and not sg.get("signed") else None
+            # CC-210: asked at the approved head itself, never at work()'s securityGate, which now follows the newest
+            # head: a pass at a newer head must not release a row that is unsigned at the head Jay approved.
+            return self.pipeline.security_owed(t["id"], t, w["review"].get("head"))
         if not w.get("criteria"):
             way = "the lead has no criteria to pass: it replans the ticket (pipeline_cli replan) and adds one"
         else:

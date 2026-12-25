@@ -57,3 +57,18 @@ export const DIFFERS_IN_HQ: Record<string, string[]> = {
   // Settings › General › Interface has "HQ preview" selected in the preview, "Classic" in Classic.
   settings: ['[role="group"][aria-label="Interface"]'],
 };
+
+/** Screens whose parity check is skipped on purpose, for one ticket's intended pixel change. Each entry names exactly
+ *  one route, one width, one interface and its themes, so nothing else loses its check. Remove the entry after the
+ *  ticket merges: the next base build has the change, so parity compares it with itself again. */
+export interface ParityException { route: string; width: number; ui: "classic" | "hq"; themes: readonly string[]; reason: string }
+
+export const PARITY_EXCEPTIONS: readonly ParityException[] = [
+  // CC-142: the Task Manager table fits at 1280, so its sideways scrollbar is gone on purpose.
+  { route: "tasks", width: 1280, ui: "classic", themes: ["light", "dark"],
+    reason: "CC-142 intended fix, Jay approved 2026-12-23; remove after merge" },
+];
+
+/** The exception covering this screen, or undefined. Exact match on all four, never a prefix. */
+export const parityException = (route: string, width: number, ui: string, theme: string) =>
+  PARITY_EXCEPTIONS.find((e) => e.route === route && e.width === width && e.ui === ui && e.themes.includes(theme));
