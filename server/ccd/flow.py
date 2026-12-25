@@ -140,8 +140,9 @@ def surface_read(pr):
         if SURFACE_TESTS.match(path):
             continue
         # CC-186: a Dockerfile or .dockerignore changes how the image is built, not a screen, so it owes no 1280/375
-        # PNGs unless the ticket says ui=true (pol["ui"] still forces the check in route()).
-        if BUILD_FILES.search(path):
+        # PNGs unless the ticket says ui=true (pol["ui"] still forces the check in route()). A UI path named like a
+        # build file (web/app/src/Dockerfile.tsx, frontend/Dockerfile.js) is still UI and still owes it (security FAIL).
+        if BUILD_FILES.search(path) and not UI_PATHS.search(path):
             continue
         # A .md under web/ is content, not a doc; under docs/ only prose counts, not a script or a page.
         if not UI_PATHS.search(path) and (DOC_FILES.search(path) or (DOC_DIRS.match(path) and DOC_PROSE.search(path))):

@@ -2871,6 +2871,11 @@ class SurfaceRoute(Base):
         self.assertEqual(t["status"], "READY_TO_MERGE")
         self.assertNotIn("userCheck", self.route(k))
 
+    def test_cc186_a_ui_file_named_like_a_dockerfile_still_owes_the_check(self):
+        for path in ("web/app/src/Dockerfile.tsx", "frontend/Dockerfile.js", "web/Dockerfile", "static/x.Dockerfile"):
+            rec = flow.surface_read(self.prf([{"path": path, "changeType": "MODIFIED"}]))
+            self.assertTrue(rec["owed"], path)
+
     def test_cc186_ui_true_still_owes_the_check_on_a_dockerfile_only_pr(self):
         k = self.small_in_review(labels=["ui"])
         files = [{"path": "Dockerfile", "changeType": "MODIFIED"}]
