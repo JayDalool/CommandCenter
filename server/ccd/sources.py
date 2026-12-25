@@ -66,6 +66,7 @@ query($owner: String!, $name: String!, $ref: String!) {
       nodes { number title url updatedAt labels(first: 20) { nodes { name } } }
     }
     pullRequests(states: OPEN, first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage }
       nodes {
         number title url isDraft reviewDecision mergeable mergeStateStatus baseRefName headRefName headRefOid updatedAt
         labels(first: 20) { nodes { name } }
@@ -149,6 +150,8 @@ def reshape(data):
         "closed": [dict(n) for n in repo["closed"]["nodes"]],
         "ci": _main_ci(repo.get("ref")),
         "truncated": bool(repo["issues"]["pageInfo"]["hasNextPage"]),
+        # CC-174: a cut-short open-PR list cannot prove a PR closed. A missing pageInfo (old data, fixtures) counts as cut.
+        "prsTruncated": ((repo["pullRequests"].get("pageInfo") or {}).get("hasNextPage") is not False),
     }
 
 

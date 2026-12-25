@@ -2,6 +2,7 @@
 import copy
 import json
 import unittest
+from unittest import mock
 
 from ccd import model, sources
 
@@ -31,7 +32,7 @@ GRAPHQL = {"data": {"repository": {
 class Reshape(unittest.TestCase):
     def test_graphql_becomes_the_legacy_five_keys(self):
         r = sources.reshape(GRAPHQL)
-        self.assertEqual(set(r) - {"truncated"}, {"issues", "prs", "merged", "closed", "ci"})
+        self.assertEqual(set(r) - {"truncated", "prsTruncated"}, {"issues", "prs", "merged", "closed", "ci"})
         self.assertEqual(r["issues"][0]["labels"], [{"name": "status:ready"}, {"name": "risk:not-agent-eligible"}])
         self.assertEqual(r["prs"][0]["statusCheckRollup"], [{"state": "SUCCESS"}])
         self.assertEqual(r["ci"][0]["conclusion"], "failure")
@@ -43,6 +44,37 @@ class Reshape(unittest.TestCase):
         g = copy.deepcopy(GRAPHQL)
         g["data"]["repository"]["merged"]["nodes"][0]["headRefOid"] = "a" * 40
         self.assertEqual(sources.reshape(g)["merged"][0]["headRefOid"], "a" * 40)
+
+    def graphql_with(self, page_info):
+        g = copy.deepcopy(GRAPHQL)
+        if page_info is None:
+            g["data"]["repository"]["pullRequests"].pop("pageInfo", None)
+        else:
+            g["data"]["repository"]["pullRequests"]["pageInfo"] = page_info
+        return g
+
+    def test_cc174_prs_truncated_is_the_open_pr_page_flag_as_github_sent_it(self):
+        # CC-174: only a complete open-PR list may prove a PR closed, so the flag must be GitHub's own hasNextPage.
+        self.assertIn("pageInfo { hasNextPage }\n      nodes {\n        number title url isDraft", sources.GITHUB_QUERY)
+        for sent, want in ((False, False), (True, True)):
+            with self.subTest(hasNextPage=sent):
+                self.assertIs(sources.reshape(self.graphql_with({"hasNextPage": sent}))["prsTruncated"], want)
+
+    def test_cc174_prs_truncated_is_true_when_the_page_flag_is_missing(self):
+        # A missing or unreadable flag never proves a list complete (old data, fixtures, a changed query).
+        for page_info in (None, {}, {"hasNextPage": None}):
+            with self.subTest(pageInfo=page_info):
+                self.assertIs(sources.reshape(self.graphql_with(page_info))["prsTruncated"], True)
+
+    def test_cc174_the_poll_returns_the_flag_it_read(self):
+        # Through github(), the function the daemon calls, with only the gh call replaced.
+        project = {"key": "samvision", "repo": "o/r", "branch": "main"}
+        for page_info, want in (({"hasNextPage": False}, False), ({"hasNextPage": True}, True), (None, True)):
+            with self.subTest(pageInfo=page_info):
+                out = json.dumps(self.graphql_with(page_info))
+                with mock.patch.object(sources, "FIXTURES", False), \
+                        mock.patch.object(sources, "_run", return_value=(0, out, "")):
+                    self.assertIs(sources.github(project)["prsTruncated"], want)
 
     def test_model_reads_it_exactly_as_before(self):
         c = cfg()
