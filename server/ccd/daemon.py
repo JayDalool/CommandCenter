@@ -1054,7 +1054,7 @@ class Daemon(LeadChat, HqDaemon):
         self.snap = snap
 
     BASE_MERGE_CACHE = 200      # (repo, H0, H1) results kept; commits are immutable, so a result never goes stale
-    BASE_MERGE_WAIT = 120       # seconds for one pair's gh reads (each gh call also has its own 25 s timeout)
+    BASE_MERGE_WAIT = 120       # seconds for one chain's gh reads (CC-211: up to ~23 serial reads) (each gh call also has its own 25 s timeout)
 
     async def _base_merge_facts(self):
         """CC-192: for each open PR whose head differs from the head a ticket's approval or user check is bound to, work
@@ -1080,7 +1080,7 @@ class Daemon(LeadChat, HqDaemon):
                 if key in self._bm_cache:
                     continue
                 try:
-                    fact = await asyncio.wait_for(asyncio.to_thread(basemerge.facts, self.gh_raw_cli, p["repo"], base, c[1], h1),
+                    fact = await asyncio.wait_for(asyncio.to_thread(basemerge.chain, self.gh_raw_cli, p["repo"], base, c[1], h1),
                                                   self.BASE_MERGE_WAIT)
                 except (Exception, asyncio.TimeoutError):  # noqa: BLE001 - any failure is "no carry", cached below
                     fact = basemerge.refused(c[1], h1)
@@ -4978,8 +4978,9 @@ class Daemon(LeadChat, HqDaemon):
                                         ui=bool(pipeline_mod.policy(t).get("ui")))
         if not code:
             # CC-193: the user check counts; a protected-path PR also needs the security sign-off at this head.
-            sg = w.get("securityGate") or {}
-            return sg.get("reason") if sg.get("required") and not sg.get("signed") else None
+            # CC-210: asked at the approved head itself, never at work()'s securityGate, which now follows the newest
+            # head: a pass at a newer head must not release a row that is unsigned at the head Jay approved.
+            return self.pipeline.security_owed(t["id"], t, w["review"].get("head"))
         if not w.get("criteria"):
             way = "the lead has no criteria to pass: it replans the ticket (pipeline_cli replan) and adds one"
         else:

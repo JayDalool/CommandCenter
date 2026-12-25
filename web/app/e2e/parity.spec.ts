@@ -8,7 +8,7 @@
 // What this branch adds on purpose (routes.ts, ADDED) is hidden first, and everything else must match.
 import { test, expect, open, settle, type Theme } from "./fixture";
 import type { Page, TestInfo } from "@playwright/test";
-import { ADDED, DIFFERS_IN_HQ, PARITY, isBare, slug } from "./routes";
+import { ADDED, DIFFERS_IN_HQ, PARITY, isBare, parityException, slug } from "./routes";
 import { env } from "./env";
 
 test.skip(!env.E2E_PARITY, "parity needs a base build: see e2e/README.md");
@@ -97,6 +97,8 @@ for (const theme of ["dark", "light"] as Theme[]) {
     // CC-135: the phone rules must not move a desktop pixel; 1280 is the laptop width Jay's desktop uses.
     for (const route of ["dashboard", "needs", "tasks", "tasks/SV-056"]) {
       test(`#/${route} looks unchanged at 1280`, { tag: "@parity" }, async ({ page }, info) => {
+        const exception = parityException(route, 1280, "classic", theme);
+        test.skip(exception !== undefined, exception?.reason);
         await page.setViewportSize({ width: 1280, height: 800 });
         await open(page, route);
         if (!writing(info)) await hideAdded(page, ADDED[route] ?? []);

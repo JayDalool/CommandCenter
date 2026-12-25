@@ -137,3 +137,72 @@ def facts(run, repo, base_branch, h0, h1):
     return decide(h0, h1, parents, True, d[0], d[1], d[2], d[3],
                   cr=any("\r" in x for x in diffs), files=max(diff_files(x) for x in diffs),
                   binary=any(has_binary(x) for x in diffs))
+
+
+MAX_HOPS = 3                # CC-211: base merges in one carried chain (GYST-328 needed 2, one spare)
+_FIRST_PARENT = "first parent is not the reviewed head"
+
+
+def chain(run, repo, base_branch, h0, hn):
+    """CC-211: facts() for a run of up to MAX_HOPS base merges H0 -> H1 -> ... -> Hn between two polls (a hold on CI
+    never moves the bound head, so the next head is judged against H0: GYST-328). One hop is exactly facts(). A longer
+    chain is carried only when every hop is proven alone by the unchanged decide() on its own (H(i-1), Hi) pair, the
+    walk follows FIRST parents only, and the PR's own diff at Hn equals the one at H0. Any gh error or odd commit in
+    the chain is a refusal, never a carry. Result: facts()' shape plus `via`, the heads between H0 and Hn."""
+    first = facts(run, repo, base_branch, h0, hn)
+    if first["reason"] != _FIRST_PARENT:
+        return first
+
+    def no(why):
+        return {"ok": False, "from": h0, "to": hn, "base": None, "reason": why, "diff": None}
+
+    def api(path, *more):
+        code, out, _err = run(["gh", "api", *more, f"repos/{repo}/{path}"])
+        if code != 0:
+            return None
+        if isinstance(out, bytes):
+            out = out.decode("latin-1")
+        return out if isinstance(out, str) else None
+
+    # Walk first parents from Hn down to H0. A second parent is never followed: a chain that reaches H0 only through
+    # a merged-in branch is not a run of base merges into the reviewed head.
+    hops, cur = [], hn
+    while True:
+        try:
+            raw = api(f"commits/{cur}", "--jq", ".parents|map(.sha)")
+            got = json.loads(raw) if raw is not None else None
+        except ValueError:
+            got = None
+        if got is None:
+            return no("diff unavailable")
+        if not (isinstance(got, list) and len(got) == 2 and all(isinstance(p, str) and _SHA.fullmatch(p) for p in got)):
+            return no("first parent chain does not reach the reviewed head")
+        hops.append(cur)
+        if len(hops) > MAX_HOPS:
+            return no("too many base merges")
+        if got[0] == h0:
+            break
+        cur = got[0]
+    heads = [h0] + hops[::-1]                   # H0, H1, ..., Hn
+    last = None
+    for i in range(1, len(heads)):
+        last = facts(run, repo, base_branch, heads[i - 1], heads[i])
+        if not last["ok"]:
+            return no(f"base merge {i} of {len(hops)}: {last['reason']}")
+    bn = last["base"]
+    diffs = []
+    for head in (h0, hn):
+        text = api(f"compare/{bn}...{head}", "-H", "Accept: application/vnd.github.diff")
+        diffs.append(text if text is not None and len(text) <= MAX_DIFF else None)
+    if None in diffs:
+        return no("diff unavailable")
+    if max(diff_files(x) for x in diffs) >= MAX_FILES:
+        return no("diff too large")
+    if any(has_binary(x) for x in diffs):
+        return no("binary file in the diff")
+    if any("\r" in x for x in diffs):
+        return no("carriage return in the diff")
+    if diff_digest(diffs[0]) != diff_digest(diffs[1]):
+        return no("PR diff changed")
+    return {"ok": True, "from": h0, "to": hn, "base": bn, "reason": "base_merge_same_diff",
+            "diff": diff_digest(diffs[1]), "via": heads[1:-1]}

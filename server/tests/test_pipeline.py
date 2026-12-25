@@ -631,6 +631,26 @@ class Cli(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 pipeline_cli.build(argv)
 
+    def test_pr_body_lists_each_criterion_with_its_how_met_note(self):
+        # CC-195: the body comes from the ticket's criteria; a criterion with no note is refused, nothing is written.
+        import contextlib
+        import io
+        work = {"key": "CC-9", "criteria": [{"id": "c1", "text": "Body is generated"}, {"id": "c2", "text": "No gate changes"}]}
+        real, pipeline_cli.call = pipeline_cli.call, lambda *a, **kw: (0, work)
+        try:
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                self.assertEqual(pipeline_cli.main(["pr-body", "CC-9", "--met", "c1=new op", "--test", "unit"]), 1)
+                self.assertEqual(out.getvalue(), "")
+                self.assertIn("c2", err.getvalue())
+                self.assertEqual(pipeline_cli.main(["pr-body", "CC-9", "--met", "c1=new op", "--met", "c2=read only",
+                                                    "--test", "unit"]), 0)
+        finally:
+            pipeline_cli.call = real
+        self.assertEqual(out.getvalue(), "## Acceptance criteria (CC-9)\n\n- **c1** Body is generated\n  - How met: new op\n"
+                                         "- **c2** No gate changes\n  - How met: read only\n\n## Tests run\n\n- unit\n")
+        self.assertEqual(pipeline_cli.build(["pr-body", "CC-9"])[:2], ("GET", "/api/tasks/CC-9/work"))
+
     def test_link_pins_a_ticket_to_a_pr_as_the_lead(self):
         m, path, body, actor = pipeline_cli.build(["link", "SV-087", "--pr", "JayDalool/SamVisionAI#249"])
         self.assertEqual((m, path, body, actor), ("POST", "/api/tasks/SV-087/work/link",
