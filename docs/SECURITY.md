@@ -128,7 +128,9 @@ Allowed: answer a blocked agent, focus an agent, acknowledge an alert, dispatch
 a task to an idle coordinator under the dispatch skill's rules. Every action is
 audited before it runs. herdr methods outside an explicit allowlist
 (`herdr.ALLOWED_METHODS`) are refused before they reach the socket — ccd cannot
-close, split, start or move anything even by mistake.
+close, split, start or move anything even by mistake. Since CC-070 every ccd write into a pane (`agent.prompt`,
+`pane.send_text`, `pane.send_keys`) takes that pane's lock, so the optional lead auto reset ("Lead auto reset" below)
+is never interleaved with another keystroke.
 
 **Second GitHub write: Update from main (CC-204), Jay's press only.** `POST /api/jay/update-branch` (Jay with
 Developer Unlock; no agent, poll, Slack reply or timer reaches it) runs one `gh api -X PUT repos/R/pulls/N/update-branch
@@ -605,15 +607,49 @@ granted, no agent started, no proposed policy enforced. `ccd/onboarding.py` and 
 
 ## Lead reset alerts (CC-077; off by default)
 
-`lead_reset_alerts` (config, read at start). ccd saves that a project lead's `/clear` is due and tells Jay; it types
-and sends **nothing** into a pane, adds no herdr method (`ALLOWED_METHODS` unchanged) and no route. The only pane
-access is `agent.read` of the lead's last 40 lines, answered with one yes or no (empty input line). To measure the
+`lead_reset_alerts` (config, read at start). ccd saves that a project lead's `/clear` is due and tells Jay; with
+`lead_auto_reset` off (the default) it types and sends **nothing** into a pane, adds no herdr method
+(`ALLOWED_METHODS` unchanged) and no route. The only pane access is `agent.read` of the lead's last 40 lines, answered
+with one yes or no (empty input line). With `lead_auto_reset` on, see "Lead auto reset" below. To measure the
 lead's context ccd reads the tail (last 256 KiB) of `~/.claude/projects/<folder>/<session id>.jsonl` for **integers**
 (token counts) and stats that file and `<session id>/subagents/*.jsonl` for modification times. The session id must
 be a UUID; every folder on the way and the file are opened with `O_NOFOLLOW`, so a symlink is refused (a symlinked
 subagents folder counts as "running", never followed). No transcript or pane text is logged, stored, saved in an
 event, served by the API, sent to Slack or typed into a pane. Saved records: ticket events `lead.reset_due`,
 `_blocked`, `_superseded`, `_cleared` (guard names, session id, token count) and `ccd.db` kv `leadreset:*`.
+
+## Lead auto reset (CC-070; off by default)
+
+`lead_auto_reset` (config, read at start, only JSON `true` counts) acts only together with `lead_reset_alerts`; either
+off leaves CC-077 alert-only. This is the one place ccd types into a lead's pane on its own, so the rule changes from
+"ccd types nothing" to this, and only this:
+
+- **What is sent.** Fixed texts through the existing `pane.send_text` and `pane.send_keys` (already allowed;
+  `ALLOWED_METHODS` unchanged): `/clear` without Enter, Backspace, Enter, and one constant opener built from the
+  registry name. No ticket, screen or transcript text is typed, logged, stored, saved in an event, served by the API,
+  sent to Slack or put in Needs Jay text. Events are daemon `lead.reset` events with `data.kind` `sent`,
+  `backspaced`, `aborted` or `unconfirmed`; each keystroke call is one broker `pane.input` row.
+- **Enter only on proof.** After typing, ccd reads the box back (`agent.read` with `strip_ansi: false`, the only
+  change to that call) and presses Enter only when the box holds exactly `/clear`, the cursor is after it and the
+  slash menu highlights `/clear`. A draft, a multi-line draft, a cursor inside the text or an unreadable screen means
+  no Enter. Backspace removes six characters only when the box is exactly `/clear`; Jay's characters are never
+  deleted, and a leftover he owns raises one Needs Jay item.
+- **Once.** At most one `/clear` per lead session id: the marker `leadreset:sent:<project>` is written before the
+  keystroke, so a restart, a retry or a second tick cannot send another. No automatic retry after a keystroke.
+- **Guards, re-run under the locks.** On a fresh resync, with `LeadReset.lock` and then the lead's pane lock held, ccd
+  re-runs CC-077's guards (lead idle and quiet, empty input, no Messages waiting, no seat running, no recent
+  transcript) and checks the session and pane against the due record. Pause, night shift, the flags, Messages and the
+  session are checked again before `/clear`, before each Enter and before the opener.
+- **One lock per pane.** All ten ccd pane senders (night shift, work mode, End night, answers, prompts, task room,
+  key presses, coordinator messages, dispatch, Messages nudges) take it. While a reset holds a pane, Jay's presses get
+  409 "lead reset in progress" before any audit event or broker row; automatic senders skip that tick uncounted.
+- **Bounded.** The reset ends within 60 seconds, cleanup included; a hung herdr call cannot hold the pane.
+
+*Known gaps.* (1) ccd does not check what runs under the lead (a background Codex or Claude process that writes no
+transcript): Jay's choice, 2026-12-20. (2) Senders outside ccd (herdr agent prompts from other sessions, peer
+messages, Jay's own herdr client, browser attach, `--rc`) do not take ccd's lock. (3) A key typed between the read-back
+and Enter is submitted with `/clear`; a key typed between the read-back and Backspace is deleted with it. (4) A
+Claude Code screen change, a lost label or a narrow pane fails closed: no Enter, and a Needs Jay item.
 
 ## Messages (Jay's answers C1-C8, 2026-11-12)
 
