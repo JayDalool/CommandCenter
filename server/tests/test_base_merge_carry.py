@@ -274,7 +274,9 @@ class DaemonBase(unittest.IsolatedAsyncioTestCase):
         t, _ = self.tickets.create("commandcenter", "Add tests")
         k = t["key"]
         ref = f"{registry.github_of('commandcenter')}#7"
-        self.pl.plan(k, PLAN, "agent:planner")
+        from .helpers import legacy_plan
+        with legacy_plan():     # CC-191: an unsized ticket's plan is refused without the legacy hook
+            self.pl.plan(k, PLAN, "agent:planner")
         if self.pl.work(k)["gate"] == "plan":
             self.pl.confirm(k, "plan", "jay")
         from .helpers import legacy_start

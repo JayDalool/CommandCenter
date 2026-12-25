@@ -1617,23 +1617,27 @@ class Pipeline:
             f = self._flow(tid)
             if f["size"] in flow_mod.SIZES:
                 return self._flow_plan(tid, t, w, f, at, plan, pol, model, session)
-            # A new plan needs a new approval: Jay approved the plan he saw, not this one. And a ticket
-            # whose plan ever needed Jay keeps needing him ("owner:plan" is sticky), whatever its labels say now.
-            sticky = "owner:plan" in w["confirmed"] or w["gate"] == "plan"
-            confirmed = [g for g in w["confirmed"] if g != "plan"]
-            work = {"plan": plan, "roles": self._role(w, "planner", model, session, at), "confirmed": confirmed}
-            events = [("pipeline.plan", "plan recorded", {"owner": pol["plan"] == "owner"})]
-            # Only Jay closes an open plan gate: a policy that has since become "auto" never does.
-            if pol["plan"] == "owner" or sticky:
-                reason = ", ".join(pol["planReasons"]) or "this ticket's plan needed Jay before"
-                work.update(plan_state="proposed", gate="plan", gate_reason=reason,
-                            confirmed=sorted(set(confirmed) | {"owner:plan"}))
-                events.append(("pipeline.gate_opened", "plan gate: " + reason, {"gate": "plan"}))
-                return ({"status": "RESEARCHING"} if t["status"] != "RESEARCHING" else {}), work, events
-            work.update(plan_state="accepted", gate=None, gate_reason=None)
-            events.append(("pipeline.plan_accepted", "plan accepted (no owner gate)", {}))
-            return ({"status": "READY_TO_IMPLEMENT"} if t["status"] != "READY_TO_IMPLEMENT" else {}), work, events
+            return self._unsized_plan(t, w, pol, plan, model, session, at)
         return self._tx(key, actor, fn)
+
+    def _unsized_plan(self, t, w, pol, plan, model, session, at):
+        """plan on a ticket nobody sized: the plan is recorded as proposed and the lead is asked for a size.
+
+        CC-191 (CC-179 c3, option a; GYST-117 started unsized with no technical review): an unsized plan used to be
+        accepted at once (or opened Jay's gate), so a ticket reached Ready to Implement with no size and no review,
+        and start then refused it. Now no plan is accepted until the ticket is sized and technically reviewed. No
+        gate opens here even under the owner policy: sizing makes the ticket risky (define) and plan_review opens
+        Jay's gate. A plan gate left open by the old rule is cleared (the plan goes through review once sized, as
+        _flow_plan does); "owner:plan" stays sticky. Fixtures that need the old rule use tests.helpers.legacy_plan."""
+        work = {"plan": plan, "roles": self._role(w, "planner", model, session, at),
+                "confirmed": [g for g in w["confirmed"] if g != "plan"], "plan_state": "proposed"}
+        if w["gate"] == "plan":
+            work.update(gate=None, gate_reason=None)
+        step = "intake" if t["status"] in ("INBOX", "PROPOSED") else "criteria --size"
+        events = [("pipeline.plan", "plan recorded; size needed", {"owner": False, "sizeNeeded": True}),
+                  ("pipeline.size_needed", f"the lead sizes it: {step}", {"step": step})]
+        # Only a ticket already accepted by the old rule moves (back to RESEARCHING); earlier ones stay where intake is.
+        return ({"status": "RESEARCHING"} if t["status"] == "READY_TO_IMPLEMENT" else {}), work, events
 
     def _flow_plan(self, tid, t, w, f, at, plan, pol, model, session):
         """plan on a sized ticket: the plan goes to the technical reviewer; nobody accepts it by recording it."""
@@ -3708,7 +3712,10 @@ class Pipeline:
                     if t["status"] in RAISE_STATUSES and t["status"] != "RESEARCHING" and w["gate"] != "plan" \
                             and flow_mod.effective_size(old, pol) != "risky" \
                             and flow_mod.effective_size(new, pol) == "risky":
-                        reason = "size raised to risky after technical review: Jay approves the plan"
+                        # CC-191 c4: a legacy ticket (plan accepted unsized) has no review; the reason must not claim one.
+                        reviewed = (f["planReview"] or {}).get("verdict") == "APPROVE"
+                        reason = ("size raised to risky after technical review: Jay approves the plan" if reviewed else
+                                  "size raised to risky with no technical review on record: Jay approves the plan")
                         # planReview and plan_state stay: the review still counts and the ticket keeps its stage.
                         # "owner:plan" is sticky, like plan() and plan_review write it.
                         gate_work = {"gate": "plan", "gate_reason": reason,

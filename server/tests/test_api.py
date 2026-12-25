@@ -22,7 +22,7 @@ from ccd.tasks import TaskStore
 
 from . import ZAYLOLABS_ROOT
 from .fake_herdr import FakeHerdr
-from .helpers import PROJECTS, WORKTREES, FakeGitHub, cfg, fake_git, fake_host, new_db, wait_sync
+from .helpers import PROJECTS, WORKTREES, FakeGitHub, cfg, fake_git, fake_host, legacy_plan, new_db, wait_sync
 
 PORT = 7777
 TOKEN = "t" * 43
@@ -405,8 +405,9 @@ class Reads(NoLiveData, ApiBase):
     def test_health_gates_are_two_integers_and_nothing_else(self):
         self.assertEqual(self.client.get("/api/health", headers=HOST).json()["gates"], {"open": 0, "last": 0})
         k = self.tickets.create("gyst", "Risky change", labels=["migration"])[0]["key"]
-        self.daemon.pipeline.plan(k, {"summary": "s", "requirements": ["r"], "approach": "a", "affected": ["x"],
-                                      "risk": "high", "tests": ["t"], "questions": []}, "agent:planner")
+        with legacy_plan():     # CC-191: an unsized plan opens no gate now; this counts a gate the old rule opened
+            self.daemon.pipeline.plan(k, {"summary": "s", "requirements": ["r"], "approach": "a", "affected": ["x"],
+                                          "risk": "high", "tests": ["t"], "questions": []}, "agent:planner")
         raw = self.client.get("/api/health", headers=HOST)        # no token: it is open
         g = raw.json()["gates"]
         self.assertEqual(sorted(g), ["last", "open"])

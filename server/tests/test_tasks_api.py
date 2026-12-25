@@ -8,7 +8,7 @@ from unittest import mock
 
 from ccd import autodeploy, notify, pipeline, registry
 
-from .helpers import legacy_start, make_proof, seen_marks, wait_sync, pr
+from .helpers import legacy_plan, legacy_start, make_proof, seen_marks, wait_sync, pr
 from .test_api import AUTH, HOST, JSON, PORT, TOKEN, ApiBase
 
 
@@ -367,6 +367,10 @@ class ServerData(ApiBase):
 class DevelopmentView(ApiBase):
     """Ticket → branch → commits → PR → CI → review → merge → verify, on evidence only."""
 
+    def setUp(self):
+        self.enterContext(legacy_plan())    # CC-191: these tickets are planned unsized and need the plan accepted
+        super().setUp()
+
     def poll(self):
         self.daemon._auto_seen.clear()
         self.client.portal.call(self.daemon.poll_github_once)
@@ -515,6 +519,10 @@ class PipelineApi(Automation):
     owner gates only with Developer Unlock, gates in the one Needs Jay queue."""
     DEV = "d" * 43
     key = "SV-056"
+
+    def setUp(self):
+        self.enterContext(legacy_plan())    # CC-191: these tickets are planned unsized and need the plan accepted
+        super().setUp()
 
     def equip(self, daemon):
         from ccd import security
@@ -2335,11 +2343,12 @@ class HandoffPrRead(__import__("unittest").IsolatedAsyncioTestCase):
         t, _ = self.tickets.create("commandcenter", "Pin it")
         self.key = t["key"]
         self.ref = f"{registry.github_of('commandcenter')}#7"
-        pl.plan(self.key, {"summary": "s", "requirements": [], "approach": "a", "affected": [], "risk": "low",
-                           "tests": ["t"], "questions": []}, "agent:planner")
+        from .helpers import legacy_plan, legacy_start
+        with legacy_plan():    # CC-191: the ticket is planned unsized and needs the plan accepted to start
+            pl.plan(self.key, {"summary": "s", "requirements": [], "approach": "a", "affected": [], "risk": "low",
+                               "tests": ["t"], "questions": []}, "agent:planner")
         if pl.work(self.key)["gate"] == "plan":
             pl.confirm(self.key, "plan", "jay")
-        from .helpers import legacy_start
         with legacy_start():
             pl.start(self.key, f"{self.key}-x", f"/srv/server/worktrees/x/{self.key}", "agent:coordinator")
 
