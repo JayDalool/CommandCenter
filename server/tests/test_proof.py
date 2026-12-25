@@ -424,6 +424,20 @@ class Copy(unittest.TestCase):
         with self.assertRaises(ValueError):
             evidence.copy_in(self.root, SV, "SV-9", HEAD[:7], None, self.src / "a.txt")
 
+    def test_cc223_a_head_with_a_trailing_newline_is_refused_everywhere(self):
+        # $ matched before a final newline, so copy_in made a "<sha>\n" folder and open_proofs took the head.
+        (self.src / "a.txt").write_bytes(b"made up output\n")
+        with self.assertRaises(ValueError):
+            evidence.copy_in(self.root, SV, "SV-9", HEAD + "\n", None, self.src / "a.txt")
+        self.assertEqual(list(Path(self.root).iterdir()), [])
+        with self.assertRaises(evidence.TaskError):
+            evidence.open_proofs(self.root, SV, "SV-9", HEAD + "\n", [(None, "out.txt")])
+        root = tempfile.mkdtemp(prefix="ev-")
+        with mock.patch.object(pipeline_cli, "_evidence_root", lambda: root), self.assertRaises(SystemExit):
+            pipeline_cli.build(["user-check", "GYST-9", "pass", "--head", HEAD + "\n", "--session", "u", "--note",
+                                "ok", "--proof", "x.txt"])
+        self.assertEqual(self.copy("out.txt", b"made up output\n"), "out.txt")      # a plain head still copies
+
     def test_a_key_or_project_that_walks_out_of_the_root_is_refused(self):
         (self.src / "a.txt").write_bytes(b"made up output\n")
         for project, key in ((SV, "../x"), (SV, "SV-9/.."), (SV, "sv-9"), (SV, ""), ("..", "SV-9"), ("a/b", "SV-9"),

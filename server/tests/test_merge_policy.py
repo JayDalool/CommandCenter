@@ -240,6 +240,13 @@ class Decide(unittest.TestCase):
         self.assertFalse(decide(w=rv(pr="JayDalool/CommandCenter#8")).ok)
         self.assertFalse(decide(w=rv(pr="Other/Repo#7")).ok)
 
+    def test_cc223_a_review_head_with_a_trailing_newline_is_held_at_the_head_equality(self):
+        # merge_policy.py is a rail and its SHA_RE.match still lets "<sha>\n" through the shape check; the equality
+        # with the PR head is what holds it. Not edited here (D-007).
+        d = decide(w=work(review=dict(work()["review"], head=HEAD + "\n")))
+        self.assertFalse(d.ok)
+        self.assertTrue(any("is not the reviewed head" in r for r in d.reasons), d.reasons)
+
     def test_exactly_one_open_linked_pr(self):
         self.assertFalse(decide(open_prs=()).ok)
         self.assertFalse(decide(open_prs=(REF, "JayDalool/CommandCenter#9")).ok)

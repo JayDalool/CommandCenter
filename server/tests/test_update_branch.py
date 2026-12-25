@@ -238,6 +238,7 @@ class Press(DaemonBase):
         await self.refused(400, "key", key="SV-1")
         await self.refused(400, "head", head="abc")
         await self.refused(400, "head", head=HEAD.upper())
+        await self.refused(400, "head", head=HEAD + "\n")     # CC-223: $ matches before a final newline
 
     async def test_an_unknown_ticket_is_404(self):
         self.behind_poll()

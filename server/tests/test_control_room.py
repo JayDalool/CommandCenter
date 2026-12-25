@@ -1558,6 +1558,7 @@ class ControlRoomApi(PipelineApi):
         for bad in ({"project": "samvision"}, {"project": "samvision", "items": []},
                     {"project": "samvision", "items": [{"key": k}]},                          # no head
                     {"project": "samvision", "items": [{"key": k, "head": "d1"}]},            # not a full sha
+                    {"project": "samvision", "items": [{"key": k, "head": "a2" * 20 + "\n"}]},   # CC-223: trailing newline
                     {"project": "samvision", "keys": [k]}):                                    # the old shape
             r = self.client.post("/api/jay/merge", content=json.dumps(bad), headers=dev)
             self.assertEqual(r.status_code, 400, bad)
