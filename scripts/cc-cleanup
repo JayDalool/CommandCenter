@@ -1,0 +1,11 @@
+#!/usr/bin/env python3
+"""cc-cleanup: the CTO's read-only disk report and dry run (CC-101, D-058). See server/ccd/cleanup.py."""
+import os
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "server"))
+
+from ccd import cleanup  # noqa: E402
+
+sys.exit(cleanup.main())

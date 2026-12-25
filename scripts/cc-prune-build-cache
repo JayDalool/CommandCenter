@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """Weekly prune of Docker's unused build cache (CC-096). Runs `docker builder prune -f` and nothing else.
 
-Why so narrow: this is the server's first scheduled delete, outside D-058's cc-cleanup tool until CC-089 lands and
+Why so narrow: this is the server's first scheduled delete, outside D-058's cc-cleanup tool until CC-101 lands and
 replaces it. The argv is a fixed constant, the script takes no arguments, and it logs one line without docker's output.
 -I in the shebang and the cron line keeps scripts/ off sys.path and user-site code out (CC-096 security plan review).
 """

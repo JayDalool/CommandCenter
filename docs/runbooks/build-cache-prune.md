@@ -5,7 +5,7 @@
 arguments and never prints docker's own output. It deletes only Docker's unused build cache, which rebuilds itself:
 the next build of any app is slower. Images, volumes, containers and `/srv/server/backups` are outside it.
 
-CC-089's `cc-cleanup` replaces this script and cron line when it lands (D-058); that ticket swaps the line and
+CC-101's `cc-cleanup` replaces this script and cron line when it lands (D-058); that ticket swaps the line and
 deletes the script, so only one delete path remains.
 
 ## The cron line
@@ -29,6 +29,6 @@ Then `crontab -e`, paste the line above, and save. `crontab -l` must show it byt
 
 ## Pause, remove, check
 
-- Pause (also pauses CC-089's cleanup): `touch ~/command-center/state/cleanup.stop`. Delete the file to resume.
+- Pause (also pauses CC-101's cleanup): `touch ~/command-center/state/cleanup.stop`. Delete the file to resume.
 - Remove: delete the line with `crontab -e`.
 - Log: `~/command-center/state/build-cache-prune.log`. After the first Sunday it should read `freed <size>`, not `unknown`.
