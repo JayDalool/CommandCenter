@@ -199,18 +199,30 @@ def _seed_control_room(ts):
     def mk(project, number, title, description="", **f):
         t, _ = ts.create(project, title, "jay", number=number, description=description, **f)
         return t["key"]
+
+    def sized(k, size, plan=None):
+        # CC-196: start refuses an unsized ticket (CC-138), so each ticket that starts is sized at intake first.
+        # Standard keeps the plan the preview shows, through the technical review the route owes. Small has no plan
+        # and no user check owed, which the tickets the seed approves in code review need (a user check needs proof
+        # files this fixture does not have).
+        if not (ts.get(k).get("description") or "").strip():
+            ts.update(k, {"description": "Preview fixture ticket."}, "jay")
+        pl.intake(k, size, ["Preview fixture criterion"], "agent:coordinator", priority="MEDIUM")
+        if plan:
+            pl.plan(k, plan, "agent:planner", model="opus", session="plan-0")
+            pl.plan_review(k, "APPROVE", "agent:tech-reviewer", "Fixture plan approved", session="tech-0")
     k = mk("samvision", 71, "Valuation Layout Improvements", "## Why\nImprove the valuation layout for a better user "
            "experience and clarity.\n\n## Acceptance criteria\n- [ ] Layout works on all screen sizes\n- [ ] No breaking changes\n"
            "- [ ] Passes UI/UX review\n- [ ] Tests pass (frontend + integration)", priority="HIGH", type="FEATURE")
-    pl.plan(k, {"summary": "Rework the valuation layout", "requirements": ["Analyze current layout issues",
+    sized(k, "standard", {"summary": "Rework the valuation layout", "requirements": ["Analyze current layout issues",
             "Design improved layout options", "Implement selected approach", "Test across device sizes",
-            "Get user feedback and iterate"], "approach": "Two layout options, Jay picks one."}, "agent:planner", model="opus")
+            "Get user feedback and iterate"], "approach": "Two layout options, Jay picks one."})
     pl.start(k, f"{k}-valuation-layout", f"/srv/server/worktrees/samvisionai/{k}", "agent:coordinator", model="sonnet", session="sv-071")
     pl.ask(k, [{"text": "Which layout option do you prefer?", "options": ["Option A — side-by-side comps", "Option B — stacked cards"]},
                {"text": "Should we keep the current color scheme?", "kind": "yesno"},
                "Any specific user groups to prioritize?"], "agent:coordinator")
     k = mk("samvision", 74, "Comparable photos carousel", type="FEATURE")
-    pl.plan(k, {"summary": "Carousel for comp photos"}, "agent:planner", model="opus")
+    sized(k, "standard", {"summary": "Carousel for comp photos"})
     pl.start(k, f"{k}-carousel", f"/srv/server/worktrees/samvisionai/{k}", "agent:coordinator", model="sonnet")
     ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="PR #118 is open")
     pl.review(k, "REQUEST_CHANGES", head, "agent:reviewer", findings=[{"summary": "Swipe does not work on iOS Safari"}], model="opus",
@@ -218,7 +230,7 @@ def _seed_control_room(ts):
     pl.rework(k, "swipe on iOS Safari", "agent:coordinator")
     ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="PR #118 updated")
     k = mk("samvision", 79, "Mortgage calculator rounding", type="BUG")
-    pl.plan(k, {"summary": "Round at the end, not per step"}, "agent:planner", model="opus")
+    sized(k, "standard", {"summary": "Round at the end, not per step"})
     pl.start(k, f"{k}-rounding", f"/srv/server/worktrees/samvisionai/{k}", "agent:coordinator", model="sonnet")
     pl.block(k, "mobile UI test failed", "agent:verifier", {
         "what": "The feature passed code review, but the final mobile UI test found that the action buttons overlap on narrow screens.",
@@ -226,20 +238,21 @@ def _seed_control_room(ts):
         "action": "Fix the mobile layout and rerun UI verification.", "impact": "Small. The current implementation can remain.",
         "technical": "playwright tests/ui/calculator.spec.ts:42 — expected #actions not to overlap #summary at 375px"})
     k = mk("commandcenter", 31, "Control room dashboard", type="FEATURE")
-    pl.plan(k, {"summary": "Manager panels per project"}, "agent:planner", model="opus")
+    sized(k, "small")
     pl.start(k, f"{k}-dashboard", f"/srv/server/worktrees/cc/{k}", "agent:coordinator", model="sonnet")
     ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="PR #21 is open")
     pl.review(k, "APPROVE", head, "agent:reviewer", session="review-1", model="opus",
-              pr={"ref": "JayDalool/CommandCenter#21", "head": head, "ciGreen": True, "draft": False})
+              pr={"ref": "JayDalool/CommandCenter#21", "head": head, "ciGreen": True, "draft": False,
+                    "files": ["docs/fixture.md"], "filesComplete": True})   # CC-196: a docs-only PR owes no user check
     ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="PR #21 merged")
     pl.merged(k, "JayDalool/CommandCenter#21", "6" * 40)
     pl.deploy_request(k, "live", "The new Dashboard and Workspace for Command Center", "Fresh review approved 5555555; "
                       "UI tests 14/14; verifier pass on the preview", "agent:coordinator")
     k = mk("gyst", 24, "Galaxy UI assets", type="DESIGN", labels=["ui"])
-    pl.plan(k, {"summary": "Icon concepts for the galaxy view"}, "agent:planner", model="opus")
+    sized(k, "small")
     pl.start(k, f"{k}-assets", f"/srv/server/worktrees/gyst/{k}", "agent:coordinator", model="sonnet")
     ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="PR #33 is open")
-    pl.review(k, "APPROVE", head, "agent:reviewer", session="review-1", pr={"ref": "JayDalool/gyst-lifeops#33", "head": head, "ciGreen": True, "draft": False})
+    # CC-196: stops In Review, before the user check a DESIGN ticket owes: no proof or user check is faked here.
     k = mk("mfe", 18, "Receipt totals by category", type="FEATURE")
     pl.plan(k, {"summary": "Totals per category"}, "agent:planner", model="opus")
     k = mk("samvision", 52, "Old valuation PDF export")             # the task check: proposed as stale
