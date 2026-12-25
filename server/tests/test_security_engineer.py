@@ -4,13 +4,14 @@ import asyncio
 import json
 import os
 import tempfile
+import time
 import unittest
 from unittest import mock
 
 from ccd import pipeline_cli
 from ccd.config import task_projects
 from ccd.daemon import ActionError, Daemon
-from ccd.pipeline import SIGNOFF_OPS, SECURITY_ENGINEER
+from ccd.pipeline import APPROVED_SIGNOFF_PHRASES, SIGNOFF_OPS, SECURITY_ENGINEER
 from ccd.store import Store
 from ccd.tasks import TaskError, TaskStore
 
@@ -131,6 +132,236 @@ class SignOff(Base):
         self.assertEqual(set(json.loads(ev)), {"kind", "stage"})
         self.pl.ask(k, ["Which?"], "agent:coordinator")
         self.assertEqual(self.pl.work(k)["securitySignoffs"], [])
+
+
+class ApprovedProse(Base):
+    """CC-208: the four approved phrases pass in a sign-off note; every secret-shaped value is still refused."""
+    # One list only: the code's own tuple, so this file cannot drift from it (CC-208 review, finding 1).
+    PHRASES = APPROVED_SIGNOFF_PHRASES
+
+    MSG = "the note has text the secret filter would hide: reword it"
+    KEYWORDS = ("token", "password", "passwd", "secret", "api_key", "api-key", "apikey", "authorization")
+    SEPS = (" ", ": ", "\n")
+
+    def rows(self):
+        tid = self.ts._id_of(self.k)
+        q = lambda t: self.ts.db.execute(f"SELECT COUNT(*) FROM {t} WHERE ticket_id=?", (tid,)).fetchone()[0]
+        ev = self.ts.db.execute("SELECT COUNT(*) FROM ticket_events WHERE ticket_id=? AND kind='pipeline.evidence'",
+                                (tid,)).fetchone()[0]
+        return q("ticket_evidence"), q("ticket_events"), ev
+
+    def setUp(self):
+        super().setUp()
+        self.k = self.approved()
+        self.pl.start(self.k, f"{self.k}-x", "/srv/server/worktrees/sv/" + self.k, "agent:coordinator")
+        self.pl.role(self.k, "security-engineer", SEC, session="sec-1")
+
+    def ok(self, note):
+        return self.pl.evidence(self.k, "note", "security-signoff", note, SEC)
+
+    def no(self, note):
+        # CC-208 review cycle 2: a 400 alone could be any other refusal; pin the filter's message and that nothing
+        # was written (no evidence row, no event, no pipeline.evidence event).
+        before = self.rows()
+        msg = self.refused(400, self.pl.evidence, self.k, "note", "security-signoff", note, SEC)
+        self.assertEqual(msg, self.MSG, repr(note[:60]))
+        self.assertEqual(self.rows(), before, repr(note[:60]))
+
+    def no_session(self, session):
+        before = self.rows()
+        msg = self.refused(400, self.pl.evidence, self.k, "note", "s", "pass: ok", SEC, session=session)
+        self.assertEqual(msg, "the session has text the secret filter would hide: reword it", repr(session[:60]))
+        self.assertEqual(self.rows(), before)
+
+    def test_a_phrases_pass_at_the_end_and_before_a_sentence_break(self):
+        for p in self.PHRASES:
+            self.ok(f"pass: {p}")
+            self.ok(f"pass: {p}.")
+            self.ok(f"pass: {p}. Nothing else")
+            self.ok(f"pass: {p}; no findings")
+            self.ok(p)
+
+    def test_b_after_a_sentence_break_the_rest_is_checked_on_its_own(self):
+        # The one behaviour change: main refused the keyword plus a long word; the break now ends it.
+        self.ok("token handling was reviewed. Nothing else")
+        self.no("token handling was reviewed. password " + "x9" * 6)
+
+    def test_c_a_phrase_followed_by_a_newline_tab_or_crlf_then_a_value_is_refused(self):
+        value = "ghp_" + "a1" * 12
+        for sep in ("\n", "\t", "\r\n"):
+            self.no(f"token handling was reviewed.{sep}{value}")
+            self.no(f"token handling was reviewed{sep}{value}")
+            self.no(f"Authorization header was reviewed;{sep}token {value}")
+
+    def test_c2_the_end_rule_is_a_literal_space_not_any_whitespace(self):
+        # Why: if the end rule were \s, a phrase plus ". " style break across a newline, tab or CR LF would be swapped
+        # for "reviewed" and the next text ("Next.") would carry past the filter. "Next." is not a secret; the note is
+        # refused only because the phrase no longer counts, which is what the literal space guarantees.
+        for p in self.PHRASES:
+            for end in (".", ";"):
+                for sep in ("\n", "\t", "\r\n"):
+                    with self.subTest(p=p, end=end, sep=repr(sep)):
+                        self.no(f"{p}{end}{sep}Next.")
+
+    def test_c3_a_phrase_with_its_own_whitespace_changed_is_refused(self):
+        for p in self.PHRASES:
+            for ws in ("  ", "\t", "\n"):
+                with self.subTest(p=p, ws=repr(ws)):
+                    self.no(p.replace(" ", ws))
+                    self.no("pass: " + p.replace(" ", ws) + ".")
+            with self.subTest(p=p, case="upper"):
+                self.no(p.upper())
+
+    def test_d_mains_refusals_are_unchanged(self):
+        for note in ("token: " + "ab12" * 3, "secret = " + "ab12" * 3, "password " + "ab12" * 3,
+                     "api_key=" + "ab12" * 3, "Authorization: Bearer " + "ab12" * 3,
+                     "ghp_" + "a1" * 12, "sk-ant-" + "a1" * 12, "sk-" + "a1" * 12,
+                     "postgres://user:" + "pw" * 4 + "@host/db"):
+            self.no(note)
+            self.no(f"pass: {note}")
+
+    def test_e_a_phrase_followed_by_a_real_value_is_refused(self):
+        for p in self.PHRASES:
+            self.no(f"{p}: token " + "ab12" * 3)
+            self.no(f"{p}. token " + "ab12" * 3)
+            self.no(f"{p}; ghp_" + "a1" * 12)
+            self.no(f"{p} ghp_" + "a1" * 12)
+
+    def test_f_forms_that_are_not_whole_phrases_are_refused(self):
+        for note in ("token handling was reviewed, ok", "token handling was reviewed: ok",
+                     "token handling was reviewed ok", "Token handling was reviewed",
+                     "token handling was reviewed's",
+                     "token handling was reviewed.ok", 'token handling was reviewed"',
+                     "Authorization header checked", "token handling unchanged", "token budget is fine"):
+            self.no(note)
+
+    def test_f2_a_phrase_glued_to_text_before_it_is_not_a_phrase(self):
+        # Why: the start anchor (?<!\S) keeps "sk-token handling was reviewed" from being read as the phrase; without
+        # it the swap would turn the note into "sk-reviewed" and the filter would let it through.
+        for p in self.PHRASES:
+            with self.subTest(p=p):
+                self.no("sk-" + p)
+                self.no("-" + p)
+
+    def test_g_the_session_keeps_mains_check(self):
+        self.no_session("token handling was reviewed")
+
+    def test_h_the_phrase_list_is_the_four_approved_and_the_api_doc_lists_the_same(self):
+        """Guard: a fifth phrase (or a changed one) fails here until Jay's four are re-approved and the doc matches."""
+        self.assertEqual(APPROVED_SIGNOFF_PHRASES, (
+            "token handling was reviewed", "secret handling was reviewed",
+            "password handling was reviewed", "Authorization header was reviewed"))
+        import re
+        doc = os.path.join(os.path.dirname(__file__), "..", "..", "docs", "API.md")
+        with open(doc, encoding="utf-8") as f:
+            rows = [ln for ln in f if "CC-208:" in ln]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(tuple(re.findall(r"`([^`]*was reviewed)`", rows[0])), APPROVED_SIGNOFF_PHRASES)
+
+    def test_i_a_keyword_before_a_phrase_does_not_lift_the_check(self):
+        v = "ab12" * 3
+        for p in self.PHRASES:
+            self.no(f"token {v} {p}")
+            self.no(f"password: {v}; {p}")
+            self.no(f"{p}. token {v}. {p}")
+
+    def test_i2_a_keyword_directly_before_a_phrase_is_refused(self):
+        # Why: the phrase is swapped for the word "reviewed", which is itself a long word. If the swap were a deletion,
+        # "token <phrase>" would shrink to "token " and pass. Each keyword, each separator, each phrase.
+        for kw in self.KEYWORDS:
+            for sep in self.SEPS:
+                for p in self.PHRASES:
+                    with self.subTest(kw=kw, sep=repr(sep), p=p):
+                        self.no(f"{kw}{sep}{p}")
+                        self.no(f"pass: {kw}{sep}{p}.")
+
+    def test_j_prose_not_on_the_list_is_refused(self):
+        for note in ("token handling was checked", "secret handling was checked", "password handling was approved",
+                     "token handling was reviewed twice", "token handling was reviewed by me",
+                     "token handling was not reviewed", "the token handling was reviewed in full"):
+            with self.subTest(note=note):
+                self.no(note)
+
+    def test_k_only_the_note_gets_the_exemption(self):
+        before = self.rows()
+        for p in self.PHRASES:
+            self.no_session(p + " " + "ab12" * 3)
+            self.no_session("token " + "ab12" * 3)
+            self.no_session(p)         # a bare phrase is no exemption in the session field
+        self.assertEqual(self.rows(), before)
+        # Scope is the sign-off note only: a deploy plan or a plan review that equals a phrase is still refused.
+        for p in self.PHRASES:
+            msg = self.refused(400, self.pl.deploy_plan, self.k, p, "agent:coordinator")
+            self.assertIn("the deploy plan has text Slack's secret filter would hide", msg)
+            msg = self.refused(400, self.pl.plan_review, self.k, "APPROVE", "agent:tech-reviewer", p, session="tr-1")
+            self.assertIn("the note has text the secret filter would hide", msg)
+        self.assertEqual(self.rows(), before)
+
+    def test_k2_one_note_joining_all_four_phrases_is_stored(self):
+        for join in (". ", "; "):
+            note = join.join(self.PHRASES)
+            self.ok(note)
+            self.assertEqual(self.pl.work(self.k)["securitySignoffs"][-1]["note"], note)
+
+    def test_l_the_stored_note_is_exactly_what_was_sent(self):
+        note = "pass: token handling was reviewed; Authorization header was reviewed."
+        self.ok(note)
+        self.assertEqual(self.pl.work(self.k)["securitySignoffs"][-1]["note"], note)
+        self.assertNotIn("reviewed reviewed", note)
+
+    def test_m_a_refusal_has_the_one_message_and_writes_no_row_and_no_event(self):
+        before = self.rows()
+        msg = self.refused(400, self.pl.evidence, self.k, "note", "security-signoff",
+                           "token handling was reviewed. token " + "ab12" * 3, SEC)
+        self.assertEqual(msg, "the note has text the secret filter would hide: reword it")
+        self.assertEqual(self.rows(), before)
+
+    def test_n_long_and_short_notes_are_decided_in_time(self):
+        import time
+        v = "ab12" * 3
+        cases = [
+            ("ok", "token handling was reviewed; " * 66 + "ok"),            # about 2000 characters, all phrases
+            ("no", ("token handling was reviewed " * 70)[:1990] + " " + v),  # 2000 characters, ends refused
+            ("no", "token " * 330 + v),                                      # keyword run, no phrase
+            ("ok", "token handling was reviewed; ok"),
+            ("no", ("token handling was reviewed " * 3)[:79] + "x"),         # 80 characters
+            ("no", "token handling was reviewed. ghp_" + "a1" * 12),         # near 80 characters
+        ]
+        for want, note in cases:
+            with self.subTest(note=note[:30], n=len(note)):
+                (self.ok if want == "ok" else self.no)(note[:2000])
+
+    @staticmethod
+    def filter_ms(text, sub=True):
+        """The filter step alone (the phrase swap, then redact), best of three, so the DB write adds no noise."""
+        from ccd import pipeline
+        from ccd.security import redact
+        best = None
+        for _ in range(3):
+            t = time.perf_counter()
+            probe = pipeline._APPROVED_PROSE_RE.sub("reviewed", text) if sub else text
+            redact(probe)
+            took = (time.perf_counter() - t) * 1000
+            best = took if best is None else min(best, took)
+        return best
+
+    def test_o_hostile_inputs_are_filtered_in_under_50_ms(self):
+        # Why a tight bound: a backtracking regex on a 2000-character note would take seconds, not milliseconds.
+        notes = {
+            "repeated phrase": ("token handling was reviewed; " * 70)[:2000],
+            "repeated token-space": ("token " * 340)[:2000],
+            "near-miss phrase": ("token handling was reviewe " * 80)[:2000],
+            "one char": "a" * 2000,
+        }
+        for name, note in notes.items():
+            with self.subTest(name=name):
+                self.assertEqual(len(note), 2000)
+                self.assertLess(self.filter_ms(note), 50)
+                self.assertLess(self.filter_ms(note[:80], sub=False), 50)
+        # the 80-character tech-review session goes through redact() alone
+        for name, sess in {"token-space": ("token " * 14)[:80], "one char": "a" * 80}.items():
+            with self.subTest(session=name):
+                self.assertLess(self.filter_ms(sess, sub=False), 50)
 
 
 class Daemon403(unittest.IsolatedAsyncioTestCase):

@@ -38,6 +38,23 @@ from .security import redact
 from .tasks import CLOSED, PR_REF_RE, TaskError, _printable
 
 
+# CC-208: a sign-off note may say it reviewed secret handling in plain words. Exact, case-sensitive phrases; to change
+# the list, edit this one tuple. security.py's redact() is untouched: each phrase is swapped for the word "reviewed"
+# before redact() runs, so every secret-shaped value is still refused, including one after a phrase.
+APPROVED_SIGNOFF_PHRASES = (
+    "token handling was reviewed",
+    "secret handling was reviewed",
+    "password handling was reviewed",
+    "Authorization header was reviewed",
+)
+# A phrase counts only whole: at the start of the note or after whitespace, and at the end of the note or before ". "
+# or "; ". The space is a literal one, not \s: \s would let a newline, tab or CR LF carry a value past the phrase.
+# Behaviour change: after such a sentence break the rest is checked on its own, so "token handling was reviewed. Done"
+# passes where main refused "token handling" (token followed by a long word).
+_APPROVED_PROSE_RE = re.compile(
+    r"(?<!\S)(?:" + "|".join(re.escape(p) for p in APPROVED_SIGNOFF_PHRASES) + r")(?=[.;](?: |\Z)|\Z)")
+
+
 class _ResetRefused(Exception):
     """CC-077: a lead reset record that would repeat or does not apply; the transaction is rolled back."""
 
@@ -3243,6 +3260,8 @@ class Pipeline:
                 raise TaskError(400, "a security sign-off is evidence of kind note")
             # Sign-offs are kept for good (events are append-only): refuse text the secret filter would hide.
             for field, val in (("session", session), ("note", note)):
+                if field == "note" and val:
+                    val = _APPROVED_PROSE_RE.sub("reviewed", str(val))
                 if val and redact(str(val))[1]:
                     raise TaskError(400, f"the {field} has text the secret filter would hide: reword it")
             # CC-193: a sign-off counts only for the head it names, and its pass or fail is the explicit result: the
