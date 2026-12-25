@@ -3,6 +3,7 @@
 // is e2e/hq-phone.spec.ts. At 1280 the button is hidden and the rail is where it always was.
 import type { Page } from "@playwright/test";
 import { test, expect, open, problems } from "./fixture";
+import { SHOWS, isBare } from "./routes";
 
 test.use({ ui: "classic" });
 
@@ -225,4 +226,38 @@ test("CC-137: desktop Escape still closes the ticket", async ({ page }) => {
   await expect(page.getByRole("dialog", { name: "Navigation", exact: true })).toHaveCount(0);
   await page.keyboard.press("Escape");
   await expect(page).toHaveURL(/#\/tasks$/);
+});
+
+// CC-155: a long top-bar title (a project name) ran 323px and pushed the controls off the right edge at 390 and 375.
+// It must show whole, wrapped, with every control inside the screen; the short titles keep their one row; and at 1280
+// the title keeps the single 48px row.
+const LONG_TITLE = "Gauze Mate Customer Portal Redesign";
+const TITLE_ROUTES = Object.keys(SHOWS).filter((r) => !isBare(r));
+// Some screens (Dashboard, Workspace) draw their own header and no .page-title; those have no top-bar title to cut.
+const titled = (page: Page) => page.locator(".top .page-title").count();
+for (const width of [390, 375]) {
+  test(`CC-155: the top-bar title is not cut off at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    const cut: string[] = [];
+    for (const r of TITLE_ROUTES) {
+      await open(page, r);
+      if (!(await titled(page))) continue;
+      const h = await heading(page);
+      if (h.clipped || !h.controlsInside || h.top > 67) cut.push(`${r}: ${h.text}`);
+    }
+    expect(cut).toEqual([]);
+    await open(page, "tasks");
+    await page.locator(".page-title").evaluate((e, t) => { e.textContent = t; }, LONG_TITLE);
+    expect(await heading(page)).toMatchObject({ text: LONG_TITLE, clipped: false, controlsInside: true });
+    expect((await fits(page)).page).toBe(true);
+  });
+}
+
+test("CC-155: at 1280 the top-bar title is whole, on one 48px row, on every screen", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  for (const r of TITLE_ROUTES) {
+    await open(page, r);
+    if (!(await titled(page))) continue;
+    expect(await heading(page), r).toMatchObject({ clipped: false, top: 48, controlsInside: true });
+  }
 });
