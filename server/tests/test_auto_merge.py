@@ -106,10 +106,22 @@ class Base(unittest.IsolatedAsyncioTestCase):
         pl.plan(k, PLAN, "agent:planner")
         if pl.work(k)["gate"] == "plan":
             pl.confirm(k, "plan", "jay")
-        if pin:    # CC-071: the lead pinned the ticket to this PR
+        if pin is True:    # CC-071: the lead pinned the ticket to this PR
             pl.link(k, ref, "agent:coordinator")
+        elif pin == "jay":
+            pl.link(k, ref, "jay")
+        elif pin == "replaced":    # CC-216: a lead's pin that a developer's pin row later replaced (pre-CC-217 data)
+            pl.link(k, f"{repo}#8", "agent:coordinator")
+            pl._tx(k, "agent:implementer", lambda tid, t, w, at: ({}, {}, [("pipeline.linked", "pinned", {"pr": ref})]))
+        elif pin == "unknown":     # CC-216: a pin row from an actor that is not the implementer fails safe as a lead's
+            pl._tx(k, "agent:somebody", lambda tid, t, w, at: ({}, {}, [("pipeline.linked", "pinned", {"pr": ref})]))
         with legacy_start():
             pl.start(k, f"{k}-tests", f"/srv/server/worktrees/x/{k}", "agent:coordinator")
+        if pin in ("handoff", "lead-handoff"):    # CC-216: handoff --pr pins, after the handoff's own CC-194 checks
+            pl.handoff(k, {"done": "PR open", "pr": ref, "head": head},
+                       "agent:implementer" if pin == "handoff" else "agent:coordinator",
+                       pr_seen={"state": "OPEN", "headRefOid": head, "headRefName": f"{k}-tests",
+                                "title": "t", "isCrossRepository": False})
         self.tickets.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger=f"PR #{number} is open")
         self.tickets.link(k, "github", "pr", ref, None, "x", "system:automation")
         if pl._is_risky(self.tickets._id_of(k), self.tickets.get(k)):
@@ -124,6 +136,8 @@ class Base(unittest.IsolatedAsyncioTestCase):
                 d.gh[project] = {"data": {"prs": []}, "asOf": 1, "error": None}
             d.gh[project]["data"]["prs"].append({"number": number, "headRefOid": head, "statusCheckRollup": [],
                                                  "isDraft": False})
+            if pin:    # CC-216: a pinned PR counts only from a poll made in this process (_ticket_prs)
+                d.gh[project]["asOf"] = d.started + 1
         size_ticket(pl, k, size)
         return k
 
@@ -226,6 +240,87 @@ class Pinned(Base):
         ref = f"{REPO}#7"
         await self._decided_elsewhere(k, lambda: self.daemon.pipeline._tx(
             k, "agent:coordinator", lambda tid, t, w, at: ({}, {}, [("pipeline.linked", "pinned", {"pr": ref})])))
+
+    # CC-216: a developer's handoff --pr pin is judged by the low-risk policy; every lead or Jay pin stays held.
+    def _linked(self, k, actor, ref=None):
+        ref = ref or f"{REPO}#7"
+        return lambda: self.daemon.pipeline._tx(
+            k, actor, lambda tid, t, w, at: ({}, {}, [("pipeline.linked", "pinned", {"pr": ref})]))
+
+    async def _held_without_gh(self, k):
+        await self.daemon._auto_merge()
+        self.assertEqual(self.gh.calls, [])
+        w = self.daemon.pipeline.work(k)
+        self.assertEqual(w["gate"], "merge")
+        self.assertIn("linked by hand; Jay merges it", w["gateReason"])
+
+    async def test_a_developer_handoff_pin_reaches_the_low_risk_merge(self):
+        k = self.ready(pin="handoff")
+        self.assertEqual(self.daemon.pipeline.pin_record(k), (f"{REPO}#7", "agent:implementer", False))
+        await self.daemon._auto_merge()
+        self.assertEqual(len(self.gh.of("view")), 1)
+        self.assertEqual(self.gh.of("merge"), [["gh", "pr", "merge", "7", "--repo", REPO, "--merge",
+                                                "--match-head-commit", HEAD]])
+        merged = [e for e in self.tickets.get(k)["timeline"] if e["kind"] == "pipeline.auto_merged"]
+        self.assertEqual([e["data"].get("pr") for e in merged], [f"{REPO}#7"])
+
+    async def test_a_developer_handoff_pin_is_judged_by_the_policy(self):
+        k = self.ready(pin="handoff")
+        self.gh.pr = view(statusCheckRollup=[run("backend", "FAILURE"), run("web")])
+        await self.daemon._auto_merge()
+        self.assertEqual(self.gh.of("merge"), [])
+        w = self.daemon.pipeline.work(k)
+        self.assertEqual(w["gate"], "merge")
+        self.assertNotIn("linked by hand", w["gateReason"])
+
+    async def test_a_developer_pin_merge_moves_to_verifying(self):
+        k = self.ready(pin="handoff")
+        await self.daemon._auto_merge()
+        self.tickets.update(k, {"status": "VERIFYING"}, "system:automation", trigger="PR #7 merged")
+        self.daemon._pipeline_result(*self.daemon.pipeline.merged(k, f"{REPO}#7", "f" * 40, head=HEAD))
+        self.assertEqual(self.tickets.get(k)["status"], "VERIFYING")
+        self.assertEqual(self.daemon.pipeline.work(k)["merge"]["allowedBy"], "ccd:low-risk")
+
+    async def test_a_lead_handoff_pin_is_still_held(self):
+        k = self.ready(pin="lead-handoff")
+        await self._held_without_gh(k)
+
+    async def test_a_jay_pin_is_held(self):
+        k = self.ready(pin="jay")
+        await self._held_without_gh(k)
+
+    async def test_a_developer_pin_that_replaced_a_lead_pin_is_held(self):
+        k = self.ready(pin="replaced")
+        self.assertEqual(self.daemon.pipeline.pin_record(k), (f"{REPO}#7", "agent:implementer", True))
+        await self._held_without_gh(k)
+
+    async def test_a_pin_row_from_an_unknown_actor_is_held(self):
+        k = self.ready(pin="unknown")
+        self.assertTrue(self.daemon.pipeline.pin_record(k)[2])
+        await self._held_without_gh(k)
+
+    async def test_a_lead_link_of_a_developer_pinned_pr_needs_needs_jay(self):
+        # The lead's link of the PR a developer pinned writes no event (CC-217's same-PR test), so the pin stays the
+        # developer's; the lead keeps Jay's merge with needs:jay.
+        k = self.ready(pin="handoff")
+        self.tickets.update(k, {"needs_jay": True}, "agent:coordinator")
+        await self.daemon._auto_merge()
+        self.assertEqual(self.gh.of("merge"), [])
+
+    async def test_a_lead_pin_added_while_gh_view_runs_stops_a_developer_pinned_merge(self):
+        k = self.ready(pin="handoff")
+        await self._decided_elsewhere(k, self._linked(k, "agent:coordinator", f"{REPO}#8"))
+
+    async def test_a_developer_pin_added_while_gh_view_runs_stops_the_merge(self):
+        k = self.ready()
+        await self._decided_elsewhere(k, self._linked(k, "agent:implementer"))
+
+    async def test_auto_merge_off_with_a_developer_pin_does_nothing(self):
+        self.ready(pin="handoff")
+        d = self.make(auto_merge=False)
+        d.pipeline = self.daemon.pipeline
+        await d._auto_merge()
+        self.assertEqual(self.gh.calls, [])
 
     async def test_a_review_on_another_pr_while_gh_view_runs_stops_the_merge(self):
         k = self.ready()

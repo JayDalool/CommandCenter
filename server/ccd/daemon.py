@@ -4270,7 +4270,11 @@ class Daemon(LeadChat, HqDaemon):
         w = self.pipeline.work(key)
         rv = w["review"]
         head = rv["head"]
-        if self.pipeline.pin_of(key):    # CC-071: a PR pinned by hand is merged by Jay; no gh call, no policy read
+        # CC-071: a PR pinned by hand is merged by Jay; no gh call, no policy read. CC-216: a developer's handoff --pr
+        # pin already passed CC-194 limits a-d, so the low-risk policy judges it; but a ticket the lead or Jay ever
+        # pinned (even if a handoff later replaced that pin, CC-217) stays Jay's merge.
+        pin = self.pipeline.pin_record(key)
+        if pin and (pin[1] != "agent:implementer" or pin[2]):
             self._auto_merge_hold(t, head, "its PR was linked by hand; Jay merges it")
             return
         open_prs = [p["ref"] for p in self._open_prs(t)]
@@ -4319,7 +4323,7 @@ class Daemon(LeadChat, HqDaemon):
             return
         # CC-071: a pin, a re-linked PR or another review PR during the awaited gh call means the merge was decided
         # for something else (the heads are identical, so the head check above cannot see it).
-        if w2["review"].get("pr") != rv.get("pr") or self.pipeline.pin_of(key) \
+        if w2["review"].get("pr") != rv.get("pr") or self.pipeline.pin_record(key) != pin \
                 or [p["ref"] for p in self._ticket_prs(t2)] != [pr_ref]:
             return
         late = merge_policy.ticket_reasons(t2, w2)

@@ -30,6 +30,7 @@ required tests, and a branch and worktree from `start`.
     python -m ccd.pipeline_cli handoff SV-082 --role implementer --done "Fix pushed" --next "Review" --head <40-char sha>
     # the PR is open: pin it in the same call (own repo, branch carries the key, PR head = --head)
     python -m ccd.pipeline_cli handoff SV-082 --role implementer --done "PR open" --next "User check" --pr JayDalool/SamVisionAI#312 --head <40-char sha>
+    # the lead pinned another PR: hand off without --pr (ccd refuses with 409) and ask the lead to re-pin
     python -m ccd.pipeline_cli block SV-082 --role implementer --reason "…"  # only for something you cannot get past
 
 ## Questions

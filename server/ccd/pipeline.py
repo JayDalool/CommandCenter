@@ -1299,11 +1299,33 @@ class Pipeline:
                             "ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
         return (json.loads(r[0] or "{}").get("pr") or None) if r else None
 
+    def _pin_record(self, tid):
+        """(ref, actor, lead_pinned) of the ticket's latest pin, or None. The actor is the audit row's, so it says
+        whether the lead or Jay (link, or their own handoff --pr) or an implementer's handoff --pr wrote it (CC-217).
+        lead_pinned (CC-216) is true when ANY pin event on the ticket came from someone other than the implementer,
+        so a developer handoff that replaced a lead's pin (pre-CC-217 rows) or an unknown writer still counts as
+        the lead's: ccd's low-risk auto-merge must never overturn a choice the lead or Jay made."""
+        r = self.db.execute("SELECT data, actor FROM ticket_events WHERE ticket_id=? AND kind='pipeline.linked' "
+                            "ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
+        ref = (json.loads(r[0] or "{}").get("pr") or None) if r else None
+        if not ref:
+            return None
+        lead = self.db.execute("SELECT 1 FROM ticket_events WHERE ticket_id=? AND kind='pipeline.linked' "
+                               "AND COALESCE(actor,'')<>'agent:implementer' LIMIT 1", (tid,)).fetchone()
+        return (ref, r[1], bool(lead))
+
+    def pin_record(self, key):
+        """(ref, actor, lead_pinned) of the ticket's latest pin, or None (CC-217, widened by CC-216). The one helper
+        that says who pinned; read-only."""
+        r = self.db.execute("SELECT id FROM tickets WHERE key=?", (str(key).upper(),)).fetchone()
+        return self._pin_record(r[0]) if r else None
+
     def pin_of(self, key):
         """The one PR (`owner/repo#N`) the ticket is pinned to, or None (CC-071). A pin is the ticket's latest
         pipeline.linked event, written by `link` (the lead or Jay) or by `handoff` with `pr` (the implementer or a
         lead, CC-194, after the handoff's own checks): the plain links route and ccd's own key-led linking never
-        pin. There is no unpin; a re-pin replaces it."""
+        pin. There is no unpin; a re-pin replaces it. An implementer's handoff `pr` never replaces a pin the lead or
+        Jay wrote (409, CC-217)."""
         r = self.db.execute("SELECT id FROM tickets WHERE key=?", (str(key).upper(),)).fetchone()
         return self._pin_of(r[0]) if r else None
 
@@ -2924,6 +2946,13 @@ class Pipeline:
                 if t["status"] not in PIN_STATUSES:
                     raise TaskError(409, f"{t['key']} is {t['status']}; its PR may already be linked: "
                                          f"hand off without --pr")
+                # CC-217: a pin decides which PR moves, is reviewed and merged (CC-071). The lead's or Jay's pin is
+                # theirs to change (link, or their own handoff --pr); a developer's handoff must not silently
+                # replace it with another PR. Refused, not kept, so the handoff never records a PR that does not move.
+                rec = self._pin_record(tid)
+                if actor not in LEADS and rec and rec[1] in LEADS and rec[0].lower() != canon.lower():
+                    raise TaskError(409, f"{t['key']} is pinned to {rec[0]} by the lead or Jay; hand off without "
+                                         f"--pr, or the lead re-pins with link")
                 self._check_pr_is_this_ticket(tid, t, canon, head, pr_seen)
                 pinned = self._pin(tid, t, at, actor, canon)
             return {}, {"handoff": dict(h, at=at, by=actor)}, pinned + [("pipeline.handoff", "handoff updated",

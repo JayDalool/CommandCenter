@@ -2367,6 +2367,17 @@ class HandoffPrRead(__import__("unittest").IsolatedAsyncioTestCase):
                                        "state,headRefOid,headRefName,title,isCrossRepository"]])
         self.assertEqual(self.daemon.pipeline.pin_of(self.key), self.ref)
 
+    async def test_cc217_a_lead_pin_refuses_the_developers_handoff_pr(self):
+        from ccd.daemon import ActionError
+        pl = self.daemon.pipeline
+        other = self.ref.replace("#7", "#5")
+        pl.link(self.key, other, "agent:coordinator")
+        with self.assertRaises(ActionError) as e:
+            await self.daemon.task_work_op_async(self.key, "handoff", self.body(), "agent:implementer")
+        self.assertEqual(e.exception.status, 409)
+        self.assertEqual(pl.pin_of(self.key), other)
+        self.assertIsNone(pl.work(self.key)["handoff"])
+
     async def test_no_pr_no_read(self):
         await self.daemon.task_work_op_async(self.key, "handoff", {"done": "x"}, "agent:reviewer")
         self.assertEqual(self.calls, [])
