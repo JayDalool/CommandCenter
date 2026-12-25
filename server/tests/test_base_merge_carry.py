@@ -115,6 +115,50 @@ class Carry(Gate):
         self.assertEqual(self.status(k), "READY_TO_MERGE")
         self.assertEqual(self.pl.work(k)["review"]["head"], HEAD2)
 
+    def board_stage(self, k):
+        t = self.ts.get(k)
+        return self.pl.list_marks(t, self.pl.compact([t["id"]])[t["id"]])["stage"]
+
+    def test_cc198_a_held_old_pass_does_not_show_the_new_head_as_checked(self):
+        # CC-198 c1/c3: the hold keeps the pass at the old head on purpose, but the view must not call it done at
+        # the new head the poll just stored.
+        k = self.ready()
+        before = self.pl.work(k)
+        self.poll_bm(k, fact(), ciGreen=False)
+        w = self.pl.work(k)
+        fl = w["flow"]
+        st = {x["stage"]: x["state"] for x in fl["stages"]}
+        self.assertEqual((fl["stage"], st["userCheck"], st["codeReview"]), ("userCheck", "active", "todo"))
+        self.assertIsNone(fl["holder"], "the reviewer who passed the old head does not hold the new one")
+        self.assertEqual(fl["waitingOn"], "reviewer")
+        self.assertEqual(self.board_stage(k), "userCheck")
+        self.assertEqual(self.status(k), "IN_REVIEW")
+        # Recording does not change: the pass and the approval stay at the old head, nothing is marked stale.
+        self.assertEqual((w["userCheck"]["head"], w["review"]["verdict"], w["review"]["head"]),
+                         (HEAD, "APPROVE", HEAD))
+        self.assertEqual(w["userCheck"], before["userCheck"])
+        self.assertEqual(self.kinds(k, "pipeline.user_check_stale"), [])
+
+    def test_cc198_green_ci_after_the_hold_carries_and_the_check_is_done(self):
+        k = self.ready()
+        self.poll_bm(k, fact(), ciGreen=False)
+        self.poll_bm(k, fact())
+        fl = self.pl.work(k)["flow"]
+        st = {x["stage"]: x["state"] for x in fl["stages"]}
+        self.assertEqual(st["userCheck"], "done")
+        self.assertNotEqual(fl["stage"], "userCheck")
+        self.assertNotEqual(self.board_stage(k), "userCheck")
+
+    def test_cc198_no_surface_read_or_another_prs_read_behaves_as_before(self):
+        k = self.ready()
+        self.poll_bm(k, fact(), ciGreen=False)
+        tid = self.ts._id_of(k)
+        rounds = self.pl._flow(tid)["rounds"]
+        for label, surface in (("none", None), ("other PR", dict(rounds["surface"], ref="JayDalool/SamVisionAI#9"))):
+            self.pl._flow_set(tid, time.time(), rounds=dict(rounds, surface=surface))
+            self.assertNotEqual(self.pl.work(k)["flow"]["stage"], "userCheck", label)
+            self.assertNotEqual(self.board_stage(k), "userCheck", label)
+
     def test_no_checks_and_a_draft_wait_for_green_instead_of_dropping(self):
         for over in ({"ciNone": True}, {"draft": True}):
             k = self.ready()
@@ -544,3 +588,150 @@ class SecurityCarry(SecBase):
             "from": SHEAD, "to": SHEAD2, "records": ["approval"]})
         self.assertIsNotNone(self.owed(k, SHEAD2), "a forged carry does not bring the old pass over")
         self.assertEqual(self.pl._signoff_heads(self.ts._id_of(k), SHEAD2), {SHEAD2})
+
+
+# CC-211: a chain of base merges between two polls, or a first merge held on CI and a second one on top of it.
+HEAD3 = "3" * 40
+B2 = "d" * 40
+
+
+class ChainGh(BaseMergeGh):
+    """HEAD <- HEAD2 (merge of B1) <- HEAD3 (merge of B2): what the daemon reads for a two-hop chain."""
+
+    def __init__(self):
+        super().__init__()
+        self.commits = {HEAD2: [HEAD, B1], HEAD3: [HEAD2, B2]}
+        self.changed = set()                 # heads whose own PR diff differs from the reviewed one
+
+    def __call__(self, args):
+        self.calls.append(list(args))
+        if self.fail:
+            return 1, "", "gh: down"
+        path = next(a for a in args if a.startswith("repos/"))
+        if "/commits/" in path:
+            return 0, json.dumps(self.commits.get(path.rsplit("/", 1)[-1], [HEAD])), ""
+        if path.endswith("...main"):
+            return 0, self.status + "\n", ""
+        left, _, right = path.split("/compare/")[-1].partition("...")
+        if left in (B1, B2):                 # the PR's own diff at a head, read against a base
+            return 0, self.d0 if right == HEAD else (self.d1 + "x\n" if right in self.changed else self.d1), ""
+        return 0, self.added, ""
+
+
+class Daemon211(DaemonBase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.gh = ChainGh()
+        self.daemon.gh_cli = self.gh
+        self.daemon.gh_raw_cli = self.gh
+
+    def event(self, k):
+        return [e for e in self.tickets.get(k)["timeline"] if e["kind"] == "pipeline.review_carried"]
+
+    async def test_c1_a_second_merge_on_a_pending_first_one_carries_once_green(self):
+        k = self.ticket()
+        await self.cycle(head=HEAD2, ci="PENDING")
+        self.assertEqual((self.carried_events(), self.pl.work(k)["review"]["head"]), ([], HEAD), "held, nothing moved")
+        await self.cycle(head=HEAD3)
+        w = self.pl.work(k)
+        d = self.event(k)[0]["data"]
+        self.assertEqual((len(self.event(k)), d["from"], d["to"], d["via"]), (1, HEAD, HEAD3, [HEAD2]))
+        self.assertEqual((w["review"]["head"], w["userCheck"]["head"]), (HEAD3, HEAD3))
+        self.assertEqual(self.tickets.get(k)["status"], "READY_TO_MERGE")
+        self.assertIn("2 merges", self.carried_events()[0]["text"])
+
+    async def test_c1_red_ci_on_the_second_merge_holds_both_records_then_green_carries(self):
+        k = self.ticket()
+        await self.cycle(head=HEAD2, ci="PENDING")
+        await self.cycle(head=HEAD3, ci="FAILURE")
+        self.assertEqual((self.carried_events(), self.pl.work(k)["review"]["head"], self.pl.work(k)["userCheck"]["head"]),
+                         ([], HEAD, HEAD))
+        await self.cycle(head=HEAD3)
+        self.assertEqual(len(self.event(k)), 1)
+        self.assertEqual(self.pl.work(k)["review"]["head"], HEAD3)
+
+    async def test_c2_two_merges_between_polls_on_a_ready_row_carry_without_a_stale_event(self):
+        k = self.ticket()
+        await self.cycle(head=HEAD)
+        self.tickets.update(k, {"status": "READY_TO_MERGE"}, "system:automation", trigger="ready")
+        await self.cycle(head=HEAD3)
+        self.assertEqual(len(self.event(k)), 1)
+        self.assertEqual(self.event(k)[0]["data"]["via"], [HEAD2])
+        names = [e["kind"] for e in self.tickets.get(k)["timeline"]]
+        self.assertNotIn("pipeline.review_stale", names)
+        self.assertNotIn("pipeline.user_check_stale", names)
+        self.assertEqual(self.pl.work(k)["review"]["head"], HEAD3)
+
+    async def test_a_hop_that_changes_the_pr_diff_drops_as_today_and_names_the_hop(self):
+        k = self.ticket()
+        self.gh.changed = {HEAD3}
+        await self.cycle(head=HEAD3)
+        self.assertEqual(self.event(k), [])
+        w = self.pl.work(k)
+        self.assertEqual((w["review"]["verdict"], w["userCheck"]), (None, None))
+        fact = self.daemon._bm_cache[(REPO, HEAD, HEAD3)]
+        self.assertEqual((fact["ok"], fact["reason"]), (False, "base merge 2 of 2: PR diff changed"))
+
+    async def test_a_chain_that_outlives_the_wait_is_a_cached_refusal(self):
+        from unittest import mock
+        import time as _time
+        k = self.ticket()
+        calls = []
+
+        def slow(*a, **kw):
+            calls.append(a)
+            _time.sleep(0.5)
+        self.daemon.BASE_MERGE_WAIT = 0.05
+        with mock.patch("ccd.daemon.basemerge.chain", slow):
+            await self.cycle(head=HEAD3)
+            await self.cycle(head=HEAD3)
+        fact = self.daemon._bm_cache[(REPO, HEAD, HEAD3)]
+        self.assertEqual((fact["ok"], fact["reason"]), (False, "diff unavailable"))
+        self.assertEqual((len(calls), self.event(k)), (1, []), "cached: the chain is not read again")
+        self.assertIsNone(self.pl.work(k)["review"]["verdict"])
+
+
+class ChainSecurity(SecurityCarry):
+    """CC-211: the heads a chain carry crosses all count toward the security gate at the last head."""
+
+    def chain(self, k, via=(SHEAD2,), head=None):
+        head = head or "9" * 40
+        return self.go(k, dict(fact(SHEAD, head), via=list(via)), head=head)
+
+    def test_a_pass_at_h0_counts_at_h2_in_the_same_poll_and_later(self):
+        k = self.signed_ready()
+        self.chain(k)
+        self.assertEqual(len(self.carried(k)), 1)
+        self.assertEqual(self.carried(k)[0]["data"]["via"], [SHEAD2])
+        self.assertTrue(self.gate(k)["signed"], self.gate(k))
+        self.assertEqual(self.pl._signoff_heads(self.ts._id_of(k), "9" * 40), {"9" * 40, SHEAD, SHEAD2})
+        self.assertIsNone(self.owed(k, "9" * 40), "and on the next read")
+
+    def test_a_fail_at_h1_before_the_carry_holds_h2(self):
+        k = self.signed_ready()
+        self.sign(k, SHEAD2, result="fail")
+        self.chain(k)
+        self.assertFalse(self.gate(k)["signed"])
+        self.assertIn("fail", self.gate(k)["reason"])
+        self.assertIn("fail", self.owed(k, "9" * 40))
+        self.assertNotEqual(self.pl.work(k)["gate"], "merge")
+
+    def test_a_fail_at_h1_after_the_carry_holds_and_a_late_pass_at_h1_does_not_count(self):
+        k = self.signed_ready()
+        self.chain(k)
+        self.assertTrue(self.gate(k)["signed"])
+        self.sign(k, SHEAD2, result="fail")
+        self.assertFalse(self.gate(k)["signed"])
+        k2 = self.reviewed()
+        self.chain(k2)                                   # no sign-off anywhere when it carried
+        self.sign(k2, SHEAD2)                            # a pass for a head the carry already crossed
+        self.assertFalse(self.gate(k2)["signed"])
+
+    def test_a_forged_or_malformed_via_widens_nothing(self):
+        k = self.signed_ready()
+        tid, h2 = self.ts._id_of(k), "9" * 40
+        self.ts._audit(tid, "agent:developer", "pipeline.review_carried", data={"from": SHEAD, "to": h2, "via": [SHEAD2]})
+        self.assertEqual(self.pl._signoff_heads(tid, h2), {h2})
+        for via in ("x", [1], [SHEAD2, SHEAD2, SHEAD2], {"a": 1}):
+            self.ts._audit(tid, "system:automation", "pipeline.review_carried", data={"from": SHEAD, "to": h2, "via": via})
+            self.assertEqual(self.pl._signoff_heads(tid, h2), {h2}, via)

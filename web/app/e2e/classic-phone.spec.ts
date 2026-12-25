@@ -195,6 +195,23 @@ test("c5: at 1280 the button is hidden and the rail stays", async ({ page }) => 
   }
 });
 
+// CC-142: the nine-column table was 1103px in a 1068px list at 1280. Every column and row stays; nothing is clipped.
+test("CC-142: at 1280 the Task Manager table fits with every column and row in full", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await open(page, "tasks");
+  const table = page.locator('.tasks-list table[aria-label="Tasks"]');
+  await expect(table.locator("tbody tr")).toHaveCount(17);
+  await expect(table.locator("thead th")).toHaveCount(9);
+  const m = await page.evaluate(() => {
+    const list = document.querySelector<HTMLElement>(".tasks-list")!;
+    const cells = [...list.querySelectorAll<HTMLElement>("td, td .t")];
+    return { sideways: list.scrollWidth > list.clientWidth, page: document.documentElement.scrollWidth > innerWidth,
+      clipped: cells.filter((e) => e.scrollWidth > e.clientWidth + 1 || e.scrollHeight > e.clientHeight + 1).length,
+      hidden: [...list.querySelectorAll<HTMLElement>("th, td")].filter((e) => e.getBoundingClientRect().width === 0).length };
+  });
+  expect(m).toEqual({ sideways: false, page: false, clipped: 0, hidden: 0 });
+});
+
 test("CC-141: at 1280 the heading and the 48px top bar are as before", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await open(page, "tasks");

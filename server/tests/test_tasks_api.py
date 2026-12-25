@@ -487,6 +487,22 @@ class DevelopmentView(ApiBase):
 
 
 class TaskCreateInProgress(ApiBase):
+    DEV = "d" * 43
+
+    def equip(self, daemon):
+        from ccd import security
+        daemon.dev_gate = security.DeveloperGate(self.DEV)
+
+    def test_create_with_in_progress_is_refused_for_jay_even_with_developer_unlock_cc197(self):
+        # CC-197 (Low finding of the CC-183 review): daemon.py says "Create has no Developer Unlock", so the
+        # owner override that PATCH honours must not open this path either.
+        sid = self.client.post("/api/developer/unlock", content=json.dumps({"token": self.DEV}), headers=JSON).json()["session"]
+        r = self.post("/api/tasks", {"project": "commandcenter", "title": "x", "status": "IN_PROGRESS"},
+                      dict(JSON, **{"x-ccd-actor": "jay", "x-ccd-developer": sid}))
+        self.assertEqual(r.status_code, 409, r.text)
+        self.assertIn("only through start", r.json()["error"])
+        self.assertEqual(self.get("/api/tasks").json()["tickets"], [])
+
     def test_create_with_in_progress_is_refused_for_every_actor_cc183(self):
         for actor in ("jay", "agent:coordinator"):
             r = self.post("/api/tasks", {"project": "commandcenter", "title": "x", "status": "IN_PROGRESS"},
@@ -1980,12 +1996,12 @@ class PinnedPr(Automation):
         self.jd(opened=[(10, "fix-thing", self.H1)])
         self.assertEqual(self.status("CC-007"), "IN_REVIEW")
         self.assertEqual(self.user_pass(self.H1, "CC-007").status_code, 200)
-        self.assertEqual(self.approve(self.H1, "CC-007").json()["status"], "READY_TO_MERGE")
+        self.assertEqual(self.approve(self.H1, "CC-007").json()["status"], "IN_REVIEW")  # CC-202: a jay-dev PR is in no registered project, so its protected-path rule is unknown and the row is held
         self.daemon.started = self.daemon.started + 3600
         node = {"number": 10, "title": "x", "url": "u", "mergedAt": "x", "headRefOid": self.H1,
                 "mergeCommit": {"oid": "e" * 40}}
         self.jd(merged=[node])
-        self.assertEqual((self.status("CC-007"), self.events("pipeline.merged", "CC-007")), ("READY_TO_MERGE", []))
+        self.assertEqual((self.status("CC-007"), self.events("pipeline.merged", "CC-007")), ("IN_REVIEW", []))
 
     def test_a_poll_node_without_a_head_does_not_move_a_pinned_ticket(self):
         """CC-071 (Codex round 5): "" is not an observed head, and new_head("") is true."""
@@ -2101,7 +2117,7 @@ class PinnedPr(Automation):
         self.tickets.link("CC-007", "github", "pr", "JayDalool/CommandCenter#10", None, "plain", "agent:implementer")
         self.jd(opened=[(10, "fix-thing", self.H1)])
         self.assertEqual(self.user_pass(self.H1, "CC-007").status_code, 200)
-        self.assertEqual(self.approve(self.H1, "CC-007").json()["status"], "READY_TO_MERGE")
+        self.assertEqual(self.approve(self.H1, "CC-007").json()["status"], "IN_REVIEW")  # CC-202: a jay-dev PR is in no registered project, so its protected-path rule is unknown and the row is held
 
         def cc_merged():
             self.gh.data["commandcenter"]["merged"] = [{"number": 10, "title": "CC-007 look-alike", "url": "u",
@@ -2109,7 +2125,7 @@ class PinnedPr(Automation):
                                                         "mergeCommit": {"oid": "c" * 40}}]
             self.poll()
         cc_merged()
-        self.assertEqual(self.status("CC-007"), "READY_TO_MERGE")
+        self.assertEqual(self.status("CC-007"), "IN_REVIEW")
         self.assertEqual((self.events("pipeline.merged", "CC-007"), self.work("CC-007")["merge"]), ([], None))
         self.jd(merged=[{"number": 10, "title": "x", "url": "u", "mergedAt": "x", "headRefOid": self.H1,
                          "mergeCommit": {"oid": "e" * 40}}])
@@ -2206,14 +2222,23 @@ class PinnedPr(Automation):
         r = self.user_pass(self.H1)
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(self.work()["userCheck"]["pr"], self.JD)
-        self.assertEqual(self.approve(self.H1).json()["status"], "READY_TO_MERGE")
+        self.assertEqual(self.approve(self.H1).json()["status"], "IN_REVIEW")  # CC-202: a jay-dev PR is in no registered project, so its protected-path rule is unknown and the row is held
         self.assertEqual(self.work()["review"]["pr"], self.JD)
         row = next(r for r in self.daemon.development()["rows"] if r["key"] == self.key)
         self.assertEqual(row["pr"]["url"], "https://github.com/JayDalool/jay-dev/pull/10")
         self.assertEqual(row["pr"]["state"], "OPEN")
         ready, skipped = self.daemon.merge_batch("commandcenter")
         self.assertEqual(ready, [])
-        self.assertIn("another repository", skipped[0]["reason"])
+        self.assertEqual(skipped, [])         # CC-202: held at In Review, so it is not even a merge candidate
+        # CC-202: a pass alone does not lift the hold: JayDalool/jay-dev is no project's repository, so its protected-path
+        # rule is unknown and the row cannot reach Ready to Merge (the "another repository" skip is tested below).
+        self.assertEqual(self.step("role", {"role": "security-engineer", "session": "sec-1"}, "agent:security-engineer").status_code, 200)
+        r = self.step("evidence", {"kind": "note", "ref": "security-signoff", "note": "pass: scope, findings",
+                                   "session": "sec-1", "head": self.H1, "result": "pass"}, "agent:security-engineer")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self.approve(self.H1).json()["status"], "IN_REVIEW")
+        ready, skipped = self.daemon.merge_batch("commandcenter")
+        self.assertEqual((ready, skipped), ([], []))
         self.jd(merged=[{"number": 10, "title": "jay-dev change", "url": "u", "mergedAt": "x", "headRefOid": self.H1,
                          "mergeCommit": {"oid": "e" * 40}}])
         self.assertEqual(self.status(), "VERIFYING")
@@ -2228,12 +2253,28 @@ class PinnedPr(Automation):
         self.step("start", {"branch": "fix-thing", "worktree": "/srv/server/worktrees/x/CC-007"})
         self.jd(opened=[(10, "fix-thing", self.H1)])
         self.assertEqual(self.user_pass(self.H1).status_code, 200)
-        self.assertEqual(self.approve(self.H1).json()["status"], "READY_TO_MERGE")
+        self.assertEqual(self.approve(self.H1).json()["status"], "IN_REVIEW")  # CC-202: a jay-dev PR is in no registered project, so its protected-path rule is unknown and the row is held
         self.jd(merged=[{"number": 10, "title": "jay-dev change", "url": "u", "mergedAt": "x", "headRefOid": self.H1,
                          "mergeCommit": "not-an-object"}])
         self.assertEqual(self.status(), "VERIFYING")
         w = self.work()
         self.assertEqual((w["merge"]["pr"], w["merge"]["sha"], w["merge"]["head"]), (self.JD, None, self.H1))
+
+    def test_cc202_merge_ready_still_skips_a_jay_dev_pr_when_no_gate_holds_it(self):
+        """CC-202: the c5 test above holds a jay-dev PR at In Review, so it can no longer reach the "another repository"
+        skip. With no protected-path reader wired (the gate off) the row is Ready, and Merge ready must still say
+        merge it by hand: the one place that skip is proved."""
+        self.lane(7, "commandcenter")
+        self.assertEqual(self.pin(self.JD).status_code, 200)
+        self.step("start", {"branch": "fix-thing", "worktree": "/srv/server/worktrees/x/CC-007"})
+        self.jd(opened=[(10, "fix-thing", self.H1)])
+        self.assertEqual(self.user_pass(self.H1).status_code, 200)
+        self.daemon.pipeline.protected_paths = None
+        self.assertEqual(self.approve(self.H1).json()["status"], "READY_TO_MERGE")
+        ready, skipped = self.daemon.merge_batch("commandcenter")
+        self.assertEqual(ready, [])
+        self.assertEqual([s["key"] for s in skipped], [self.key])
+        self.assertIn("another repository", skipped[0]["reason"])
 
     def test_an_approved_own_repo_pin_is_merge_ready_with_its_full_ref(self):
         self.cc_polled()

@@ -25,6 +25,7 @@
     python -m ccd.pipeline_cli deployed SV-056 --role coordinator --env live --result pass --evidence "…"
     python -m ccd.pipeline_cli stale    SV-056 --role coordinator --reason "superseded by SV-071 (plans/x.md)"
     python -m ccd.pipeline_cli tasks    samvision                  the project's open tasks (the task check)
+    python -m ccd.pipeline_cli pr-body  SV-056 --met c1="how it is met" [--met c2=…] [--test "what you ran"]   (prints the PR body)
 
 The delivery flow (docs/flow/FLOW.md). Each line runs as the seat named in brackets unless --role says otherwise:
 
@@ -41,13 +42,13 @@ The delivery flow (docs/flow/FLOW.md). Each line runs as the seat named in brack
                                                                                                                 [user-reviewer]
     python -m ccd.pipeline_cli close       SV-056 --note "what was done, what to know next time"             [lead]
 
-`--proof PATH` (user-check pass, CC-104) copies your file into ccd's private evidence folder for this ticket and the
+`--proof PATH` (user-check pass or fail, CC-104, CC-203) copies your file into ccd's private evidence folder for this ticket and the
 full --head, then names it to ccd, which opens it itself; a link or a name alone is not proof. A change with no screen needs just `--proof PATH`, one plain text file. UI work needs
 `desktop=PATH` (1280 wide PNG) and `phone=PATH` (375 wide PNG); SamVision's two views are text files you write, first
 line the full head, made-up data or counts only. Each criterion you pass needs its own `ID=pass:what you did and saw`.
-This command never creates the evidence folder; ccd does at startup. CC-181: a pass ccd refuses removes the files that
-run copied in (unless ccd's ticket evidence names them), so the corrected file can go in under the same name; a fail
-copies nothing.
+This command never creates the evidence folder; ccd does at startup. CC-181: a pass or fail ccd refuses removes the files
+that run copied in (unless ccd's ticket evidence names them), so the corrected file can go in under the same name; a
+fail's proof is kept as a pass's is (CC-203).
 
 `link` (CC-071) is the lead's, or Jay's: it pins the ticket to exactly one PR (owner/repo#N), the only PR that can move,
 review or merge it. Use it when the PR's branch does not lead with the ticket key (SamVision's SV-118-*) or lives in
@@ -111,7 +112,9 @@ def call(method, path, body=None, actor=None, port=None, token=None):
         except ValueError:
             return 1, {"error": f"HTTP {e.code}"}
     except (urllib.error.URLError, OSError) as e:
-        return 1, {"error": f"Command Center is not reachable on 127.0.0.1:{port} ({getattr(e, 'reason', e)})"}
+        # CC-184: "transport" tells a timeout or dead socket (ccd may still commit the POST) from an HTTP refusal.
+        return 1, {"error": f"Command Center is not reachable on 127.0.0.1:{port} ({getattr(e, 'reason', e)})",
+                   "transport": True}
 
 
 def _actor_token():
@@ -183,15 +186,17 @@ def _undo_copies(root, project, key, head):
     _COPIED.clear()
 
 
-def _clean_refused_copies(key):
+def _clean_refused_copies(key, refused=True):
     """CC-181: ccd refused a user-check record, so the proof files this run copied in are unreferenced and, left
     there, block a corrected file of the same name at the same head ("different bytes"). Remove each one this run
     newly created unless ccd's ticket evidence names it. When ccd cannot say (down, or a timeout after it may have
-    recorded the check) keep them and print their paths: a recorded file must never be deleted."""
+    recorded the check) keep them and print their paths: a recorded file must never be deleted.
+    CC-184: only an HTTP refusal (refused=True) allows cleanup. After a POST timeout ccd may still commit, so a GET
+    answering "not recorded" first proves nothing; keep the files without asking."""
     if not _COPIED:
         return
     from . import evidence
-    code, out = call("GET", f"/api/tasks/{key}/work", None, None)
+    code, out = call("GET", f"/api/tasks/{key}/work", None, None) if refused else (1, {})
     if code:
         for r, pr, k, h, n, _sha in _COPIED:
             sys.stderr.write(f"kept {os.path.join(r, pr, k, h, n)}: ccd could not say whether it recorded the "
@@ -221,6 +226,24 @@ def _questions(p, a):
     return [q]
 
 
+_PR_BODY = {}   # set by build() for pr-body: main() renders the fetched ticket with it
+
+
+def render_pr_body(work, met, tests):
+    """CC-195: AGENTS.md wants every acceptance criterion and how it is met in the PR body. Built from the ticket's own
+    criteria so the list cannot drift from what the checks mark; a criterion with no --met note is refused (None, missing
+    ids) so the body never ships a criterion unexplained. Read-only: no gate or ticket field changes."""
+    crit = work.get("criteria") or []
+    missing = [c["id"] for c in crit if not (met.get(c["id"]) or "").strip()]
+    if missing:
+        return None, missing
+    lines = [f"## Acceptance criteria ({work.get('key')})", ""]
+    lines += [f"- **{c['id']}** {c['text']}\n  - How met: {met[c['id']].strip()}" for c in crit]
+    if tests:
+        lines += ["", "## Tests run", ""] + [f"- {t}" for t in tests]
+    return "\n".join(lines) + "\n", []
+
+
 def build(argv):
     # CC-181 review: a successful run leaves its copies listed; a later refused record with no --proof in the same
     # process must not see them and discard files a recorded check may use.
@@ -229,7 +252,7 @@ def build(argv):
     p.add_argument("op", choices=("work", "plan", "start", "review", "verify", "handoff", "block", "role", "finding",
                                   "ask", "replan", "rework", "evidence", "writer", "deploy-request", "deployed", "stale",
                                   "tasks", "add", "intake", "criteria", "plan-review", "user-check", "close",
-                                  "deploy-plan", "reply", "link", "parent", "ui-review"))
+                                  "deploy-plan", "reply", "link", "parent", "ui-review", "pr-body"))
     p.add_argument("key")
     p.add_argument("decision", nargs="?", help="plan-review: APPROVE or SEND_BACK; user-check: pass or fail; ui-review: on or off")
     p.add_argument("--role", choices=ROLES)
@@ -275,15 +298,17 @@ def build(argv):
     p.add_argument("--criterion", action="append",
                    help="intake/criteria: a criterion's text; user-check: ID=pass|fail[:what you did and saw]")
     p.add_argument("--proof", action="append",
-                   help="user-check pass: a file showing the change at --head. No screen: PATH (one plain text file). "
+                   help="user-check pass or fail: a file showing the change at --head. No screen: PATH (one plain text file). "
                         "Screen: desktop=PNG and phone=PNG (repeatable)")
     p.add_argument("--requirement", action="append")
     p.add_argument("--parent")
     p.add_argument("--blast", action="append")
     p.add_argument("--tier", choices=("1", "2", "unsure"), help="plan-review on GYST and Command Center: the approval tier")
     p.add_argument("--tier-reason", help="plan-review: why this tier (required for Tier 1)")
-    p.add_argument("--test", action="append")
+    p.add_argument("--test", action="append", help="plan-review: a required test; pr-body: a test you ran")
+    p.add_argument("--met", action="append", metavar="ID=TEXT", help="pr-body: how criterion ID is met")
     a = p.parse_args(argv)
+    _PR_BODY.clear()
     if a.op == "parent" and not a.parent:
         p.error("parent needs --parent KEY")
     if a.decision is not None and a.op not in ("plan-review", "user-check", "ui-review"):
@@ -296,7 +321,7 @@ def build(argv):
         p.error("--from-message is only for add")
     if a.op == "ui-review" and a.decision not in ("on", "off"):
         p.error("ui-review needs on or off")
-    if a.op not in ("work", "tasks") and not a.role and not from_message:
+    if a.op not in ("work", "tasks", "pr-body") and not a.role and not from_message:
         p.error("--role is required: every write is recorded as agent:<role>")
     meta = {k: v for k, v in (("model", a.model), ("session", a.session)) if v}
     body = {
@@ -344,12 +369,16 @@ def build(argv):
         "user-check": lambda: {"result": a.decision or a.result, "head": a.head, "note": a.note,
                                "criteria": a.criterion or [], **meta,
                                **({"proof": _proofs(p, a)}
-                                  # CC-181: ccd ignores proof on a fail, so copying it only left files that
-                                  # blocked a later pass under the same name.
-                                  if a.proof and (a.decision or a.result) == "pass" else {})},
+                                  # CC-203 (QA report): a fail keeps its proof too (CC-181 dropped it because ccd
+                                  # ignored it then); a refused record's copies are still cleaned up, as for a pass.
+                                  if a.proof else {})},
         "close": lambda: {"note": a.note},
     }
     if a.op == "work":
+        return "GET", f"/api/tasks/{key}/work", None, None
+    if a.op == "pr-body":
+        met = dict(m.split("=", 1) for m in (a.met or []) if "=" in m)
+        _PR_BODY.update(met=met, tests=a.test or [])
         return "GET", f"/api/tasks/{key}/work", None, None
     if a.op == "tasks":
         return "GET", f"/api/tasks?project={key}", None, None
@@ -374,7 +403,7 @@ def main(argv=None):
     code, out = call(method, path, body, actor)
     if code:
         if path.endswith("/work/user-check"):
-            _clean_refused_copies(path.split("/")[3])
+            _clean_refused_copies(path.split("/")[3], refused=not out.get("transport"))
         sys.stderr.write(f"refused: {out.get('error') or out}\n")
         return 1
     if method == "GET" and path.startswith("/api/tasks?"):   # tasks: one line per open ticket
@@ -388,6 +417,13 @@ def main(argv=None):
                 # CC-076: a blocked ticket with no next step and owner is marked in every project, work mode or not.
                 print(f"{t['key']}\t{t['status']}\t{t['title']}" + ("\tTRIAGE TODAY" if t.get("needsTriage") else "")
                       + ("\tNOT SIZED" if _not_sized(t) else ""))
+        return 0
+    if _PR_BODY:
+        text, missing = render_pr_body(out, _PR_BODY["met"], _PR_BODY["tests"])
+        if text is None:
+            sys.stderr.write(f"refused: pr-body needs --met ID=text for: {', '.join(missing)}\n")
+            return 1
+        sys.stdout.write(text)
         return 0
     print(json.dumps(out, indent=2))
     return 0

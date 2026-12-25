@@ -72,6 +72,12 @@ class SizeRaiseGate(tf.Base):
         self.assertEqual((self.status(k), self.pl.work(k)["gate"]), ("IN_REVIEW", "plan"))
         self.pl.confirm(k, "plan", "jay")
         self.assertEqual(self.status(k), "IN_REVIEW")
+        # CC-118: the ticket is risky now, so Ready to Merge also waits for a security pass at this head.
+        self.pl.sync_pr(k, self.pr())
+        self.assertEqual(self.status(k), "IN_REVIEW")
+        self.pl.role(k, "security-engineer", "agent:security-engineer", session="sec-1")
+        self.pl.evidence(k, "note", "security-signoff", "pass: ok", "agent:security-engineer", session="sec-1",
+                         head=tf.HEAD, result="pass")
         self.pl.sync_pr(k, self.pr())
         self.assertEqual((self.status(k), self.pl.work(k)["gate"]), ("READY_TO_MERGE", "merge"))
 
