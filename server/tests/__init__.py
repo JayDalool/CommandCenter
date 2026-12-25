@@ -22,7 +22,7 @@ os.makedirs(os.environ["CCD_HANDOFF"], exist_ok=True)
 # checkout has not been reviewed, and git there obeys its own .git/config (hooks, fsmonitor), so no test may reach it.
 # Keep its real path (read from the registry row BEFORE the swap below, so test_registry pins the row's own root and
 # not a literal compared to itself) for the tripwire and the registry pin, and point the row (once it exists) at an EMPTY folder under
-# _TMP: empty, not missing, because test_cc_terminal and test_claude_pty skip when any registered root is missing.
+# _TMP: empty, not missing, so the root stays a real directory for any code that checks it exists.
 # This covers this process only; no test starts a zaylolabs terminal, child ccd or cc-terminal.
 from ccd import registry as _registry  # noqa: E402  (after the env lines above, as every ccd import must be)
 

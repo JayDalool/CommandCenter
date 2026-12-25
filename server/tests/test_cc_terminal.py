@@ -2,7 +2,9 @@
 import importlib.machinery
 import importlib.util
 import os
+import tempfile
 import unittest
+from unittest import mock
 
 from ccd import registry
 
@@ -18,14 +20,28 @@ def agent(pane, title, cwd, kind="claude", sid=None):
     return {"agent": kind, "pane_id": pane, "terminal_title_stripped": title, "cwd": cwd, "agent_session": {"value": sid}}
 
 
-ROOTS = {k: os.path.realpath(p["root"]) for k, p in registry.PROJECTS.items()}
-LIVE = [agent("wE:p2", "samvision", ROOTS["samvision"]), agent("wE:p4", "gauzemate", ROOTS["gauzemate"]),
-        agent("wB:p1", "Claude Code", ROOTS["gauzemate"]), agent("wA:p1", "Claude Code", ROOTS["mfe"])]
+# CC-148: filled by Plan.setUp (temp folders, the CC-131 way) and mutated in place, because plan() takes
+# agents=LIVE as a default argument bound at definition time.
+ROOTS = {}
+LIVE = []
 
 
-@unittest.skipUnless(all(os.path.isdir(r) for r in ROOTS.values()), "needs the registered checkouts (jay-server)")
 class Plan(unittest.TestCase):
     def setUp(self):
+        # CC-148: the class used to skip unless every /srv checkout existed, so it never ran on the CI runner.
+        # Each test gets its own temp root per registered project; patches are undone per test so other suites
+        # (and the empty zaylolabs folder from tests/__init__.py, CC-105 hazard 2) see the original rows.
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="ccterm-"))
+        ROOTS.clear()
+        for k in registry.PROJECTS:
+            path = os.path.join(tmp, "roots", k)
+            os.makedirs(path)
+            patch = mock.patch.dict(registry.PROJECTS[k], {"root": path})
+            patch.start()
+            self.addCleanup(patch.stop)
+            ROOTS[k] = path
+        LIVE[:] = [agent("wE:p2", "samvision", ROOTS["samvision"]), agent("wE:p4", "gauzemate", ROOTS["gauzemate"]),
+                   agent("wB:p1", "Claude Code", ROOTS["gauzemate"]), agent("wA:p1", "Claude Code", ROOTS["mfe"])]
         # each test starts with no recorded coordinator bindings
         from ccd import coordid
         coordid.BINDINGS.unlink(missing_ok=True)
@@ -56,7 +72,6 @@ class Plan(unittest.TestCase):
             self.assertEqual(cwd, ROOTS[key])
             self.assertEqual(args[1:], ["-l"])
             self.assertTrue(title.startswith("Repo — "))
-        self.assertEqual(self.plan("repo", "SV")[2], "/srv/server/apps/samvisionai")
 
     def test_claude_attaches_to_the_existing_coordinator(self):
         self.assertEqual(self.plan("claude", "SV")[1], ["herdr", "agent", "attach", "wE:p2"])
@@ -81,6 +96,26 @@ class Plan(unittest.TestCase):
                      ["server", "SV"], ["repo", "SV\n"]):
             with self.assertRaises(cct.Refused, msg=repr(argv)):
                 self.plan(*argv)
+
+
+class RealCheckout(unittest.TestCase):
+    # CC-148: the one assertion that needs the real checkout; it skips only when that checkout is missing.
+    @unittest.skipUnless(os.path.isdir(registry.root_of("samvision")),
+                         "needs the SamVision checkout /srv/server/apps/samvisionai (jay-server)")
+    def test_samvision_repo_path_is_the_registered_checkout(self):
+        _, _, cwd, _ = cct.plan(["repo", "SV"], agents_fn=lambda: [])
+        self.assertEqual(cwd, "/srv/server/apps/samvisionai")
+
+
+class NoRootLeak(unittest.TestCase):
+    def test_plan_patches_are_undone_after_each_test(self):
+        before = {k: p["root"] for k, p in registry.PROJECTS.items()}
+        result = unittest.TestResult()
+        unittest.defaultTestLoader.loadTestsFromTestCase(Plan).run(result)
+        self.assertEqual(result.testsRun, 6)
+        self.assertTrue(result.wasSuccessful(), result.failures + result.errors)
+        self.assertEqual({k: p["root"] for k, p in registry.PROJECTS.items()}, before)
+        self.assertEqual(registry.PROJECTS["zaylolabs"]["root"], before["zaylolabs"])
 
 
 class HerdrPathIsAbsolute(unittest.TestCase):
