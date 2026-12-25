@@ -61,8 +61,8 @@ unchanged-diff case through (CC-192):
   green on H1** (no checks reported is not green; a draft waits too); until then nothing is dropped and nothing
   promotes (a Ready to Merge ticket returns to In Review, keeping both records at H0). Jay's merge OK never carries: a
   new merge gate opens for H1. An approval that went through Verifying, one older than a scope edit, or a user check
-  owed for any reason but the head never carries. Each carry writes `pipeline.review_carried` (both heads, base, reason) to the
-  ticket and HQ Activity. A security pass at H0 counts at H1 only through that carry event (never rewritten, the latest security record wins, a fail never carries as a pass), and the check is made in the same poll.
+  owed for any reason but the head never carries. Each carry writes `pipeline.review_carried` (both heads, `via`, base, reason) to the
+  ticket and HQ Activity. A security pass at H0 counts at H1 only through that carry event (never rewritten, the latest security record wins, a fail never carries as a pass), and the check is made in the same poll. **A short chain carries too (CC-211).** When CI is pending on a first base merge and a second lands before it is green (a hold never moves the bound head), or two land between polls, up to 3 base merges H0 to H1 to Hn carry in one step. ccd walks first parents only from Hn to H0 (a path through a second parent never carries), proves every hop alone with the same three checks on its own pair, and also needs the PR's diff at Hn to equal the one at H0; a longer chain, a bad hop, a gh error or a timeout drops as before. The one event names the heads crossed in `via`. A security pass at H0 or at a `via` head counts at Hn only if recorded before the event, and a security fail at any of them holds Hn whenever it was recorded. A risky ticket keeps this carry (CC-118): it needs a pass at its head whatever files it changes, and only a proven base-only merge moves the pass to a new head.
 
 A Ready to Merge ticket that gets a `ui` label has a user check on its route and none done: Jay's merge OK, Merge ready
 and ccd's auto-merge refuse it, and the refusal names the way out: the lead's rework and a new commit, the user reviewer
@@ -149,7 +149,7 @@ rounds.
 | Part | Written by |
 |---|---|
 | Description: the problem or request in plain words | lead or Jay |
-| Acceptance criteria: up to 20 lines that must be true when it is done | lead or Jay (only Jay edits them after Investigate) |
+| Acceptance criteria: up to 20 lines that must be true when it is done | lead or Jay (only Jay edits them after Investigate, except CC-190: the lead edits the criteria alone of a small ticket still at Ready to Implement with no plan, plan review, gate, branch or worktree, no pin or PR link, no recorded user check and no review head or verdict) |
 | Requirements: what must not change, what it depends on | lead |
 | Size, parent | lead |
 | Priority (urgent, high, medium, low) and due date | lead at intake, and at any stage while the ticket is open; Jay any time. No due date given: the ticket's own, even a past one (it shows overdue; priority and due date no longer order the lead's work, see Work mode), else 2, 5 or 10 days from intake for small, standard or risky |
@@ -281,7 +281,7 @@ alerts Jay: record each ticket by hand with `deployed`. Other projects, GYST inc
 | design-reviewer | `design-reviewer` (flow PR) | [design-reviewer](seats/design-reviewer.md) |
 | code-reviewer | `reviewer` | [code-reviewer](seats/code-reviewer.md) |
 | verifier | `verifier` | [verifier](seats/verifier.md) |
-| security-engineer | `security-engineer` (security record only, no stage; approves nothing, Jay approves merges; CC-193: its `--head`-bound `--result pass` is what a protected-path PR waits for before Ready to Merge) | [security-engineer](seats/security-engineer.md) |
+| security-engineer | `security-engineer` (security record only, no stage; approves nothing, Jay approves merges; CC-193: its `--head`-bound `--result pass` is what a protected-path PR, or any risky ticket's PR, waits for before Ready to Merge (CC-118); a pass under the planner's, the developer's or the ticket's own session never counts) | [security-engineer](seats/security-engineer.md) |
 
 First record yourself in your seat: `python -m ccd.pipeline_cli role KEY --role <role> --model <model>
 --session <your session>`. All commands run from `server/` on jay-server. Every write is

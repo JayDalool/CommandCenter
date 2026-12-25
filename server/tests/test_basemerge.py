@@ -235,5 +235,141 @@ class Facts(unittest.TestCase):
         self.assertEqual(s.calls, [])
 
 
+H2 = "f" * 40
+H3 = "1" * 40
+H4 = "2" * 40
+B2 = "d" * 40
+B3 = "e" * 40
+B4 = "9" * 40
+
+
+class ChainStub:
+    """A small commit graph for chain(): commit -> parents, and the compare answers decide() needs for every hop."""
+
+    def __init__(self, commits, bases=(B1, B2, B3, B4), changed=(), fail=()):
+        self.commits, self.bases, self.changed, self.fail, self.calls = dict(commits), set(bases), set(changed), set(fail), []
+
+    def __call__(self, args):
+        self.calls.append(list(args))
+        path = next(a for a in args if a.startswith("repos/"))
+        if "/commits/" in path:
+            sha = path.rsplit("/", 1)[-1]
+            if "commit" in self.fail or sha in self.fail:
+                return 1, "", "gh: boom"
+            return 0, json.dumps(self.commits.get(sha, ["0" * 40])), ""
+        left, _, right = path.split("/compare/")[-1].partition("...")
+        if right == "main":
+            return 0, "ahead\n", ""
+        if "compare" in self.fail:
+            return 1, "", "gh: boom"
+        if left in self.bases:                       # the PR's own diff at a head, as it reads against that base
+            text = DIFF if right not in self.changed else DIFF.replace("+new", "+NEW")
+            return 0, shifted(text) if right != H0 else text, ""
+        return 0, BASE_CHANGE, ""                    # what a merge adds to a head, and what the base changed
+
+
+def graph(n):
+    """H0 <- H1 <- ... <- Hn, every step a merge of the next base branch commit."""
+    heads, bases = [H0, H1, H2, H3, H4][:n + 1], [B1, B2, B3, B4]
+    return {heads[i]: [heads[i - 1], bases[i - 1]] for i in range(1, n + 1)}, heads
+
+
+class Chain(unittest.TestCase):
+    def run_chain(self, stub, head):
+        return basemerge.chain(stub, REPO, "main", H0, head)
+
+    def test_a_one_hop_chain_is_exactly_facts(self):
+        c, _ = graph(1)
+        s1, s2 = ChainStub(c), ChainStub(c)
+        got = self.run_chain(s1, H1)
+        self.assertEqual(got, basemerge.facts(s2, REPO, "main", H0, H1))
+        self.assertEqual(len(s1.calls), 6)
+        self.assertNotIn("via", got)
+
+    def test_a_two_hop_chain_proves_each_hop_on_its_own_pair(self):
+        from unittest import mock
+        c, _ = graph(2)
+        s = ChainStub(c)
+        with mock.patch("ccd.basemerge.facts", wraps=basemerge.facts) as f:
+            r = self.run_chain(s, H2)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual((r["from"], r["to"], r["via"], r["base"]), (H0, H2, [H1], B2))
+        self.assertEqual([c.args[3:] for c in f.call_args_list], [(H0, H2), (H0, H1), (H1, H2)])
+        paths = [next(a for a in c if a.startswith("repos/")) for c in s.calls]
+        for want in (f"commits/{H1}", f"commits/{H2}", f"compare/{H0}...{H1}", f"compare/{H1}...{H2}"):
+            self.assertTrue(any(p.endswith(want) for p in paths), want)
+        self.assertFalse(any(p.endswith(f"compare/{H0}...{H2}") for p in paths), "H0...H2 is never a hop")
+
+    def test_a_three_hop_chain_carries_and_a_four_hop_chain_does_not(self):
+        c, _ = graph(3)
+        r = self.run_chain(ChainStub(c), H3)
+        self.assertEqual((r["ok"], r["via"]), (True, [H1, H2]), r)
+        c, _ = graph(4)
+        r = self.run_chain(ChainStub(c), H4)
+        self.assertEqual((r["ok"], r["reason"]), (False, "too many base merges"))
+
+    def test_h0_reached_only_through_a_second_parent_is_refused_without_a_compare(self):
+        for commits, head in (({H2: [B1, H0]}, H2), ({H2: [H1, B2], H1: [B1, H0]}, H2)):
+            s = ChainStub(commits)
+            r = self.run_chain(s, head)
+            self.assertEqual((r["ok"], r["reason"]), (False, "first parent chain does not reach the reviewed head"), commits)
+            self.assertFalse(any("/compare/" in c[-1] for c in s.calls), "nothing was compared")
+
+    def test_a_one_parent_commit_or_a_rebase_in_the_chain_is_refused(self):
+        s = ChainStub({H2: [H1, B2], H1: [B1]})
+        self.assertEqual(self.run_chain(s, H2)["reason"], "first parent chain does not reach the reviewed head")
+        s = ChainStub({H2: [H1, B2], H1: [B1, B2, B3]})
+        self.assertFalse(self.run_chain(s, H2)["ok"])
+
+    def test_a_refused_hop_is_named(self):
+        c, _ = graph(2)
+        self.assertEqual(self.run_chain(ChainStub(c, changed=[H1]), H2)["reason"], "base merge 1 of 2: PR diff changed")
+        c[H2] = [H1, B3]
+        s = ChainStub(c)
+        inner = s.__call__
+        r = basemerge.chain(lambda a: (0, "diverged\n", "") if a[-1].endswith(f"compare/{B3}...main") else inner(a),
+                            REPO, "main", H0, H2)             # hop 2 merges a branch that is not the base
+        self.assertEqual((r["ok"], r["reason"]), (False, "base merge 2 of 2: merged branch is not the base"))
+
+    def test_every_hop_ok_but_the_pr_diff_differs_end_to_end(self):
+        c, _ = graph(2)
+        r = self.run_chain(ChainStub(c, changed=[H2]), H2)
+        self.assertEqual((r["ok"], r["reason"]), (False, "base merge 2 of 2: PR diff changed"))
+        # Every hop's own pair matches, yet Hn differs from H0 once the two are put side by side: simulate it by a diff
+        # that is the same at H1 and H2 but not at H0 (H0's own diff is read last, against the last base).
+        s = ChainStub(c)
+        inner = s.__call__
+
+        def odd(args):
+            path = next(a for a in args if a.startswith("repos/"))
+            if path.endswith(f"compare/{B2}...{H0}"):
+                return 0, DIFF.replace("+new", "+other"), ""
+            return inner(args)
+        r = basemerge.chain(odd, REPO, "main", H0, H2)
+        self.assertEqual((r["ok"], r["reason"]), (False, "PR diff changed"))
+
+    def test_any_gh_error_anywhere_in_the_chain_refuses(self):
+        c, _ = graph(2)
+        for fail in ("commit", "compare", H1):
+            r = self.run_chain(ChainStub(c, fail=[fail]), H2)
+            self.assertFalse(r["ok"], fail)
+        r = basemerge.chain(lambda a: (1, "", "down"), REPO, "main", H0, H2)
+        self.assertFalse(r["ok"])
+
+    def test_binary_cr_and_300_files_at_the_end_refuse(self):
+        c, _ = graph(2)
+        s = ChainStub(c)
+        inner = s.__call__
+        for text, why in (("Binary files a/x and b/x differ\n", "binary file in the diff"), ("x\r\n", "carriage return in the diff"),
+                          ("".join(f"diff --git a/f{i} b/f{i}\n" for i in range(300)), "diff too large")):
+            def odd(args, text=text):
+                path = next(a for a in args if a.startswith("repos/"))
+                if path.endswith(f"compare/{B2}...{H0}"):
+                    return 0, text, ""
+                return inner(args)
+            r = basemerge.chain(odd, REPO, "main", H0, H2)
+            self.assertEqual((r["ok"], r["reason"]), (False, why))
+
+
 if __name__ == "__main__":
     unittest.main()

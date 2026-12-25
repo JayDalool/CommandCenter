@@ -280,6 +280,16 @@ def github_of(key):
     return (PROJECTS.get(key) or {}).get("github")
 
 
+def project_of_repo(slug):
+    """The registered project whose own repository is `owner/repo` (case-insensitive), or None (CC-202): a PR pinned
+    from another repo is held to that repo's own protected-path rule."""
+    low = str(slug or "").lower()
+    for k, p in PROJECTS.items():
+        if low and str(p.get("github") or "").lower() == low:
+            return k
+    return None
+
+
 def link_repos(key):
     """Repositories (`owner/repo`) a lead may explicitly link a ticket's PR from: the project's own repo plus the
     extras its registry row names (CC-071). The ONLY allow list ccd reads for explicit PR links; a repo not here is
