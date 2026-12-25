@@ -1019,5 +1019,193 @@ class HttpGet(ApiBase):
         self.assertIsNone(a["projects"]["gyst"]["wouldRelease"])
 
 
+def _frozen_tail_rows(path):
+    """CC-146: today's _tail_rows, frozen as the oracle for logs under LOG_MAX (c3)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return []
+    try:
+        st = os.fstat(fd)
+        if not autorelease.stat.S_ISREG(st.st_mode):
+            return []
+        os.lseek(fd, max(0, st.st_size - autorelease.LOG_MAX), os.SEEK_SET)
+        chunks, left = [], autorelease.LOG_MAX
+        while left > 0:
+            b = os.read(fd, min(65536, left))
+            if not b:
+                break
+            chunks.append(b)
+            left -= len(b)
+    except OSError:
+        return []
+    finally:
+        os.close(fd)
+    lines = b"".join(chunks).decode("utf-8", "replace").splitlines()
+    if st.st_size > autorelease.LOG_MAX:
+        lines = lines[1:]
+    out = []
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            row = {}
+        out.append(row if isinstance(row, dict) else {})
+    return out
+
+
+class TailRows(Base):
+    """CC-146: the log reader splits on newline only and keeps a newest row longer than the 256 KB window."""
+
+    def path(self, name="releases.jsonl", project="commandcenter"):
+        return self.deploys / project / name
+
+    def write(self, data, name="releases.jsonl", project="commandcenter"):
+        p = self.path(name, project)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data if isinstance(data, bytes) else data.encode("utf-8"))
+        return p
+
+    @staticmethod
+    def line(row, **kw):
+        return json.dumps(row, **kw) + "\n"
+
+    def test_a_big_log_of_small_rows_keeps_its_newest_row(self):
+        rows = "".join(self.line({"at": "2026-11-01T00:00:00Z", "result": "healthy", "n": i, "pad": "x" * 200})
+                       for i in range(2500))
+        self.write(rows + self.line({"at": "2026-11-05T00:00:00Z", "result": "healthy", "n": "last"}))
+        self.assertGreater(self.path().stat().st_size, autorelease.LOG_MAX)
+        good, bad = autorelease.release_log("commandcenter", self.deploys)
+        self.assertEqual(good, autorelease.read_time("2026-11-05T00:00:00Z"))
+        self.assertIsNone(bad)
+
+    def test_a_newest_row_longer_than_the_window_is_read_whole(self):
+        self.write(self.line({"at": "2026-11-01T00:00:00Z", "result": "failed"})
+                   + self.line({"at": "2026-11-02T00:00:00Z", "result": "failed"})
+                   + self.line({"at": "2026-11-03T00:00:00Z", "result": "healthy", "note": "n" * 300_000}))
+        rows = autorelease._tail_rows(self.path())
+        # Only the newest row is read back (bounded); older rows beyond the window stay unread, as today.
+        self.assertEqual([r["at"] for r in rows], ["2026-11-03T00:00:00Z"])
+        good, bad = autorelease.release_log("commandcenter", self.deploys)
+        self.assertEqual((good, bad), (autorelease.read_time("2026-11-03T00:00:00Z"), None))
+
+    def test_a_window_that_starts_on_a_line_start_keeps_that_line(self):
+        lines = []
+        for i in range(1030):
+            row = {"at": "2026-11-01T00:00:00Z", "result": "healthy", "n": i, "pad": ""}
+            row["pad"] = "x" * (255 - len(json.dumps(row)))
+            lines.append(self.line(row))
+        self.assertTrue(all(len(x) == 256 for x in lines))
+        self.write("".join(lines))
+        rows = autorelease._tail_rows(self.path())
+        self.assertEqual(len(rows), 1024)
+        self.assertEqual([r["n"] for r in rows], list(range(6, 1030)))
+
+    def test_a_newest_row_over_the_cap_reads_as_no_rows_within_the_byte_bound(self):
+        self.write(self.line({"at": "2026-11-01T00:00:00Z", "result": "failed"})
+                   + self.line({"at": "x", "pad": "p" * (autorelease.LOG_MAX + autorelease.ROW_MAX)}))
+        total = [0]
+        real_read, real_pread = os.read, os.pread
+
+        def read(fd, n):
+            b = real_read(fd, n)
+            total[0] += len(b)
+            return b
+
+        def pread(fd, n, off):
+            b = real_pread(fd, n, off)
+            total[0] += len(b)
+            return b
+
+        with mock.patch.object(os, "read", read), mock.patch.object(os, "pread", pread):
+            self.assertEqual(autorelease._tail_rows(self.path()), [])
+        self.assertLessEqual(total[0], autorelease.LOG_MAX + autorelease.ROW_MAX)
+
+    def test_a_row_with_a_unicode_line_separator_is_one_row(self):
+        for ch in ("\u2028", "\u2029", "\u0085"):
+            with self.subTest(sep=hex(ord(ch))):
+                self.write(self.line({"at": "2026-11-10T00:00:00Z", "result": "pass", "note": "a" + ch + "b"},
+                                     ensure_ascii=False), "rehearsals.jsonl")
+                self.write(self.line({"at": "2026-11-10T00:00:00Z", "result": "healthy", "note": "a" + ch + "b"},
+                                     ensure_ascii=False))
+                self.assertEqual(len(autorelease._tail_rows(self.path("rehearsals.jsonl"))), 1)
+                self.assertEqual(autorelease.rehearsal("commandcenter", self.deploys), "pass")
+                self.assertEqual(autorelease.release_log("commandcenter", self.deploys),
+                                 (autorelease.read_time("2026-11-10T00:00:00Z"), None))
+
+    def test_a_healthy_row_with_a_separator_sets_no_hold(self):
+        self.ready()
+        with open(self.path(), "ab") as f:
+            f.write(self.line({"at": "2026-11-02T00:00:00Z", "result": "healthy", "note": "a\u2028b"},
+                              ensure_ascii=False).encode("utf-8"))
+        self.through()
+        self.assertNotIn(HELD, self.decision()["blockers"])
+
+    def test_a_newest_row_across_the_window_start_with_multibyte_text_is_whole(self):
+        for pad in (0, 1, 2):
+            with self.subTest(pad=pad):
+                self.write(self.line({"at": "2026-11-01T00:00:00Z", "result": "failed", "p": "p" * pad})
+                           + self.line({"at": "2026-11-03T00:00:00Z", "result": "healthy", "note": "\u2028" * 150_000},
+                                       ensure_ascii=False))
+                rows = autorelease._tail_rows(self.path())
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[-1]["note"], "\u2028" * 150_000)
+
+    def test_a_short_read_back_ends_with_no_rows(self):
+        self.write(self.line({"at": "2026-11-01T00:00:00Z", "result": "failed"})
+                   + self.line({"at": "2026-11-03T00:00:00Z", "result": "healthy", "note": "n" * 300_000}))
+        real = os.pread
+        calls = []
+
+        def pread(fd, n, off):
+            calls.append(n)
+            return real(fd, n, off) if n == 1 else b""
+
+        with mock.patch.object(os, "pread", pread):
+            self.assertEqual(autorelease._tail_rows(self.path()), [])
+        self.assertLessEqual(len(calls), 2)
+
+    def test_a_cut_newest_row_with_no_newline_reads_as_failed(self):
+        whole = json.dumps({"at": "2026-11-03T00:00:00Z", "result": "pass", "note": "n" * 300_000})
+        self.write(self.line({"at": "2026-11-01T00:00:00Z", "result": "pass"}) + whole[:-2], "rehearsals.jsonl")
+        self.write(self.line({"at": "2026-11-01T00:00:00Z", "result": "healthy"}) + whole[:-2])
+        self.assertEqual(autorelease.rehearsal("commandcenter", self.deploys), "fail")
+        good, bad = autorelease.release_log("commandcenter", self.deploys)
+        self.assertIsNone(good)
+        self.assertIsNotNone(bad)
+
+    def test_logs_under_the_window_read_as_before(self):
+        cases = {
+            "normal": self.line({"at": "2026-11-01T00:00:00Z", "result": "healthy"}) * 3,
+            "blank lines": "\n\n" + self.line({"at": "2026-11-01T00:00:00Z", "result": "healthy"}) + "   \n\n",
+            "not json": "not json\n" + self.line({"at": "2026-11-01T00:00:00Z", "result": "healthy"}),
+            "non object": "[1, 2]\n42\n" + self.line({"at": "2026-11-01T00:00:00Z", "result": "healthy"}),
+            "crlf": '{"at": "2026-11-01T00:00:00Z", "result": "healthy"}\r\n{"result": "failed"}\r\n',
+            "invalid utf8": b'{"at": "2026-11-01T00:00:00Z", "result": "healthy", "n": "\xff\xfe"}\n',
+            "partial last line": self.line({"at": "2026-11-01T00:00:00Z", "result": "healthy"}) + '{"at": "2026',
+        }
+        for name, data in cases.items():
+            with self.subTest(case=name):
+                p = self.write(data)
+                self.assertEqual(autorelease._tail_rows(p), _frozen_tail_rows(p))
+                self.write(data, "rehearsals.jsonl")
+                f = {"K-1": {"status": "VERIFYING", "env": "live", "requested": True, "result": None, "urgent": False,
+                             "verified": True, "heldUntil": None}}
+
+                def decide():
+                    good, bad = autorelease.release_log("commandcenter", self.deploys)
+                    facts = {"capabilities": GOOD_CAPS, "rehearsal": autorelease.rehearsal("commandcenter", self.deploys),
+                             "health": good is not None, "held": bad is not None}
+                    return good, bad, eligibility("commandcenter", ["K-1"], f, facts)
+
+                # A failed row with no readable time counts as "now", so hold the clock still for the comparison.
+                with mock.patch.object(autorelease.time, "time", return_value=1798000000.0):
+                    new = decide()
+                    with mock.patch.object(autorelease, "_tail_rows", _frozen_tail_rows):
+                        self.assertEqual(new, decide())
+
+
 if __name__ == "__main__":
     unittest.main()
