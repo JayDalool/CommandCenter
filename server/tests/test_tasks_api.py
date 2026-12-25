@@ -2343,11 +2343,12 @@ class HandoffPrRead(__import__("unittest").IsolatedAsyncioTestCase):
         t, _ = self.tickets.create("commandcenter", "Pin it")
         self.key = t["key"]
         self.ref = f"{registry.github_of('commandcenter')}#7"
-        pl.plan(self.key, {"summary": "s", "requirements": [], "approach": "a", "affected": [], "risk": "low",
-                           "tests": ["t"], "questions": []}, "agent:planner")
+        from .helpers import legacy_plan, legacy_start
+        with legacy_plan():    # CC-191: the ticket is planned unsized and needs the plan accepted to start
+            pl.plan(self.key, {"summary": "s", "requirements": [], "approach": "a", "affected": [], "risk": "low",
+                               "tests": ["t"], "questions": []}, "agent:planner")
         if pl.work(self.key)["gate"] == "plan":
             pl.confirm(self.key, "plan", "jay")
-        from .helpers import legacy_start
         with legacy_start():
             pl.start(self.key, f"{self.key}-x", f"/srv/server/worktrees/x/{self.key}", "agent:coordinator")
 
