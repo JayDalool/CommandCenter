@@ -2884,7 +2884,7 @@ class Pipeline:
                                  f"a handoff pins only a PR there, the lead pins others with link")
         return f"{own}#{num}", num
 
-    def handoff(self, key, body, actor, pr_seen=None):
+    def handoff(self, key, body, actor, pr_seen=None, linked=None):
         if not isinstance(body, dict):
             raise TaskError(400, "handoff must be an object")
         h = {k: _text(body.get(k), 2000, k) for k in ("done", "decisions", "next", "blockers")}
@@ -2906,6 +2906,16 @@ class Pipeline:
             if w["gate"] == "plan":     # CC-179: nothing moves on until Jay approves the raised plan
                 raise TaskError(409, f"{t['key']} waits for Jay's plan approval; a handoff comes after he confirms it")
             pinned = []
+            if pr is None and head and linked:
+                # CC-178: a handoff head that is not the linked PR's head used to be stored, and CC-164 then
+                # returned a reworked ticket to review on a commit the PR does not have. Inside the transaction so
+                # a refusal writes nothing. With `pr`, CC-194 limit b already compares the head with GitHub.
+                if head not in {x.get("head") for x in linked}:
+                    if len(linked) == 1:
+                        what = f"{head[:7]} is not the head of {linked[0]['ref']} ({(linked[0].get('head') or 'unseen')[:7]})"
+                    else:
+                        what = f"{head[:7]} is not the head of any of the {len(linked)} open PRs linked to {t['key']}"
+                    raise TaskError(409, f"{what}; nothing was written: push first, or hand off with the PR head")
             if pr is not None:
                 # CC-194: a handoff that names its PR pins it in the same transaction, but only a PR that is provably
                 # this ticket's. Any refusal refuses the whole handoff and _tx rolls everything back.

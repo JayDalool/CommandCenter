@@ -263,7 +263,7 @@ def build(argv):
     p.add_argument("--pr", help="link, handoff: the ticket's PR as owner/repo#N (handoff: your own repo, needs --head)")
     p.add_argument("--worktree")
     p.add_argument("--verdict", choices=("APPROVE", "REQUEST_CHANGES", "SEND_BACK"))
-    p.add_argument("--head")
+    p.add_argument("--head", help="handoff, review, user-check: the full PR head SHA; a handoff head that is not the linked PR head is refused (CC-178)")
     p.add_argument("--findings-file")
     p.add_argument("--result", choices=("pass", "fail"))
     p.add_argument("--evidence")
