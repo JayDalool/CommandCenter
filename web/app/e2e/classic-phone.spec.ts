@@ -266,6 +266,8 @@ for (const width of [390, 375]) {
       return { overlaps, top: Math.round(document.querySelector<HTMLElement>(".top")!.getBoundingClientRect().height) };
     });
     expect(r.overlaps).toBe(0);
+    // The controls may wrap to a second row but must not stack four high (the 91px bar was the failure's cap).
+    expect(r.top).toBeLessThanOrEqual(91);
     expect(await heading(page)).toMatchObject({ text: MID_TITLE, clipped: false, controlsInside: true });
   });
 }
