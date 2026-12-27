@@ -38,6 +38,23 @@ from .security import redact
 from .tasks import CLOSED, PR_REF_RE, TaskError, _printable
 
 
+# CC-208: a sign-off note may say it reviewed secret handling in plain words. Exact, case-sensitive phrases; to change
+# the list, edit this one tuple. security.py's redact() is untouched: each phrase is swapped for the word "reviewed"
+# before redact() runs, so every secret-shaped value is still refused, including one after a phrase.
+APPROVED_SIGNOFF_PHRASES = (
+    "token handling was reviewed",
+    "secret handling was reviewed",
+    "password handling was reviewed",
+    "Authorization header was reviewed",
+)
+# A phrase counts only whole: at the start of the note or after whitespace, and at the end of the note or before ". "
+# or "; ". The space is a literal one, not \s: \s would let a newline, tab or CR LF carry a value past the phrase.
+# Behaviour change: after such a sentence break the rest is checked on its own, so "token handling was reviewed. Done"
+# passes where main refused "token handling" (token followed by a long word).
+_APPROVED_PROSE_RE = re.compile(
+    r"(?<!\S)(?:" + "|".join(re.escape(p) for p in APPROVED_SIGNOFF_PHRASES) + r")(?=[.;](?: |\Z)|\Z)")
+
+
 class _ResetRefused(Exception):
     """CC-077: a lead reset record that would repeat or does not apply; the transaction is rolled back."""
 
@@ -1300,15 +1317,23 @@ class Pipeline:
         return (json.loads(r[0] or "{}").get("pr") or None) if r else None
 
     def _pin_record(self, tid):
-        """(ref, actor) of the ticket's latest pin, or None. The actor is the audit row's, so it says whether the
-        lead or Jay (link, or their own handoff --pr) or an implementer's handoff --pr wrote it (CC-217)."""
+        """(ref, actor, lead_pinned) of the ticket's latest pin, or None. The actor is the audit row's, so it says
+        whether the lead or Jay (link, or their own handoff --pr) or an implementer's handoff --pr wrote it (CC-217).
+        lead_pinned (CC-216) is true when ANY pin event on the ticket came from someone other than the implementer,
+        so a developer handoff that replaced a lead's pin (pre-CC-217 rows) or an unknown writer still counts as
+        the lead's: ccd's low-risk auto-merge must never overturn a choice the lead or Jay made."""
         r = self.db.execute("SELECT data, actor FROM ticket_events WHERE ticket_id=? AND kind='pipeline.linked' "
                             "ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
         ref = (json.loads(r[0] or "{}").get("pr") or None) if r else None
-        return (ref, r[1]) if ref else None
+        if not ref:
+            return None
+        lead = self.db.execute("SELECT 1 FROM ticket_events WHERE ticket_id=? AND kind='pipeline.linked' "
+                               "AND COALESCE(actor,'')<>'agent:implementer' LIMIT 1", (tid,)).fetchone()
+        return (ref, r[1], bool(lead))
 
     def pin_record(self, key):
-        """(ref, actor) of the ticket's latest pin, or None (CC-217). The one helper that says who pinned."""
+        """(ref, actor, lead_pinned) of the ticket's latest pin, or None (CC-217, widened by CC-216). The one helper
+        that says who pinned; read-only."""
         r = self.db.execute("SELECT id FROM tickets WHERE key=?", (str(key).upper(),)).fetchone()
         return self._pin_record(r[0]) if r else None
 
@@ -3328,6 +3353,8 @@ class Pipeline:
                 raise TaskError(400, "a security sign-off is evidence of kind note")
             # Sign-offs are kept for good (events are append-only): refuse text the secret filter would hide.
             for field, val in (("session", session), ("note", note)):
+                if field == "note" and val:
+                    val = _APPROVED_PROSE_RE.sub("reviewed", str(val))
                 if val and redact(str(val))[1]:
                     raise TaskError(400, f"the {field} has text the secret filter would hide: reword it")
             # CC-193: a sign-off counts only for the head it names, and its pass or fail is the explicit result: the

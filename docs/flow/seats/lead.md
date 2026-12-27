@@ -82,8 +82,9 @@ or merges the ticket; every other PR for it, key-led included, is ignored.
 - After a rework whose pinned PR is merged or closed, pin the follow-up PR with `link` before the developer pushes:
   a key-led follow-up PR is ignored on a pinned ticket and would never reach review.
 - A pinned PR that merges without an approval of that PR at the head that merged does not move the ticket; ccd writes
-  one `pipeline.unreviewed_merge` note and you move the ticket by hand. ccd never auto-merges a pinned PR, and Merge
-  ready skips one in another repository: Jay merges it there by hand.
+  one `pipeline.unreviewed_merge` note and you move the ticket by hand. ccd never auto-merges a PR you or Jay pinned, nor on a ticket either of you ever pinned, and Merge
+  ready skips one in another repository: Jay merges it there by hand. A PR only the developer's `handoff --pr` pinned is
+  judged by the low-risk checks (CC-216); to keep Jay's merge on it, set `needs:jay` (your `link` of the same PR is a no-op).
 - The actor on `link` is self-asserted, as on `intake`: only you or Jay run it.
 
 ## Split multi-PR work at plan time (CC-075)
