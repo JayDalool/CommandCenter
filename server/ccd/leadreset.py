@@ -36,8 +36,9 @@ QUIET_FOR = 60              # the lead's state_change_seq must not have moved fo
 ACTIVE_WITHIN = 600         # a lead or subagent transcript written this recently means work is running
 TAIL_BYTES = 256 * 1024     # the last part of a transcript is enough to find the newest usage line
 TOKEN_CAP = 10 ** 9
-RESET_LIMIT = 60            # CC-070: the whole automatic reset ends within this, cleanup included, so one hung herdr call cannot hold LeadReset.lock and the pane
+RESET_LIMIT = 60            # CC-070: the reset itself ends within this; cleanup has its own 10 s limit after it (about 70 s in all), so one hung herdr call cannot hold LeadReset.lock and the pane
 CONFIRM_FOR = 30            # CC-070: how long to wait for the new session id after /clear
+TRIES = 2                   # CC-070 review 4: /clear typed at most this often for one session when it never reached Enter
 CLEAR = "/clear"
 # CC-070: the one opener, built from the registry name only (never a ticket, screen or transcript text). 60 characters
 # at most, so it stays on one line of the input box and the read-back can match it exactly.
@@ -286,8 +287,34 @@ def seat_panes_running(panes, lead_pane, root, prefixes):
 # ---------- reading the input box back (CC-070) ----------
 
 SGR_RE = re.compile(r"\x1b\[[0-9;:?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
-_SGR_SET = re.compile(r"\x1b\[([0-9;]*)m")
-_REVERSE_ON = re.compile(r"\x1b\[(?:[0-9;]*;)?7(?:;[0-9;]*)?m")
+_SGR_SET = re.compile(r"\x1b\[([0-9;:]*)m")
+
+
+def _sgr_codes(codes):
+    """The attribute codes of one SGR sequence, with extended colours collapsed. 38;2;R;G;B, 38;5;N (and the colon
+    forms) carry numbers that are not attributes: read one by one, a truecolor 2 looked like "dim" and a 7 like
+    "reverse", so /clear was never seen as highlighted (CC-070 review 4). A foreground colour comes out as "fg", a
+    background or underline colour as nothing."""
+    parts = codes.split(";") if codes else ["0"]
+    i = 0
+    while i < len(parts):
+        c = parts[i] or "0"
+        head = c.split(":")[0]
+        i += 1
+        if head in ("38", "48", "58"):
+            if ":" not in c and i < len(parts):
+                i += {"5": 2, "2": 4}.get(parts[i], 0)
+            if head == "38":
+                yield "fg"
+            continue
+        yield head
+
+
+def _has_reverse(codes):
+    on = False
+    for c in _sgr_codes(codes):
+        on = True if c == "7" else False if c in ("0", "27") else on
+    return on
 
 
 def strip_sgr(text):
@@ -307,7 +334,7 @@ def cursor_at_end(raw):
     at = _prompt_at([strip_sgr(x) for x in lines])
     if at is None:
         return False
-    marks = list(_REVERSE_ON.finditer(lines[at]))
+    marks = [m for m in _SGR_SET.finditer(lines[at]) if _has_reverse(m.group(1))]
     if not marks:
         return True
     rest = lines[at][marks[-1].end():]
@@ -334,14 +361,14 @@ def slash_highlight(raw):
             continue
         pre, dim, bright = lines[i][:lines[i].find("/")], False, False
         for codes in _SGR_SET.findall(pre):
-            for c in (codes.split(";") if codes else ["0"]):
-                if c in ("0", ""):
+            for c in _sgr_codes(codes):
+                if c == "0":
                     dim = bright = False
                 elif c == "2":
                     dim = True
                 elif c == "22":
                     dim = False
-                elif c in ("1", "7") or (c.isdigit() and (30 <= int(c) <= 38 or 90 <= int(c) <= 97)):
+                elif c in ("1", "7", "fg") or (c.isdigit() and (30 <= int(c) <= 37 or 90 <= int(c) <= 97)):
                     bright = True
         if bright and not dim:
             hits.append(m.group(1))
@@ -417,7 +444,9 @@ class LeadReset:
                 state, why, ref, at, _r = max(items, key=lambda i: i[3] or 0)
                 text = (f"Lead reset due for {lead} ({why}): type /clear in its pane while it is idle with an empty "
                         f"input line")
-                if self.auto():
+                # Retries used up: ccd will not type again, so the text must not promise it (CC-070 review 4).
+                spent = mark.get("phase") in ("aborted", "backspaced") and (mark.get("tries") or 0) >= TRIES
+                if self.auto() and not spent:
                     text = (f"Lead reset due for {lead} ({why}): ccd clears it when it is idle with an empty input "
                             f"line")
                 kind = "reset"
@@ -581,13 +610,24 @@ class LeadReset:
 
     # ---------- CC-070: the automatic reset (lead_auto_reset) ----------
 
-    def _mark(self, key, sid, pid, phase, box=None):
+    def _mark(self, key, sid, pid, phase, box=None, bump=False):
         """The saved marker kv leadreset:sent:<project>. It is written BEFORE the first keystroke, so a restart, a retry
         or a second tick can never type a second /clear for the same session, and the Needs Jay item for a leftover
         survives a restart. `sessionId` is the session that was cleared; `boxSession` is whose input box holds a
         leftover (the new session after an aborted opener)."""
+        old = self._kv(f"leadreset:sent:{key}") or {}
+        tries = (old.get("tries") or 0) if old.get("sessionId") == sid else 0
         self.d.store.put(f"leadreset:sent:{key}", {"sessionId": sid, "paneId": pid, "phase": phase,
-                                                   "boxSession": box or sid, "at": time.time()})
+                                                   "boxSession": box or sid, "at": time.time(),
+                                                   "tries": tries + (1 if bump else 0)})
+
+    @staticmethod
+    def _retry_ok(mark, sid):
+        """CC-070 review 4: a /clear that was typed and then backspaced or aborted never reached Enter, so that session
+        may be tried again, TRIES at most. Entered, unconfirmed and leftover stay one-shot: the keystroke may have
+        taken effect, or the box holds text that is not ours."""
+        return (mark.get("sessionId") == sid and mark.get("phase") in ("aborted", "backspaced")
+                and (mark.get("tries") or 0) < TRIES)
 
     def _ev(self, key, pid, kind, text):
         self.d._event("action", "lead.reset", text, project=key, agent_id=pid, data={"kind": kind})
@@ -652,9 +692,11 @@ class LeadReset:
         d, key = self.d, proj["key"]
         if not d.herdr_state["ok"]:
             return
-        await self._recover(proj)
+        if await self._recover(proj):
+            return                      # a restart's leftover was just cleaned: any retry waits for the next tick
         due = self._due(proj)
-        if due is None or (self._kv(f"leadreset:sent:{key}") or {}).get("sessionId") == due["sessionId"]:
+        mark = self._kv(f"leadreset:sent:{key}") or {}
+        if due is None or (mark.get("sessionId") == due["sessionId"] and not self._retry_ok(mark, due["sessionId"])):
             return
         lead = self._lead(proj, list(d.panes))
         if lead is None or lead["sessionId"] != due["sessionId"] or \
@@ -691,7 +733,7 @@ class LeadReset:
         if await self._session_guards(proj, lead, prev, now, panes):
             return
         # The marker first, then the keystroke: whatever happens next, this session never gets a second /clear.
-        self._mark(key, sid, pid, "typed")
+        self._mark(key, sid, pid, "typed", bump=True)
         st["typed"] = True
         await self._send(key, pid, "/clear", text=CLEAR)
         await self._read_back(key, pid, CLEAR, raw=True)
@@ -767,7 +809,13 @@ class LeadReset:
                     return "backspaced"
                 return "leftover"
             result = await asyncio.wait_for(look(), self.cleanup_limit)
-        except (Exception, asyncio.CancelledError):
+        except asyncio.CancelledError:
+            # A stop signal during cleanup must reach the tick (CC-070 review 4): swallowed, the tick went on to the
+            # next project. What the box holds is unknown now, so it is saved as a leftover first, then it is re-raised.
+            self._mark(key, st["sid"], pid, "leftover", box=st["box"])
+            self._ev(key, pid, "aborted", f"lead reset aborted for {key}")
+            raise
+        except Exception:
             result = "leftover"
         self._mark(key, st["sid"], pid, "aborted" if result == "empty" else result, box=st["box"])
         if result != "empty":
@@ -787,7 +835,7 @@ class LeadReset:
         mark = self._kv(f"leadreset:sent:{key}") or {}
         phase = mark.get("phase")
         if phase not in ("typed", "opener_typed"):
-            return
+            return False
         pid = mark.get("paneId")
         lead = self._lead(proj, list(d.panes))
         # "opener_typed": the opener went into the NEW session's box (boxSession); same exact-match cleanup (CC-070).
@@ -796,10 +844,10 @@ class LeadReset:
               "sid": mark.get("sessionId"), "box": box}
         if lead is None or lead["paneId"] != pid or lead["sessionId"] != box:
             self._mark(key, st["sid"], pid, "aborted")           # the session moved on: nothing to look at
-            return
+            return True
         lock = d.pane_lock(pid)
         if lock.locked():
-            return
+            return True
         await lock.acquire()
         d._resetting.add(pid)
         try:
@@ -807,3 +855,4 @@ class LeadReset:
         finally:
             d._resetting.discard(pid)
             lock.release()
+        return True

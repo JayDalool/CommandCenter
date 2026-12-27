@@ -643,7 +643,7 @@ off leaves CC-077 alert-only. This is the one place ccd types into a lead's pane
 - **One lock per pane.** All ten ccd pane senders (night shift, work mode, End night, answers, prompts, task room,
   key presses, coordinator messages, dispatch, Messages nudges) take it. While a reset holds a pane, Jay's presses get
   409 "lead reset in progress" before any audit event or broker row; automatic senders skip that tick uncounted.
-- **Bounded.** The reset ends within 60 seconds, cleanup included; a hung herdr call cannot hold the pane.
+- **Bounded.** The reset ends within about 70 seconds (the 60 second limit plus the 10 second cleanup limit); a hung herdr call cannot hold the pane.
 
 *Known gaps.* (1) ccd does not check what runs under the lead (a background Codex or Claude process that writes no
 transcript): Jay's choice, 2026-12-20. (2) Senders outside ccd (herdr agent prompts from other sessions, peer

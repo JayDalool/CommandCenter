@@ -334,6 +334,63 @@ class Leftovers(RunBase):                                                       
         self.assertFalse(self.daemon._resetting)
         self.assertFalse(self.daemon.pane_lock(LEAD).locked())
 
+    def test_a_backspaced_clear_is_tried_again_on_a_later_tick_and_then_takes_effect(self):
+        self.due()
+        self.fake.menu_selected = "/compact"
+        self.run_at()
+        self.assertEqual(self.kinds(), ["backspaced"])
+        self.assertEqual(self.fake.submitted, [])
+        self.assertEqual(self.marker()["phase"], "backspaced")
+        self.fake.menu_selected = None                      # Jay's menu moved on; the same session is tried again
+        self.run_at(300)
+        self.assertEqual(self.texts().count(CLEAR), 2)
+        self.assertEqual(self.marker()["phase"], "opened")
+        self.assertIn("sent", self.kinds())
+
+    def test_retries_stop_after_two_tries_and_the_item_stops_promising_a_clear(self):
+        self.due()
+        self.fake.menu_selected = "/compact"
+        for extra in (200, 300, 400, 500):
+            self.run_at(extra)
+        self.assertEqual(self.texts().count(CLEAR), 2)
+        self.assertEqual(self.fake.submitted, [])
+        item = [n for n in self.daemon.state()["needs"] if n["kind"] == "reset"]
+        self.assertEqual(len(item), 1)
+        self.assertNotIn("ccd clears it", item[0]["text"])
+
+    def test_a_stop_signal_during_cleanup_is_not_swallowed(self):
+        self.due()
+        self.fake.menu_selected = "/compact"                # the read-back aborts, so cleanup looks at the box
+        reached, herdr = [], self.daemon.herdr
+        orig, seen = herdr.read_tail, []
+
+        async def spy(target, lines, strip_ansi=True):
+            if strip_ansi is False:
+                seen.append(1)
+                if len(seen) == 2:                          # the cleanup's own look
+                    reached.append(1)
+                    await asyncio.sleep(3600)
+            return await orig(target, lines, strip_ansi)
+        herdr.read_tail = spy
+        self.addCleanup(setattr, herdr, "read_tail", orig)
+        result = []
+
+        async def go():
+            t = asyncio.ensure_future(self.daemon.reset_tick(self.t0 + 200))
+            while not reached:
+                await asyncio.sleep(0.01)
+            t.cancel()
+            try:
+                await t
+            except asyncio.CancelledError:
+                pass
+            result.append(t.cancelled())
+        self.client.portal.call(go)
+        self.assertEqual(result, [True])                    # the tick ended; it did not go on to the next project
+        self.assertEqual(self.marker()["phase"], "leftover")
+        self.assertFalse(self.daemon._resetting)
+        self.assertFalse(self.daemon.pane_lock(LEAD).locked())
+
     def test_the_time_limit_cleans_up_too(self):
         self.due()
         self.daemon.leadreset.limit = 0.3
@@ -441,6 +498,26 @@ class Captures(unittest.TestCase):                                              
         self.assertIsNone(nightshift.box_text("just some text\nno box"))
         self.assertIsNone(slash_highlight("just some text"))
         self.assertIsNone(slash_highlight(""))
+
+    def test_truecolor_and_256_colour_highlights_are_read(self):
+        # The 38;2;R;G;B form carries a 2 that is a colour value, not "dim" (CC-070 review 4).
+        base = self.screen(CLEAR, False)
+        for code in ("\x1b[38;2;177;185;249m", "\x1b[38;2;2;2;2m", "\x1b[1;38;2;215;119;87m", "\x1b[38;5;105m",
+                     "\x1b[38:2::177:185:249m"):
+            with self.subTest(code=code):
+                self.assertEqual(slash_highlight(base.replace("\x1b[38;5;105m", code)), CLEAR)
+
+    def test_a_dim_truecolor_row_and_a_background_only_row_are_not_highlighted(self):
+        base = self.screen(CLEAR, False)
+        for code in ("\x1b[2;38;2;136;136;136m", "\x1b[48;2;1;2;3m", "\x1b[48;5;7m"):
+            with self.subTest(code=code):
+                self.assertIsNone(slash_highlight(base.replace("\x1b[38;5;105m", code)))
+
+    def test_reverse_video_is_read_from_attributes_not_from_colour_numbers(self):
+        for codes, rev in (("7", True), ("1;7", True), ("38;2;7;7;7", False), ("38;5;7", False), ("48;2;7;7;7", False),
+                           ("7;27", False), ("0", False)):
+            with self.subTest(codes=codes):
+                self.assertIs(leadreset._has_reverse(codes), rev)
 
     def test_the_cursor_inside_the_text_is_not_at_the_end(self):
         self.assertFalse(cursor_at_end(self.screen(CLEAR, False, cursor=2)))
