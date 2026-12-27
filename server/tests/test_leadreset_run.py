@@ -257,6 +257,33 @@ class Identity(RunBase):                                                        
         self.assertEqual(phases, ["typed"])
 
 
+class TwoProjects(RunBase):
+    def test_two_projects_due_in_one_tick_each_get_their_own_reset_none_lost_or_doubled(self):
+        # CC-070 review 6: the tick walks every project, and each one keeps its own marker, pane and /clear.
+        gm, gm_sid = "wE:p4", "76230988-02a9-4cea-bf4c-1367f75972bb"
+        self.fake.boxes[gm] = {"text": "", "cursor": None}
+        with mock.patch.object(registry, "paused", return_value=False):      # gauzemate is paused in the registry
+            self.daemon.cfg["lead_auto_reset"] = False
+            self.baseline()
+            keys = [self.done(1), self.tickets.create("gauzemate", "ticket 1", number=1, status="IN_PROGRESS")[0]["key"]]
+            self.tickets.update(keys[1], {"status": "DONE"}, "jay")
+            self.pl().close(keys[1], "closing note", "agent:coordinator")
+            self.pl().evidence(keys[1], "note", "tests ran", "ok", "agent:coordinator")
+            self.tick(self.t0 + 100)
+            for k in keys:
+                self.assertEqual(len(self.events(k, "due")), 1, k)
+            self.assertEqual(self.writes(), [])
+            self.daemon.cfg["lead_auto_reset"] = True
+            for extra in (200, 300):                                           # the second tick must add nothing
+                self.run_at(extra)
+        for pane in (LEAD, gm):
+            self.assertEqual([t for p, t in self.fake.submitted if p == pane].count(CLEAR), 1, pane)
+        self.assertEqual(self.store.get("leadreset:sent:samvision")[0]["sessionId"], SID)
+        self.assertEqual(self.store.get("leadreset:sent:gauzemate")[0]["sessionId"], gm_sid)
+        self.assertEqual(sorted(self.kinds()).count("sent"), 4)               # /clear and the opener, for each lead
+        self.assertEqual(self.kinds().count("unconfirmed"), 0)
+
+
 class Drafts(RunBase):                                                                         # R4
     def drafted(self, box):
         self.due()
@@ -793,6 +820,20 @@ class NeedsText(RunBase):
         self.assertIn("type /clear in its pane while it is idle with an empty input line", self.needs()[0]["text"])
         self.daemon.cfg["lead_auto_reset"] = True
         self.assertIn("ccd clears it when it is idle with an empty input line", self.needs()[0]["text"])
+
+    def test_a_leftover_or_unconfirmed_item_says_ccd_will_not_type_again_and_jay_types_clear(self):
+        # CC-070 review 6: the item must not leave Jay guessing whether ccd will retry.
+        for phase, what in (("leftover", "left text in its input box"),
+                            ("unconfirmed", "was sent /clear but no new session appeared")):
+            with self.subTest(phase=phase):
+                self.store.put("leadreset:sent:samvision", {"sessionId": SID, "paneId": LEAD, "phase": phase,
+                                                            "boxSession": SID, "at": time.time()})
+                items = self.needs_attention()
+                self.assertEqual(len(items), 1)
+                self.assertIn(what, items[0]["text"])
+                self.assertIn("ccd did not clear it and will not type again for this session; "
+                              "type /clear in its pane yourself", items[0]["text"])
+                self.assertNotIn("Check its pane", items[0]["text"])
 
     def test_a_leftover_marker_gives_one_item_and_a_new_session_closes_it(self):
         self.store.put("leadreset:sent:samvision", {"sessionId": SID, "paneId": LEAD, "phase": "leftover",

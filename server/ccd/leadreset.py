@@ -428,10 +428,14 @@ class LeadReset:
             mark = self._kv(f"leadreset:sent:{key}") or {}
             if mark.get("phase") in ATTENTION:
                 # CC-070: a keystroke was left or never confirmed; saved in the marker so it survives a restart.
+                # Review 6: ccd types /clear once per session, so the text says plainly that it will not try again
+                # and that Jay types /clear himself, instead of the vague "Check its pane".
                 what = ("left text in its input box" if mark["phase"] == "leftover"
                         else "was sent /clear but no new session appeared")
                 out.append({"project": key, "ref": f"auto:{str(mark.get('sessionId'))[:8]}",
-                            "text": f"Lead reset: {lead} {what}. Check its pane.", "kind": "reset_attention",
+                            "text": (f"Lead reset: {lead} {what}. ccd did not clear it and will not type again for "
+                                     f"this session; type /clear in its pane yourself."),
+                            "kind": "reset_attention",
                             "gate": None, "url": None, "flags": ["lead-reset"], "status": None,
                             "since": mark.get("at")})
                 continue
