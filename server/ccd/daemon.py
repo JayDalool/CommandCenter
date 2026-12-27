@@ -402,6 +402,7 @@ class Daemon(LeadChat, HqDaemon):
             if hasattr(self.policy, "profile"):
                 self.pipeline.protected_paths = self._protected_paths
         self.gh_cli = gh_cli or sources._run
+        self._branch_updating = set()     # CC-204: tickets with an Update from main in flight (a double click sends one)
         self.gh_raw_cli = gh_cli or sources._run_bytes   # CC-192: the base-merge diffs are read as bytes
         self.auto_merge_stop = AUTO_MERGE_STOP
         self._am_busy = False
@@ -2225,9 +2226,24 @@ class Daemon(LeadChat, HqDaemon):
                 return SLACK_DEPLOY_TEMPLATE.format(key=key)
             return GATE_DEPLOY_TEMPLATE.format(key=key)
         if op == "confirm" and body.get("gate") == "failure":
+            if work.get("gate") == "plan":
+                # CC-191: the block replaced Jay's plan gate (CC-179); it is back, and handoff and start wait for him.
+                return (f"Jay cleared the blocker on {key}, but his plan approval is still open: handoff and start "
+                        f"wait for it. Do not continue until he approves the plan.")
             return f"Jay cleared the blocker on {key}. Continue from {work.get('stage') or 'the blocked stage'}."
         if op == "confirm" and body.get("gate") == "plan":
-            return f"Jay approved the plan for {key}. Start implementation."
+            # CC-191 c3: a plan gate raised in build or review (CC-179) leaves the ticket where it is, so "Start
+            # implementation" is true only for the ticket that was waiting at Ready to Implement.
+            status = work.get("status")
+            if status == "READY_TO_IMPLEMENT":
+                return f"Jay approved the plan for {key}. Start implementation (pipeline_cli start {key})."
+            if status == "IN_PROGRESS":
+                return (f"Jay approved the raised plan for {key}; it stays In Progress. Carry on in this worktree; "
+                        f"handoff is open again.")
+            if status in ("IN_REVIEW", "READY_TO_MERGE"):
+                return (f"Jay approved the raised plan for {key}; it stays in review. Wait for the user check and "
+                        f"code review; do not start again.")
+            return f"Jay approved the plan for {key}; it stays {status}."
         if op == "writer" and body.get("owner") == "claude" and isinstance(body.get("checkpoint"), dict):
             # A FIXED line: the checkpoint's free text is never typed into Claude; Claude reads it as data.
             return (f"You now own the {key} worktree. Read the handover checkpoint with "
@@ -4009,6 +4025,22 @@ class Daemon(LeadChat, HqDaemon):
         self._announce(ticket, changes)
         return ticket
 
+    def _replaced_pr(self, k, branch0, ref, pr, data, fresh, repo):
+        """CC-174: the PR the ticket names, when this snapshot proves it closed and `ref` is its replacement; else None
+        and sync_pr is called exactly as before. Closed is only ever seen as absent, so every guard must hold: a fresh
+        poll, a complete open list (a cut-short list could hide a still-open PR), the named PR in neither the open nor
+        the merged list, this PR newer (numbers only grow, so a late node of an older PR never qualifies) and on the
+        branch the ticket already had. A pinned ticket never gets here (the pin loop skips it)."""
+        if not fresh or data.get("prsTruncated") is not False or not branch0 or pr.get("headRefName") != branch0:
+            return None
+        a = self.pipeline.named_pr(k)
+        pa, pb = pipeline_mod.Pipeline._pr_number(a), pipeline_mod.Pipeline._pr_number(ref)
+        if not (pa and pb and pa[0] == pb[0] == repo.lower() and pb[1] > pa[1]):
+            return None
+        listed = {f"{repo}#{x.get('number')}".lower() for key in ("prs", "merged") for x in (data.get(key) or [])
+                  if isinstance(x, dict)}
+        return None if a.lower() in listed else a
+
     def _ticket_automation(self):
         """GitHub → tickets, only on deterministic triggers.
 
@@ -4081,6 +4113,7 @@ class Daemon(LeadChat, HqDaemon):
                         if self.pipeline.participating(k) and not self.pipeline.poll_fresh(k, pr_state):
                             continue  # CC-112 c2: a stale poll result moves nothing, the move to review included
                         t = self.tasks.get(k)
+                        branch0 = t["branch"]       # CC-174: the branch as recorded before this poll fills it
                         if not t["branch"] and pr.get("headRefName"):
                             t, ch = self.tasks.update(k, {"branch": pr["headRefName"]}, "system:automation",
                                                       trigger=f"PR #{n} head branch")
@@ -4101,7 +4134,8 @@ class Daemon(LeadChat, HqDaemon):
                         if self.pipeline.participating(k):
                             # A pipeline ticket: only its recorded review, tied to this PR's head, decides.
                             self._pipeline_result(*self.pipeline.sync_pr(
-                                k, self._with_base_merge(k, p["repo"], pr_state), ordered=True))
+                                k, self._with_base_merge(k, p["repo"], pr_state), ordered=True,
+                                replaces=self._replaced_pr(k, branch0, ref, pr, data, fresh, p["repo"])))
                         elif ready:
                             self._auto(k, ("IN_REVIEW",), "READY_TO_MERGE",
                                        f"PR #{n} approved, {'no CI checks' if ci == '–' else 'checks green'}, not draft")
@@ -5113,6 +5147,122 @@ class Daemon(LeadChat, HqDaemon):
         for r in ready:
             place(r)
         return [{k: v for k, v in r.items() if k != "blockedBy"} for r in ordered], skipped
+
+    UPDATE_PROJECT = "commandcenter"      # CC-204: Command Center tickets only; other projects are their own ticket
+    UPDATE_STATES = ("IN_REVIEW", "READY_TO_MERGE")
+
+    def _poll_node(self, project, ref):
+        """The raw GitHub poll node for a PR ref (owner/repo#N), or None. `_pr_of` drops fields the press needs."""
+        num = str(ref).rpartition("#")[2]
+        for pr in ((self.gh.get(project) or {}).get("data") or {}).get("prs") or []:
+            if isinstance(pr, dict) and str(pr.get("number")) == num:
+                return pr
+        return None
+
+    def behind_list(self, project):
+        """CC-204: the tickets whose one open PR the last poll saw BEHIND main, for the Update from main list. Display
+        only: Merge ready (merge_batch) and its gates are not touched. Empty outside the project the press serves."""
+        if project != self.UPDATE_PROJECT or self.tasks is None:
+            return []
+        out = []
+        for row in self.tasks.list(project=project):
+            if row["status"] not in self.UPDATE_STATES:
+                continue
+            t = self.tasks.get(row["key"])
+            prs = self._open_prs(t)
+            if len(prs) != 1:
+                continue
+            node = self._poll_node(project, prs[0]["ref"]) or {}
+            if node.get("mergeStateStatus") != "BEHIND" or not str(node.get("headRefName") or "").startswith(t["key"] + "-"):
+                continue
+            out.append({"key": t["key"], "pr": prs[0]["ref"], "head": prs[0]["head"], "branch": node["headRefName"]})
+        return out
+
+    async def act_update_branch(self, project, key, head, actor="jay", developer=False):
+        """Update from main (CC-204, Jay's third press): GitHub merges main into the ticket's PR branch, with the head
+        Jay saw as expected_head_sha. Never a rebase, never a force, nothing pushed from a checkout. Every refusal runs
+        before the one write. The press writes no status: the CC-192 carry decides about the records once CI is green on
+        the merge commit."""
+        if actor != "jay" or not developer:
+            raise ActionError(403, "Developer Unlock required: Update from main writes to a pull request branch")
+        self._need_tasks()
+        if self._project(project) is None:
+            raise ActionError(404, "unknown project")
+        self._not_paused(project, "update from main")
+        if project != self.UPDATE_PROJECT:
+            raise ActionError(409, "Update from main is for Command Center tickets only")
+        if not isinstance(key, str) or not TICKET_KEY_RE.match(key) or not key.startswith("CC-"):
+            raise ActionError(400, "key must be a Command Center ticket key")
+        if not isinstance(head, str) or not pipeline_mod.SHA_RE.match(head):
+            raise ActionError(400, "head must be the full 40-character head the board showed")
+        if not self.tasks.exists(key) or self.tasks.get(key)["project"] != project:
+            raise ActionError(404, "no such ticket in this project")
+        t = self.tasks.get(key)
+        if t["status"] not in self.UPDATE_STATES:
+            raise ActionError(409, f"{key} is {t['status']}; Update from main needs IN_REVIEW or READY_TO_MERGE")
+        prs = self._open_prs(t)
+        if len(prs) != 1:
+            raise ActionError(409, "the ticket needs exactly one open PR; it has " + str(len(prs)))
+        ref = prs[0]["ref"]
+        repo, _, num = ref.rpartition("#")
+        node = self._poll_node(project, ref) or {}
+        branch = str(t.get("branch") or "")
+        if not branch.startswith(key + "-") or branch != node.get("headRefName"):
+            raise ActionError(409, "the ticket's branch is not the PR's branch; nothing was updated")
+        target = (self._project(project) or {}).get("branch") or "main"
+        if key in self._branch_updating:
+            raise ActionError(409, "an update for this ticket is already running")
+        self._branch_updating.add(key)
+        try:
+            return await self._update_branch(t, ref, repo, num, head, target)
+        finally:
+            self._branch_updating.discard(key)
+
+    async def _update_branch(self, t, ref, repo, num, head, target):
+        key, project = t["key"], t["project"]
+
+        def gh(args):
+            return asyncio.to_thread(self.gh_cli, args)
+        code, out, err = await gh(["gh", "pr", "view", num, "--repo", repo, "--json",
+                                   "state,headRefName,headRefOid,baseRefName,isCrossRepository"])
+        try:
+            view = json.loads(out) if code == 0 else None
+        except ValueError:
+            view = None
+        if not isinstance(view, dict):
+            raise ActionError(409, "GitHub did not answer; nothing was updated")
+        if view.get("state") != "OPEN":
+            raise ActionError(409, f"{ref} is not open; nothing was updated")
+        if view.get("isCrossRepository") is not False:
+            raise ActionError(409, f"{ref} comes from another repository; nothing was updated")
+        if view.get("baseRefName") != target:
+            raise ActionError(409, f"{ref} does not target {target}; nothing was updated")
+        if view.get("headRefName") != t.get("branch"):
+            raise ActionError(409, "the PR's branch is not the ticket's branch; nothing was updated")
+        if view.get("headRefOid") != head:
+            raise ActionError(409, "the PR head changed since you looked; open the board again")
+        code, out, err = await gh(["gh", "api", f"repos/{repo}/compare/{target}...{head}", "--jq", ".behind_by"])
+        try:
+            behind = int(out.strip()) if code == 0 else None
+        except ValueError:
+            behind = None
+        if behind is None:
+            raise ActionError(409, "GitHub did not say how far behind it is; nothing was updated")
+        if behind <= 0:
+            raise ActionError(409, f"{ref} is not behind {target}; nothing was updated")
+        self._event("security", "pr.update_branch", f"Jay asked GitHub to merge {target} into {ref} at {head[:7]} ({key})",
+                    project=project, ref=key, data={"pr": ref, "head": head, "stage": "request"})
+        code, out, err = await gh(["gh", "api", "-X", "PUT", f"repos/{repo}/pulls/{num}/update-branch",
+                                   "-f", f"expected_head_sha={head}"])
+        if code != 0:
+            why = (err.strip().splitlines() or ["GitHub refused the update"])[-1][:200]
+            self._event("security", "pr.update_branch", f"GitHub refused the update of {ref} at {head[:7]}: {why}"[:300],
+                        project=project, ref=key, data={"pr": ref, "head": head, "stage": "refused"}, severity="warn")
+            raise ActionError(409, f"GitHub refused the update: {why}")
+        self._event("security", "pr.update_branch", f"GitHub accepted the update of {ref} at {head[:7]} ({key})",
+                    project=project, ref=key, data={"pr": ref, "head": head, "stage": "accepted"})
+        self._pipeline_result(*self.pipeline.branch_updated(key, ref, head), actor="jay")
+        return {"ok": True, "key": key, "pr": ref, "from": head}
 
     @staticmethod
     def _merge_item(i, r):

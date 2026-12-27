@@ -8,7 +8,7 @@ from unittest import mock
 
 from ccd import autodeploy, notify, pipeline, registry
 
-from .helpers import legacy_start, make_proof, seen_marks, wait_sync, pr
+from .helpers import legacy_plan, legacy_start, make_proof, seen_marks, wait_sync, pr
 from .test_api import AUTH, HOST, JSON, PORT, TOKEN, ApiBase
 
 
@@ -367,6 +367,10 @@ class ServerData(ApiBase):
 class DevelopmentView(ApiBase):
     """Ticket → branch → commits → PR → CI → review → merge → verify, on evidence only."""
 
+    def setUp(self):
+        self.enterContext(legacy_plan())    # CC-191: these tickets are planned unsized and need the plan accepted
+        super().setUp()
+
     def poll(self):
         self.daemon._auto_seen.clear()
         self.client.portal.call(self.daemon.poll_github_once)
@@ -516,6 +520,10 @@ class PipelineApi(Automation):
     DEV = "d" * 43
     key = "SV-056"
 
+    def setUp(self):
+        self.enterContext(legacy_plan())    # CC-191: these tickets are planned unsized and need the plan accepted
+        super().setUp()
+
     def equip(self, daemon):
         from ccd import security
         daemon.dev_gate = security.DeveloperGate(self.DEV)
@@ -557,6 +565,54 @@ class PipelineApi(Automation):
         r = self.step("ui-review", {"value": "off"}, "jay", {"x-ccd-developer": sid})
         self.assertEqual(r.status_code, 200, r.text)
         self.assertNotIn("needs_ui_review", flags())
+
+    def cc174_gone(self, head2="95" * 20, number=95, branch="SV-056-feature", truncated=False, merged=(), asof_old=False):
+        """CC-174: review APPROVE on #94, then the poll lists only PR `number` (and #94 only as `merged`, if given)."""
+        self.ticket("INBOX")
+        self.step("plan", {"plan": {"summary": "the feature", "tests": ["unit"]}, "model": "opus"}, "agent:planner")
+        self.step("start", {"branch": "SV-056-feature", "worktree": "/srv/server/worktrees/sv/SV-056"})
+        head = "94" * 20
+        self.gh.data["samvision"]["prs"] = [dict(pr(94, "SV-056: the feature"), headRefName="SV-056-feature", headRefOid=head)]
+        self.poll()
+        self.assertEqual(self.step("review", {"verdict": "APPROVE", "head": head, "session": "review-1"},
+                                   "agent:reviewer").json()["status"], "READY_TO_MERGE")
+        d = self.gh.data["samvision"]
+        if truncated is None:
+            d.pop("prsTruncated", None)
+        else:
+            d["prsTruncated"] = truncated
+        d["merged"] = list(merged)
+        d["prs"] = [dict(pr(number, "SV-056: the feature again"), headRefName=branch, headRefOid=head2)]
+        if asof_old:
+            self.daemon.started += 10 ** 9      # the stored poll then predates this process: nothing moves
+        self.poll()
+
+    def cc174_read(self):
+        w = self.get("/api/tasks/SV-056/work").json()
+        surface = (self.daemon.pipeline._flow(self.tickets.get("SV-056")["id"])["rounds"] or {}).get("surface") or {}
+        return w, surface.get("ref")
+
+    def test_cc174_c1_poll_links_the_new_pr_when_the_named_pr_is_gone(self):
+        self.cc174_gone()
+        w, ref = self.cc174_read()
+        self.assertEqual(ref, "JayDalool/SamVisionAI#95")
+        self.assertEqual((w["status"], w["review"]["verdict"]), ("IN_REVIEW", None))
+        self.poll()
+        self.assertEqual(self.cc174_read()[0]["status"], "IN_REVIEW", "the new PR is not promoted by a later poll")
+
+    def test_cc174_no_replacement_when_named_pr_still_open_other_branch_truncated_or_stale(self):
+        cases = {"truncated": dict(truncated=True), "no pageInfo": dict(truncated=None),
+                 "other branch": dict(branch="elsewhere"), "named PR merged": dict(merged=[
+                     {"number": 94, "title": "SV-056: the feature", "url": "u", "baseRefName": "main", "mergedAt": "x"}]),
+                 "lower number": dict(number=93), "stale poll": dict(asof_old=True)}
+        for why, kw in cases.items():
+            with self.subTest(why):
+                self.setUp()
+                self.cc174_gone(**kw)
+                w, ref = self.cc174_read()
+                self.assertNotEqual(ref, f"JayDalool/SamVisionAI#{kw.get('number', 95)}")
+                if why != "named PR merged":        # a merge of the named PR is the merged path's business, not ours
+                    self.assertEqual(w["review"]["verdict"], "APPROVE")
 
     def test_a_ticket_travels_plan_to_done_and_every_step_is_attributed(self):
         self.ticket("INBOX")
@@ -1989,6 +2045,18 @@ class PinnedPr(Automation):
         self.assertEqual((self.status("SV-056"), self.status("SV-057")), ("IN_REVIEW", "IN_REVIEW"))
         self.assertEqual(self.tickets.get("SV-056")["prNumber"], 94)
 
+    def test_cc174_a_pinned_ticket_whose_pr_is_gone_takes_no_replacement_and_keeps_its_pin(self):
+        self.started(87)
+        self.sv_open((249, self.NATIVE, self.H1, "SV-087: x"))
+        self.assertEqual(self.status(), "IN_REVIEW")
+        pin_before, work_before = self.daemon.pipeline.pin_of(self.key), self.work()["review"]
+        self.gh.data["samvision"]["prsTruncated"] = False
+        self.sv_open((250, self.NATIVE, self.H2, "SV-087: x again"))
+        self.assertEqual(self.daemon.pipeline.pin_of(self.key), pin_before)
+        self.assertEqual(self.work()["review"], work_before)
+        surface = (self.daemon.pipeline._flow(self.tickets.get(self.key)["id"])["rounds"] or {}).get("surface") or {}
+        self.assertNotEqual(surface.get("ref"), "JayDalool/SamVisionAI#250")
+
     def test_P6_a_pinned_ticket_ignores_a_key_led_pr_of_its_own_key(self):
         self.started(87)
         self.sv_open((300, "SV-087-other", self.H2, "SV-087: another PR"))
@@ -2465,11 +2533,12 @@ class HandoffPrRead(__import__("unittest").IsolatedAsyncioTestCase):
         t, _ = self.tickets.create("commandcenter", "Pin it")
         self.key = t["key"]
         self.ref = f"{registry.github_of('commandcenter')}#7"
-        pl.plan(self.key, {"summary": "s", "requirements": [], "approach": "a", "affected": [], "risk": "low",
-                           "tests": ["t"], "questions": []}, "agent:planner")
+        from .helpers import legacy_plan, legacy_start
+        with legacy_plan():    # CC-191: the ticket is planned unsized and needs the plan accepted to start
+            pl.plan(self.key, {"summary": "s", "requirements": [], "approach": "a", "affected": [], "risk": "low",
+                               "tests": ["t"], "questions": []}, "agent:planner")
         if pl.work(self.key)["gate"] == "plan":
             pl.confirm(self.key, "plan", "jay")
-        from .helpers import legacy_start
         with legacy_start():
             pl.start(self.key, f"{self.key}-x", f"/srv/server/worktrees/x/{self.key}", "agent:coordinator")
 
@@ -2496,6 +2565,17 @@ class HandoffPrRead(__import__("unittest").IsolatedAsyncioTestCase):
         self.assertEqual(self.calls, [["gh", "pr", "view", "7", "--repo", self.ref.split("#")[0], "--json",
                                        "state,headRefOid,headRefName,title,isCrossRepository"]])
         self.assertEqual(self.daemon.pipeline.pin_of(self.key), self.ref)
+
+    async def test_cc217_a_lead_pin_refuses_the_developers_handoff_pr(self):
+        from ccd.daemon import ActionError
+        pl = self.daemon.pipeline
+        other = self.ref.replace("#7", "#5")
+        pl.link(self.key, other, "agent:coordinator")
+        with self.assertRaises(ActionError) as e:
+            await self.daemon.task_work_op_async(self.key, "handoff", self.body(), "agent:implementer")
+        self.assertEqual(e.exception.status, 409)
+        self.assertEqual(pl.pin_of(self.key), other)
+        self.assertIsNone(pl.work(self.key)["handoff"])
 
     async def test_no_pr_no_read(self):
         await self.daemon.task_work_op_async(self.key, "handoff", {"done": "x"}, "agent:reviewer")

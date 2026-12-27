@@ -16,7 +16,7 @@ from ccd.pipeline import Pipeline
 from ccd.store import Store
 from ccd.tasks import TaskStore
 
-from .helpers import cfg, fake_git, fake_host, legacy_start, new_db
+from .helpers import cfg, fake_git, fake_host, legacy_plan, legacy_start, new_db
 
 BRANCH = "CC-024-cleanup"
 ENV = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid", GIT_COMMITTER_NAME="t",
@@ -536,6 +536,7 @@ class Daemons(Repos, unittest.IsolatedAsyncioTestCase):
     """The git poll feeds DONE tickets in; events record the outcome once."""
 
     async def asyncSetUp(self):
+        self.enterContext(legacy_plan())    # CC-191: the fixtures here plan unsized tickets and need them accepted
         self.ts = TaskStore(":memory:", [{"key": "commandcenter", "name": "Command Center", "prefix": "CC"}])
         self.pl = Pipeline(self.ts)
         t, _ = self.ts.create("commandcenter", "Worktree cleanup")

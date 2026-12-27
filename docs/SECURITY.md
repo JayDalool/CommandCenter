@@ -130,6 +130,15 @@ audited before it runs. herdr methods outside an explicit allowlist
 (`herdr.ALLOWED_METHODS`) are refused before they reach the socket — ccd cannot
 close, split, start or move anything even by mistake.
 
+**Second GitHub write: Update from main (CC-204), Jay's press only.** `POST /api/jay/update-branch` (Jay with
+Developer Unlock; no agent, poll, Slack reply or timer reaches it) runs one `gh api -X PUT repos/R/pulls/N/update-branch
+-f expected_head_sha=<head>`: GitHub merges main into the PR branch, which is never rebased or forced, and ccd runs no
+git command. Checks before the write: Command Center project only, the ticket IN_REVIEW or READY_TO_MERGE with one
+open PR on its own `<KEY>-` branch, a fresh `gh pr view` (open, same repository, base main, head equal to the one Jay
+saw) and a fresh compare that says the PR is behind. One press per ticket at a time. Audit: security events
+`pr.update_branch` (request, then accepted or refused) and a ticket note; no status, review or gate is written. Broker
+shadow verb: not added (broker.py is a D-007 rail, Jay's call).
+
 **One GitHub write, off by default (CC-025, ADR 0007).** ccd can run `gh pr merge` for a reviewed, low-risk
 Command Center PR. It needs all of: `auto_merge: true` in `config.json` (default `false`), registry merge policy
 `low-risk` (only `commandcenter`), and no file `~/command-center/state/auto-merge.stop` (the kill switch, checked
