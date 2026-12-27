@@ -1123,6 +1123,64 @@ class TailRows(Base):
             self.assertEqual(autorelease._tail_rows(self.path()), [])
         self.assertLessEqual(total[0], autorelease.LOG_MAX + autorelease.ROW_MAX)
 
+    def _sized_row_log(self, size, ending=b"\n"):
+        """An older row, then a newest row of exactly `size` bytes including its line ending."""
+        row = b'{"p":"' + b"x" * (size - 6 - 2 - len(ending)) + b'"}' + ending
+        self.assertEqual(len(row), size)
+        return self.write(b'{"o":1}\n' + row)
+
+    def _bytes_read(self, path):
+        total = [0]
+        real_read, real_pread = os.read, os.pread
+
+        def read(fd, n):
+            b = real_read(fd, n)
+            total[0] += len(b)
+            return b
+
+        def pread(fd, n, off):
+            b = real_pread(fd, n, off)
+            total[0] += len(b)
+            return b
+
+        with mock.patch.object(os, "read", read), mock.patch.object(os, "pread", pread):
+            rows = autorelease._tail_rows(path)
+        return rows, total[0]
+
+    def test_the_256_kb_window_edge_keeps_only_the_newest_row(self):
+        # CC-146 option A: the window is LOG_MAX (262144). A newest row of LOG_MAX-1, LOG_MAX or LOG_MAX+1 bytes
+        # is returned whole and the older row before it is not (a window cut inside it is dropped).
+        self.assertEqual(autorelease.LOG_MAX, 262144)
+        for size in (autorelease.LOG_MAX - 1, autorelease.LOG_MAX, autorelease.LOG_MAX + 1):
+            with self.subTest(size=size):
+                rows = autorelease._tail_rows(self._sized_row_log(size))
+                self.assertEqual(len(rows), 1)
+                self.assertIn("p", rows[0])
+
+    def test_the_newest_row_limit_is_1310718_bytes_and_memory_stays_bounded(self):
+        # CC-146 option A: the code reads a newest row back while the window plus ROW_MAX bytes allow it, so the
+        # limit is LOG_MAX + ROW_MAX - 2 = 1,310,718 bytes with its newline; one byte more reads as no rows.
+        limit = autorelease.LOG_MAX + autorelease.ROW_MAX - 2
+        self.assertEqual(limit, 1310718)
+        rows, total = self._bytes_read(self._sized_row_log(limit))
+        self.assertEqual(len(rows), 1)
+        self.assertIn("p", rows[0])
+        self.assertLessEqual(total, autorelease.LOG_MAX + autorelease.ROW_MAX)
+        rows, total = self._bytes_read(self._sized_row_log(limit + 1))
+        self.assertEqual(rows, [])
+        self.assertLessEqual(total, autorelease.LOG_MAX + autorelease.ROW_MAX)
+
+    def test_a_crlf_row_is_one_row_and_a_big_crlf_log_keeps_its_newest_row(self):
+        # CRLF ends a row like a newline; json.loads takes the trailing CR. Also across the window start.
+        old = b'{"at": "2026-11-01T00:00:00Z", "result": "failed"}\r\n'
+        new = b'{"at": "2026-11-02T00:00:00Z", "result": "healthy"}\r\n'
+        rows = autorelease._tail_rows(self.write(old + new))
+        self.assertEqual([r["result"] for r in rows], ["failed", "healthy"])
+        pad = b'{"at": "2026-11-01T00:00:00Z", "result": "failed", "p": "' + b"x" * 200 + b'"}\r\n'
+        rows = autorelease._tail_rows(self.write(pad * 2500 + new))
+        self.assertEqual(rows[-1]["at"], "2026-11-02T00:00:00Z")
+        self.assertTrue(all(r.get("result") for r in rows))
+
     def test_a_row_with_a_unicode_line_separator_is_one_row(self):
         for ch in ("\u2028", "\u2029", "\u0085"):
             with self.subTest(sep=hex(ord(ch))):
