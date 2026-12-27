@@ -26,7 +26,7 @@ from ccd.workmode import WorkMode
 import tests
 from tests import ZAYLOLABS_ROOT
 
-from .helpers import FakeGitHub, legacy_start
+from .helpers import FakeGitHub, legacy_plan, legacy_start
 from .test_api import AUTH, HOST, JSON, PORT, TOKEN, ApiBase
 from .test_autonomy import facts
 
@@ -169,6 +169,7 @@ class DeployGate(unittest.TestCase):
     """c7, on Pipeline directly: the paused API would refuse an agent earlier, so this is the gate underneath."""
 
     def setUp(self):
+        self.enterContext(legacy_plan())    # CC-191: the fixtures here plan unsized tickets and need them accepted
         self.ts = TaskStore(":memory:", [{"key": "zaylolabs", "name": "Zaylo Labs Website", "prefix": "ZL"}])
         self.pl = Pipeline(self.ts)
         from .test_pipeline import HEAD, PLAN

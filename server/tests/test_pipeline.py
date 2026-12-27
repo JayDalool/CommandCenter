@@ -7,7 +7,7 @@ import unittest
 from ccd import pipeline_cli, tasks
 from ccd.pipeline import MAX_REVIEW_CYCLES, Pipeline, policy, stage_of
 from ccd.tasks import TaskError, TaskStore
-from tests.helpers import legacy_start
+from tests.helpers import legacy_plan, legacy_start
 
 PROJECTS = [{"key": "samvision", "name": "SamVision", "prefix": "SV"}, {"key": "gyst", "name": "GYST", "prefix": "GYST"},
             {"key": "commandcenter", "name": "Command Center", "prefix": "CC"}]
@@ -22,6 +22,7 @@ def store():
 
 class Base(unittest.TestCase):
     def setUp(self):
+        self.enterContext(legacy_plan())    # CC-191: the fixtures here plan unsized tickets and need them accepted
         self.ts = store()
         self.pl = Pipeline(self.ts)
 

@@ -2226,9 +2226,24 @@ class Daemon(LeadChat, HqDaemon):
                 return SLACK_DEPLOY_TEMPLATE.format(key=key)
             return GATE_DEPLOY_TEMPLATE.format(key=key)
         if op == "confirm" and body.get("gate") == "failure":
+            if work.get("gate") == "plan":
+                # CC-191: the block replaced Jay's plan gate (CC-179); it is back, and handoff and start wait for him.
+                return (f"Jay cleared the blocker on {key}, but his plan approval is still open: handoff and start "
+                        f"wait for it. Do not continue until he approves the plan.")
             return f"Jay cleared the blocker on {key}. Continue from {work.get('stage') or 'the blocked stage'}."
         if op == "confirm" and body.get("gate") == "plan":
-            return f"Jay approved the plan for {key}. Start implementation."
+            # CC-191 c3: a plan gate raised in build or review (CC-179) leaves the ticket where it is, so "Start
+            # implementation" is true only for the ticket that was waiting at Ready to Implement.
+            status = work.get("status")
+            if status == "READY_TO_IMPLEMENT":
+                return f"Jay approved the plan for {key}. Start implementation (pipeline_cli start {key})."
+            if status == "IN_PROGRESS":
+                return (f"Jay approved the raised plan for {key}; it stays In Progress. Carry on in this worktree; "
+                        f"handoff is open again.")
+            if status in ("IN_REVIEW", "READY_TO_MERGE"):
+                return (f"Jay approved the raised plan for {key}; it stays in review. Wait for the user check and "
+                        f"code review; do not start again.")
+            return f"Jay approved the plan for {key}; it stays {status}."
         if op == "writer" and body.get("owner") == "claude" and isinstance(body.get("checkpoint"), dict):
             # A FIXED line: the checkpoint's free text is never typed into Claude; Claude reads it as data.
             return (f"You now own the {key} worktree. Read the handover checkpoint with "
