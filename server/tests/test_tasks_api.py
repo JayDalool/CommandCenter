@@ -545,6 +545,54 @@ class PipelineApi(Automation):
         self.assertEqual(r.status_code, 200, r.text)
         self.assertNotIn("needs_ui_review", flags())
 
+    def cc174_gone(self, head2="95" * 20, number=95, branch="SV-056-feature", truncated=False, merged=(), asof_old=False):
+        """CC-174: review APPROVE on #94, then the poll lists only PR `number` (and #94 only as `merged`, if given)."""
+        self.ticket("INBOX")
+        self.step("plan", {"plan": {"summary": "the feature", "tests": ["unit"]}, "model": "opus"}, "agent:planner")
+        self.step("start", {"branch": "SV-056-feature", "worktree": "/srv/server/worktrees/sv/SV-056"})
+        head = "94" * 20
+        self.gh.data["samvision"]["prs"] = [dict(pr(94, "SV-056: the feature"), headRefName="SV-056-feature", headRefOid=head)]
+        self.poll()
+        self.assertEqual(self.step("review", {"verdict": "APPROVE", "head": head, "session": "review-1"},
+                                   "agent:reviewer").json()["status"], "READY_TO_MERGE")
+        d = self.gh.data["samvision"]
+        if truncated is None:
+            d.pop("prsTruncated", None)
+        else:
+            d["prsTruncated"] = truncated
+        d["merged"] = list(merged)
+        d["prs"] = [dict(pr(number, "SV-056: the feature again"), headRefName=branch, headRefOid=head2)]
+        if asof_old:
+            self.daemon.started += 10 ** 9      # the stored poll then predates this process: nothing moves
+        self.poll()
+
+    def cc174_read(self):
+        w = self.get("/api/tasks/SV-056/work").json()
+        surface = (self.daemon.pipeline._flow(self.tickets.get("SV-056")["id"])["rounds"] or {}).get("surface") or {}
+        return w, surface.get("ref")
+
+    def test_cc174_c1_poll_links_the_new_pr_when_the_named_pr_is_gone(self):
+        self.cc174_gone()
+        w, ref = self.cc174_read()
+        self.assertEqual(ref, "JayDalool/SamVisionAI#95")
+        self.assertEqual((w["status"], w["review"]["verdict"]), ("IN_REVIEW", None))
+        self.poll()
+        self.assertEqual(self.cc174_read()[0]["status"], "IN_REVIEW", "the new PR is not promoted by a later poll")
+
+    def test_cc174_no_replacement_when_named_pr_still_open_other_branch_truncated_or_stale(self):
+        cases = {"truncated": dict(truncated=True), "no pageInfo": dict(truncated=None),
+                 "other branch": dict(branch="elsewhere"), "named PR merged": dict(merged=[
+                     {"number": 94, "title": "SV-056: the feature", "url": "u", "baseRefName": "main", "mergedAt": "x"}]),
+                 "lower number": dict(number=93), "stale poll": dict(asof_old=True)}
+        for why, kw in cases.items():
+            with self.subTest(why):
+                self.setUp()
+                self.cc174_gone(**kw)
+                w, ref = self.cc174_read()
+                self.assertNotEqual(ref, f"JayDalool/SamVisionAI#{kw.get('number', 95)}")
+                if why != "named PR merged":        # a merge of the named PR is the merged path's business, not ours
+                    self.assertEqual(w["review"]["verdict"], "APPROVE")
+
     def test_a_ticket_travels_plan_to_done_and_every_step_is_attributed(self):
         self.ticket("INBOX")
         plan = {"summary": "the feature", "tests": ["unit"]}
@@ -1886,6 +1934,18 @@ class PinnedPr(Automation):
         self.sv_open((94, "sv-056-feature", "94" * 20, "SV-056: the feature"), (249, self.NATIVE, self.H1, "SV-118 x"))
         self.assertEqual((self.status("SV-056"), self.status("SV-057")), ("IN_REVIEW", "IN_REVIEW"))
         self.assertEqual(self.tickets.get("SV-056")["prNumber"], 94)
+
+    def test_cc174_a_pinned_ticket_whose_pr_is_gone_takes_no_replacement_and_keeps_its_pin(self):
+        self.started(87)
+        self.sv_open((249, self.NATIVE, self.H1, "SV-087: x"))
+        self.assertEqual(self.status(), "IN_REVIEW")
+        pin_before, work_before = self.daemon.pipeline.pin_of(self.key), self.work()["review"]
+        self.gh.data["samvision"]["prsTruncated"] = False
+        self.sv_open((250, self.NATIVE, self.H2, "SV-087: x again"))
+        self.assertEqual(self.daemon.pipeline.pin_of(self.key), pin_before)
+        self.assertEqual(self.work()["review"], work_before)
+        surface = (self.daemon.pipeline._flow(self.tickets.get(self.key)["id"])["rounds"] or {}).get("surface") or {}
+        self.assertNotEqual(surface.get("ref"), "JayDalool/SamVisionAI#250")
 
     def test_P6_a_pinned_ticket_ignores_a_key_led_pr_of_its_own_key(self):
         self.started(87)

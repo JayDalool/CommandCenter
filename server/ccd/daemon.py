@@ -3970,6 +3970,22 @@ class Daemon(LeadChat, HqDaemon):
         self._announce(ticket, changes)
         return ticket
 
+    def _replaced_pr(self, k, branch0, ref, pr, data, fresh, repo):
+        """CC-174: the PR the ticket names, when this snapshot proves it closed and `ref` is its replacement; else None
+        and sync_pr is called exactly as before. Closed is only ever seen as absent, so every guard must hold: a fresh
+        poll, a complete open list (a cut-short list could hide a still-open PR), the named PR in neither the open nor
+        the merged list, this PR newer (numbers only grow, so a late node of an older PR never qualifies) and on the
+        branch the ticket already had. A pinned ticket never gets here (the pin loop skips it)."""
+        if not fresh or data.get("prsTruncated") is not False or not branch0 or pr.get("headRefName") != branch0:
+            return None
+        a = self.pipeline.named_pr(k)
+        pa, pb = pipeline_mod.Pipeline._pr_number(a), pipeline_mod.Pipeline._pr_number(ref)
+        if not (pa and pb and pa[0] == pb[0] == repo.lower() and pb[1] > pa[1]):
+            return None
+        listed = {f"{repo}#{x.get('number')}".lower() for key in ("prs", "merged") for x in (data.get(key) or [])
+                  if isinstance(x, dict)}
+        return None if a.lower() in listed else a
+
     def _ticket_automation(self):
         """GitHub → tickets, only on deterministic triggers.
 
@@ -4042,6 +4058,7 @@ class Daemon(LeadChat, HqDaemon):
                         if self.pipeline.participating(k) and not self.pipeline.poll_fresh(k, pr_state):
                             continue  # CC-112 c2: a stale poll result moves nothing, the move to review included
                         t = self.tasks.get(k)
+                        branch0 = t["branch"]       # CC-174: the branch as recorded before this poll fills it
                         if not t["branch"] and pr.get("headRefName"):
                             t, ch = self.tasks.update(k, {"branch": pr["headRefName"]}, "system:automation",
                                                       trigger=f"PR #{n} head branch")
@@ -4062,7 +4079,8 @@ class Daemon(LeadChat, HqDaemon):
                         if self.pipeline.participating(k):
                             # A pipeline ticket: only its recorded review, tied to this PR's head, decides.
                             self._pipeline_result(*self.pipeline.sync_pr(
-                                k, self._with_base_merge(k, p["repo"], pr_state), ordered=True))
+                                k, self._with_base_merge(k, p["repo"], pr_state), ordered=True,
+                                replaces=self._replaced_pr(k, branch0, ref, pr, data, fresh, p["repo"])))
                         elif ready:
                             self._auto(k, ("IN_REVIEW",), "READY_TO_MERGE",
                                        f"PR #{n} approved, {'no CI checks' if ci == '–' else 'checks green'}, not draft")
