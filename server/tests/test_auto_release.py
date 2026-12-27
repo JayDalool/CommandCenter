@@ -1170,6 +1170,26 @@ class TailRows(Base):
         self.assertEqual(rows, [])
         self.assertLessEqual(total, autorelease.LOG_MAX + autorelease.ROW_MAX)
 
+    def test_the_only_row_limit_is_1310719_bytes_and_memory_stays_bounded(self):
+        # CC-146 (found by review): when the newest row is the only row there is no older row for the probe byte
+        # to land in, so the read-back runs to the file start and the cap is ROW_MAX - 1 bytes before the window:
+        # a file of LOG_MAX + ROW_MAX - 1 = 1,310,719 bytes (the row with its newline, if any) is read whole; one
+        # byte more reads as no rows.
+        limit = autorelease.LOG_MAX + autorelease.ROW_MAX - 1
+        self.assertEqual(limit, 1310719)
+        for ending in (b"\n", b""):
+            with self.subTest(ending=ending):
+                row = b'{"p":"' + b"x" * (limit - 8 - len(ending)) + b'"}' + ending
+                self.assertEqual(len(row), limit)
+                rows, total = self._bytes_read(self.write(row))
+                self.assertEqual(len(rows), 1)
+                self.assertIn("p", rows[0])
+                self.assertLessEqual(total, autorelease.LOG_MAX + autorelease.ROW_MAX)
+                longer = b'{"p":"' + b"x" * (limit + 1 - 8 - len(ending)) + b'"}' + ending
+                rows, total = self._bytes_read(self.write(longer))
+                self.assertEqual(rows, [])
+                self.assertLessEqual(total, autorelease.LOG_MAX + autorelease.ROW_MAX)
+
     def test_a_crlf_row_is_one_row_and_a_big_crlf_log_keeps_its_newest_row(self):
         # CRLF ends a row like a newline; json.loads takes the trailing CR. Also across the window start.
         old = b'{"at": "2026-11-01T00:00:00Z", "result": "failed"}\r\n'
