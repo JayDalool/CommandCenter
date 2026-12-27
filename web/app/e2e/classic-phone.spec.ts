@@ -232,6 +232,7 @@ test("CC-137: desktop Escape still closes the ticket", async ({ page }) => {
 // It must show whole, wrapped, with every control inside the screen; the short titles keep their one row; and at 1280
 // the title keeps the single 48px row.
 const LONG_TITLE = "Gauze Mate Customer Portal Redesign";
+const MID_TITLE = "Customer Portal Redesign";
 const TITLE_ROUTES = Object.keys(SHOWS).filter((r) => !isBare(r));
 // Some screens (Dashboard, Workspace) draw their own header and no .page-title; those have no top-bar title to cut.
 const titled = (page: Page) => page.locator(".top .page-title").count();
@@ -250,6 +251,22 @@ for (const width of [390, 375]) {
     await page.locator(".page-title").evaluate((e, t) => { e.textContent = t; }, LONG_TITLE);
     expect(await heading(page)).toMatchObject({ text: LONG_TITLE, clipped: false, controlsInside: true });
     expect((await fits(page)).page).toBe(true);
+  });
+
+  // CC-155 review 1: a 219 to 267px title left too little width, so the controls stacked four high and the Developer
+  // control slid over the title. Controls must keep clear of the title's box.
+  test(`CC-155: a mid-length title is not overlapped by a control at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await open(page, "tasks");
+    await page.locator(".page-title").evaluate((e, t) => { e.textContent = t; }, MID_TITLE);
+    const r = await page.evaluate(() => {
+      const t = document.querySelector<HTMLElement>(".page-title")!.getBoundingClientRect();
+      const overlaps = [...document.querySelectorAll<HTMLElement>(".top-right > *")].map((e) => e.getBoundingClientRect())
+        .filter((b) => b.width > 0 && b.left < t.right - 0.5 && b.right > t.left + 0.5 && b.top < t.bottom - 0.5 && b.bottom > t.top + 0.5).length;
+      return { overlaps, top: Math.round(document.querySelector<HTMLElement>(".top")!.getBoundingClientRect().height) };
+    });
+    expect(r.overlaps).toBe(0);
+    expect(await heading(page)).toMatchObject({ text: MID_TITLE, clipped: false, controlsInside: true });
   });
 }
 

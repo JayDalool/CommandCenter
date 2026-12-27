@@ -40,7 +40,7 @@
   :root:not([data-ui="hq"]) .top { flex-wrap: wrap; }
   :root:not([data-ui="hq"]) .top-title { flex: 0 1 auto; max-width: calc(100% - 52px); }
   :root:not([data-ui="hq"]) .page-title { white-space: normal; overflow-wrap: anywhere; text-overflow: clip; }
-  :root:not([data-ui="hq"]) .top-right { flex-wrap: wrap; justify-content: flex-end; min-width: 0; flex-grow: 1; flex-basis: 0; row-gap: 2px; }
+  :root:not([data-ui="hq"]) .top-right { flex-wrap: wrap; justify-content: flex-end; min-width: min-content; flex-grow: 1; flex-basis: 0; row-gap: 2px; }
 
   /* Dashboard header wraps instead of running 892px wide. */
   :root:not([data-ui="hq"]) .dash { min-width: 0; }
