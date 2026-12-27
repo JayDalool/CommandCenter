@@ -5411,16 +5411,19 @@ class Daemon(LeadChat, HqDaemon):
         for t in open_:
             m = marks.get(t["id"]) or {}
             row = {"key": t["key"], "title": CONTROL_RE.sub(" ", str(t["title"])).strip()[:100]}
-            if t["key"] in pulled:
-                out["warnings"].append(dict(row, reason=releasemail.PULL_REASON))
-                continue
-            if m.get("gate") == "deploy":
+            is_pulled = t["key"] in pulled
+            reasons = [releasemail.PULL_REASON] if is_pulled else []
+            if m.get("gate") == "deploy" and not is_pulled:
                 out["approves"].append(row)
+            # CC-154: a pulled VERIFYING ticket used to skip these checks (a continue), hiding that its merged
+            # code is unverified; one row per ticket, the pull reason first.
             if t["status"] == "VERIFYING":
                 if m.get("gate") == "ui":
-                    out["warnings"].append(dict(row, reason="UI review still open"))
+                    reasons.append("UI review still open")
                 elif (m.get("verification") or {}).get("result") != "pass":
-                    out["warnings"].append(dict(row, reason="merged, not verified"))
+                    reasons.append("merged, not verified")
+            if reasons:
+                out["warnings"].append(dict(row, reason="; ".join(reasons)))
         return out
 
     GO_LIVE_GAP = 1800            # s: no second Go Live this soon after the first
