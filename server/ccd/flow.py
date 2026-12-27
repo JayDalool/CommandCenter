@@ -108,6 +108,8 @@ USER_VISIBLE = re.compile(r"^server/ccd/(notify|leadchat|releasemail|chat|hq|dae
                           re.IGNORECASE)
 # Test files for the exemption: a test directory or a test suffix. A bare test_*.py is not enough (server/ccd/test_mode.py
 # is a server module).
+# CC-186: build-image files by file name at any depth (Dockerfile, Dockerfile.prod, app.Dockerfile, .dockerignore).
+BUILD_FILES = re.compile(r"(^|/)(Dockerfile(\.[\w.-]+)?|[\w.-]+\.Dockerfile|\.dockerignore)$")
 SURFACE_TESTS = re.compile(r"^(tests?/.*|.*/tests?/.*|.*/e2e/.*|.*\.(test|spec)\.[jt]sx?|.*_test\.(py|go))$")
 
 
@@ -136,6 +138,11 @@ def surface_read(pr):
             rec["why"] = f"{path} is served to people"
             return rec
         if SURFACE_TESTS.match(path):
+            continue
+        # CC-186: a Dockerfile or .dockerignore changes how the image is built, not a screen, so it owes no 1280/375
+        # PNGs unless the ticket says ui=true (pol["ui"] still forces the check in route()). A UI path named like a
+        # build file (web/app/src/Dockerfile.tsx, frontend/Dockerfile.js) is still UI and still owes it (security FAIL).
+        if BUILD_FILES.search(path) and not UI_PATHS.search(path):
             continue
         # A .md under web/ is content, not a doc; under docs/ only prose counts, not a script or a page.
         if not UI_PATHS.search(path) and (DOC_FILES.search(path) or (DOC_DIRS.match(path) and DOC_PROSE.search(path))):
@@ -414,7 +421,12 @@ def handoffs(events, rt, created_at=None):
             out.append({"at": at, "stage": cur, "kind": "advanced", "from": seat(cur), "to": "jay", "by": actor,
                         "note": NOTES["plan_gate"]})
         elif kind == "pipeline.gate_confirmed" and d.get("gate") == "plan":
-            add(at, "advanced", "build", actor, "jay_plan")
+            if cur in ("intake", "investigate", "techReview"):
+                add(at, "advanced", "build", actor, "jay_plan")
+            else:
+                # CC-191 c5: a plan gate raised in build or review (CC-179) does not move the ticket: the entry
+                # names the stage it is in, not "advanced to build".
+                add(at, "resumed", cur, actor, "jay_plan")
         elif kind == "pipeline.gate_confirmed" and d.get("gate") == "failure":
             add(at, "resumed", cur, actor, "resumed")
         elif kind == "pipeline.started":
@@ -535,6 +547,8 @@ def view(t, w, f, events, pol, open_children=0, now=None):
         waiting = "lead"    # verified: the lead writes the closing note (or children are still open)
     elif cur == "intake":
         waiting = "lead"
+    elif f.get("size") not in SIZES and w.get("planState") == "proposed" and t["status"] in ("INBOX", "PROPOSED", "RESEARCHING"):
+        waiting = "lead"    # CC-191: a plan is recorded on an unsized ticket; only the lead can size it
     elif cur in REVIEW_STAGES and hold is None and t["status"] != "BLOCKED":
         waiting = "reviewer"
     stages = []

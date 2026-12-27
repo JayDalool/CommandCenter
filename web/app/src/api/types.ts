@@ -545,9 +545,13 @@ export interface GoLiveResult {
 }
 /** Merge (ccd /api/jay/merge): per project, what Jay can merge now — reviewed head, PR open and green — in order. */
 export interface MergeItem { key: string; title: string; pr: string; head: string; gate: string | null }
+/** CC-204: a ticket whose one open PR is behind main; Update from main sends `head` back so ccd refuses a moved PR. */
+export interface BehindItem { key: string; pr: string; head: string; branch: string }
 export interface MergeReady {
-  projects: Record<string, { ready: MergeItem[]; skipped: { key: string; reason: string }[]; paused: string | null }>;
+  projects: Record<string, { ready: MergeItem[]; skipped: { key: string; reason: string }[]; paused: string | null;
+    behind?: BehindItem[] }>;
 }
+export interface UpdateBranchResult { ok: boolean; key: string; pr: string; from: string }
 export interface MergeResult {
   ok: boolean; project: string; coordinator: string; merging: { key: string; pr: string; head: string }[];
   skipped: { key: string; reason: string }[]; errors?: { key: string; error: string }[];

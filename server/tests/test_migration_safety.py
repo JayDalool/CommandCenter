@@ -16,7 +16,7 @@ from ccd import audit, autonomy, identity, ledger, meter, migration_safety as ms
 from ccd.pipeline import Pipeline
 from ccd.validation import fixtures
 
-from .helpers import PROJECTS, legacy_start
+from .helpers import PROJECTS, legacy_plan, legacy_start
 
 V9 = [m for m in tasks.MIGRATIONS if m[0] <= 9]
 V10 = [m for m in tasks.MIGRATIONS if m[0] <= 10]
@@ -38,8 +38,10 @@ def build_v9(path):
         ts.comment(k, "Looks right on mobile too.", "jay")
         ts.relate(keys[3], "blocked_by", k, "jay")
         ts.link(k, "github", "pr", "JayDalool/SamVisionAI#12", url="https://github.com/JayDalool/SamVisionAI/pull/12")
-        pl.plan(k, {"summary": "Valuation view", "requirements": ["comps"], "approach": "new view",
-                    "affected": ["web/valuation.tsx"], "risk": "low", "tests": ["unit"], "questions": []}, "agent:planner")
+        with legacy_plan():     # CC-191: the v9 fixture's ticket was planned unsized and accepted at once
+            pl.plan(k, {"summary": "Valuation view", "requirements": ["comps"], "approach": "new view",
+                        "affected": ["web/valuation.tsx"], "risk": "low", "tests": ["unit"], "questions": []},
+                    "agent:planner")
         with legacy_start():
             pl.start(k, f"{k}-valuation", f"/srv/server/worktrees/sv/{k}", "agent:coordinator")
         pl.ask(k, ["Same layout on mobile?"], "agent:coordinator")

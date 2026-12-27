@@ -27,7 +27,7 @@ CI (`.github/workflows/ci.yml`) runs both on every PR; `web-e2e.yml` runs the br
 - **Loopback only.** ccd binds 127.0.0.1:7777. Never add a public listener, tunnel or TCP bridge to the herdr socket.
 - **herdr owns every Claude pane.** ccd does not start, split or supervise agents beyond the exceptions in README.md.
 - **No dangerous endpoints.** No API merges, deploys, touches production, secrets, Docker, destructive git or rule
-  files. The only exceptions are Jay's two presses, Merge ready and Go Live (README.md). A test asserts the route
+  files. The only exceptions are Jay's three presses, Merge ready, Go Live and Update from main (README.md). A test asserts the route
   table exactly; a new route needs its test updated and a reason in the PR.
 - **One project registry.** Project names, ticket prefixes and roots live in `server/ccd/registry.py` only.
 - **tasks.db changes are additive** (new columns with defaults, new tables) with a numbered migration, a rollback

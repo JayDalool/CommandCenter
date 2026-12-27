@@ -17,7 +17,7 @@ from ccd.pipeline import plan_digest
 from ccd.store import Store
 from ccd.tasks import TaskError, TaskStore
 
-from .helpers import cfg
+from .helpers import cfg, legacy_plan
 
 JAY = "U0JAY0001"
 TZ = ZoneInfo("America/Winnipeg")
@@ -2335,6 +2335,7 @@ class InTheDaemon(unittest.IsolatedAsyncioTestCase):
     """The daemon's own guard: whatever calls it, Slack closes only a plan or a Low-risk gate."""
 
     async def asyncSetUp(self):
+        self.enterContext(legacy_plan())    # CC-191: the fixtures here plan unsized tickets and need them accepted
         self.store = Store(os.path.join(tempfile.mkdtemp(), "ccd.db"))
         self.ts = TaskStore(":memory:", [{"key": "samvision", "name": "SamVision", "prefix": "SV"},
                                          {"key": "gauzemate", "name": "GauzeMate", "prefix": "GZ"},
