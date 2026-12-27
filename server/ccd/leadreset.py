@@ -38,7 +38,6 @@ TAIL_BYTES = 256 * 1024     # the last part of a transcript is enough to find th
 TOKEN_CAP = 10 ** 9
 RESET_LIMIT = 60            # CC-070: the reset itself ends within this; cleanup has its own 10 s limit after it (about 70 s in all), so one hung herdr call cannot hold LeadReset.lock and the pane
 CONFIRM_FOR = 30            # CC-070: how long to wait for the new session id after /clear
-TRIES = 2                   # CC-070 review 4: /clear typed at most this often for one session when it never reached Enter
 CLEAR = "/clear"
 # CC-070: the one opener, built from the registry name only (never a ticket, screen or transcript text). 60 characters
 # at most, so it stays on one line of the input box and the read-back can match it exactly.
@@ -444,9 +443,13 @@ class LeadReset:
                 state, why, ref, at, _r = max(items, key=lambda i: i[3] or 0)
                 text = (f"Lead reset due for {lead} ({why}): type /clear in its pane while it is idle with an empty "
                         f"input line")
-                # Retries used up: ccd will not type again, so the text must not promise it (CC-070 review 4).
-                spent = mark.get("phase") in ("aborted", "backspaced") and (mark.get("tries") or 0) >= TRIES
-                if self.auto() and not spent:
+                # CC-070 review 5: ccd types /clear at most once per session. After an abort or a backspace it did
+                # not clear it and will not type again, so the text says Jay types /clear himself.
+                spent = mark.get("phase") in ("aborted", "backspaced") and mark.get("sessionId") == _r.get("sessionId")
+                if spent:
+                    text = (f"Lead reset due for {lead} ({why}): ccd did not clear it and will not type again; "
+                            f"type /clear in its pane yourself")
+                elif self.auto():
                     text = (f"Lead reset due for {lead} ({why}): ccd clears it when it is idle with an empty input "
                             f"line")
                 kind = "reset"
@@ -610,24 +613,13 @@ class LeadReset:
 
     # ---------- CC-070: the automatic reset (lead_auto_reset) ----------
 
-    def _mark(self, key, sid, pid, phase, box=None, bump=False):
-        """The saved marker kv leadreset:sent:<project>. It is written BEFORE the first keystroke, so a restart, a retry
+    def _mark(self, key, sid, pid, phase, box=None):
+        """The saved marker kv leadreset:sent:<project>. It is written BEFORE the first keystroke, so a restart
         or a second tick can never type a second /clear for the same session, and the Needs Jay item for a leftover
         survives a restart. `sessionId` is the session that was cleared; `boxSession` is whose input box holds a
         leftover (the new session after an aborted opener)."""
-        old = self._kv(f"leadreset:sent:{key}") or {}
-        tries = (old.get("tries") or 0) if old.get("sessionId") == sid else 0
         self.d.store.put(f"leadreset:sent:{key}", {"sessionId": sid, "paneId": pid, "phase": phase,
-                                                   "boxSession": box or sid, "at": time.time(),
-                                                   "tries": tries + (1 if bump else 0)})
-
-    @staticmethod
-    def _retry_ok(mark, sid):
-        """CC-070 review 4: a /clear that was typed and then backspaced or aborted never reached Enter, so that session
-        may be tried again, TRIES at most. Entered, unconfirmed and leftover stay one-shot: the keystroke may have
-        taken effect, or the box holds text that is not ours."""
-        return (mark.get("sessionId") == sid and mark.get("phase") in ("aborted", "backspaced")
-                and (mark.get("tries") or 0) < TRIES)
+                                                   "boxSession": box or sid, "at": time.time()})
 
     def _ev(self, key, pid, kind, text):
         self.d._event("action", "lead.reset", text, project=key, agent_id=pid, data={"kind": kind})
@@ -693,10 +685,10 @@ class LeadReset:
         if not d.herdr_state["ok"]:
             return
         if await self._recover(proj):
-            return                      # a restart's leftover was just cleaned: any retry waits for the next tick
+            return                      # a restart's leftover was just cleaned; that session gets no second /clear
         due = self._due(proj)
         mark = self._kv(f"leadreset:sent:{key}") or {}
-        if due is None or (mark.get("sessionId") == due["sessionId"] and not self._retry_ok(mark, due["sessionId"])):
+        if due is None or mark.get("sessionId") == due["sessionId"]:      # one /clear per session, whatever happened to it
             return
         lead = self._lead(proj, list(d.panes))
         if lead is None or lead["sessionId"] != due["sessionId"] or \
@@ -733,7 +725,7 @@ class LeadReset:
         if await self._session_guards(proj, lead, prev, now, panes):
             return
         # The marker first, then the keystroke: whatever happens next, this session never gets a second /clear.
-        self._mark(key, sid, pid, "typed", bump=True)
+        self._mark(key, sid, pid, "typed")
         st["typed"] = True
         await self._send(key, pid, "/clear", text=CLEAR)
         await self._read_back(key, pid, CLEAR, raw=True)

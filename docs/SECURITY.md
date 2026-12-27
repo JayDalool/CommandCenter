@@ -635,7 +635,9 @@ off leaves CC-077 alert-only. This is the one place ccd types into a lead's pane
   no Enter. Backspace removes six characters only when the box is exactly `/clear`; Jay's characters are never
   deleted, and a leftover he owns raises one Needs Jay item.
 - **Once.** At most one `/clear` per lead session id: the marker `leadreset:sent:<project>` is written before the
-  keystroke, so a restart, a retry or a second tick cannot send another. No automatic retry after a keystroke.
+  keystroke, so a restart or a second tick cannot send another. No automatic retry, whatever happened to the
+  keystroke (CC-070 review 5): after a backspaced or aborted `/clear` the Needs Jay item says ccd did not clear it and
+  will not type again, and Jay types `/clear` himself.
 - **Guards, re-run under the locks.** On a fresh resync, with `LeadReset.lock` and then the lead's pane lock held, ccd
   re-runs CC-077's guards (lead idle and quiet, empty input, no Messages waiting, no seat running, no recent
   transcript) and checks the session and pane against the due record. Pause, night shift, the flags, Messages and the

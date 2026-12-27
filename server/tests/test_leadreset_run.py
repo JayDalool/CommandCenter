@@ -334,29 +334,33 @@ class Leftovers(RunBase):                                                       
         self.assertFalse(self.daemon._resetting)
         self.assertFalse(self.daemon.pane_lock(LEAD).locked())
 
-    def test_a_backspaced_clear_is_tried_again_on_a_later_tick_and_then_takes_effect(self):
+    def test_a_backspaced_clear_is_never_typed_again_and_jay_is_told_to_clear_it_himself(self):
+        # CC-070 review 5: one /clear per lead session, no automatic retry.
         self.due()
         self.fake.menu_selected = "/compact"
         self.run_at()
         self.assertEqual(self.kinds(), ["backspaced"])
         self.assertEqual(self.fake.submitted, [])
         self.assertEqual(self.marker()["phase"], "backspaced")
-        self.fake.menu_selected = None                      # Jay's menu moved on; the same session is tried again
-        self.run_at(300)
-        self.assertEqual(self.texts().count(CLEAR), 2)
-        self.assertEqual(self.marker()["phase"], "opened")
-        self.assertIn("sent", self.kinds())
-
-    def test_retries_stop_after_two_tries_and_the_item_stops_promising_a_clear(self):
-        self.due()
-        self.fake.menu_selected = "/compact"
-        for extra in (200, 300, 400, 500):
+        self.fake.menu_selected = None                      # Jay's menu moved on; ccd still does not type again
+        for extra in (300, 400, 500):
             self.run_at(extra)
-        self.assertEqual(self.texts().count(CLEAR), 2)
+        self.assertEqual(self.texts().count(CLEAR), 1)
         self.assertEqual(self.fake.submitted, [])
         item = [n for n in self.daemon.state()["needs"] if n["kind"] == "reset"]
         self.assertEqual(len(item), 1)
         self.assertNotIn("ccd clears it", item[0]["text"])
+        self.assertIn("ccd did not clear it and will not type again; type /clear in its pane yourself", item[0]["text"])
+
+    def test_an_aborted_clear_gets_the_same_one_try_and_the_same_text(self):
+        self.due()
+        self.store.put("leadreset:sent:samvision", {"sessionId": SID, "paneId": LEAD, "phase": "aborted", "at": 1})
+        for extra in (200, 300):
+            self.run_at(extra)
+        self.assertEqual(self.texts().count(CLEAR), 0)
+        item = [n for n in self.daemon.state()["needs"] if n["kind"] == "reset"]
+        self.assertEqual(len(item), 1)
+        self.assertIn("type /clear in its pane yourself", item[0]["text"])
 
     def test_a_stop_signal_during_cleanup_is_not_swallowed(self):
         self.due()

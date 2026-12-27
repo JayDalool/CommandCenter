@@ -44,7 +44,7 @@ own; when ccd is down, it builds locally exactly as before.
   context passed `lead_context_reset_tokens`, 200000) and the lead is idle with an empty input line, then saves
   "reset due" and raises one Needs Jay item. Alert only unless `lead_auto_reset` is also on.
   **Lead auto reset** (CC-070, `lead_auto_reset`, off until Jay turns it on; needs
-  `lead_reset_alerts`; only a JSON `true` counts): ccd clears the idle lead itself, once per session. This is a
+  `lead_reset_alerts`; only a JSON `true` counts): ccd clears the idle lead itself, once per session (no retry: after an aborted or backspaced `/clear` the Needs Jay item says Jay types `/clear` himself). This is a
   fourth, deliberate exception to "ccd types nothing", and it is not `agent.prompt`: it types `/clear` WITHOUT Enter
   (`pane.send_text`), reads the input box back, and presses Enter only when the box holds exactly `/clear` with
   `/clear` highlighted in the slash menu; then it sends one fixed opener the same way. Anything else in the box (a
