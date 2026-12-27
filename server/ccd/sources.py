@@ -66,8 +66,9 @@ query($owner: String!, $name: String!, $ref: String!) {
       nodes { number title url updatedAt labels(first: 20) { nodes { name } } }
     }
     pullRequests(states: OPEN, first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage }
       nodes {
-        number title url isDraft reviewDecision mergeable baseRefName headRefName headRefOid updatedAt
+        number title url isDraft reviewDecision mergeable mergeStateStatus baseRefName headRefName headRefOid updatedAt
         labels(first: 20) { nodes { name } }
         commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
         files(first: 100) { totalCount nodes { path changeType } }
@@ -137,6 +138,8 @@ def reshape(data):
         state = (((commits[0] if commits else {}).get("commit") or {}).get("statusCheckRollup") or {}).get("state")
         prs.append({"number": n["number"], "title": n["title"], "url": n["url"], "isDraft": n["isDraft"],
                     "reviewDecision": n.get("reviewDecision"), "mergeable": n.get("mergeable"),
+                    # CC-204: BEHIND is what the board's Update from main list reads; absent in older fixtures.
+                    "mergeStateStatus": n.get("mergeStateStatus"),
                     "headRefName": n["headRefName"], "baseRefName": n.get("baseRefName"),
                     "headRefOid": n["headRefOid"], "updatedAt": n["updatedAt"], "labels": _labels_of(n),
                     "statusCheckRollup": _rollup_list(state), **_files_of(n)})
@@ -147,6 +150,8 @@ def reshape(data):
         "closed": [dict(n) for n in repo["closed"]["nodes"]],
         "ci": _main_ci(repo.get("ref")),
         "truncated": bool(repo["issues"]["pageInfo"]["hasNextPage"]),
+        # CC-174: a cut-short open-PR list cannot prove a PR closed. A missing pageInfo (old data, fixtures) counts as cut.
+        "prsTruncated": ((repo["pullRequests"].get("pageInfo") or {}).get("hasNextPage") is not False),
     }
 
 
