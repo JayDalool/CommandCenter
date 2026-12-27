@@ -1,7 +1,9 @@
 """The lifted board logic: same answers as the legacy board, fewer calls."""
 import copy
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from ccd import model, sources
@@ -111,10 +113,58 @@ class Reshape(unittest.TestCase):
 
 
 class DeriveParity(unittest.TestCase):
+    def setUp(self):
+        # CC-218: leave the shared tests bindings file as this test found it.
+        from ccd import coordid
+        shared = coordid.BINDINGS
+        old = shared.read_bytes() if shared.exists() else None
+        self.addCleanup(lambda: shared.write_bytes(old) if old is not None else shared.unlink(missing_ok=True))
+
     def test_derive_equals_the_legacy_build_on_the_same_inputs(self):
+        legacy, new = self.both_builds()
+        self.assertEqual(json.dumps(legacy, sort_keys=True, default=str), json.dumps(new, sort_keys=True, default=str))
+
+    def test_parity_ignores_a_binding_row_written_during_the_test(self):
+        # CC-218: the flake was a row for a fixture session landing in the shared bindings file between the two
+        # builds, turning one side's "label" into "binding". Seed both the private and the shared file by hand.
+        from ccd import coordid
+        shared = coordid.BINDINGS
+
+        def seed():
+            rows = {p["key"]: coordid._row(p["key"], p["path"], sid, pane, 1.0) for p, sid, pane in (
+                (PROJECTS[0], "ae9345c7-8e20-474f-9d2a-de7c3828a8dc", "wE:p2"),
+                (next(p for p in PROJECTS if p["key"] == "gauzemate"), "76230988-02a9-4cea-bf4c-1367f75972bb", "wE:p4"))}
+            coordid._save(rows)          # coordid.BINDINGS here is the private file
+            coordid._save(rows, shared)  # the original shared path
+
+        legacy, new = self.both_builds(between=seed)
+        self.assertEqual(json.dumps(legacy, sort_keys=True, default=str), json.dumps(new, sort_keys=True, default=str))
+        for snap_ in (legacy, new):
+            hows = {}
+            def walk(o):
+                if isinstance(o, dict):
+                    if o.get("paneId") in ("wE:p2", "wE:p4") and "how" in o:
+                        hows[o["paneId"]] = o["how"]
+                    for v in o.values():
+                        walk(v)
+                elif isinstance(o, list):
+                    for v in o:
+                        walk(v)
+            walk(snap_)
+            self.assertEqual(hows, {"wE:p2": "label", "wE:p4": "label"})
+
+    def both_builds(self, between=None):
+        """The legacy build and model.derive on the same inputs. CC-218: coordid.BINDINGS is a module global that
+        every thread in the process writes, so patching only the path is not enough; load() is also stubbed to a
+        NEW {} per call (resolve_and_record mutates what it loads), so no build sees any binding row."""
         from ccd import coordid
         c = cfg()
-        coordid.BINDINGS.unlink(missing_ok=True)
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(coordid, "load", side_effect=lambda path=None: {}), \
+                mock.patch.object(coordid, "BINDINGS", Path(tmp) / "coordinator-bindings.json"):
+            return self._builds(c, between)
+
+    def _builds(self, c, between):
         snap = load_snapshot()
         panes = sources.panes_from(snap)
         gh = {"gyst": sources.reshape(GRAPHQL)}
@@ -138,12 +188,13 @@ class DeriveParity(unittest.TestCase):
         finally:
             (model.sources.github, model.sources.herdr_panes, model.sources.server,
              model.sources.unpushed_branches, model.sources.worktree_paths, model._blocked_since) = orig
-        coordid.BINDINGS.unlink(missing_ok=True)   # both builds start from the same (empty) bindings
+        if between:
+            between()
         new = model.derive(c, {"gyst": gh["gyst"], "samvision": legacy_empty(), "mfe": legacy_empty(),
                                "gauzemate": legacy_empty()}, panes, srv, unpushed, WORKTREES, {})
         for snap_ in (legacy, new):
             snap_.pop("at")
-        self.assertEqual(json.dumps(legacy, sort_keys=True, default=str), json.dumps(new, sort_keys=True, default=str))
+        return legacy, new
 
 
 def legacy_empty():
