@@ -6,6 +6,7 @@ import shutil
 import unittest
 
 from tests import test_flow as tf
+from tests.helpers import legacy_plan
 
 LEAD = "agent:coordinator"
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -113,11 +114,17 @@ class StickyPlanGate(tf.Base):
 
     def test_c5_an_unsized_ticket_gated_once_stays_gated_after_the_label_goes(self):
         k = self.ticket(labels=["security"])
-        self.pl.plan(k, tf.PLAN, "agent:planner", session="inv-1")
+        with legacy_plan():                            # CC-191: today an unsized plan is PROPOSED, so gate it the old way
+            self.pl.plan(k, tf.PLAN, "agent:planner", session="inv-1")
         self.assertEqual(self.pl.work(k)["gate"], "plan")
         self.ts.update(k, {"labels": []}, "jay", trigger="test")
         self.pl.plan(k, tf.PLAN, "agent:planner", session="inv-2")
-        self.assertEqual(self.pl.work(k)["gate"], "plan")
+        w = self.pl.work(k)
+        self.assertEqual((w["gate"], w["planState"], self.status(k)), (None, "proposed", "RESEARCHING"))
+        self.assertIn("owner:plan", w["confirmed"])    # sticky: sizing goes through the owner policy
+        self.pl.define(k, LEAD, criteria=["Five comps show"], size="standard", priority="MEDIUM")
+        self.replan_and_approve(k)
+        self.assert_gated_again(k)
 
     def test_c6_the_api_and_flow_docs_name_the_sticky_rule(self):
         for rel in ("docs/API.md", "docs/flow/FLOW.md"):
