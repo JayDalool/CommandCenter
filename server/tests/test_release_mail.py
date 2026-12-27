@@ -1507,8 +1507,10 @@ class GoLivePulls(PullBase):
         self.pull_it(post)
         review = self.real.go_live_review("gyst")
         self.assertEqual([a["key"] for a in review["approves"]], [self.g13])
-        self.assertIn({"key": self.g12, "title": "Export to CSV", "reason": releasemail.PULL_REASON},
-                      review["warnings"])
+        # CC-154: the pulled ticket is VERIFYING and unverified, so its one row carries both reasons.
+        self.assertEqual([w for w in review["warnings"] if w["key"] == self.g12],
+                         [{"key": self.g12, "title": "Export to CSV",
+                           "reason": releasemail.PULL_REASON + "; merged, not verified"}])
         self.assertEqual(releasemail.PULL_REASON, "pulled from this release: its code still ships until reverted")
         self.assertIsNone(self.real._go_live_blocked("gyst"))
         r = self.go_live([self.g12, self.g13])
@@ -1519,6 +1521,25 @@ class GoLivePulls(PullBase):
 
     def pull_it(self, post):
         self.assertEqual(self.say(self.g12, thread=post["ts"])["did"], "pulled")
+
+    def g12_rows(self):
+        review = self.real.go_live_review("gyst")
+        self.assertNotIn(self.g12, [a["key"] for a in review["approves"]])
+        return [w for w in review["warnings"] if w["key"] == self.g12]
+
+    def test_c4b_a_pulled_ticket_with_the_ui_review_open_gets_both_reasons(self):
+        self.pull_it(self.listed())
+        self.ts.db.execute("UPDATE ticket_work SET gate='ui' WHERE ticket_id=(SELECT id FROM tickets WHERE key=?)",
+                           (self.g12,))
+        [row] = self.g12_rows()
+        self.assertEqual(row["reason"], releasemail.PULL_REASON + "; UI review still open")
+
+    def test_c4c_a_pulled_ticket_that_passed_verification_shows_only_the_pull(self):
+        self.pull_it(self.listed())
+        self.ts.db.execute("UPDATE ticket_work SET verification=? WHERE ticket_id=(SELECT id FROM tickets "
+                           "WHERE key=?)", (json.dumps({"result": "pass"}), self.g12))
+        [row] = self.g12_rows()
+        self.assertEqual(row["reason"], releasemail.PULL_REASON)
 
     def test_a1_a_pull_lasts_past_the_window_until_the_next_digest(self):
         post = self.listed()
