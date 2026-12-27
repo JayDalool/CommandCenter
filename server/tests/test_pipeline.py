@@ -7,7 +7,7 @@ import unittest
 from ccd import pipeline_cli, tasks
 from ccd.pipeline import MAX_REVIEW_CYCLES, Pipeline, policy, stage_of
 from ccd.tasks import TaskError, TaskStore
-from tests.helpers import legacy_start
+from tests.helpers import legacy_plan, legacy_start
 
 PROJECTS = [{"key": "samvision", "name": "SamVision", "prefix": "SV"}, {"key": "gyst", "name": "GYST", "prefix": "GYST"},
             {"key": "commandcenter", "name": "Command Center", "prefix": "CC"}]
@@ -22,6 +22,7 @@ def store():
 
 class Base(unittest.TestCase):
     def setUp(self):
+        self.enterContext(legacy_plan())    # CC-191: the fixtures here plan unsized tickets and need them accepted
         self.ts = store()
         self.pl = Pipeline(self.ts)
 
@@ -253,6 +254,26 @@ class HandoffLinksPr(Base):
         key2 = self.started()
         self.refused(key2, 409, isCrossRepository=True)
         self.refused(key2, 409, state="MERGED")
+
+    def test_cc217_a_cross_repo_lead_pin_refuses_the_own_repo_handoff(self):
+        # CC-217: the lead's jay-dev pin is the main case; an implementer's own-repo PR must not replace it.
+        t, _ = self.ts.create("commandcenter", "Pin check")
+        cc = t["key"]
+        self.pl.plan(cc, PLAN, "agent:planner")
+        if self.pl.work(cc)["gate"] == "plan":
+            self.pl.confirm(cc, "plan", "jay")
+        with legacy_start():
+            self.pl.start(cc, f"{cc}-x", f"/srv/server/worktrees/cc/{cc}", "agent:coordinator")
+        self.pl.link(cc, "JayDalool/jay-dev#9", "agent:coordinator")
+        before = self.state(cc)
+        with self.assertRaises(TaskError) as e:
+            self.hand(cc, pr="JayDalool/CommandCenter#274")
+        self.assertEqual(e.exception.status, 409)
+        self.assertEqual(e.exception.message, f"{cc} is pinned to JayDalool/jay-dev#9 by the lead or "
+                                              f"Jay; hand off without --pr, or the lead re-pins with link")
+        self.assertEqual(self.pl.pin_of(cc), "JayDalool/jay-dev#9")
+        self.assertIsNone(self.pl.work(cc)["handoff"])
+        self.assertEqual(self.state(cc), before)
 
     def test_limit_b_the_pr_head_is_the_handoff_head(self):
         key = self.started()

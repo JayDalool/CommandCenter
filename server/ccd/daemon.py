@@ -2226,9 +2226,24 @@ class Daemon(LeadChat, HqDaemon):
                 return SLACK_DEPLOY_TEMPLATE.format(key=key)
             return GATE_DEPLOY_TEMPLATE.format(key=key)
         if op == "confirm" and body.get("gate") == "failure":
+            if work.get("gate") == "plan":
+                # CC-191: the block replaced Jay's plan gate (CC-179); it is back, and handoff and start wait for him.
+                return (f"Jay cleared the blocker on {key}, but his plan approval is still open: handoff and start "
+                        f"wait for it. Do not continue until he approves the plan.")
             return f"Jay cleared the blocker on {key}. Continue from {work.get('stage') or 'the blocked stage'}."
         if op == "confirm" and body.get("gate") == "plan":
-            return f"Jay approved the plan for {key}. Start implementation."
+            # CC-191 c3: a plan gate raised in build or review (CC-179) leaves the ticket where it is, so "Start
+            # implementation" is true only for the ticket that was waiting at Ready to Implement.
+            status = work.get("status")
+            if status == "READY_TO_IMPLEMENT":
+                return f"Jay approved the plan for {key}. Start implementation (pipeline_cli start {key})."
+            if status == "IN_PROGRESS":
+                return (f"Jay approved the raised plan for {key}; it stays In Progress. Carry on in this worktree; "
+                        f"handoff is open again.")
+            if status in ("IN_REVIEW", "READY_TO_MERGE"):
+                return (f"Jay approved the raised plan for {key}; it stays in review. Wait for the user check and "
+                        f"code review; do not start again.")
+            return f"Jay approved the plan for {key}; it stays {status}."
         if op == "writer" and body.get("owner") == "claude" and isinstance(body.get("checkpoint"), dict):
             # A FIXED line: the checkpoint's free text is never typed into Claude; Claude reads it as data.
             return (f"You now own the {key} worktree. Read the handover checkpoint with "
@@ -3970,6 +3985,22 @@ class Daemon(LeadChat, HqDaemon):
         self._announce(ticket, changes)
         return ticket
 
+    def _replaced_pr(self, k, branch0, ref, pr, data, fresh, repo):
+        """CC-174: the PR the ticket names, when this snapshot proves it closed and `ref` is its replacement; else None
+        and sync_pr is called exactly as before. Closed is only ever seen as absent, so every guard must hold: a fresh
+        poll, a complete open list (a cut-short list could hide a still-open PR), the named PR in neither the open nor
+        the merged list, this PR newer (numbers only grow, so a late node of an older PR never qualifies) and on the
+        branch the ticket already had. A pinned ticket never gets here (the pin loop skips it)."""
+        if not fresh or data.get("prsTruncated") is not False or not branch0 or pr.get("headRefName") != branch0:
+            return None
+        a = self.pipeline.named_pr(k)
+        pa, pb = pipeline_mod.Pipeline._pr_number(a), pipeline_mod.Pipeline._pr_number(ref)
+        if not (pa and pb and pa[0] == pb[0] == repo.lower() and pb[1] > pa[1]):
+            return None
+        listed = {f"{repo}#{x.get('number')}".lower() for key in ("prs", "merged") for x in (data.get(key) or [])
+                  if isinstance(x, dict)}
+        return None if a.lower() in listed else a
+
     def _ticket_automation(self):
         """GitHub → tickets, only on deterministic triggers.
 
@@ -4042,6 +4073,7 @@ class Daemon(LeadChat, HqDaemon):
                         if self.pipeline.participating(k) and not self.pipeline.poll_fresh(k, pr_state):
                             continue  # CC-112 c2: a stale poll result moves nothing, the move to review included
                         t = self.tasks.get(k)
+                        branch0 = t["branch"]       # CC-174: the branch as recorded before this poll fills it
                         if not t["branch"] and pr.get("headRefName"):
                             t, ch = self.tasks.update(k, {"branch": pr["headRefName"]}, "system:automation",
                                                       trigger=f"PR #{n} head branch")
@@ -4062,7 +4094,8 @@ class Daemon(LeadChat, HqDaemon):
                         if self.pipeline.participating(k):
                             # A pipeline ticket: only its recorded review, tied to this PR's head, decides.
                             self._pipeline_result(*self.pipeline.sync_pr(
-                                k, self._with_base_merge(k, p["repo"], pr_state), ordered=True))
+                                k, self._with_base_merge(k, p["repo"], pr_state), ordered=True,
+                                replaces=self._replaced_pr(k, branch0, ref, pr, data, fresh, p["repo"])))
                         elif ready:
                             self._auto(k, ("IN_REVIEW",), "READY_TO_MERGE",
                                        f"PR #{n} approved, {'no CI checks' if ci == '–' else 'checks green'}, not draft")

@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 from ccd import flow, pipeline, registry, security
-from tests.helpers import legacy_start, make_proof, pr as gh_pr, seen_marks, wait_sync
+from tests.helpers import legacy_plan, legacy_start, make_proof, pr as gh_pr, seen_marks, wait_sync
 from tests.test_api import AUTH, JSON, ApiBase
 from tests.test_flow import HEAD, HEAD2, Base
 
@@ -555,7 +555,8 @@ class ScopeEdits(Gate):
 
     def test_an_unsized_ticket_that_gets_sized_drops_its_approval(self):
         k = self.ticket()
-        self.pl.plan(k, {"summary": "x"}, "agent:planner")
+        with legacy_plan():     # CC-191: the old rule accepted an unsized plan; this ticket is the legacy case
+            self.pl.plan(k, {"summary": "x"}, "agent:planner")
         with legacy_start():
             self.pl.start(k, f"{k}-x", "/srv/w/x", "agent:coordinator")
         self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="PR #1 is open")

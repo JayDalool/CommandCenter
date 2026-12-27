@@ -1639,23 +1639,27 @@ class Pipeline:
             f = self._flow(tid)
             if f["size"] in flow_mod.SIZES:
                 return self._flow_plan(tid, t, w, f, at, plan, pol, model, session)
-            # A new plan needs a new approval: Jay approved the plan he saw, not this one. And a ticket
-            # whose plan ever needed Jay keeps needing him ("owner:plan" is sticky), whatever its labels say now.
-            sticky = "owner:plan" in w["confirmed"] or w["gate"] == "plan"
-            confirmed = [g for g in w["confirmed"] if g != "plan"]
-            work = {"plan": plan, "roles": self._role(w, "planner", model, session, at), "confirmed": confirmed}
-            events = [("pipeline.plan", "plan recorded", {"owner": pol["plan"] == "owner"})]
-            # Only Jay closes an open plan gate: a policy that has since become "auto" never does.
-            if pol["plan"] == "owner" or sticky:
-                reason = ", ".join(pol["planReasons"]) or "this ticket's plan needed Jay before"
-                work.update(plan_state="proposed", gate="plan", gate_reason=reason,
-                            confirmed=sorted(set(confirmed) | {"owner:plan"}))
-                events.append(("pipeline.gate_opened", "plan gate: " + reason, {"gate": "plan"}))
-                return ({"status": "RESEARCHING"} if t["status"] != "RESEARCHING" else {}), work, events
-            work.update(plan_state="accepted", gate=None, gate_reason=None)
-            events.append(("pipeline.plan_accepted", "plan accepted (no owner gate)", {}))
-            return ({"status": "READY_TO_IMPLEMENT"} if t["status"] != "READY_TO_IMPLEMENT" else {}), work, events
+            return self._unsized_plan(t, w, pol, plan, model, session, at)
         return self._tx(key, actor, fn)
+
+    def _unsized_plan(self, t, w, pol, plan, model, session, at):
+        """plan on a ticket nobody sized: the plan is recorded as proposed and the lead is asked for a size.
+
+        CC-191 (CC-179 c3, option a; GYST-117 started unsized with no technical review): an unsized plan used to be
+        accepted at once (or opened Jay's gate), so a ticket reached Ready to Implement with no size and no review,
+        and start then refused it. Now no plan is accepted until the ticket is sized and technically reviewed. No
+        gate opens here even under the owner policy: sizing makes the ticket risky (define) and plan_review opens
+        Jay's gate. A plan gate left open by the old rule is cleared (the plan goes through review once sized, as
+        _flow_plan does); "owner:plan" stays sticky. Fixtures that need the old rule use tests.helpers.legacy_plan."""
+        work = {"plan": plan, "roles": self._role(w, "planner", model, session, at),
+                "confirmed": [g for g in w["confirmed"] if g != "plan"], "plan_state": "proposed"}
+        if w["gate"] == "plan":
+            work.update(gate=None, gate_reason=None)
+        step = "intake" if t["status"] in ("INBOX", "PROPOSED") else "criteria --size"
+        events = [("pipeline.plan", "plan recorded; size needed", {"owner": False, "sizeNeeded": True}),
+                  ("pipeline.size_needed", f"the lead sizes it: {step}", {"step": step})]
+        # Only a ticket already accepted by the old rule moves (back to RESEARCHING); earlier ones stay where intake is.
+        return ({"status": "RESEARCHING"} if t["status"] == "READY_TO_IMPLEMENT" else {}), work, events
 
     def _flow_plan(self, tid, t, w, f, at, plan, pol, model, session):
         """plan on a sized ticket: the plan goes to the technical reviewer; nobody accepts it by recording it."""
@@ -2163,10 +2167,38 @@ class Pipeline:
                        {"from": h0, "to": h1, "via": list(via), "base": base, "baseBranch": bm.get("baseBranch"), "reason": bm["reason"], "records": records,
                         "diff": bm.get("diff")})]
 
-    def sync_pr(self, key, pr, ordered=False):
+    def _named_pr(self, tid, w):
+        """The PR a ticket names: the reviewed one, else the one its user check passed on (CC-112 round 4, CC-174)."""
+        return w["review"].get("pr") or (self._flow(tid)["userCheck"] or {}).get("pr")
+
+    def named_pr(self, key):
+        """Read-only _named_pr for the daemon, which decides from one snapshot whether that PR is closed (CC-174)."""
+        tid = self.ts._id_of(key)
+        return self._named_pr(tid, self._row(tid) or self._empty_work())
+
+    @staticmethod
+    def _pr_number(ref):
+        m = re.fullmatch(r"([^#\s]+)#(\d+)", str(ref or "").strip())
+        return (m.group(1).lower(), int(m.group(2))) if m else None
+
+    def _replacement_ok(self, w, named, ref, replaces):
+        """CC-174: re-check the daemon's claim inside the transaction, so a forged or stale `replaces` is ignored: it
+        must be the named PR, in the same repo, older than this one, and not a PR this ticket already merged
+        (CC-075 post-merge guard)."""
+        a, b = self._pr_number(replaces), self._pr_number(ref)
+        if not (named and replaces and a and b and str(replaces).lower() == str(named).lower()
+                and a[0] == b[0] and b[1] > a[1]):
+            return False
+        m = w.get("merge") or {}
+        return not (str(self._anchor(w) or "").lower() == str(replaces).lower()
+                    or str(m.get("pr") or "").lower() == str(replaces).lower())
+
+    def sync_pr(self, key, pr, ordered=False, replaces=None):
         """ccd's GitHub poll, per linked PR: promote a covered approval, or invalidate a stale one. A user check that
         passed on another head of the same PR is cleared: the new commits are checked again. `ordered`: the caller ran
-        poll_fresh for this node already (CC-112 c2)."""
+        poll_fresh for this node already (CC-112 c2). `replaces` (CC-174): the daemon saw the named PR gone from a
+        complete open list and this newer PR open on the ticket's branch; the new PR's read is stored and an approval
+        or user check that was for the closed PR is dropped, never carried or promoted."""
         def fn(tid, t, w, at):
             # CC-112: the surface read comes first, so this poll's promotion below is decided on the files of the
             # head it is promoting. The poll node carries head and files together; a read for another PR on the
@@ -2175,18 +2207,19 @@ class Pipeline:
             # CC-112 round 4: a poll result that comes late for an older PR of the ticket changes nothing. The PR the
             # ticket names is the reviewed one, else the one its user check passed on; a result for any other PR
             # must not replace the stored read or clear the pass or approval.
-            cur_pr = rv0.get("pr") or (self._flow(tid)["userCheck"] or {}).get("pr")
-            if cur_pr and str(pr.get("ref") or "").lower() != str(cur_pr).lower():
+            cur_pr = self._named_pr(tid, w)
+            repl = self._replacement_ok(w, cur_pr, pr.get("ref"), replaces)     # CC-174
+            if cur_pr and not repl and str(pr.get("ref") or "").lower() != str(cur_pr).lower():
                 return {}, {}, []
             if not ordered and not self._poll_gate(tid, pr, at):
                 return {}, {}, []
-            if not (rv0.get("pr") and pr.get("ref") != rv0["pr"]):
+            if repl or not (rv0.get("pr") and pr.get("ref") != rv0["pr"]):
                 self._surface_store(tid, pr, at)
                 self._protected_store(tid, pr, at)           # CC-193
                 self._head_seen_store(tid, pr, at, rv0.get("head"))     # CC-210
             # CC-192: a head proven to be only a merge of the base into the reviewed head keeps the records, once CI is
             # green on it. Until then nothing is dropped and nothing is bound to the new head.
-            plan = self._base_merge_plan(tid, t, w, pr)
+            plan = None if repl else self._base_merge_plan(tid, t, w, pr)    # CC-174: nothing carries onto a new PR
             carry_work, carry_events = {}, []
             if plan == "hold":
                 return self._base_merge_hold(t, w, pr)
@@ -2197,13 +2230,21 @@ class Pipeline:
                          gateReason=carry_work.get("gate_reason", w["gateReason"]))
             self._carrying = (tid, pr["baseMerge"]["from"], pr["head"], tuple(pr["baseMerge"].get("via") or ())) if plan == "carry" else None
             try:
-                status, work, events = inner(tid, t, w, at)
+                status, work, events = inner(tid, t, w, at, repl)
             finally:
                 self._carrying = None
             work = dict(carry_work, **work)
             events = carry_events + events
             f = self._flow(tid)
             uc = f["userCheck"] or {}
+            # (subscript, not `.get("result")`: test_user_check_gate lets only flow.user_check_owed read a result that way.)
+            if repl and uc and uc["result"] == "pass" and str(uc.get("pr") or "").lower() == str(replaces).lower():
+                # CC-174: user_check_owed reads the head only, so a pass on the closed PR at the same head would count
+                # for the new PR. A check is never carried to another PR: cleared whatever the head.
+                self._flow_set(tid, at, user_check=None)
+                return status, work, events + [("pipeline.user_check_stale",
+                                                f"{replaces} closed; {pr.get('ref')} opened on the same branch; "
+                                                f"the user check was for {replaces}", {"head": pr.get("head")})]
             # `pr.get("head") and`: a poll node without a head must never clear a good pass (CC-116 condition 4).
             if pr.get("head") and flow_mod.user_check_owed(f, head=pr["head"]) == "head" \
                     and (not uc.get("pr") or uc["pr"] == pr.get("ref")):
@@ -2213,8 +2254,19 @@ class Pipeline:
                                     f"{self._no_carry_note(pr)}", {"head": pr["head"]})]
             return status, work, events
 
-        def inner(tid, t, w, at):
+        def inner(tid, t, w, at, repl=False):
             rv = w["review"]
+            if repl:
+                # CC-174: stop here, so _ready and the merge gate below never see the new PR: it needs a review of its
+                # own. Only an approval recorded for the closed PR goes; any other gate and reason stay.
+                if rv["verdict"] != "APPROVE":
+                    return {}, {}, []
+                work = {"review_verdict": None, "confirmed": _no_merge(w["confirmed"]),
+                        "gate": None if w["gate"] == "merge" else w["gate"],
+                        "gate_reason": None if w["gate"] == "merge" else w["gateReason"]}
+                return ({"status": "IN_REVIEW"} if t["status"] == "READY_TO_MERGE" else {}), work, \
+                    [("pipeline.review_stale", f"PR {replaces} closed; PR {pr.get('ref')} opened on the same branch; "
+                                               f"approval was for {replaces}", {"head": pr.get("head")})]
             if rv.get("pr") and pr.get("ref") != rv["pr"]:
                 return {}, {}, []
             if t["status"] == "READY_TO_MERGE" and rv["verdict"] == "APPROVE" and pr.get("head") \
@@ -3295,13 +3347,16 @@ class Pipeline:
                 sess = _meta(_trim(session) or (roles.get("security-engineer") or {}).get("session"), "session")
                 if not sess:
                     raise TaskError(400, "a security sign-off needs its own session: record the role step with --session")
-                # A sign-off by the seat that planned or built the change is no independent sign-off.
-                barred = {t["key"], t["key"].lower(),
-                          _trim((roles.get("implementer") or {}).get("session")),
-                          _trim((roles.get("planner") or {}).get("session"))} - {None, ""}
+                # A sign-off by a session that holds any other seat on the ticket is no independent sign-off. CC-201:
+                # this was only the planner and implementer, so the lead's or a reviewer's session could sign off.
+                # The role is self-declared, so this narrows the gate and does not authenticate it.
+                barred = {t["key"], t["key"].lower()} | {
+                    _trim((r or {}).get("session")) for name, r in roles.items() if name != "security-engineer"}
+                barred -= {None, ""}
                 if _trim(sess) in barred:
-                    raise TaskError(409, "the security engineer cannot sign off under the planner's, the developer's "
-                                         "or the ticket's own session; a fresh session must")
+                    raise TaskError(409, "the security engineer cannot sign off under the session of another seat on "
+                                         "the ticket (lead, planner, developer, reviewer) or the ticket's own; "
+                                         "a fresh session must")
             cur = self.db.execute("INSERT INTO ticket_evidence(ticket_id, at, actor, stage, kind, ref, note) VALUES (?,?,?,?,?,?,?)",
                                   (tid, at, actor, st, kind, ref, note))
             if signoff:
@@ -3737,7 +3792,10 @@ class Pipeline:
                     if t["status"] in RAISE_STATUSES and t["status"] != "RESEARCHING" and w["gate"] != "plan" \
                             and flow_mod.effective_size(old, pol) != "risky" \
                             and flow_mod.effective_size(new, pol) == "risky":
-                        reason = "size raised to risky after technical review: Jay approves the plan"
+                        # CC-191 c4: a legacy ticket (plan accepted unsized) has no review; the reason must not claim one.
+                        reviewed = (f["planReview"] or {}).get("verdict") == "APPROVE"
+                        reason = ("size raised to risky after technical review: Jay approves the plan" if reviewed else
+                                  "size raised to risky with no technical review on record: Jay approves the plan")
                         # planReview and plan_state stay: the review still counts and the ticket keeps its stage.
                         # "owner:plan" is sticky, like plan() and plan_review write it.
                         gate_work = {"gate": "plan", "gate_reason": reason,
