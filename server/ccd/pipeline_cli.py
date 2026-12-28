@@ -156,7 +156,7 @@ def _proofs(p, a):
     found = registry.resolve_prefix(prefix)
     if not found:
         p.error(f"--proof: {a.key} has no registered project")
-    if not a.head or not evidence.SHA_RE.match(a.head):
+    if not a.head or not evidence.SHA_RE.fullmatch(a.head):
         p.error("--proof needs the full 40-character --head")
     if len(a.proof) > evidence.MAX_FILES:
         p.error(f"--proof: at most {evidence.MAX_FILES} files")

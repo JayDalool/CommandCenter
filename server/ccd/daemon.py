@@ -2276,7 +2276,9 @@ class Daemon(LeadChat, HqDaemon):
         linked = None
         if op == "handoff" and isinstance(body, dict) and body.get("pr") is None and self.tasks is not None \
                 and self.tasks.exists(key) and isinstance(body.get("head"), str) \
-                and pipeline_mod.SHA_RE.match(body["head"]):
+                and pipeline_mod.SHA_RE.fullmatch(body["head"]):
+            # CC-223: fullmatch, as $ matches before a final newline; a "<sha>\n" head skips the GitHub read and the
+            # handoff op refuses it with its existing 400.
             linked = await self._handoff_linked(key, body["head"], actor)
         work = self.task_work_op(key, op, body, actor, developer, pr_seen=pr_seen, linked=linked)
         if op == "reply":
@@ -2331,7 +2333,7 @@ class Daemon(LeadChat, HqDaemon):
             raise ActionError(503, f"could not read {ref} from GitHub; nothing was written: "
                                    f"hand off again, or without --head")
         fresh = seen.get("headRefOid") if isinstance(seen, dict) else None
-        if not isinstance(fresh, str) or not pipeline_mod.SHA_RE.match(fresh):
+        if not isinstance(fresh, str) or not pipeline_mod.SHA_RE.fullmatch(fresh):
             raise ActionError(503, f"GitHub gave no head for {ref}; nothing was written: "
                                    f"hand off again, or without --head")
         return [{"ref": ref, "head": fresh}]
@@ -5197,7 +5199,7 @@ class Daemon(LeadChat, HqDaemon):
             raise ActionError(409, "Update from main is for Command Center tickets only")
         if not isinstance(key, str) or not TICKET_KEY_RE.match(key) or not key.startswith("CC-"):
             raise ActionError(400, "key must be a Command Center ticket key")
-        if not isinstance(head, str) or not pipeline_mod.SHA_RE.match(head):
+        if not isinstance(head, str) or not pipeline_mod.SHA_RE.fullmatch(head):
             raise ActionError(400, "head must be the full 40-character head the board showed")
         if not self.tasks.exists(key) or self.tasks.get(key)["project"] != project:
             raise ActionError(404, "no such ticket in this project")
@@ -5301,7 +5303,7 @@ class Daemon(LeadChat, HqDaemon):
         self._not_paused(project, "merge")
         if not isinstance(items, list) or not items or len(items) > 50 or not all(
                 isinstance(i, dict) and isinstance(i.get("key"), str) and TICKET_KEY_RE.match(i["key"].upper())
-                and isinstance(i.get("head"), str) and pipeline_mod.SHA_RE.match(i["head"]) for i in items):
+                and isinstance(i.get("head"), str) and pipeline_mod.SHA_RE.fullmatch(i["head"]) for i in items):
             raise ActionError(400, "items must be the [{key, head}] pairs the confirm box listed")
         shown = {i["key"].upper(): i["head"] for i in items}
         listed, skipped = self.merge_batch(project, list(shown))

@@ -450,6 +450,13 @@ class MarkEveryCriterion(Gate):
         if text:
             self.assertIn(text, msg)
 
+    def test_cc223_a_head_with_a_trailing_newline_is_refused_and_spends_no_round(self):
+        k = self.at_check()
+        before = (self.pl.work(k)["userCheck"], self.pl.work(k)["flow"]["rounds"], len(self.ts.get(k)["timeline"]))
+        self.assertIn("head", self.refused(400, self.call, k, self.marks(k), head=HEAD + "\n"))
+        self.assertEqual(before, (self.pl.work(k)["userCheck"], self.pl.work(k)["flow"]["rounds"],
+                                  len(self.ts.get(k)["timeline"])))
+
     def test_m1_a_second_pass_with_no_marks_after_a_full_one(self):
         k = self.at_check()
         self.passed(k)
