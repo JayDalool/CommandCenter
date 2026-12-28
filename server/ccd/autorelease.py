@@ -53,6 +53,7 @@ LEDGER_MAX = 12                 # 12 windows, one decision each
 DB_TIMEOUT = 2.0                # s a worker statement waits for another writer before the tick gives up
 TICK_DEADLINE = 30.0            # s the event loop waits for one tick's worker
 LOG_MAX = 256 * 1024            # bytes read from the end of a jsonl log
+ROW_MAX = 1024 * 1024           # CC-146: most a newest row longer than LOG_MAX may be read back (probe byte included)
 WINDOW_S = release_mod.WINDOW_HOURS * 3600
 
 HELD = "last release failed: held until Jay clears it"
@@ -102,7 +103,11 @@ def stopped(path):
 def _tail_rows(path):
     """The JSON object rows of a jsonl file (its last LOG_MAX bytes), in file order; a line that is not one is {}.
     Missing, or not a regular file, = []. Opened non-blocking and checked before reading, so a FIFO or device put
-    there cannot hang the worker."""
+    there cannot hang the worker.
+    CC-146: rows split on "\\n" only. str.splitlines also splits on U+2028, U+2029, U+0085, CR, VT, FF and the
+    FS/GS/RS controls, which cut a healthy row holding one of them into two {} rows (read as failed). The first line
+    is dropped only when the window really starts inside it (the byte before it is not "\\n"); if that cut line is
+    the newest row (longer than the window), it is read back to its start, at most ROW_MAX bytes in all, else []."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     except OSError:
@@ -111,7 +116,10 @@ def _tail_rows(path):
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return []
-        os.lseek(fd, max(0, st.st_size - LOG_MAX), os.SEEK_SET)
+        start = max(0, st.st_size - LOG_MAX)
+        # The probe byte counts toward the ROW_MAX cap.
+        cut = start > 0 and os.pread(fd, 1, start - 1) != b"\n"
+        os.lseek(fd, start, os.SEEK_SET)
         chunks, left = [], LOG_MAX
         while left > 0:
             b = os.read(fd, min(65536, left))
@@ -119,15 +127,36 @@ def _tail_rows(path):
                 break
             chunks.append(b)
             left -= len(b)
+        parts = b"".join(chunks).split(b"\n")
+        if cut:
+            if any(p.strip() for p in parts[1:]):
+                parts = parts[1:]       # the first line was cut; newer rows follow
+            else:
+                head, pos, budget = b"", start, ROW_MAX - 1
+                while True:
+                    if pos == 0:
+                        break           # the row starts at the file start
+                    if budget <= 0:
+                        return []       # longer than ROW_MAX: no rows, as before
+                    n = min(65536, pos, budget)
+                    b = os.pread(fd, n, pos - n)
+                    if len(b) != n:
+                        return []       # file shrank under us: never loop on a short read
+                    budget -= n
+                    pos -= n
+                    i = b.rfind(b"\n")
+                    if i >= 0:
+                        head = b[i + 1:] + head
+                        break
+                    head = b + head
+                parts = [head + parts[0]] + parts[1:]
     except OSError:
         return []
     finally:
         os.close(fd)
-    lines = b"".join(chunks).decode("utf-8", "replace").splitlines()
-    if st.st_size > LOG_MAX:
-        lines = lines[1:]           # the first line was cut
     out = []
-    for line in lines:
+    for line in parts:
+        line = line.decode("utf-8", "replace")
         if not line.strip():
             continue
         try:

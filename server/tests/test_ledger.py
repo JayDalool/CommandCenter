@@ -12,7 +12,7 @@ from ccd.daemon import Daemon
 from ccd.store import Store
 from ccd.tasks import TaskStore
 
-from .helpers import cfg, legacy_start, new_db
+from .helpers import cfg, legacy_plan, legacy_start, new_db
 from .test_auto_merge import PLAN, FakeGh
 from .test_auto_merge import size_ticket
 from .test_merge_policy import HEAD, f, view
@@ -119,6 +119,7 @@ class Schema(unittest.TestCase):
 
 class InTheDaemon(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.enterContext(legacy_plan())    # CC-191: the fixtures here plan unsized tickets and need them accepted
         self.tmp = tempfile.mkdtemp(prefix="lgd-")
         self.store = Store(new_db())
         self.ts = TaskStore(os.path.join(self.tmp, "tasks.db"), task_projects(cfg()))

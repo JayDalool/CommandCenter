@@ -2099,7 +2099,7 @@ class Daemon(LeadChat, HqDaemon):
         prs = self._ticket_prs(ticket)
         return prs[0] if len(prs) == 1 else None
 
-    def task_work_op(self, key, op, body, actor="jay", developer=False, pr_seen=None):
+    def task_work_op(self, key, op, body, actor="jay", developer=False, pr_seen=None, linked=None):
         """One pipeline step. Owner gates (confirm) need Jay with Developer Unlock; the rest any token holder,
         recorded under the actor it states (X-CCD-Actor: agent:<role>)."""
         self._need_tasks()
@@ -2151,7 +2151,7 @@ class Daemon(LeadChat, HqDaemon):
             r = self._wrap(pl.confirm, key, body.get("gate"), actor,
                            "gate" if body.get("gate") == "deploy" else None, urgent=body.get("urgent") is True)
         elif op == "handoff":
-            r = self._wrap(pl.handoff, key, body, actor, pr_seen=pr_seen)
+            r = self._wrap(pl.handoff, key, body, actor, pr_seen=pr_seen, linked=linked)
         elif op == "block":
             explain = body.get("explain") if isinstance(body.get("explain"), dict) else \
                 {k: body.get(k) for k in pl.EXPLAIN if body.get(k)}
@@ -2226,9 +2226,24 @@ class Daemon(LeadChat, HqDaemon):
                 return SLACK_DEPLOY_TEMPLATE.format(key=key)
             return GATE_DEPLOY_TEMPLATE.format(key=key)
         if op == "confirm" and body.get("gate") == "failure":
+            if work.get("gate") == "plan":
+                # CC-191: the block replaced Jay's plan gate (CC-179); it is back, and handoff and start wait for him.
+                return (f"Jay cleared the blocker on {key}, but his plan approval is still open: handoff and start "
+                        f"wait for it. Do not continue until he approves the plan.")
             return f"Jay cleared the blocker on {key}. Continue from {work.get('stage') or 'the blocked stage'}."
         if op == "confirm" and body.get("gate") == "plan":
-            return f"Jay approved the plan for {key}. Start implementation."
+            # CC-191 c3: a plan gate raised in build or review (CC-179) leaves the ticket where it is, so "Start
+            # implementation" is true only for the ticket that was waiting at Ready to Implement.
+            status = work.get("status")
+            if status == "READY_TO_IMPLEMENT":
+                return f"Jay approved the plan for {key}. Start implementation (pipeline_cli start {key})."
+            if status == "IN_PROGRESS":
+                return (f"Jay approved the raised plan for {key}; it stays In Progress. Carry on in this worktree; "
+                        f"handoff is open again.")
+            if status in ("IN_REVIEW", "READY_TO_MERGE"):
+                return (f"Jay approved the raised plan for {key}; it stays in review. Wait for the user check and "
+                        f"code review; do not start again.")
+            return f"Jay approved the plan for {key}; it stays {status}."
         if op == "writer" and body.get("owner") == "claude" and isinstance(body.get("checkpoint"), dict):
             # A FIXED line: the checkpoint's free text is never typed into Claude; Claude reads it as data.
             return (f"You now own the {key} worktree. Read the handover checkpoint with "
@@ -2258,7 +2273,12 @@ class Daemon(LeadChat, HqDaemon):
                                        f"hand off again, or without --pr")
             if not isinstance(pr_seen, dict):
                 raise ActionError(503, f"GitHub gave no PR for {canon}; nothing was written")
-        work = self.task_work_op(key, op, body, actor, developer, pr_seen=pr_seen)
+        linked = None
+        if op == "handoff" and isinstance(body, dict) and body.get("pr") is None and self.tasks is not None \
+                and self.tasks.exists(key) and isinstance(body.get("head"), str) \
+                and pipeline_mod.SHA_RE.match(body["head"]):
+            linked = await self._handoff_linked(key, body["head"], actor)
+        work = self.task_work_op(key, op, body, actor, developer, pr_seen=pr_seen, linked=linked)
         if op == "reply":
             # The agent's answer to Jay's question from Slack goes back to the thread he asked in.
             posted = False
@@ -2280,6 +2300,41 @@ class Daemon(LeadChat, HqDaemon):
             delivered, reason = await self._nudge_task(work["key"], text)
             work = dict(work, nudge={"delivered": delivered, "reason": reason})
         return work
+
+    async def _handoff_linked(self, key, head, actor):
+        """CC-178: the PRs a handoff's --head is checked against, as [{ref, head}] (None: nothing to check).
+
+        The poll's head can be up to a poll interval behind a push, and CC-210 expects a handoff head to arrive
+        before the poll, so a head that differs from the poll's is confirmed with ONE fresh gh read and only a
+        head GitHub also disagrees with is refused. Several unpinned PRs get no fresh read: any of their heads
+        passes. The refusals that need no GitHub data run first, as for CC-194."""
+        if actor == pipeline_mod.SECURITY_ENGINEER:
+            raise ActionError(403, "the security engineer records a sign-off; it cannot hand off")
+        ticket = self.tasks.get(key)
+        self._not_paused(ticket["project"], "agent work")
+        prs = self._ticket_prs(ticket)
+        pin = self.pipeline.pin_of(key) if self.pipeline is not None else None
+        if not prs and pin:
+            prs = [{"ref": pin, "head": ""}]     # pinned, not seen open since restart: the pin is still the target
+        targets = [{"ref": p["ref"], "head": p.get("head") or ""} for p in prs]
+        if len(targets) != 1 or targets[0]["head"] == head:
+            return targets or None
+        ref = targets[0]["ref"]
+        try:
+            seen = await asyncio.to_thread(
+                self._gh_json, ["gh", "pr", "view", ref.rpartition("#")[2], "--repo", ref.rpartition("#")[0],
+                                "--json", "headRefOid"])
+        except (OSError, ValueError):
+            # CC-178: no gh/OS error text may reach the reply (CC-106 concern: it can quote command output). Safe
+            # because the exception is never bound and the 503 text is fixed; the CC-106 guard only scans
+            # task_work_op_async, so test_a_failed_fresh_read_refuses_with_503_and_writes_nothing is what proves it.
+            raise ActionError(503, f"could not read {ref} from GitHub; nothing was written: "
+                                   f"hand off again, or without --head")
+        fresh = seen.get("headRefOid") if isinstance(seen, dict) else None
+        if not isinstance(fresh, str) or not pipeline_mod.SHA_RE.match(fresh):
+            raise ActionError(503, f"GitHub gave no head for {ref}; nothing was written: "
+                                   f"hand off again, or without --head")
+        return [{"ref": ref, "head": fresh}]
 
     # ---------- the delivery flow (ccd/flow.py) ----------
 
@@ -3970,6 +4025,22 @@ class Daemon(LeadChat, HqDaemon):
         self._announce(ticket, changes)
         return ticket
 
+    def _replaced_pr(self, k, branch0, ref, pr, data, fresh, repo):
+        """CC-174: the PR the ticket names, when this snapshot proves it closed and `ref` is its replacement; else None
+        and sync_pr is called exactly as before. Closed is only ever seen as absent, so every guard must hold: a fresh
+        poll, a complete open list (a cut-short list could hide a still-open PR), the named PR in neither the open nor
+        the merged list, this PR newer (numbers only grow, so a late node of an older PR never qualifies) and on the
+        branch the ticket already had. A pinned ticket never gets here (the pin loop skips it)."""
+        if not fresh or data.get("prsTruncated") is not False or not branch0 or pr.get("headRefName") != branch0:
+            return None
+        a = self.pipeline.named_pr(k)
+        pa, pb = pipeline_mod.Pipeline._pr_number(a), pipeline_mod.Pipeline._pr_number(ref)
+        if not (pa and pb and pa[0] == pb[0] == repo.lower() and pb[1] > pa[1]):
+            return None
+        listed = {f"{repo}#{x.get('number')}".lower() for key in ("prs", "merged") for x in (data.get(key) or [])
+                  if isinstance(x, dict)}
+        return None if a.lower() in listed else a
+
     def _ticket_automation(self):
         """GitHub → tickets, only on deterministic triggers.
 
@@ -4042,6 +4113,7 @@ class Daemon(LeadChat, HqDaemon):
                         if self.pipeline.participating(k) and not self.pipeline.poll_fresh(k, pr_state):
                             continue  # CC-112 c2: a stale poll result moves nothing, the move to review included
                         t = self.tasks.get(k)
+                        branch0 = t["branch"]       # CC-174: the branch as recorded before this poll fills it
                         if not t["branch"] and pr.get("headRefName"):
                             t, ch = self.tasks.update(k, {"branch": pr["headRefName"]}, "system:automation",
                                                       trigger=f"PR #{n} head branch")
@@ -4062,7 +4134,8 @@ class Daemon(LeadChat, HqDaemon):
                         if self.pipeline.participating(k):
                             # A pipeline ticket: only its recorded review, tied to this PR's head, decides.
                             self._pipeline_result(*self.pipeline.sync_pr(
-                                k, self._with_base_merge(k, p["repo"], pr_state), ordered=True))
+                                k, self._with_base_merge(k, p["repo"], pr_state), ordered=True,
+                                replaces=self._replaced_pr(k, branch0, ref, pr, data, fresh, p["repo"])))
                         elif ready:
                             self._auto(k, ("IN_REVIEW",), "READY_TO_MERGE",
                                        f"PR #{n} approved, {'no CI checks' if ci == '–' else 'checks green'}, not draft")
@@ -4270,7 +4343,11 @@ class Daemon(LeadChat, HqDaemon):
         w = self.pipeline.work(key)
         rv = w["review"]
         head = rv["head"]
-        if self.pipeline.pin_of(key):    # CC-071: a PR pinned by hand is merged by Jay; no gh call, no policy read
+        # CC-071: a PR pinned by hand is merged by Jay; no gh call, no policy read. CC-216: a developer's handoff --pr
+        # pin already passed CC-194 limits a-d, so the low-risk policy judges it; but a ticket the lead or Jay ever
+        # pinned (even if a handoff later replaced that pin, CC-217) stays Jay's merge.
+        pin = self.pipeline.pin_record(key)
+        if pin and (pin[1] != "agent:implementer" or pin[2]):
             self._auto_merge_hold(t, head, "its PR was linked by hand; Jay merges it")
             return
         open_prs = [p["ref"] for p in self._open_prs(t)]
@@ -4319,7 +4396,7 @@ class Daemon(LeadChat, HqDaemon):
             return
         # CC-071: a pin, a re-linked PR or another review PR during the awaited gh call means the merge was decided
         # for something else (the heads are identical, so the head check above cannot see it).
-        if w2["review"].get("pr") != rv.get("pr") or self.pipeline.pin_of(key) \
+        if w2["review"].get("pr") != rv.get("pr") or self.pipeline.pin_record(key) != pin \
                 or [p["ref"] for p in self._ticket_prs(t2)] != [pr_ref]:
             return
         late = merge_policy.ticket_reasons(t2, w2)
@@ -5374,16 +5451,19 @@ class Daemon(LeadChat, HqDaemon):
         for t in open_:
             m = marks.get(t["id"]) or {}
             row = {"key": t["key"], "title": CONTROL_RE.sub(" ", str(t["title"])).strip()[:100]}
-            if t["key"] in pulled:
-                out["warnings"].append(dict(row, reason=releasemail.PULL_REASON))
-                continue
-            if m.get("gate") == "deploy":
+            is_pulled = t["key"] in pulled
+            reasons = [releasemail.PULL_REASON] if is_pulled else []
+            if m.get("gate") == "deploy" and not is_pulled:
                 out["approves"].append(row)
+            # CC-154: a pulled VERIFYING ticket used to skip these checks (a continue), hiding that its merged
+            # code is unverified; one row per ticket, the pull reason first.
             if t["status"] == "VERIFYING":
                 if m.get("gate") == "ui":
-                    out["warnings"].append(dict(row, reason="UI review still open"))
+                    reasons.append("UI review still open")
                 elif (m.get("verification") or {}).get("result") != "pass":
-                    out["warnings"].append(dict(row, reason="merged, not verified"))
+                    reasons.append("merged, not verified")
+            if reasons:
+                out["warnings"].append(dict(row, reason="; ".join(reasons)))
         return out
 
     GO_LIVE_GAP = 1800            # s: no second Go Live this soon after the first
