@@ -21,8 +21,9 @@ NOW = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
 H = lambda c: c * 64  # noqa: E731  a full 64-hex ID
 
 
-def image(c, tags=(), digests=(), size=1000):
-    return {"Id": "sha256:" + H(c), "RepoTags": list(tags), "RepoDigests": list(digests), "Size": size}
+def image(c, tags=(), digests=(), size=1000, labels=None):
+    return {"Id": "sha256:" + H(c), "RepoTags": list(tags), "RepoDigests": list(digests), "Size": size,
+            "Config": {"Labels": labels or {}}}
 
 
 def container(c, img, name="job", image_name="node:22", days=None, running=False, mounts=(), labels=None):
@@ -35,14 +36,23 @@ def container(c, img, name="job", image_name="node:22", days=None, running=False
 class Fake:
     """Answers the read-only argv set from fixtures and records every call."""
 
-    def __init__(self, images=(), containers=(), volumes=(), cache=True, worktrees=None):
+    def __init__(self, images=(), containers=(), volumes=(), cache=True, worktrees=None, fail=None):
         self.calls = []
         self.images, self.containers, self.volumes, self.cache = list(images), list(containers), list(volumes), cache
         self.worktrees = worktrees or {}
+        self.fail = fail or {}   # argv prefix -> exit code to return instead of 0
 
     def __call__(self, argv):
-        self.calls.append(tuple(argv))
         a = tuple(argv)
+        rc = next((r for p, r in self.fail.items() if a[:len(p)] == p), 0)
+        if rc:
+            # A real `docker inspect` that loses one ID exits 1 but still prints the others; every other read prints nothing.
+            self.calls.append(a)
+            return (rc, json.dumps(self.images if a[3] == "image" else self.containers)) if a[:2] == ("docker", "inspect") else (rc, "")
+        return self._ok(a)
+
+    def _ok(self, a):
+        self.calls.append(a)
         if a[:3] == ("docker", "system", "df"):
             return 0, ('{"Type":"Build Cache","Size":"2GB","Reclaimable":"2GB (100%)"}\n' if self.cache else "")
         if a[:3] == ("docker", "images", "-a"):
@@ -159,7 +169,7 @@ class Tier1(Base):
         self.assertEqual(self.by(items, str(new)).tier, "kept")
 
     def test_c1_security_unknown_image_rollback_tag_and_container_guards(self):
-        fake = Fake(images=[image("a", ["mystery:1"]), image("b", ["node:22", "samvision:pre-1"], ["n@sha256:" + H("1")])],
+        fake = Fake(images=[image("a", ["mystery:1"]), image("b", ["node:22", "samvision:pre-1"], ["node@sha256:" + H("1")])],
                     containers=[container("c", "x", days=9, mounts=[{"Type": "volume"}]),
                                 container("d", "x", days=9, labels={"com.docker.compose.project": "p"}),
                                 container("e", "x", days=9, image_name="postgres:16"),
@@ -172,7 +182,7 @@ class Tier1(Base):
             self.assertNotEqual(self.by(items, H(c)).tier, "tier1", c)
 
     def test_c1_argv_set_is_exactly_the_three_docker_forms_and_os_remove(self):
-        fake = Fake(images=[image("a"), image("b", ["node:22"], ["n@sha256:" + H("1")])],
+        fake = Fake(images=[image("a"), image("b", ["node:22"], ["node@sha256:" + H("1")])],
                     containers=[container("c", "z", days=9)])
         self.logfile(".copilot/logs/a.log", 40)
         items = self.docker_items(fake) + cleanup.classify_logs(self.cfg)
@@ -293,8 +303,53 @@ class Mfe(Base):
         f = self.dirs["mfe"] / "data.csv"
         f.write_text("x")
         self.assertTrue(cleanup.path_refused(str(f), self.cfg))
-        it = cleanup.classify_path(str(f), self.cfg)
-        self.assertEqual((it.tier, it.argv), ("jay", None))
+        # What the report does with it: the MFE root is listed for Jay, and a log symlink into it is never tier 1.
+        root = self.by(cleanup.classify_roots(self.cfg), str(self.dirs["mfe"]))
+        self.assertEqual((root.tier, root.argv), ("jay", None))
+        folder = self.home / ".npm" / "_logs"
+        folder.mkdir(parents=True)
+        os.symlink(f, folder / "old.log")
+        self.assertEqual([i for i in cleanup.classify_logs(self.cfg) if i.tier == "tier1"], [])
+
+    def test_c2_labelled_images_are_never_tier1_whatever_the_label_says(self):
+        compose = {"com.docker.compose.project": "someapp"}
+        fake = Fake(images=[image("a", labels={"com.docker.compose.project": "myfamilyexpenses"}),   # dangling, MFE compose
+                            image("b", labels={"app": "MyFamilyExpenses"}),                          # dangling, MFE label
+                            image("c", labels=compose),                                              # dangling, compose label
+                            image("d", ["node:22"], ["node@sha256:" + H("1")], labels=compose),      # re-pullable but compose
+                            image("e", ["node:22"], ["node@sha256:" + H("1")], labels={"org.x": "mfe-api"}),
+                            image("f", labels={"com.docker.compose.project": "commandcenter"}),
+                            image("7")],                                                             # control: plain dangling
+                    cache=False)
+        items = self.docker_items(fake)
+        for c in "abcdef":
+            it = self.by(items, H(c))
+            self.assertNotEqual(it.tier, "tier1", c)
+            self.assertIsNone(it.argv, c)
+        for c in "abe":
+            self.assertEqual(self.by(items, H(c)).tier, "jay", c)
+        self.assertEqual(self.by(items, H("c")).tier, "jay")      # no project: Jay decides
+        self.assertEqual(self.by(items, H("f")).tier, "lead")     # a lead's own compose project
+        self.assertEqual(self.by(items, H("7")).tier, "tier1")
+
+    def test_c2_nothing_with_an_mfe_or_compose_label_or_under_the_mfe_root_is_tier1_in_the_report(self):
+        (self.dirs["mfe"] / "x.log").write_text("x")
+        t = (NOW - timedelta(days=90)).timestamp()
+        os.utime(self.dirs["mfe"] / "x.log", (t, t))
+        folder = self.home / ".npm" / "_logs"
+        folder.mkdir(parents=True)
+        os.symlink(self.dirs["mfe"] / "x.log", folder / "mfe.log")
+        compose = {"com.docker.compose.project": "p"}
+        fake = Fake(images=[image("a", labels={"com.docker.compose.project": "myfamilyexpenses"}), image("b", labels=compose),
+                            image("c", ["mfe-web:1"], ["mfe-web@sha256:" + H("1")])],
+                    containers=[container("d", "z", days=40, labels=compose),
+                                container("e", "z", days=40, labels={"app": "mfe"})],
+                    volumes=["mfe_pgdata", "p_data"])
+        report = cleanup.build_report(fake, self.cfg, statvfs=lambda p: mock.Mock(f_bavail=5, f_frsize=1024, f_blocks=10))
+        for i in report["items"]:
+            if i.tier == "tier1":
+                # Every fixture above is MFE, compose or under the MFE root: only the build cache may be tier 1.
+                self.assertEqual(i.kind, "build-cache", f"tier 1 must hold nothing labelled for MFE or compose, or under the MFE root: {i}")
 
     def test_c2_mfe_backups_by_age_and_never_tier1(self):
         for name, days in (("mfe-5mo.dump", 150), ("mfe-7mo.dump", 215)):
@@ -325,11 +380,10 @@ class Tiers(Base):
         self.assertTrue(items and all(i.tier == "lead" and i.argv is None for i in items))
         self.assertFalse(any("agent-secret-name" in i.label for i in items))
         self.assertTrue(any("agent-1" in i.label for i in items))
-        f = self.dirs["cc"] / "server" / "x.py"
-        f.parent.mkdir()
-        f.write_text("x")
-        p = cleanup.classify_path(str(f), self.cfg)
-        self.assertEqual((p.tier, p.project, p.label), ("lead", "commandcenter", str(self.dirs["cc"] / "server")))
+        # SamVision shows its root only; the other project shows its worktree path (docs/SECURITY.md says the same).
+        self.assertEqual({i.label for i in items if i.project == "samvision"}, {str(self.dirs["sv"])})
+        p = self.by(cleanup.classify_roots(self.cfg), str(self.dirs["cc"]))
+        self.assertEqual((p.tier, p.project, p.label), ("lead", "commandcenter", str(self.dirs["cc"])))
         rollback = self.docker_items(Fake(images=[image("a", ["commandcenter:pre-9"], ["x@sha256:" + H("1")])], cache=False))[0]
         self.assertEqual((rollback.tier, rollback.project), ("lead", "commandcenter"))
 
@@ -340,8 +394,8 @@ class Tiers(Base):
         for ident in (H("a"), H("b"), H("c"), "appdata", "journald"):
             self.assertEqual(self.by(items, ident).tier, "jay", ident)
         (self.dirs["backups"] / "pg.dump").write_text("x")
-        self.assertEqual(cleanup.classify_path(str(self.dirs["backups"] / "pg.dump"), self.cfg).tier, "jay")
-        self.assertEqual(cleanup.classify_path(str(self.dirs["gz"] / "a"), self.cfg).tier, "jay")
+        self.assertEqual(self.by(cleanup.classify_backups(self.cfg), str(self.dirs["backups"] / "pg.dump")).tier, "jay")
+        self.assertEqual(self.by(items, str(self.dirs["gz"])).tier, "jay")   # the GauzeMate root
 
     def test_c3_two_tiers_land_in_the_stricter_one(self):
         self.assertEqual(cleanup.stricter("tier1", "lead"), "lead")
@@ -363,13 +417,92 @@ class Tiers(Base):
         odd.mkdir()
         self.assertTrue(cleanup.path_refused(str(odd / "a"), self.cfg))
         self.assertFalse(cleanup.path_refused(str(self.home / "x.log"), self.cfg))
-        self.assertEqual(cleanup.classify_path(str(self.dirs["private"] / "f.txt"), self.cfg).tier, "jay")
+        self.assertEqual(self.by(cleanup.classify_roots(self.cfg), str(self.dirs["private"])).tier, "jay")
+        # A log symlink into a private or backup tree is never a tier 1 candidate (path_refused inside classify_logs).
+        folder = self.home / ".npm" / "_logs"
+        folder.mkdir(parents=True)
+        for base in ("private", "backups"):
+            os.symlink(self.dirs[base] / "f.txt", folder / f"{base}.log")
+        self.assertEqual([i for i in cleanup.classify_logs(self.cfg) if i.tier == "tier1"], [])
 
     def test_c4_private_listing_shows_no_file_names(self):
         (self.dirs["private"] / "secret-name.txt").write_text("x")
         items = cleanup.classify_roots(self.cfg)
         text = " ".join(i.label + i.reason for i in items)
         self.assertNotIn("secret-name", text)
+
+
+class Registry(Base):
+    def test_projects_words_and_roots_come_from_the_registry_not_from_cleanup(self):
+        src = (REPO / "server/ccd/cleanup.py").read_text()
+        for hardcoded in ("/srv/server/repos/MyFamilyExpenses", "JAY_PROJECTS", "PROJECT_WORDS", "MFE_WORDS"):
+            self.assertNotIn(hardcoded, src)
+        self.assertEqual(cleanup.data_hold_keys(), ("mfe",))
+        self.assertEqual(cleanup._project_of("lifeops-web:1"), "gyst")   # the one alias, kept with a why-comment
+
+    def test_a_new_client_class_row_lands_in_jay(self):
+        row = {"name": "Acme Portal", "prefix": "ACME", "legacy": (), "root": str(self.tmp / "acme"), "class": "client"}
+        with mock.patch.dict(cleanup.registry.PROJECTS, {"acme": row}):
+            self.cfg.roots["acme"] = row["root"]
+            fake = Fake(images=[image("a", ["acme-portal:1"], ["acme-portal@sha256:" + H("1")])], cache=False)
+            self.assertEqual(self.by(self.docker_items(fake), H("a")).tier, "jay")
+            self.assertEqual(self.by(cleanup.classify_roots(self.cfg), row["root"]).tier, "jay")
+            fake = Fake()
+            cleanup.classify_worktrees(fake, self.cfg)
+            self.assertNotIn(row["root"], [c[2] for c in fake.calls if c[0] == "git"])   # no git into a client's tree
+
+    def test_live_config_fails_closed_when_the_registry_has_no_mfe_root(self):
+        no_mfe = {k: v for k, v in cleanup.registry.PROJECTS.items() if k != "mfe"}
+        with mock.patch.object(cleanup.registry, "PROJECTS", no_mfe):
+            with self.assertRaises(RuntimeError):
+                cleanup.Config.live(home=self.home, now=NOW)
+            err = mock.MagicMock()
+            with mock.patch.object(cleanup.sys, "stderr", err):
+                self.assertEqual(cleanup.main([], run=Fake(), home=self.home, now=NOW, out=mock.MagicMock()), 2)
+        self.assertEqual(cleanup.Config.live(home=self.home, now=NOW).mfe_root, cleanup.registry.root_of("mfe"))
+
+
+class ReadFailures(Base):
+    def test_a_failed_docker_read_is_a_visible_failure_not_an_empty_report(self):
+        fake = Fake(images=[image("a")], fail={("docker", "images"): 1, ("docker", "ps"): 1})
+        report = cleanup.build_report(fake, self.cfg, statvfs=lambda p: mock.Mock(f_bavail=5, f_frsize=1024, f_blocks=10))
+        self.assertEqual(len(report["failures"]), 2)
+        text = cleanup.render(report)
+        self.assertIn("READING FAILED (2)", text)
+        self.assertIn("failed: docker images -a -q --no-trunc (exit 1)", text)
+        self.assertIn("NOT an empty disk", text)
+        out = mock.MagicMock()
+        self.assertEqual(cleanup.main([], run=fake, home=self.home, now=NOW, out=out,
+                                      statvfs=lambda p: mock.Mock(f_bavail=5, f_frsize=1024, f_blocks=10)), 1)
+        saved = json.loads(next((self.home / ".cache/command-center/cleanup").glob("dryrun-*.json")).read_text())
+        self.assertEqual(len(saved["failures"]), 2)
+
+    def test_one_vanished_id_does_not_drop_the_other_images(self):
+        fake = Fake(images=[image("a"), image("b")], fail={("docker", "inspect", "--type", "image"): 1}, cache=False)
+        data = cleanup.collect_docker(fake)
+        self.assertEqual(len(data["images"]), 2)
+        self.assertEqual(len(data["failures"]), 1)
+        self.assertNotIn(H("a"), data["failures"][0])   # the line names the command, not the IDs
+
+    def test_a_runner_that_raises_is_a_failure_and_a_clean_read_has_none(self):
+        def boom(argv):
+            raise FileNotFoundError("docker")
+        self.assertEqual(len(cleanup.collect_docker(boom)["failures"]), 4)
+        self.assertEqual(cleanup.collect_docker(Fake(images=[image("a")]))["failures"], [])
+
+
+class Digests(Base):
+    def test_every_tag_needs_a_digest_for_its_own_repository(self):
+        fake = Fake(images=[image("a", ["node:22", "myapp:local"], ["node@sha256:" + H("1")]),    # a digest for node only
+                            image("b", ["node:22", "node:lts"], ["node@sha256:" + H("1")]),
+                            image("c", ["reg.example:5000/app:1"], ["reg.example:5000/app@sha256:" + H("2")])],
+                    cache=False)
+        items = self.docker_items(fake)
+        a = self.by(items, H("a"))
+        self.assertEqual((a.tier, a.argv), ("jay", None))
+        self.assertIn("myapp:local", a.reason)
+        self.assertEqual(self.by(items, H("b")).tier, "tier1")
+        self.assertEqual(self.by(items, H("c")).tier, "tier1")   # a registry port's colon is not a tag colon
 
 
 class Docs(unittest.TestCase):

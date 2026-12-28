@@ -35,21 +35,55 @@ FINISHED_DAYS = 7
 LOG_DAYS = 30
 MFE_KEEP_DAYS = 183  # six months (D-058)
 MAX_WALK_DEPTH = 4
-# CC-101 C2: anything that might hold MFE data is skipped, matched by name so nothing is tier 1 by guessing.
-MFE_WORDS = ("myfamilyexpenses", "mfe")
-# Project names a local image tag or container may carry. An image named for a project is never "re-pullable".
-PROJECT_WORDS = {"samvision": "samvision", "gauzemate": "gauzemate", "myfamilyexpenses": "mfe", "mfe": "mfe",
-                 "commandcenter": "commandcenter", "gyst": "gyst", "lifeops": "gyst", "zaylolabs": "zaylolabs"}
-JAY_PROJECTS = ("gauzemate", "mfe")  # a client project and MFE: Jay decides, never a lead
+# Names a project is also called by, that the registry row cannot derive (CC-101 review, AGENTS.md "One project
+# registry"). Everything else (key, display name, checkout folder name) comes from registry.PROJECTS.
+ALIASES = {"lifeops": "gyst"}  # the registry name is "GYST / LifeOps"; an image may carry only "lifeops"
+
+
+def _norm(text):
+    return re.sub(r"[^a-z0-9]", "", str(text or "").lower())
+
+
+def _words():
+    """(word, project key) for every registered project, longest word first so a longer name wins a tie."""
+    out = {}
+    for key, row in registry.PROJECTS.items():
+        for w in (key, registry.name_of(key), os.path.basename(row.get("root") or "")):
+            if _norm(w):
+                out.setdefault(_norm(w), key)
+    for alias, key in ALIASES.items():
+        if key in registry.PROJECTS:
+            out.setdefault(alias, key)
+    return sorted(out.items(), key=lambda kv: (-len(kv[0]), kv[0]))
+
+
+def data_hold_keys():
+    """Projects whose data Jay protects (registry `cleanup.data_hold`: MFE). Never tier 1, never a lead's."""
+    return tuple(k for k, row in registry.PROJECTS.items() if (row.get("cleanup") or {}).get("data_hold"))
+
+
+def hidden_name_keys():
+    """Projects whose tree shows only its root, no names inside it (registry `cleanup.hide_names`: SamVision)."""
+    return tuple(k for k, row in registry.PROJECTS.items() if (row.get("cleanup") or {}).get("hide_names"))
+
+
+def jay_projects():
+    """Projects Jay decides, never a lead: every repository that is not Jay's own (class client, employer or an
+    unknown class, which registry.class_of reads as client: D-024) plus the data-hold projects. Read at call time so a
+    new registry row is covered without touching this file."""
+    return {k for k in registry.PROJECTS if registry.class_of(k) != "own"} | set(data_hold_keys())
 
 
 def _is_mfe(*texts):
-    return any(w in (t or "").lower() for t in texts for w in MFE_WORDS)
+    """CC-101 C2: anything that might hold MFE data is skipped, matched by name so nothing is tier 1 by guessing."""
+    hold = set(data_hold_keys())
+    words = [w for w, k in _words() if k in hold]
+    return any(w in _norm(t) for t in texts for w in words)
 
 
 def _project_of(text):
-    t = (text or "").lower().replace("-", "").replace("_", "").replace(" ", "")
-    for word, key in PROJECT_WORDS.items():
+    t = _norm(text)
+    for word, key in _words():
         if word in t:
             return key
     return None
@@ -90,16 +124,21 @@ class Config:
     roots: dict = field(default_factory=dict)          # project key -> checkout root
     private: tuple = ("/srv/server/private",)
     backup_dirs: tuple = ("/srv/server/backups", "/home/jay/backups")
-    mfe_root: str = "/srv/server/repos/MyFamilyExpenses"
+    mfe_root: str = ""   # no default: the one root comes from the registry, and an empty one is refused in live()
 
     @classmethod
     def live(cls, home=None, now=None):
         roots = {k: v["root"] for k, v in registry.PROJECTS.items() if v.get("root")}
+        hold = [roots[k] for k in data_hold_keys() if k in roots]
+        if not hold:
+            # Fail closed: without the MFE root, path_refused could not protect it, so no report is better than one.
+            raise RuntimeError("the project registry names no data-hold (MFE) root: refusing to build a report")
         return cls(home=Path(home or Path.home()), now=now or datetime.now(timezone.utc), roots=roots,
-                   mfe_root=roots.get("mfe", "/srv/server/repos/MyFamilyExpenses"))
+                   mfe_root=hold[0])
 
     def protected(self):
-        return tuple(self.private) + tuple(self.backup_dirs) + (self.mfe_root,)
+        held = tuple(self.roots[k] for k in data_hold_keys() if k in self.roots)
+        return tuple(self.private) + tuple(self.backup_dirs) + ((self.mfe_root,) if self.mfe_root else ()) + held
 
 
 def path_refused(path, cfg):
@@ -150,11 +189,23 @@ def real_runner(argv):
     return p.returncode, p.stdout
 
 
-def _ro(run, argv):
+def _ro(run, argv, failures=None):
+    """Runs one read-only argv. A failed read is recorded in `failures` (CC-101 review): it used to become an empty
+    answer, so a dead docker socket printed as a disk with nothing on it. The output is still returned: `docker
+    inspect` exits 1 when one ID vanished but prints the rest, and one vanished ID must not drop every other item."""
     if not is_read_only(argv):
         raise ValueError(f"refused: not a read-only command: {argv[0]}")
-    rc, out = run(tuple(argv))
-    return out if rc == 0 else ""
+    try:
+        rc, out = run(tuple(argv))
+    except (OSError, subprocess.SubprocessError) as e:
+        rc, out, note = None, "", type(e).__name__
+    else:
+        note = f"exit {rc}"
+    if rc != 0 and failures is not None:
+        # IDs are left out of the line: the command name is what the reader needs.
+        shown = argv[:4] if argv[:2] == ("docker", "inspect") else argv
+        failures.append(f"{' '.join(shown)} ({note})")
+    return out or ""
 
 
 def _ids(text):
@@ -166,13 +217,15 @@ def _ids(text):
     return seen
 
 
-def _inspect(run, kind, ids):
+def _inspect(run, kind, ids, failures=None):
     if not ids:
         return []
-    out = _ro(run, ("docker", "inspect", "--type", kind, *ids))
+    out = _ro(run, ("docker", "inspect", "--type", kind, *ids), failures)
     try:
         data = json.loads(out)
     except ValueError:
+        if out.strip() and failures is not None:
+            failures.append(f"docker inspect --type {kind} (output was not JSON)")
         return []
     return data if isinstance(data, list) else []
 
@@ -191,16 +244,18 @@ def _parse_time(text):
 
 
 def collect_docker(run):
+    failures = []
     df = []
-    for line in _ro(run, ("docker", "system", "df", "--format", "{{json .}}")).splitlines():
+    for line in _ro(run, ("docker", "system", "df", "--format", "{{json .}}"), failures).splitlines():
         try:
             df.append(json.loads(line))
         except ValueError:
             pass
-    images = _inspect(run, "image", _ids(_ro(run, ("docker", "images", "-a", "-q", "--no-trunc"))))
-    containers = _inspect(run, "container", _ids(_ro(run, ("docker", "ps", "-a", "-q", "--no-trunc"))))
-    volumes = [v for v in _ro(run, ("docker", "volume", "ls", "-q")).split() if v]
-    return {"df": df, "images": images, "containers": containers, "volumes": volumes}
+    images = _inspect(run, "image", _ids(_ro(run, ("docker", "images", "-a", "-q", "--no-trunc"), failures)), failures)
+    containers = _inspect(run, "container", _ids(_ro(run, ("docker", "ps", "-a", "-q", "--no-trunc"), failures)),
+                          failures)
+    volumes = [v for v in _ro(run, ("docker", "volume", "ls", "-q"), failures).split() if v]
+    return {"df": df, "images": images, "containers": containers, "volumes": volumes, "failures": failures}
 
 
 def classify_docker(data, cfg):
@@ -228,35 +283,53 @@ def _classify_image(img, used, cfg):
     iid = str(img.get("Id", "")).removeprefix("sha256:")
     tags = [t for t in (img.get("RepoTags") or []) if t and t != "<none>:<none>"]
     digests = img.get("RepoDigests") or []
+    # Labels live on the image too, not only on its containers. A dangling image has no tag, so its labels are the
+    # only sign it belongs to MFE or to a compose project (CC-101 review: it used to land in tier 1).
+    labels = {}
+    for section in ("ContainerConfig", "Config"):
+        labels.update((img.get(section) or {}).get("Labels") or {})
+    label_text = [*labels.keys(), *[str(v) for v in labels.values()]]
     label = ", ".join(tags) if tags else f"<dangling> {iid[:12]}"
     base = dict(kind="image", ident=iid, label=label, size=img.get("Size"))
+    jay = jay_projects()
     if not HEX64.fullmatch(iid):
         return Item(**base, tier="jay", reason="image ID is not a full 64-hex ID; never a candidate")
-    if _is_mfe(*tags, *digests):
-        return Item(**base, tier="jay", reason="named for MFE: skipped by rule (C2)")
+    if _is_mfe(*tags, *digests, *label_text):
+        return Item(**base, tier="jay", reason="named or labelled for MFE: skipped by rule (C2)")
     if iid in used:
         names = "running" if any((c.get("State") or {}).get("Running") for c in used[iid]) else "a stopped container uses it"
         return Item(**base, tier="kept", reason=f"in use: {names}")
+    if any(k.startswith("com.docker.compose") for k in labels):
+        proj = _project_of(" ".join([*tags, *label_text]))
+        return Item(**base, tier="lead" if proj and proj not in jay else "jay", reason="compose label: part of a compose project",
+                    project=proj)
     tier, proj, why = "tier1", None, ""
     for t in tags:
         p = _project_of(t)
         if p:
             # A project tag on the same ID keeps the whole image at that stricter tier (rollback ":pre-*", live app).
-            t_tier = "jay" if p in JAY_PROJECTS else "lead"
+            t_tier = "jay" if p in jay else "lead"
             new = stricter(tier, t_tier)
             if new != tier:
                 tier, proj, why = new, p, f"tag {t} names a project (rollback or live image)"
     if tier != "tier1":
         return Item(**base, tier=tier, reason=why, project=proj)
-    if tags and not digests:
-        return Item(**base, tier="jay", reason="tagged, no RepoDigest: not known to be re-pullable (unknown local image)")
-    if not tags and not digests:
-        reason = "dangling image, no container uses it"
-    elif not tags:
-        reason = "dangling image, no container uses it"
-    else:
-        reason = "re-pullable (has a RepoDigest), no container uses it, no project tag"
+    # Re-pullable only when EVERY tag has a RepoDigest for its own repository. One ID can carry node:22 (digest
+    # node@sha256) and a local myapp:local: the digest proves node, not myapp, so the image is an unknown local one.
+    pullable = {d.split("@", 1)[0] for d in digests}
+    unproven = [t for t in tags if _repo_of_tag(t) not in pullable]
+    if unproven:
+        return Item(**base, tier="jay", reason=f"tag {unproven[0]} has no RepoDigest for its repository: "
+                                               "not known to be re-pullable (unknown local image)")
+    reason = "dangling image, no container uses it" if not tags else \
+        "re-pullable (a RepoDigest for every tag), no container uses it, no project tag"
     return Item(**base, tier="tier1", reason=reason, argv=("docker", "rmi", iid))
+
+
+def _repo_of_tag(tag):
+    """'registry:5000/app:1' -> 'registry:5000/app': the colon that starts a tag is the one after the last slash."""
+    head, _, last = tag.rpartition("/")
+    return (head + "/" if head else "") + last.split(":", 1)[0]
 
 
 def _classify_container(c, cfg):
@@ -276,14 +349,15 @@ def _classify_container(c, cfg):
         return Item(**base, tier="kept", reason="running")
     if any(d in image.lower() for d in DB_IMAGES):
         return Item(**base, tier="jay", reason="database image: Jay only", project=proj)
+    jay = jay_projects()
     if c.get("Mounts"):
-        return Item(**base, tier="lead" if proj and proj not in JAY_PROJECTS else "jay",
+        return Item(**base, tier="lead" if proj and proj not in jay else "jay",
                     reason="has a mount", project=proj)
     if any(k.startswith("com.docker.compose") for k in labels):
-        return Item(**base, tier="lead" if proj and proj not in JAY_PROJECTS else "jay",
+        return Item(**base, tier="lead" if proj and proj not in jay else "jay",
                     reason="compose label", project=proj)
     if proj:
-        return Item(**base, tier="jay" if proj in JAY_PROJECTS else "lead", reason="named for a project", project=proj)
+        return Item(**base, tier="jay" if proj in jay else "lead", reason="named for a project", project=proj)
     done = _parse_time(state.get("FinishedAt"))
     if done is None or done.year < 2000:
         return Item(**base, tier="kept", reason="never finished or finish time unknown")
@@ -381,9 +455,10 @@ def classify_backups(cfg):
 def classify_roots(cfg):
     """Everything inside a project root is that project's lead; MFE and GauzeMate are Jay's. Top-level folder only."""
     items = []
+    jay, hold = jay_projects(), data_hold_keys()
     for key, root in sorted(cfg.roots.items()):
-        tier = "jay" if key in JAY_PROJECTS else "lead"
-        why = "MFE root: skipped by rule (C2)" if key == "mfe" else "inside a project folder"
+        tier = "jay" if key in jay else "lead"
+        why = "MFE root: skipped by rule (C2)" if key in hold else "inside a project folder"
         items.append(Item("path", root, root, tier, why, project=key))
     for p in cfg.private:
         items.append(Item("path", p, p, "jay", "private data: never listed in detail, never deleted"))
@@ -391,56 +466,42 @@ def classify_roots(cfg):
     return items
 
 
-def classify_path(path, cfg):
-    """One path: refused paths are Jay's, a project path is its lead's, top-level folder only. Never tier 1."""
-    real = os.path.realpath(path)
-    for p in cfg.private:
-        if real == os.path.realpath(p) or real.startswith(os.path.realpath(p).rstrip("/") + "/"):
-            return Item("path", real, p, "jay", "private data (C4)")
-    for b in cfg.backup_dirs:
-        if real.startswith(os.path.realpath(b).rstrip("/") + "/") or "backup" in real.lower():
-            return Item("path", real, b, "jay", "a backup (C4)")
-    for key, root in cfg.roots.items():
-        r = os.path.realpath(root)
-        if real == r or real.startswith(r.rstrip("/") + "/"):
-            rel = real[len(r):].lstrip("/").split("/")[0]
-            label = os.path.join(root, rel) if rel else root
-            tier = "jay" if key in JAY_PROJECTS else "lead"
-            try:
-                size = os.lstat(label).st_size if rel and stat.S_ISREG(os.lstat(label).st_mode) else None
-            except OSError:
-                size = None
-            return Item("path", real, label, tier, "inside a project folder", size=size, project=key)
-    return Item("path", real, os.path.dirname(real) or real, "kept", "outside every known folder")
-
-
-def classify_worktrees(run, cfg):
+def classify_worktrees(run, cfg, failures=None):
     """Leftover worktrees are the project's lead to remove. ccd's own poll deletes DONE ones; this never does."""
     items = []
+    jay, hidden = jay_projects(), hidden_name_keys()
     for key, root in sorted(cfg.roots.items()):
-        if key in JAY_PROJECTS:  # no git calls into MFE or the client project
+        if key in jay:  # no git calls into MFE or the client project
             continue
-        out = _ro(run, ("git", "-C", root, "worktree", "list", "--porcelain"))
+        out = _ro(run, ("git", "-C", root, "worktree", "list", "--porcelain"), failures)
         paths = [ln[len("worktree "):] for ln in out.splitlines() if ln.startswith("worktree ")]
         for p in paths[1:]:  # the first entry is the main checkout
-            # SamVision's tree shows only its root: no names inside it (CC-101 requirement).
-            label = root if key == "samvision" else p
+            # A registry `hide_names` project (SamVision) shows only its root: no names inside it (CC-101
+            # requirement). Every other project's worktree path is shown, so its lead can find it (docs/SECURITY.md).
+            label = root if key in hidden else p
             items.append(Item("worktree", p, label, "lead", "leftover worktree: ask the lead, never removed here",
                               project=key))
     return items
 
 
 def build_report(run, cfg, statvfs=os.statvfs):
-    items = classify_docker(collect_docker(run), cfg) + classify_logs(cfg) + classify_backups(cfg) \
-        + classify_roots(cfg) + classify_worktrees(run, cfg)
+    data = collect_docker(run)
+    failures = list(data["failures"])
+    items = classify_docker(data, cfg) + classify_logs(cfg) + classify_backups(cfg) \
+        + classify_roots(cfg) + classify_worktrees(run, cfg, failures)
     sv = statvfs("/")
     disk = {"free": sv.f_bavail * sv.f_frsize, "total": sv.f_blocks * sv.f_frsize}
-    return {"time": cfg.now.isoformat(timespec="seconds"), "disk": disk, "items": items}
+    return {"time": cfg.now.isoformat(timespec="seconds"), "disk": disk, "items": items, "failures": failures}
 
 
 def render(report):
     d = report["disk"]
     lines = [f"cc-cleanup dry run {report['time']}: disk free {format_size(d['free'])} of {format_size(d['total'])}", ""]
+    failures = report.get("failures") or []
+    if failures:
+        lines.append(f"READING FAILED ({len(failures)}): this report is incomplete, it is NOT an empty disk.")
+        lines += [f"  failed: {f}" for f in failures]
+        lines.append("")
     titles = (("tier1", "Tier 1: nobody must say yes (--run, in a later release, would issue these)"),
               ("lead", "Tier 2: ask the project's lead"), ("jay", "Tier 3: ask Jay"),
               ("mfe-backup", "MFE backups: Jay only, last resort"))
@@ -454,6 +515,8 @@ def render(report):
         lines.append("")
     kept = [i for i in report["items"] if i.tier == "kept"]
     lines.append(f"Kept (in use, too young or refused): {len(kept)} items, not listed. Nothing was removed.")
+    if failures:
+        lines.append(f"{len(failures)} read(s) failed above: fix them and run again before trusting this list.")
     return "\n".join(lines)
 
 
@@ -463,7 +526,8 @@ def save(report, home):
     d.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(d, 0o700)
     path = d / f"dryrun-{report['time'].replace(':', '')}.json"
-    body = {"time": report["time"], "disk": report["disk"],
+    # `failures` travels with the reading so the later --run can refuse a list made from a partial read.
+    body = {"time": report["time"], "disk": report["disk"], "failures": report.get("failures") or [],
             "tier1": [{"kind": i.kind, "id": i.ident, "argv": list(i.argv)} for i in report["items"] if i.tier == "tier1"]}
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w") as f:
@@ -484,8 +548,12 @@ def main(argv=None, run=real_runner, home=None, now=None, statvfs=os.statvfs, ou
         # --run and --done arrive in a later PR; until then every argument is refused.
         print("cc-cleanup takes no argument in this release (read-only dry run)", file=sys.stderr)
         return 2
-    cfg = Config.live(home=home, now=now)
+    try:
+        cfg = Config.live(home=home, now=now)
+    except RuntimeError as e:
+        print(f"cc-cleanup: {e}", file=sys.stderr)
+        return 2
     report = build_report(run, cfg, statvfs)
     out.write(render(report) + "\n")
     out.write(f"saved: {save(report, cfg.home)}\n")
-    return 0
+    return 1 if report["failures"] else 0  # a failed read is a failed run, never a clean one

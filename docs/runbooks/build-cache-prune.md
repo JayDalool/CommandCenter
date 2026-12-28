@@ -5,8 +5,8 @@
 arguments and never prints docker's own output. It deletes only Docker's unused build cache, which rebuilds itself:
 the next build of any app is slower. Images, volumes, containers and `/srv/server/backups` are outside it.
 
-CC-101's `cc-cleanup` replaces this script and cron line when it lands (D-058); that ticket swaps the line and
-deletes the script, so only one delete path remains.
+CC-101's `cc-cleanup` (D-058) will replace this script. Until then the cron line stays unchanged (CC-101 adds no
+scheduled job); a later ticket swaps the cron line and retires this script, so only one delete path remains.
 
 ## The cron line
 
