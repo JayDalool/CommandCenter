@@ -1,6 +1,7 @@
 """CC-104: user-check proof. ccd opens evidence files itself, bound to the reviewed head (c1); a UI change needs a
 desktop and a phone view (c7); observations are kept apart and each criterion needs its own (c3); a ticket in flight at
 the upgrade with a pass recorded before proof is held at the guards and nothing is demoted (c8). Synthetic files only."""
+import io
 import json
 import os
 import stat
@@ -430,12 +431,19 @@ class Copy(unittest.TestCase):
         with self.assertRaises(ValueError):
             evidence.copy_in(self.root, SV, "SV-9", HEAD + "\n", None, self.src / "a.txt")
         self.assertEqual(list(Path(self.root).iterdir()), [])
-        with self.assertRaises(evidence.TaskError):
+        # Assert the head text, not just TaskError: with no folder for SV-9 the old match() code also raised a 409
+        # ("no evidence folder"), so a bare TaskError passed without the fix (code review of CC-223).
+        with self.assertRaises(evidence.TaskError) as e:
             evidence.open_proofs(self.root, SV, "SV-9", HEAD + "\n", [(None, "out.txt")])
-        root = tempfile.mkdtemp(prefix="ev-")
-        with mock.patch.object(pipeline_cli, "_evidence_root", lambda: root), self.assertRaises(SystemExit):
+        self.assertIn("full 40-character head", str(e.exception))
+        # A real proof file, so the only thing left to refuse is the head: a missing file exits earlier with another
+        # message and never reaches the pipeline_cli head check.
+        with mock.patch.object(pipeline_cli, "_evidence_root", lambda: self.root), \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as err, self.assertRaises(SystemExit):
             pipeline_cli.build(["user-check", "GYST-9", "pass", "--head", HEAD + "\n", "--session", "u", "--note",
-                                "ok", "--proof", "x.txt"])
+                                "ok", "--proof", str(self.src / "a.txt")])
+        self.assertIn("--proof needs the full 40-character --head", err.getvalue())
+        self.assertEqual(list(Path(self.root).iterdir()), [])
         self.assertEqual(self.copy("out.txt", b"made up output\n"), "out.txt")      # a plain head still copies
 
     def test_a_key_or_project_that_walks_out_of_the_root_is_refused(self):
