@@ -948,7 +948,8 @@ class PipelineApi(Automation):
         self.to_review_at("94" * 20)
         work = lambda: self.get(f"/api/tasks/{self.key}/work").json()
         before = work()["handoff"]
-        for bad in ("abc1234", "G" * 40, "AB" * 20, 7):
+        # CC-223: "$" matches before a final newline, so a 40-hex head plus "\n" passed the old match() check.
+        for bad in ("abc1234", "G" * 40, "AB" * 20, 7, "94" * 20 + "\n"):
             r = self.handoff(bad)
             self.assertEqual(r.status_code, 400, (bad, r.text))
         self.assertEqual(work()["handoff"], before)
