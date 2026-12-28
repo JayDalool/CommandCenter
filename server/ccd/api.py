@@ -1134,7 +1134,8 @@ def create_app(daemon, token, port, lifespan=None, ui=None):
     async def files_save(request):
         body = await _body(request)
         base = body.get("baseSha")
-        if base is not None and not (isinstance(base, str) and re.match(r"^[0-9a-f]{64}$", base)):
+        # CC-224: fullmatch, because "$" also matched before a final newline (a 409 instead of a 400).
+        if base is not None and not (isinstance(base, str) and re.fullmatch(r"[0-9a-f]{64}", base)):
             raise ActionError(400, "baseSha must be a sha256 or null")
         out = await asyncio.to_thread(files.save, str(body.get("project") or ""), body.get("path"), body.get("text"),
                                       base)

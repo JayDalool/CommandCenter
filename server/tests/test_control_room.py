@@ -359,6 +359,18 @@ class Writer(Base):
         with self.assertRaises(TaskError):
             self.pl.writer(k, "codex", "agent:coordinator", checkpoint={"commit": "not-a-sha", "remaining": "x"})
 
+    def test_checkpoint_commit_refuses_a_trailing_newline(self):
+        # CC-224: "$" matched before a final newline, so "<sha>\n" was stored.
+        k = self.ticket()
+        self.pl.writer(k, "codex", "agent:coordinator")
+        with self.assertRaises(TaskError) as e:
+            self.pl.writer(k, "claude", "agent:coordinator", checkpoint={"commit": "a" * 40 + "\n", "remaining": "x"})
+        self.assertEqual((e.exception.status, str(e.exception)), (400, "checkpoint commit must be a SHA"))
+        w = self.pl.work(k)
+        self.assertEqual((w["writer"], w["checkpoint"]), ("codex", None))
+        self.pl.writer(k, "claude", "agent:coordinator", checkpoint={"commit": "a" * 40, "remaining": "x"})
+        self.assertEqual(self.pl.work(k)["checkpoint"]["commit"], "a" * 40)
+
     def test_evidence_is_append_only(self):
         k = self.ticket()
         self.pl.evidence(k, "screenshot", "mobile-375.png", "narrow screen", "agent:verifier")
