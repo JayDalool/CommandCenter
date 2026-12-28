@@ -172,7 +172,8 @@ nothing, and the stop file is checked again once each write lock is held, and on
 commits (the row is undone if the file appeared), so a file created during a write still stops it. It records no deploy
 outcome (slice 2). It runs no command and no git, and it checks no commit: the release target and the check that the shipped
 range carries only manifest tickets come with slice 2, once the digest carries a sha (question 255). What it reads: the CC-078 digest ledger, CC-063's `~/command-center/deploys/<project>/releases.jsonl`
-and `rehearsals.jsonl` (opened non-blocking, regular files only; no healthy release recorded is a blocker, never
+and `rehearsals.jsonl` (opened non-blocking, regular files only; the last 256 KB, read back further for a newest row longer than that: a newest row that is not the only row is read up to 1,310,718 bytes (LOG_MAX + ROW_MAX - 2 bytes of row, rows past it yield none); a newest row that is the only row in the file is read up to 1,310,719 bytes (the whole file, LOG_MAX + ROW_MAX - 1); reads are at most LOG_MAX + ROW_MAX (1,310,720 bytes) in total,
+and split into rows on newline only (CC-146), so a U+2028 inside a row never cuts it; no healthy release recorded is a blocker, never
 healthy), the policy profile's `capabilities` and the tickets' deploy records. What it writes: the kv ledger
 `auto_release:<project>` in `ccd.db` and append-only ticket events `release.dry_run` (actor `system:auto-release`,
 at most one per ticket, window and phase, only on that project's tickets) in tasks.db, with no Slack post,
