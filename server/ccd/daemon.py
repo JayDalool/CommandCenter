@@ -2276,7 +2276,9 @@ class Daemon(LeadChat, HqDaemon):
         linked = None
         if op == "handoff" and isinstance(body, dict) and body.get("pr") is None and self.tasks is not None \
                 and self.tasks.exists(key) and isinstance(body.get("head"), str) \
-                and pipeline_mod.SHA_RE.match(body["head"]):
+                and pipeline_mod.SHA_RE.fullmatch(body["head"]):
+            # CC-223: fullmatch, as $ matches before a final newline; a "<sha>\n" head skips the GitHub read and the
+            # handoff op refuses it with its existing 400.
             linked = await self._handoff_linked(key, body["head"], actor)
         work = self.task_work_op(key, op, body, actor, developer, pr_seen=pr_seen, linked=linked)
         if op == "reply":
@@ -2331,7 +2333,7 @@ class Daemon(LeadChat, HqDaemon):
             raise ActionError(503, f"could not read {ref} from GitHub; nothing was written: "
                                    f"hand off again, or without --head")
         fresh = seen.get("headRefOid") if isinstance(seen, dict) else None
-        if not isinstance(fresh, str) or not pipeline_mod.SHA_RE.match(fresh):
+        if not isinstance(fresh, str) or not pipeline_mod.SHA_RE.fullmatch(fresh):
             raise ActionError(503, f"GitHub gave no head for {ref}; nothing was written: "
                                    f"hand off again, or without --head")
         return [{"ref": ref, "head": fresh}]

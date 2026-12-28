@@ -1106,6 +1106,8 @@ class PipelineApi(Automation):
             r = self.handoff(bad)
             self.assertEqual(r.status_code, 400, (bad, r.text))
         self.assertEqual(work()["handoff"], before)
+        # CC-223: a bad head is refused before any GitHub read (offline: gh_cli is the scripted fake, never gh).
+        self.assertEqual(self.gh_calls, [])
         r = self.step("handoff", {"head": "94" * 20}, "agent:implementer")
         self.assertEqual(r.status_code, 400, r.text)                # a head alone is not a handoff
         self.assertEqual(self.handoff("94" * 20).status_code, 200)
