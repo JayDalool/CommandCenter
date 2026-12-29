@@ -429,12 +429,14 @@ class LeadReset:
             if mark.get("phase") in ATTENTION:
                 # CC-070: a keystroke was left or never confirmed; saved in the marker so it survives a restart.
                 # Review 6: ccd types /clear once per session, so the text says plainly that it will not try again
-                # and that Jay types /clear himself, instead of the vague "Check its pane".
+                # and that Jay types /clear himself, instead of the vague "Check its pane". Review 7: "did not clear
+                # it" was false when the leftover is the opener (the lead was cleared) and self-contradicting for
+                # "unconfirmed", so the text says only that ccd could not confirm the clear.
                 what = ("left text in its input box" if mark["phase"] == "leftover"
                         else "was sent /clear but no new session appeared")
                 out.append({"project": key, "ref": f"auto:{str(mark.get('sessionId'))[:8]}",
-                            "text": (f"Lead reset: {lead} {what}. ccd did not clear it and will not type again for "
-                                     f"this session; type /clear in its pane yourself."),
+                            "text": (f"Lead reset: {lead} {what}. ccd could not confirm the clear and will not type again "
+                                     f"for this session; type /clear in its pane yourself."),
                             "kind": "reset_attention",
                             "gate": None, "url": None, "flags": ["lead-reset"], "status": None,
                             "since": mark.get("at")})

@@ -258,10 +258,11 @@ class Identity(RunBase):                                                        
 
 
 class TwoProjects(RunBase):
-    def test_two_projects_due_in_one_tick_each_get_their_own_reset_none_lost_or_doubled(self):
-        # CC-070 review 6: the tick walks every project, and each one keeps its own marker, pane and /clear.
-        gm, gm_sid = "wE:p4", "76230988-02a9-4cea-bf4c-1367f75972bb"
-        self.fake.boxes[gm] = {"text": "", "cursor": None}
+    GM, GM_SID = "wE:p4", "76230988-02a9-4cea-bf4c-1367f75972bb"
+
+    def two_due(self, draft_in=None, draft="half a thought"):
+        """Both projects due, auto reset on, nothing sent yet. A draft is put in the `draft_in` pane's box last."""
+        self.fake.boxes[self.GM] = {"text": "", "cursor": None}
         with mock.patch.object(registry, "paused", return_value=False):      # gauzemate is paused in the registry
             self.daemon.cfg["lead_auto_reset"] = False
             self.baseline()
@@ -274,7 +275,33 @@ class TwoProjects(RunBase):
                 self.assertEqual(len(self.events(k, "due")), 1, k)
             self.assertEqual(self.writes(), [])
             self.daemon.cfg["lead_auto_reset"] = True
-            for extra in (200, 300):                                           # the second tick must add nothing
+        if draft_in:                          # typed after the due record, which a draft would have blocked
+            self.fake.boxes[draft_in].update({"text": draft, "cursor": None})
+        return keys
+
+    def test_a_draft_in_one_projects_box_gets_no_keystroke_while_the_other_clears_in_the_same_tick(self):
+        # CC-070 review 7: the refusal is per pane. One lead's draft must not stop the other project's reset, and
+        # ccd must not type or press anything into the box that holds Jay's text.
+        self.two_due(draft_in=LEAD)
+        with mock.patch.object(registry, "paused", return_value=False):
+            self.run_at(200)
+        self.assertEqual([p for p, _t in self.fake.submitted if p == LEAD], [])
+        self.assertEqual([t for p, t in self.fake.submitted if p == self.GM].count(CLEAR), 1)
+        self.assertEqual([(m, p) for m, p in self.writes() if p.get("pane_id") == LEAD], [])
+        self.assertEqual(self.box(), "half a thought")
+        self.assertEqual(self.store.get("leadreset:sent:gauzemate")[0]["sessionId"], self.GM_SID)
+
+    def test_two_projects_due_in_one_tick_each_get_their_own_reset_none_lost_or_doubled(self):
+        # CC-070 review 6: the tick walks every project, and each one keeps its own marker, pane and /clear.
+        # Review 7: both clear in the single first tick; later ticks add nothing.
+        gm, gm_sid = self.GM, self.GM_SID
+        self.two_due()
+        with mock.patch.object(registry, "paused", return_value=False):
+            self.run_at(200)
+            self.assertEqual(sorted(self.kinds()).count("sent"), 4)           # after one tick, not two
+            for pane in (LEAD, gm):
+                self.assertEqual([t for p, t in self.fake.submitted if p == pane].count(CLEAR), 1, pane)
+            for extra in (300,):                                               # the next tick must add nothing
                 self.run_at(extra)
         for pane in (LEAD, gm):
             self.assertEqual([t for p, t in self.fake.submitted if p == pane].count(CLEAR), 1, pane)
@@ -831,7 +858,7 @@ class NeedsText(RunBase):
                 items = self.needs_attention()
                 self.assertEqual(len(items), 1)
                 self.assertIn(what, items[0]["text"])
-                self.assertIn("ccd did not clear it and will not type again for this session; "
+                self.assertIn("ccd could not confirm the clear and will not type again for this session; "
                               "type /clear in its pane yourself", items[0]["text"])
                 self.assertNotIn("Check its pane", items[0]["text"])
 
