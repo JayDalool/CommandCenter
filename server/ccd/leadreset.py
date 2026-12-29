@@ -434,9 +434,16 @@ class LeadReset:
                 # "unconfirmed", so the text says only that ccd could not confirm the clear.
                 what = ("left text in its input box" if mark["phase"] == "leftover"
                         else "was sent /clear but no new session appeared")
+                text = (f"Lead reset: {lead} {what}. ccd could not confirm the clear and will not type again "
+                        f"for this session; type /clear in its pane yourself.")
+                # Review 8: boxSession is the session the pane showed when the leftover was found. When it differs from
+                # sessionId the marker went through confirmed, so the clear did happen and only the opener is left in
+                # the box; telling Jay to type /clear again would be wrong. Behaviour is unchanged: nothing is retyped.
+                if mark["phase"] == "leftover" and mark.get("boxSession") and mark.get("boxSession") != mark.get("sessionId"):
+                    text = (f"Lead reset: {lead} was cleared, and the opener text is left in its input box. "
+                            f"ccd will not type again for this session; nothing needs a second /clear.")
                 out.append({"project": key, "ref": f"auto:{str(mark.get('sessionId'))[:8]}",
-                            "text": (f"Lead reset: {lead} {what}. ccd could not confirm the clear and will not type again "
-                                     f"for this session; type /clear in its pane yourself."),
+                            "text": text,
                             "kind": "reset_attention",
                             "gate": None, "url": None, "flags": ["lead-reset"], "status": None,
                             "since": mark.get("at")})

@@ -862,6 +862,17 @@ class NeedsText(RunBase):
                               "type /clear in its pane yourself", items[0]["text"])
                 self.assertNotIn("Check its pane", items[0]["text"])
 
+    def test_an_opener_leftover_in_a_new_session_says_the_lead_was_cleared(self):
+        # CC-070 review 8: boxSession != sessionId means the clear was confirmed; only the opener is left in the box.
+        self.store.put("leadreset:sent:samvision", {"sessionId": SID, "paneId": LEAD, "phase": "leftover",
+                                                    "boxSession": NEW_SID, "at": time.time()})
+        items = self.needs_attention()
+        self.assertEqual(len(items), 1)
+        self.assertIn("was cleared, and the opener text is left in its input box", items[0]["text"])
+        self.assertIn("nothing needs a second /clear", items[0]["text"])
+        self.assertNotIn("could not confirm", items[0]["text"])
+        self.assertNotIn("type /clear in its pane yourself", items[0]["text"])
+
     def test_a_leftover_marker_gives_one_item_and_a_new_session_closes_it(self):
         self.store.put("leadreset:sent:samvision", {"sessionId": SID, "paneId": LEAD, "phase": "leftover",
                                                     "boxSession": SID, "at": time.time()})
