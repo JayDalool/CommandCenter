@@ -53,6 +53,8 @@ PROJECTS = {
                       "root": "/srv/server/apps/samvisionai",       "github": "JayDalool/SamVisionAI",
                       # SamVision's own rule: its merges need Jay (docs/jay/MORNING.md, SV-064).
                       "pipeline": {"merge": "owner"},
+                      # cc-cleanup (CC-101): its tree shows only its root in the report, no names inside it.
+                      "cleanup": {"hide_names": True},
                       # Fleet report (CC-079, docs/fleet-contract.md): the app's own read-only counts endpoint.
                       "fleet": {"url": "http://127.0.0.1:8502/api/internal/fleet/v1/accounts",
                                 "token_file": "~/.config/command-center/fleet/samvision.token"},
@@ -70,6 +72,8 @@ PROJECTS = {
     "mfe":           {"name": "MyFamilyExpenses", "prefix": "MFE",  "legacy": (),
                       "root": "/srv/server/repos/MyFamilyExpenses", "github": "JayDalool/MyFamilyExpenses",
                       "pipeline": {"merge": "owner"},    # Jay accepts every MFE merge (2026-10-09)
+                      # cc-cleanup (CC-101 C2): no image, volume or path of this project is ever tier 1 or a lead's.
+                      "cleanup": {"data_hold": True},
                       "fleet": {"url": "http://127.0.0.1:3002/api/internal/fleet/v1/accounts",
                                 "token_file": "~/.config/command-center/fleet/mfe.token"}},
     "commandcenter": {"name": "Command Center",   "prefix": "CC",   "legacy": (),
