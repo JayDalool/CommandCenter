@@ -442,11 +442,14 @@ def classify_backups(cfg):
             age = cfg.now - datetime.fromtimestamp(st.st_mtime, timezone.utc)
             label = e.path
             if _is_mfe(e.path):
+                # The label comes from the registry's data-hold row, not a literal, so a rename there carries over.
+                hold = data_hold_keys()
+                proj = next((k for w, k in _words() if k in hold and w in _norm(e.path)), None)
                 if age.days < MFE_KEEP_DAYS:
-                    items.append(Item("backup", e.path, label, "kept", "MFE backup: kept, under 6 months", project="mfe"))
+                    items.append(Item("backup", e.path, label, "kept", "MFE backup: kept, under 6 months", project=proj))
                 else:
                     items.append(Item("backup", e.path, label, "mfe-backup",
-                                      "Jay only: over 6 months, only if absolutely needed", project="mfe"))
+                                      "Jay only: over 6 months, only if absolutely needed", project=proj))
             else:
                 items.append(Item("backup", e.path, label, "jay", "a backup: Jay only"))
     return items

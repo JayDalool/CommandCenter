@@ -418,12 +418,37 @@ class Tiers(Base):
         self.assertTrue(cleanup.path_refused(str(odd / "a"), self.cfg))
         self.assertFalse(cleanup.path_refused(str(self.home / "x.log"), self.cfg))
         self.assertEqual(self.by(cleanup.classify_roots(self.cfg), str(self.dirs["private"])).tier, "jay")
-        # A log symlink into a private or backup tree is never a tier 1 candidate (path_refused inside classify_logs).
+        # A log symlink into a private or backup tree is never a tier 1 candidate. This covers only the
+        # symlink-not-followed rule; the path_refused guard in classify_logs is covered by the next test.
         folder = self.home / ".npm" / "_logs"
         folder.mkdir(parents=True)
         for base in ("private", "backups"):
             os.symlink(self.dirs[base] / "f.txt", folder / f"{base}.log")
         self.assertEqual([i for i in cleanup.classify_logs(self.cfg) if i.tier == "tier1"], [])
+
+    def test_c4_old_regular_log_in_a_private_or_backup_folder_is_never_listed(self):
+        # Regular files inside the log folder, so only path_refused in classify_logs can stop them (the
+        # symlink rule and the age rule both let them through: they are 40 days old and really inside).
+        folder = self.home / ".npm" / "_logs"
+        guarded = {"private": folder / "priv", "backup_dirs": folder / "saved", "name": folder / "nightly-backup"}
+        for d in guarded.values():
+            d.mkdir(parents=True)
+            (d / "old.log").write_text("x")
+            t = (NOW - timedelta(days=40)).timestamp()
+            os.utime(d / "old.log", (t, t))
+        cfg = cleanup.Config(home=self.home, now=NOW, private=(str(guarded["private"]),),
+                             backup_dirs=(str(guarded["backup_dirs"]),), mfe_root=str(self.dirs["mfe"]),
+                             roots=self.cfg.roots)
+        items = cleanup.classify_logs(cfg)
+        for d in guarded.values():
+            hit = self.by(items, str(d / "old.log"))
+            self.assertEqual((hit.tier, hit.argv), ("kept", None), d)
+            self.assertIn("path refused", hit.reason)
+        self.assertEqual([i for i in items if i.tier == "tier1"], [])
+        # The guard is what stops them: with it off, the same files become tier 1.
+        with mock.patch.object(cleanup, "path_refused", return_value=False):
+            off = cleanup.classify_logs(cfg)
+        self.assertEqual(len([i for i in off if i.tier == "tier1"]), len(guarded))
 
     def test_c4_private_listing_shows_no_file_names(self):
         (self.dirs["private"] / "secret-name.txt").write_text("x")
