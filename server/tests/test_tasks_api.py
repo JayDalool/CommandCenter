@@ -566,7 +566,8 @@ class PipelineApi(Automation):
         self.assertEqual(r.status_code, 200, r.text)
         self.assertNotIn("needs_ui_review", flags())
 
-    def cc174_gone(self, head2="95" * 20, number=95, branch="SV-056-feature", truncated=False, merged=(), asof_old=False):
+    def cc174_gone(self, head2="95" * 20, number=95, branch="SV-056-feature", truncated=False, merged=(), asof_old=False,
+                   cross_repo=False):
         """CC-174: review APPROVE on #94, then the poll lists only PR `number` (and #94 only as `merged`, if given)."""
         self.ticket("INBOX")
         self.step("plan", {"plan": {"summary": "the feature", "tests": ["unit"]}, "model": "opus"}, "agent:planner")
@@ -582,7 +583,10 @@ class PipelineApi(Automation):
         else:
             d["prsTruncated"] = truncated
         d["merged"] = list(merged)
-        d["prs"] = [dict(pr(number, "SV-056: the feature again"), headRefName=branch, headRefOid=head2)]
+        d["prs"] = [dict(pr(number, "SV-056: the feature again"), headRefName=branch, headRefOid=head2,
+                         isCrossRepository=cross_repo)]
+        if cross_repo is None:                  # CC-220: None means the field is missing, not a null from GitHub
+            d["prs"][0].pop("isCrossRepository")
         if asof_old:
             self.daemon.started += 10 ** 9      # the stored poll then predates this process: nothing moves
         self.poll()
@@ -604,7 +608,8 @@ class PipelineApi(Automation):
         cases = {"truncated": dict(truncated=True), "no pageInfo": dict(truncated=None),
                  "other branch": dict(branch="elsewhere"), "named PR merged": dict(merged=[
                      {"number": 94, "title": "SV-056: the feature", "url": "u", "baseRefName": "main", "mergedAt": "x"}]),
-                 "lower number": dict(number=93), "stale poll": dict(asof_old=True)}
+                 "lower number": dict(number=93), "stale poll": dict(asof_old=True),
+                 "fork PR": dict(cross_repo=True)}
         for why, kw in cases.items():
             with self.subTest(why):
                 self.setUp()
@@ -613,6 +618,20 @@ class PipelineApi(Automation):
                 self.assertNotEqual(ref, f"JayDalool/SamVisionAI#{kw.get('number', 95)}")
                 if why != "named PR merged":        # a merge of the named PR is the merged path's business, not ours
                     self.assertEqual(w["review"]["verdict"], "APPROVE")
+
+    def test_cc220_a_fork_pr_on_the_ticket_branch_is_never_the_replacement(self):
+        # CC-220: GitHub gives a fork PR's headRefName without its owner, so the branch check alone let a fork win.
+        for why, cross in (("fork", True), ("field missing", None)):
+            with self.subTest(why):
+                self.setUp()
+                self.cc174_gone(cross_repo=cross)
+                w, ref = self.cc174_read()
+                self.assertNotEqual(ref, "JayDalool/SamVisionAI#95")
+                self.assertEqual((w["review"]["verdict"], w["status"]), ("APPROVE", "READY_TO_MERGE"))
+                self.poll()
+                w2, ref2 = self.cc174_read()
+                self.assertNotEqual(ref2, "JayDalool/SamVisionAI#95")
+                self.assertEqual((w2["review"]["verdict"], w2["status"]), ("APPROVE", "READY_TO_MERGE"))
 
     def test_a_ticket_travels_plan_to_done_and_every_step_is_attributed(self):
         self.ticket("INBOX")

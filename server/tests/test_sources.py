@@ -78,6 +78,17 @@ class Reshape(unittest.TestCase):
                         mock.patch.object(sources, "_run", return_value=(0, out, "")):
                     self.assertIs(sources.github(project)["prsTruncated"], want)
 
+    def test_cc220_open_prs_carry_isCrossRepository_as_sent_and_none_when_missing(self):
+        self.assertIn("headRefOid updatedAt isCrossRepository", sources.GITHUB_QUERY)
+        for sent in (True, False):
+            with self.subTest(sent=sent):
+                g = copy.deepcopy(GRAPHQL)
+                g["data"]["repository"]["pullRequests"]["nodes"][0]["isCrossRepository"] = sent
+                self.assertIs(sources.reshape(g)["prs"][0]["isCrossRepository"], sent)
+        g = copy.deepcopy(GRAPHQL)
+        g["data"]["repository"]["pullRequests"]["nodes"][0].pop("isCrossRepository", None)
+        self.assertIsNone(sources.reshape(g)["prs"][0]["isCrossRepository"])
+
     def test_model_reads_it_exactly_as_before(self):
         c = cfg()
         view = model.project_view(c["projects"][1], sources.reshape(GRAPHQL), [], {}, c)
