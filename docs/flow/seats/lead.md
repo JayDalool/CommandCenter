@@ -36,8 +36,12 @@ At the end: the closing note.
     python -m ccd.pipeline_cli criteria SV-071 --role coordinator --priority medium --due 2026-11-21   # any stage
     python -m ccd.pipeline_cli link SV-087 --role coordinator --pr JayDalool/SamVisionAI#249   # pin the ticket to its one PR
     python -m ccd.pipeline_cli parent SV-088 --role coordinator --parent SV-087   # set an already-intaken ticket's parent (open, same project; criteria untouched)
-    python -m ccd.pipeline_cli start SV-082 --role coordinator --branch SV-082-csv --worktree /srv/…/SV-082
-    python -m ccd.pipeline_cli handoff SV-082 --role coordinator --done "…" --next "…"
+    python -m ccd.pipeline_cli role SV-082 --role coordinator --session <your session>   # CC-234: first, once per ticket
+    python -m ccd.pipeline_cli start SV-082 --role coordinator --branch SV-082-csv --worktree /srv/…/SV-082 --session <your session>
+    python -m ccd.pipeline_cli handoff SV-082 --role coordinator --done "…" --next "…" --session <your session>
+
+Your `--session` on `start` is recorded as the coordinator's, never the developer's: the developer records its own seat
+with `role --role implementer --session <its session>`, and ccd refuses your session for any seat but yours.
     python -m ccd.pipeline_cli ask SV-082 --role coordinator --question "Export which columns?" \
         --option "Same as the table" --option "All fields" --recommend 1 --why "matches what they see"
     python -m ccd.pipeline_cli block SV-082 --role coordinator --reason "…" --what "…" --action "…" --next-owner developer

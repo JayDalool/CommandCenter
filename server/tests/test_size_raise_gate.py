@@ -8,7 +8,7 @@ from unittest import mock
 from ccd import flow
 from ccd.tasks import TaskError
 from tests import test_flow as tf
-from tests.helpers import legacy_plan
+from tests.helpers import handoff_as, legacy_plan, seat_session, verify_as
 
 LEAD = "agent:coordinator"
 
@@ -101,11 +101,12 @@ class SizeRaiseGate(tf.Base):
 
     def test_handoff_is_refused_while_the_gate_is_open_and_the_status_is_kept_after_confirm(self):
         k = self.raised("IN_PROGRESS")
-        self.refused(409, self.pl.handoff, k, {"done": "x"}, "agent:implementer")
+        self.refused(409, self.pl.handoff, k, {"done": "x"}, "agent:implementer",
+                         session=seat_session(self.pl, k, "agent:implementer"))     # CC-234: seated, so the gate speaks
         self.assertEqual(self.kinds_of(k, "pipeline.handoff"), 0)
         self.pl.confirm(k, "plan", "jay")
         self.assertEqual(self.status(k), "IN_PROGRESS")
-        self.pl.handoff(k, {"done": "x"}, "agent:implementer")
+        handoff_as(self.pl, k, {"done": "x"}, "agent:implementer")
         self.assertEqual(self.status(k), "IN_PROGRESS")
 
     def test_confirm_plan_keeps_in_review(self):
@@ -209,7 +210,8 @@ class SizeRaiseGate(tf.Base):
             self.assertTrue(self.pl.work(k)["blocked"]["planGate"])
             self.pl.rework(k, "fix it", LEAD)
             self.assertEqual((self.status(k), self.pl.work(k)["gate"]), ("IN_PROGRESS", "plan"))
-            self.refused(409, self.pl.handoff, k, {"done": "x"}, "agent:implementer")
+            self.refused(409, self.pl.handoff, k, {"done": "x"}, "agent:implementer",
+                         session=seat_session(self.pl, k, "agent:implementer"))     # CC-234: seated, so the gate speaks
         # CC-199 tech review: a block from READY_TO_MERGE resumes in IN_REVIEW (stage MERGE), and an older block
         # with no fromStatus must still get its plan gate through the RESUME_STATUS fallback on the stage.
         with self.subTest("READY_TO_MERGE"):
@@ -278,7 +280,8 @@ class SizeRaiseGate(tf.Base):
         w = self.pl.work(k)
         self.assertEqual(w["gate"], "plan")
         self.assertEqual(self.status(k), status)
-        self.refused(409, self.pl.handoff, k, {"done": "x"}, "agent:implementer")
+        self.refused(409, self.pl.handoff, k, {"done": "x"}, "agent:implementer",
+                         session=seat_session(self.pl, k, "agent:implementer"))     # CC-234: seated, so the gate speaks
         self.pl.confirm(k, "plan", "jay")
         self.assertIsNone(self.pl.work(k)["gate"])
         self.assertEqual(self.status(k), status)
@@ -320,7 +323,8 @@ class SizeRaiseGate(tf.Base):
         self.assertEqual(self.status(k), "BLOCKED")
         self.pl.rework(k, "fix it", LEAD)
         self.assertEqual((self.status(k), self.pl.work(k)["gate"]), ("IN_PROGRESS", "plan"))
-        self.refused(409, self.pl.handoff, k, {"done": "x"}, "agent:implementer")
+        self.refused(409, self.pl.handoff, k, {"done": "x"}, "agent:implementer",
+                         session=seat_session(self.pl, k, "agent:implementer"))     # CC-234: seated, so the gate speaks
         t = self.ts.get(k)
         w = self.pl.work_row(self.ts._id_of(k))
         pr = self.pr()
@@ -328,7 +332,7 @@ class SizeRaiseGate(tf.Base):
         self.assertEqual(self.pl._ready(dict(t, status="IN_REVIEW"), dict(w, review=review), pr), ({}, {}, []))
         self.pl.confirm(k, "plan", "jay")
         self.assertEqual(self.status(k), "IN_PROGRESS")
-        self.pl.handoff(k, {"done": "x"}, "agent:implementer")
+        handoff_as(self.pl, k, {"done": "x"}, "agent:implementer")
 
     def test_the_plan_gate_survives_a_block_then_rework(self):
         k = self.raised("IN_REVIEW")
@@ -386,7 +390,7 @@ class SizeRaiseGate(tf.Base):
     def test_confirm_plan_at_in_progress_resumes_build_and_names_the_stage(self):
         # CC-191 c5: the history says where the ticket is, not "advanced to build" from a review stage.
         k = self.at_status("IN_PROGRESS")
-        self.pl.role(k, "implementer", LEAD, session="dev-1")
+        self.pl.role(k, "implementer", "agent:implementer", session="dev-1")
         self.pl.define(k, LEAD, size="risky")
         self.pl.confirm(k, "plan", "jay")
         w = self.pl.work(k)
@@ -480,7 +484,7 @@ class VerifyAndDeployKeepThePlanGate(tf.Base):
     def test_1_a_failed_verify_keeps_the_plan_gate_and_confirm_failure_restores_it(self):
         k = self.verifying()
         self.pl.merged(k, self.pr()["ref"], "f" * 40)
-        self.pl.verify(k, "fail", "broke", "agent:verifier")
+        verify_as(self.pl, k, "fail", "broke", "agent:verifier")
         self.assert_failure_restores(k)
 
     def test_2_a_failed_live_deploy_keeps_the_plan_gate(self):
@@ -494,7 +498,7 @@ class VerifyAndDeployKeepThePlanGate(tf.Base):
 
     def test_4_rework_from_that_verify_block_reopens_the_plan_gate(self):
         k = self.verifying()
-        self.pl.verify(k, "fail", "broke", "agent:verifier")
+        verify_as(self.pl, k, "fail", "broke", "agent:verifier")
         self.pl.rework(k, "fix it", LEAD)
         self.assertEqual((self.status(k), self.pl.work(k)["gate"]), ("IN_PROGRESS", "plan"))
 
@@ -543,7 +547,7 @@ class VerifyAndDeployKeepThePlanGate(tf.Base):
     def test_7_a_verify_pass_with_the_plan_gate_open_waits_then_confirm_plan_opens_the_deploy_gate(self):
         k = self.verifying()
         opened = self.count(k, "pipeline.gate_opened")
-        self.pl.verify(k, "pass", "all good", "agent:verifier")
+        verify_as(self.pl, k, "pass", "all good", "agent:verifier")
         self.assertEqual((self.status(k), self.pl.work(k)["gate"]), ("VERIFYING", "plan"))
         self.assertEqual(self.count(k, "pipeline.gate_opened"), opened)
         self.pl.confirm(k, "plan", "jay")
@@ -557,7 +561,7 @@ class VerifyAndDeployKeepThePlanGate(tf.Base):
 
     def test_8_a_deployed_pass_keeps_the_plan_gate(self):
         k = self.verifying()
-        self.pl.verify(k, "pass", "all good", "agent:verifier")
+        verify_as(self.pl, k, "pass", "all good", "agent:verifier")
         self.pl._tx(k, "system:automation", lambda tid, t, w, at: ({}, {"deploy": {
             "env": "live", "what": "x", "verification": "y", "requestedAt": at, "requestedBy": "agent:verifier",
             "approvedAt": at, "approvedBy": "jay", "result": None}}, []))
@@ -566,7 +570,7 @@ class VerifyAndDeployKeepThePlanGate(tf.Base):
 
     def test_9_close_keeps_the_plan_gate_and_deploy_request_stays_refused(self):
         k = self.verifying()
-        self.pl.verify(k, "pass", "all good", "agent:verifier")
+        verify_as(self.pl, k, "pass", "all good", "agent:verifier")
         self.pl.close(k, "note", LEAD)
         self.assertEqual((self.status(k), self.pl.work(k)["gate"]), ("VERIFYING", "plan"))
         self.refused(409, self.pl.deploy_request, k, "live", "x", "y", "agent:verifier")

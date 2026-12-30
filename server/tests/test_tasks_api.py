@@ -8,7 +8,7 @@ from unittest import mock
 
 from ccd import autodeploy, notify, pipeline, registry
 
-from .helpers import legacy_plan, legacy_start, make_proof, seen_marks, wait_sync, pr
+from .helpers import legacy_plan, legacy_start, make_proof, seated, seen_marks, wait_sync, pr
 from .test_api import AUTH, HOST, JSON, PORT, TOKEN, ApiBase
 
 
@@ -543,6 +543,8 @@ class PipelineApi(Automation):
 
     def step(self, op, body, actor="agent:coordinator", headers=None):
         h = dict(JSON, **{"x-ccd-actor": actor}, **(headers or {}))
+        body = seated(op, body, actor, lambda b: self.client.post(
+            f"/api/tasks/{self.key}/work/role", content=json.dumps(b), headers=h))     # CC-234
         # CC-138: the fixture tickets here were never sized or reviewed; start's own refusal is tested in
         # test_flow.StartGate and test_start_on_an_unsized_ticket_is_refused_409_and_writes_nothing.
         with legacy_start() if op == "start" else contextlib.nullcontext():
@@ -565,6 +567,74 @@ class PipelineApi(Automation):
         r = self.step("ui-review", {"value": "off"}, "jay", {"x-ccd-developer": sid})
         self.assertEqual(r.status_code, 200, r.text)
         self.assertNotIn("needs_ui_review", flags())
+
+    def unlock(self):
+        sid = self.client.post("/api/developer/unlock", content=json.dumps({"token": self.DEV}),
+                               headers=JSON).json()["session"]
+        return {"x-ccd-developer": sid}
+
+    def last_event(self, kind):
+        row = self.tickets.db.execute(
+            "SELECT e.data FROM ticket_events e JOIN tickets t ON t.id=e.ticket_id WHERE t.key=? AND e.kind=? "
+            "ORDER BY e.id DESC LIMIT 1", (self.key, kind)).fetchone()
+        return json.loads(row[0])
+
+    def test_cc234_c3_no_actor_header_on_an_agent_seat_op_is_refused_403_and_records_nothing_as_jay(self):
+        self.ticket("IN_PROGRESS")
+        usage = {"usage": {"model": "claude-opus-5-5", "input_tokens": 10, "output_tokens": 5}}
+        head = "96" * 20
+        ops = (("handoff", {"done": "x"}), ("role", {"role": "implementer", "session": "dev-1"}),
+               ("verify", {"result": "pass", "evidence": "ok"}), ("plan", {"plan": {"summary": "s"}}),
+               ("evidence", {"kind": "note", "ref": "r"}), ("finding", {"finding": {"summary": "s"}}),
+               ("review", {"verdict": "REQUEST_CHANGES", "head": head, "session": "rev-1"}),
+               ("plan-review", {"verdict": "APPROVE", "note": "n", "session": "tr-1"}),
+               ("user-check", {"result": "pass", "head": head, "note": "n", "session": "ur-1"}))
+        self.assertEqual({op for op, _ in ops}, set(pipeline.AGENT_SEAT_OPS))      # the table is the code's own list
+        counts = lambda: [self.tickets.db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                          for t in ("ticket_events", "ticket_evidence", "usage_records", "ticket_work")]
+        before = counts()
+        with mock.patch.object(self.daemon, "_meter_report") as meter:
+            for op, body in ops:
+                with self.subTest(op=op):
+                    # No X-CCD-Actor at all: api.py reads it as jay, and without Developer Unlock that proves nothing.
+                    r = self.client.post(f"/api/tasks/{self.key}/work/{op}", content=json.dumps(dict(body, **usage)),
+                                         headers=JSON)
+                    self.assertEqual(r.status_code, 403, r.text)
+                    self.assertIn("Developer Unlock", r.json()["error"])
+                    self.assertEqual(counts(), before)      # no event, no evidence row, no usage row, no work row
+            self.assertEqual(meter.call_count, 0)           # refused before metering: it costs nothing
+            # The same call with an agent actor goes through and is metered (the control: the counts do move).
+            r = self.step("role", dict({"role": "implementer", "session": "dev-1"}, **usage), "agent:implementer")
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(meter.call_count, 1)
+        self.assertGreater(counts()[0], before[0])
+
+    def test_cc234_c3_jay_with_developer_unlock_hands_off_with_pr_and_no_session_as_seat_jay(self):
+        self.tickets.create("samvision", "feature", number=56, status="INBOX")
+        self.step("plan", {"plan": {"summary": "the feature", "tests": ["unit"]}}, "agent:planner")
+        self.step("start", {"branch": "SV-056-feature", "worktree": "/srv/server/worktrees/sv/SV-056"})
+        head = "96" * 20
+        self.gh_reply = (0, json.dumps({"state": "OPEN", "headRefOid": head, "headRefName": "SV-056-feature",
+                                        "title": "SV-056: the feature", "isCrossRepository": False}), "")
+        r = self.step("handoff", {"done": "PR open", "pr": "JayDalool/SamVisionAI#7", "head": head}, "jay",
+                      self.unlock())
+        self.assertEqual(r.status_code, 200, r.text)
+        h = self.get(f"/api/tasks/{self.key}/work").json()["handoff"]
+        self.assertEqual((h["seat"], h["session"], h["by"]), ("jay", None, "jay"))
+        self.assertEqual(self.last_event("pipeline.handoff")["seat"], "jay")
+
+    def test_cc234_every_evidence_event_carries_its_row_id_and_a_jay_row_records_unlock(self):
+        self.ticket("IN_PROGRESS")
+        r = self.step("evidence", {"kind": "note", "ref": "r1"}, "agent:implementer")
+        self.assertEqual(r.status_code, 200, r.text)
+        ev = self.last_event("pipeline.evidence")
+        rows = self.get(f"/api/tasks/{self.key}/work").json()["evidence"]
+        self.assertEqual((ev["evidence"], "unlock" in ev), (rows[-1]["id"], False))
+        r = self.step("evidence", {"kind": "note", "ref": "r2"}, "jay", self.unlock())
+        self.assertEqual(r.status_code, 200, r.text)
+        ev = self.last_event("pipeline.evidence")
+        rows = self.get(f"/api/tasks/{self.key}/work").json()["evidence"]
+        self.assertEqual((ev["evidence"], ev["unlock"]), (rows[-1]["id"], True))
 
     def cc174_gone(self, head2="95" * 20, number=95, branch="SV-056-feature", truncated=False, merged=(), asof_old=False,
                    cross_repo=False):
@@ -1133,7 +1203,8 @@ class PipelineApi(Automation):
         data = self.tickets.db.execute(
             "SELECT e.data FROM ticket_events e JOIN tickets t ON t.id=e.ticket_id WHERE t.key=? AND e.kind="
             "'pipeline.handoff' ORDER BY e.id DESC LIMIT 1", (self.key,)).fetchone()[0]
-        self.assertEqual(json.loads(data), {"head": "94" * 20})
+        # CC-234: the event also names the seat and the session the handoff was written under.
+        self.assertEqual(json.loads(data), {"head": "94" * 20, "seat": "implementer", "session": "implementer-t1"})
         self.assertEqual(work()["handoff"]["head"], "94" * 20)
 
     def test_a_replacement_pr_returns_a_reworked_ticket_to_review(self):
@@ -1772,6 +1843,8 @@ class PinnedPr(Automation):
 
     def step(self, op, body, actor="agent:coordinator", key=None):
         h = dict(JSON, **{"x-ccd-actor": actor})
+        body = seated(op, body, actor, lambda b: self.client.post(
+            f"/api/tasks/{key or self.key}/work/role", content=json.dumps(b), headers=h))     # CC-234
         with legacy_start() if op == "start" else contextlib.nullcontext():     # CC-138: lifts only the no-size refusal; lanes get their APPROVE
             return self.client.post(f"/api/tasks/{key or self.key}/work/{op}", content=json.dumps(body), headers=h)
 
@@ -2572,6 +2645,8 @@ class HandoffPrRead(__import__("unittest").IsolatedAsyncioTestCase):
             pl.confirm(self.key, "plan", "jay")
         with legacy_start():
             pl.start(self.key, f"{self.key}-x", f"/srv/server/worktrees/x/{self.key}", "agent:coordinator")
+        pl.role(self.key, "implementer", "agent:implementer", session="dev-1")     # CC-234: the developer's own seat
+        pl.role(self.key, "reviewer", "agent:reviewer", session="rev-1")
 
     async def asyncTearDown(self):
         self.store.close()
@@ -2584,7 +2659,7 @@ class HandoffPrRead(__import__("unittest").IsolatedAsyncioTestCase):
                               "title": "t", "isCrossRepository": False}), ""
 
     def body(self, **over):
-        return dict({"done": "PR open", "pr": self.ref, "head": self.HEAD}, **over)
+        return dict({"done": "PR open", "pr": self.ref, "head": self.HEAD, "session": "dev-1"}, **over)
 
     def nothing_written(self):
         self.assertIsNone(self.daemon.pipeline.work(self.key)["handoff"])
@@ -2609,7 +2684,7 @@ class HandoffPrRead(__import__("unittest").IsolatedAsyncioTestCase):
         self.assertIsNone(pl.work(self.key)["handoff"])
 
     async def test_no_pr_no_read(self):
-        await self.daemon.task_work_op_async(self.key, "handoff", {"done": "x"}, "agent:reviewer")
+        await self.daemon.task_work_op_async(self.key, "handoff", {"done": "x", "session": "rev-1"}, "agent:reviewer")
         self.assertEqual(self.calls, [])
 
     async def test_a_refused_actor_or_other_repo_makes_no_read(self):

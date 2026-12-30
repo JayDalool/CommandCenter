@@ -12,7 +12,7 @@ from ccd.daemon import Daemon
 from ccd.store import Store
 from ccd.tasks import TaskStore
 
-from .helpers import cfg, legacy_plan, legacy_start, new_db
+from .helpers import cfg, handoff_as, legacy_plan, legacy_start, new_db, verify_as
 from .test_auto_merge import PLAN, FakeGh
 from .test_auto_merge import size_ticket
 from .test_merge_policy import HEAD, f, view
@@ -215,7 +215,7 @@ class InTheDaemon(unittest.IsolatedAsyncioTestCase):
         self.d._pipeline_result(*pl.merged(k, ref, "f" * 40))
         self.d._pipeline_result(*pl.deploy_request(k, "live", "x", "smoke", "agent:coordinator"))
         self.d._pipeline_result(*pl.confirm(k, "deploy", "jay", "gate"))
-        self.d._pipeline_result(*pl.verify(k, "pass", "ok", "agent:verifier"))
+        self.d._pipeline_result(*verify_as(pl, k, "pass", "ok", "agent:verifier"))
         self.d._pipeline_result(*pl.deployed(k, "live", "pass", "healthy", "agent:coordinator"))
         states = {a["subject"]: a["state"] for a in self.d.ledger.approvals()}
         self.assertEqual((states["merge"], states["deploy"]), ("consumed", "consumed"))
@@ -225,7 +225,7 @@ class InTheDaemon(unittest.IsolatedAsyncioTestCase):
         k = t["key"]
         self.d._pipeline_result(*self.d.pipeline.block(k, "the API key is missing", "agent:coordinator"))
         for i in range(3):
-            self.d._pipeline_result(*self.d.pipeline.handoff(k, {"done": f"x{i}"}, "agent:coordinator"))
+            self.d._pipeline_result(*handoff_as(self.d.pipeline, k, {"done": f"x{i}"}, "agent:coordinator"))
         self.assertEqual([a[:2] for a in self.appr(k)], [("failure", "pending")])
 
     async def test_a_confirmation_never_approves_an_approval_for_an_older_subject(self):
@@ -247,7 +247,7 @@ class InTheDaemon(unittest.IsolatedAsyncioTestCase):
         self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="PR merged")
         self.ts.update(k, {"needs_deploy": True}, "jay")
         self.d._pipeline_result(*pl.merged(k, ref, "f" * 40))
-        self.d._pipeline_result(*pl.verify(k, "pass", "ok", "agent:verifier"))
+        self.d._pipeline_result(*verify_as(pl, k, "pass", "ok", "agent:verifier"))
         self.assertEqual(pl.work(k)["gate"], "deploy")
         self.d._pipeline_result(*pl.confirm(k, "deploy", "jay", "gate"))
         dep = [(a["state"], a["requestedBy"]) for a in self.d.ledger.approvals() if a["subject"] == "deploy"]

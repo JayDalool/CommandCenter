@@ -203,6 +203,22 @@ the list. **Careful projects** (registry `night: careful`, SamVision): the night
 `skills/night-shift/careful.md` — research before any change, only LOW-risk implementation at night, one at a
 time, risky areas stop at a plan. `GET /api/night-shift` reports `paused` and `mode` per project.
 
+**Seat identity (CC-234, CC-225 PR A; no new route, no schema change).** On `handoff`, `role`, `verify`, `plan`,
+`evidence`, `finding`, `review`, `plan-review` and `user-check`, a request with no `X-CCD-Actor` (read as `jay`) is
+refused 403 (`<op> is an agent seat's step: send X-CCD-Actor: agent:<role>, or Jay needs Developer Unlock`) before the
+paused check, the budget gate and metering, so it records nothing and costs nothing; Jay with Developer Unlock still
+writes them (his `handoff` is stored with `seat: "jay"` and no session). Other routes keep today's default until Phase 2
+actor tokens. `handoff {…, session}` and `verify {…, session}`: `session` is required (400) and must be the session of
+the latest `pipeline.role` event of the writer's own seat (`agent:<seat>`; 409 otherwise, the ticket key never counts); the
+handoff record and its event keep `seat` and `session`. `role {role, session?}` is written as `agent:<role>` (403 for any
+other actor, so the lead cannot write the developer's seat); no seat but `coordinator` takes the ticket key or a session
+that held `coordinator` now or before (409). `start` no longer records its caller's `session` as the implementer's: the
+implementer is seeded with the ticket key, and a lead's `session` is recorded as the coordinator's (with a
+`pipeline.role` event). A `review` is refused 409 for a session that held any seat but `reviewer`, now or before (roles,
+the `pipeline.role` history, technical plan reviews, the user check and its events); the security gate reads a pass
+under any seat's session but `security-engineer` as unsigned. Every `pipeline.evidence` event carries `evidence` (its
+row id) and, for a row written as jay, `unlock`. `pipeline.user_checked` events carry the checker's `session`.
+
 New pipeline steps on `POST /api/tasks/{key}/work/{op}` (agents: `python -m ccd.pipeline_cli <op>`):
 
 | op | body | effect |

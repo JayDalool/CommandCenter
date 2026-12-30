@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 from ccd import flow, pipeline, pipeline_cli, tasks
 from ccd.pipeline import Pipeline
 from ccd.tasks import TaskError, TaskStore
-from tests.helpers import legacy_plan, legacy_start, make_proof, seen_marks
+from tests.helpers import handoff_as, legacy_plan, legacy_start, make_proof, seen_marks, verify_as
 
 PROJECTS = [{"key": "samvision", "name": "SamVision", "prefix": "SV"}, {"key": "gyst", "name": "GYST", "prefix": "GYST"},
             {"key": "commandcenter", "name": "Command Center", "prefix": "CC"}]
@@ -1523,7 +1523,7 @@ class TechReview(Base):
         k = self.sized("small")
         self.pl.block(k, "stuck", "agent:coordinator")
         self.assertTrue(triage(k))                                               # no next step, no owner
-        self.pl.handoff(k, {"next": "Fix the fixture", "owner": "developer"}, "agent:coordinator")
+        handoff_as(self.pl, k, {"next": "Fix the fixture", "owner": "developer"}, "agent:coordinator")
         self.assertFalse(triage(k))
         self.pl.confirm(k, "failure", "jay")
         self.assertEqual(self.status(k), "READY_TO_IMPLEMENT")
@@ -1774,12 +1774,12 @@ class UserCheck(Base):
         self.in_review(k)
         self.pl.user_check(k, "fail", HEAD, "agent:user-reviewer", "overlaps", ["c1=fail"], pr=self.pr(),
                            open_prs=[self.pr()], session="ur-1")
-        self.pl.handoff(k, {"done": "fixed", "head": HEAD}, "agent:implementer")
+        handoff_as(self.pl, k, {"done": "fixed", "head": HEAD}, "agent:implementer")
         self.assertFalse(self.pl.new_head(k, self.pr()))
         # the same handoff naming a head that did not fail is honoured when that head is a recorded one
         self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="new head")
         self.pl.rework(k, "again", "agent:coordinator", open_prs=[self.pr(HEAD2)])
-        self.pl.handoff(k, {"done": "fixed", "head": HEAD2}, "agent:implementer")
+        handoff_as(self.pl, k, {"done": "fixed", "head": HEAD2}, "agent:implementer")
         self.assertTrue(self.pl.new_head(k, self.pr(HEAD2)))
 
     def test_after_two_failed_checks_a_rework_and_a_handoff_at_the_last_failed_head_stays_in_build(self):
@@ -1791,7 +1791,7 @@ class UserCheck(Base):
         t, _, _ = self.pl.user_check(k, "fail", HEAD2, "agent:user-reviewer", "still", pr=self.pr(HEAD2), session="ur-1")
         self.assertEqual(t["status"], "BLOCKED")
         self.pl.rework(k, "try again", "agent:coordinator", open_prs=[self.pr(HEAD2)])
-        self.pl.handoff(k, {"done": "fixed", "head": HEAD2}, "agent:implementer")
+        handoff_as(self.pl, k, {"done": "fixed", "head": HEAD2}, "agent:implementer")
         self.assertFalse(self.pl.new_head(k, self.pr(HEAD2)))
 
     def test_a_route_without_a_user_check_refuses_one(self):
@@ -1914,7 +1914,7 @@ class ReviewedMerge(Base):
         k = self.approved()
         self.merged_reviewed(k)
         self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="verify")
-        t, _, _ = self.pl.verify(k, "fail", "health 500", "agent:verifier")
+        t, _, _ = verify_as(self.pl, k, "fail", "health 500", "agent:verifier")
         self.assertEqual(t["status"], "BLOCKED")
         self.pl.rework(k, "fix the 500", "agent:coordinator")
         self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="fix PR open")
@@ -1926,7 +1926,7 @@ class ReviewedMerge(Base):
         k = self.approved()
         self.merged_reviewed(k)
         self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="verify")
-        t, _, _ = self.pl.verify(k, "fail", "health 500", "agent:verifier")
+        t, _, _ = verify_as(self.pl, k, "fail", "health 500", "agent:verifier")
         self.assertEqual(t["status"], "BLOCKED")
         self.pl.rework(k, "fix the 500", "agent:coordinator")
         self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="fix PR open")
@@ -1951,11 +1951,11 @@ class ReviewedMerge(Base):
         k = self.approved()
         self.merged_reviewed(k)
         self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="verify")
-        t, _, _ = self.pl.verify(k, "fail", "health 500", "agent:verifier")
+        t, _, _ = verify_as(self.pl, k, "fail", "health 500", "agent:verifier")
         self.assertEqual(t["status"], "BLOCKED")
         self.pl.rework(k, "fix the 500", "agent:coordinator")
         self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="fix PR merged")
-        t, _, _ = self.pl.verify(k, "pass", "looks fine", "agent:verifier")
+        t, _, _ = verify_as(self.pl, k, "pass", "looks fine", "agent:verifier")
         self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="rework")
         self.refused_by_guard_for(self.pl.review, k, "REQUEST_CHANGES", "JayDalool/SamVisionAI#2", HEAD2,
                                   "agent:reviewer", session="cr-5", pr=self.pr_b(), anchor=self.pr()["ref"])
@@ -1964,7 +1964,7 @@ class ReviewedMerge(Base):
         k = self.approved()
         self.merged_reviewed(k)                                    # anchor: PR A
         self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="verify")
-        self.pl.verify(k, "fail", "health 500", "agent:verifier")  # the exception applies to the fix PR
+        verify_as(self.pl, k, "fail", "health 500", "agent:verifier")  # the exception applies to the fix PR
         self.pl.rework(k, "fix the 500", "agent:coordinator")
         with mock.patch.object(self.pl, "_pin_of", return_value=self.B), \
                 mock.patch.object(self.pl, "pins", return_value={self.B.lower(): k}):
@@ -2305,7 +2305,7 @@ class Closing(Base):
     def verified(self, k):
         self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="PR merged")
         self.pl.merged(k, "JayDalool/SamVisionAI#1", "f" * 40)
-        return self.pl.verify(k, "pass", "health ok", "agent:verifier")
+        return verify_as(self.pl, k, "pass", "health ok", "agent:verifier")
 
     def through_review(self, **kw):
         k = self.approved(**kw)
@@ -2378,7 +2378,7 @@ class Children(Base):
         self.assertIn(child, self.refused(409, self.ts.update, parent, {"status": "DONE"}, "jay"))
         # A parent that is verified waits in VERIFYING for its children, then for the lead's close.
         self.ts.update(parent, {"status": "VERIFYING"}, "jay")
-        t, _, _ = self.pl.verify(parent, "pass", "ok", "agent:verifier")
+        t, _, _ = verify_as(self.pl, parent, "pass", "ok", "agent:verifier")
         self.assertEqual(t["status"], "VERIFYING")
         self.assertIn(child, self.refused(409, self.pl.close, parent, "all done", "agent:coordinator"))
         self.ts.update(child, {"status": "CANCELLED"}, "jay")
@@ -2476,10 +2476,10 @@ class Children(Base):
         # c2: the child's merged PR does not block the parent's PR; the parent waits for the child, then closes.
         self.ts.update(parent, {"status": "VERIFYING"}, "system:automation", trigger="PR merged")
         self.pl.merged(parent, pr2["ref"], "e" * 40)
-        t, _, _ = self.pl.verify(parent, "pass", "ok", "agent:verifier")
+        t, _, _ = verify_as(self.pl, parent, "pass", "ok", "agent:verifier")
         self.assertEqual(t["status"], "VERIFYING")
         self.assertIn(child, self.refused(409, self.pl.close, parent, "all done", "agent:coordinator"))
-        self.pl.verify(child, "pass", "ok", "agent:verifier")
+        verify_as(self.pl, child, "pass", "ok", "agent:verifier")
         self.pl.close(child, "first slice done", "agent:coordinator")
         t, _, _ = self.pl.close(parent, "all done", "agent:coordinator")
         self.assertEqual(t["status"], "DONE")
@@ -2608,7 +2608,7 @@ class StillNeeded(Base):
         k = kinds["step"] = mk()
         self.at_day(4, lambda: self.pl.role(k, "planner", "agent:planner", session="i"))
         k = kinds["handoff"] = mk()
-        self.at_day(4, lambda: self.pl.handoff(k, {"next": "x"}, "agent:coordinator"))
+        self.at_day(4, lambda: handoff_as(self.pl, k, {"next": "x"}, "agent:coordinator"))
         k = kinds["answer"] = mk()
         self.pl.ask(k, ["Which format?"], "agent:coordinator")
         qid = self.pl.work(k)["questions"][-1]["id"]

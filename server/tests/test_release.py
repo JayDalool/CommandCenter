@@ -12,6 +12,7 @@ from ccd import pipeline, release
 from ccd.pipeline import Pipeline
 from ccd.release import Release, ReleaseError
 from ccd.tasks import TaskError, TaskStore
+from tests.helpers import verify_as
 
 WPG = zoneinfo.ZoneInfo("America/Winnipeg")
 W = dict(release.DEFAULT_WINDOW)
@@ -168,7 +169,7 @@ class InThePipeline(unittest.TestCase):
     def test_urgent_on_a_needs_deploy_gate_carries_into_the_deploy(self):
         k = self.ts.create("samvision", "x", description="why", labels=["security"], needs_deploy=True)[0]["key"]
         self.ts.update(k, {"status": "VERIFYING"}, "jay")          # risky by policy, never sized
-        self.pl.verify(k, "pass", "ok", "agent:verifier")
+        verify_as(self.pl, k, "pass", "ok", "agent:verifier")
         self.assertEqual(self.pl.work(k)["gate"], "deploy")
         self.pl.confirm(k, "deploy", "jay", urgent=True)
         self.assertTrue(self.pl.work(k)["deploy"]["urgent"])

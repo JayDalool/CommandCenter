@@ -136,7 +136,7 @@ class SessionBar(RiskyBase):
         self.sign(k, session="dev-1")
         self.poll(k)
         self.assertEqual(self.status(k), "READY_TO_MERGE")           # nobody has taken the seat yet
-        self.pl.role(k, "implementer", "agent:coordinator", session="dev-1")
+        self.pl.role(k, "implementer", "agent:implementer", session="dev-1")
         g = self.gate(k)
         self.assertFalse(g["signed"])
         self.assertEqual(g["reason"], f"the security sign-off at {h7(HEAD)} was written under the developer's or "
@@ -146,8 +146,8 @@ class SessionBar(RiskyBase):
 
     def test_c2_a_replaced_implementer_session_and_a_planner_session_stay_barred(self):
         k = self.risky()
-        self.pl.role(k, "implementer", "agent:coordinator", session="dev-1")
-        self.pl.role(k, "implementer", "agent:coordinator", session="dev-2")     # dev-1 is no longer on the roles row
+        self.pl.role(k, "implementer", "agent:implementer", session="dev-1")
+        self.pl.role(k, "implementer", "agent:implementer", session="dev-2")     # dev-1 is no longer on the roles row
         self.sign(k, session="dev-1")
         self.assertFalse(self.gate(k)["signed"])
         self.pl.role(k, "planner", "agent:planner", session="inv-9")
@@ -157,29 +157,56 @@ class SessionBar(RiskyBase):
         self.sign(k, session="sec-2")
         self.assertTrue(self.gate(k)["signed"])
 
+    def test_cc234_c2_a_pass_reads_unsigned_once_its_session_later_took_reviewer_or_coordinator(self):
+        # CC-234 c2: the gate read barred only the implementer and planner seats, so a pass under a session that later
+        # took the reviewer or the lead's seat still counted.
+        for seat in ("reviewer", "coordinator", "verifier", "tech-reviewer", "user-reviewer", "design-reviewer"):
+            with self.subTest(seat=seat):
+                self.setUp()
+                k = self.risky()
+                self.sign(k, session="late-1")
+                self.poll(k)
+                self.assertEqual(self.status(k), "READY_TO_MERGE")         # nobody had taken another seat yet
+                self.pl.role(k, seat, f"agent:{seat}", session="late-1")
+                g = self.gate(k)
+                self.assertFalse(g["signed"])
+                self.assertIn("does not count", g["reason"])
+                self.sign(k, session="sec-2")
+                self.assertTrue(self.gate(k)["signed"])
+
+    def test_cc234_a_security_sign_off_after_approve_leaves_the_review_verdict_head_and_cycles_alone(self):
+        k = self.risky()
+        before = self.pl.work(k)["review"]
+        self.assertEqual((before["verdict"], before["head"]), ("APPROVE", HEAD))
+        self.sign(k, session="sec-2")
+        self.sign(k, session="sec-3", result="fail")
+        after = self.pl.work(k)["review"]
+        for field in ("verdict", "head", "cycles"):
+            self.assertEqual(after[field], before[field], field)
+
     def test_c2_the_role_event_carries_the_cleaned_session(self):
         k = self.risky()
-        self.pl.role(k, "implementer", "agent:coordinator", session="dev-1")
+        self.pl.role(k, "implementer", "agent:implementer", session="dev-1")
         self.assertEqual(self.kinds(k, "pipeline.role")[-1]["data"], {"role": "implementer", "session": "dev-1"})
 
     def test_c2_the_bar_covers_a_cc_193_sign_off_on_a_standard_protected_path_ticket(self):
         k = self.reviewed(HIT)
         self.sign(k, session="dev-1")
-        self.pl.role(k, "implementer", "agent:coordinator", session="dev-1")
+        self.pl.role(k, "implementer", "agent:implementer", session="dev-1")
         self.assertFalse(self.gate(k)["signed"])
 
     def test_c2_a_fail_from_a_barred_session_still_holds(self):
         k = self.risky()
         self.sign(k, session="sec-2")
         self.sign(k, session="dev-1", result="fail")        # written before dev-1 took the implementer seat
-        self.pl.role(k, "implementer", "agent:coordinator", session="dev-1")
+        self.pl.role(k, "implementer", "agent:implementer", session="dev-1")
         g = self.gate(k)
         self.assertFalse(g["signed"])
         self.assertIn("is a fail", g["reason"])
 
     def test_c2_the_write_time_refusal_stays(self):
         k = self.risky()
-        self.pl.role(k, "implementer", "agent:coordinator", session="dev-1")
+        self.pl.role(k, "implementer", "agent:implementer", session="dev-1")
         self.pl.role(k, "security-engineer", SEC, session="dev-1")
         with self.assertRaises(TaskError) as e:
             self.pl.evidence(k, "note", "security-signoff", "pass", SEC, session="dev-1", head=HEAD, result="pass")
@@ -205,7 +232,7 @@ class MergePresses(RiskyBase):
         self.sign(k, session="dev-1")
         self.poll(k)
         self.assertEqual(self.status(k), "READY_TO_MERGE")
-        self.pl.role(k, "implementer", "agent:coordinator", session="dev-1")
+        self.pl.role(k, "implementer", "agent:implementer", session="dev-1")
         return k
 
     def check_refused(self, k, want):

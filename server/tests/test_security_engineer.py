@@ -137,11 +137,12 @@ class SignOff(Base):
         self.pl.evidence(k, "screenshot", "a.png", None, "agent:planner", session="ignored")
         row = self.pl.work(k)["evidence"][-1]
         self.assertEqual((row["actor"], row["kind"]), ("agent:planner", "screenshot"))
-        # the verifier case: a session is ignored and the event data keeps its two keys
+        # the verifier case: a session is ignored and the event data keeps its two keys, plus (CC-234) its row id
         self.pl.evidence(k, "test", "suite", None, "agent:verifier", session="ver-1")
         ev = self.ts.db.execute("SELECT data FROM ticket_events WHERE ticket_id=? AND kind='pipeline.evidence' "
                                 "ORDER BY id DESC LIMIT 1", (self.ts._id_of(k),)).fetchone()[0]
-        self.assertEqual(set(json.loads(ev)), {"kind", "stage"})
+        self.assertEqual(set(json.loads(ev)), {"kind", "stage", "evidence"})
+        self.assertEqual(json.loads(ev)["evidence"], self.pl.work(k)["evidence"][-1]["id"])
         self.pl.ask(k, ["Which?"], "agent:coordinator")
         self.assertEqual(self.pl.work(k)["securitySignoffs"], [])
 

@@ -16,7 +16,7 @@ from ccd.daemon import ActionError
 from ccd.pipeline import Pipeline, needs_acceptance, visible_stage  # noqa: F401
 from ccd.tasks import TaskError
 
-from .helpers import legacy_start
+from .helpers import handoff_as, legacy_start, verify_as
 from .test_api import JSON
 from .test_budget_week import settings, use
 from .test_notify import FakeSlack
@@ -226,7 +226,7 @@ class LiveDeploy(Base):
 
     def test_live_deploy_always_waits_for_jay_then_is_verified_then_closes(self):
         k = self.verifying()
-        self.pl.verify(k, "pass", "UI checked on staging", "agent:verifier")
+        verify_as(self.pl, k, "pass", "UI checked on staging", "agent:verifier")
         self.assertEqual(self.ts.get(k)["status"], "DONE")           # no deploy asked: closes as before
 
         k = self.verifying()
@@ -237,7 +237,7 @@ class LiveDeploy(Base):
         with self.assertRaises(TaskError) as e:                       # never silently live
             self.pl.deployed(k, "live", "pass", "smoke ok", "agent:coordinator")
         self.assertEqual(e.exception.status, 409)
-        self.pl.verify(k, "pass", "verified before deploy", "agent:verifier")
+        verify_as(self.pl, k, "pass", "verified before deploy", "agent:verifier")
         self.assertEqual(self.ts.get(k)["status"], "VERIFYING")      # the deploy is still owed
         self.pl.confirm(k, "deploy", "jay")
         w = self.pl.work(k)
@@ -268,7 +268,7 @@ class ReviewFixes(Base):
 
     def test_needs_deploy_approval_does_not_close_before_the_deploy_happened(self):
         k = self.verifying(needs_deploy=True)
-        self.pl.verify(k, "pass", "verified", "agent:verifier")
+        verify_as(self.pl, k, "pass", "verified", "agent:verifier")
         self.assertEqual(self.pl.work(k)["gate"], "deploy")
         self.pl.confirm(k, "deploy", "jay")
         w = self.pl.work(k)
@@ -280,7 +280,7 @@ class ReviewFixes(Base):
         k = self.verifying()
         self.pl.deploy_request(k, "live", "v1", "ok", "agent:coordinator")
         self.pl.confirm(k, "deploy", "jay")
-        self.pl.verify(k, "pass", "verified v1", "agent:verifier")
+        verify_as(self.pl, k, "pass", "verified v1", "agent:verifier")
         self.pl.rework(k, "found a bug", "jay")
         w = self.pl.work(k)
         self.assertEqual((w["deploy"], w["verification"], w["gate"]), (None, None, None))
@@ -289,7 +289,7 @@ class ReviewFixes(Base):
         with self.assertRaises(TaskError):                       # the old approval does not cover the new change
             self.pl.deployed(k, "live", "pass", "x", "agent:coordinator")
         k2 = self.verifying(labels=["ui"])
-        self.pl.verify(k2, "pass", "looks right", "agent:verifier")
+        verify_as(self.pl, k2, "pass", "looks right", "agent:verifier")
         self.assertEqual(self.pl.work(k2)["gate"], "ui")
         self.pl.rework(k2, "needs fixes", "jay")                  # "Needs fixes" closes the UI gate
         self.assertIsNone(self.pl.work(k2)["gate"])
@@ -332,7 +332,7 @@ class ReviewFixes(Base):
 
     def test_lists_and_work_agree_on_the_visible_stage_after_verification(self):
         k = self.verifying(labels=["ui"])
-        self.pl.verify(k, "pass", "ok", "agent:verifier")
+        verify_as(self.pl, k, "pass", "ok", "agent:verifier")
         t = self.ts.get(k)
         m = self.pl.compact([t["id"]])[t["id"]]
         self.assertEqual(visible_stage(t, m), self.pl.work(k)["visibleStage"])
@@ -1156,6 +1156,12 @@ class ControlRoomApi(PipelineApi):
         self.tickets.create("samvision", "Concurrent task", number=57, status="IN_PROGRESS")
         self.tickets.create("samvision", "Unhealthy preview", number=58, status="VERIFYING")
         self.tickets.create("samvision", "Slack-approved release", number=59, status="VERIFYING")
+        # CC-234: a handoff or verify is written under its seat's own session, recorded by the role step, and the role
+        # step is itself held by a full budget hold: the seats record theirs before the hold, as they do in a session.
+        for key, role, session in (("SV-056", "verifier", "ver-1"), ("SV-057", "coordinator", "lead-1")):
+            r = self.post(f"/api/tasks/{key}/work/role", {"role": role, "session": session},
+                          dict(JSON, **{"x-ccd-actor": f"agent:{role}"}))
+            self.assertEqual(r.status_code, 200, r.text)
         self.enable_full_budget_hold()
         dev = dict(JSON, **self.dev())
         agent = dict(JSON, **{"x-ccd-actor": "agent:coordinator"})
@@ -1214,11 +1220,12 @@ class ControlRoomApi(PipelineApi):
             self.assertEqual(response.json()["errors"], [])
         check_steps((
             ("deployed", {"env": "live", "result": "pass", "evidence": "Health check passed"}, "agent:coordinator"),
-            ("verify", {"result": "pass", "evidence": "Results rendered"}, "agent:verifier"),
+            ("verify", {"result": "pass", "evidence": "Results rendered", "session": "ver-1"}, "agent:verifier"),
             ("close", {"note": "Verified the results after deploy"}, "agent:coordinator"),
         ))
         check_steps((
-            ("handoff", {"done": "Investigated", "next": "Review the evidence"}, "agent:coordinator"),
+            ("handoff", {"done": "Investigated", "next": "Review the evidence", "session": "lead-1"},
+             "agent:coordinator"),
             ("ask", {"questions": ["Which output format?"]}, "agent:coordinator"),
             ("reply", {"text": "The preview also supports CSV."}, "agent:coordinator"),
             ("evidence", {"kind": "test", "ref": "unit suite"}, "agent:implementer"),

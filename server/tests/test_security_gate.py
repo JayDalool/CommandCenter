@@ -11,7 +11,7 @@ from ccd.pipeline import Pipeline
 from ccd.store import Store
 from ccd.tasks import TaskStore
 
-from .helpers import cfg
+from .helpers import cfg, handoff_as
 from .test_flow import HEAD, HEAD2, PROJECTS, Base
 
 SEC = "agent:security-engineer"
@@ -422,7 +422,7 @@ class GateHead(GateBase):
         k = self.reviewed()
         self.sign(k, HEAD)
         self.poll(k)
-        self.pl.handoff(k, {"done": "pushed", "head": HEAD}, "agent:implementer")
+        handoff_as(self.pl, k, {"done": "pushed", "head": HEAD}, "agent:implementer")
         self.go(k, HEAD2)
         self.assertEqual(len(self.kinds(k, "pipeline.review_carried")), 1)
         g = self.gate(k)
@@ -437,18 +437,18 @@ class GateHead(GateBase):
     def test_a_handoff_head_shows_at_once_and_a_later_poll_wins_over_it(self):
         k = self.reviewed()
         self.poll(k, HEAD2)
-        self.pl.handoff(k, {"done": "pushed", "head": HEAD3}, "agent:implementer")
+        handoff_as(self.pl, k, {"done": "pushed", "head": HEAD3}, "agent:implementer")
         self.assertEqual(self.gate(k)["head"], HEAD3)
         self.poll(k, HEAD4)
         self.assertEqual(self.gate(k)["head"], HEAD4)
 
     def test_a_handoff_without_a_head_changes_nothing_and_one_before_the_review_is_ignored(self):
         k = self.reviewed()
-        self.pl.handoff(k, {"done": "no head here"}, "agent:implementer")
+        handoff_as(self.pl, k, {"done": "no head here"}, "agent:implementer")
         self.assertEqual(self.gate(k)["head"], HEAD)
         k2 = self.approved(project="commandcenter")
         self.in_review(k2)
-        self.pl.handoff(k2, {"done": "pushed", "head": HEAD2}, "agent:implementer")
+        handoff_as(self.pl, k2, {"done": "pushed", "head": HEAD2}, "agent:implementer")
         self.files, self.complete = SAFE, True
         self.passed(k2, HEAD)
         self.files, self.complete = HIT, True
@@ -457,7 +457,7 @@ class GateHead(GateBase):
 
     def test_a_handoff_head_the_poll_has_not_read_holds_as_unread(self):
         k = self.reviewed()
-        self.pl.handoff(k, {"done": "pushed", "head": HEAD2}, "agent:implementer")
+        handoff_as(self.pl, k, {"done": "pushed", "head": HEAD2}, "agent:implementer")
         g = self.gate(k)
         self.assertEqual((g["head"], g["required"], g["signed"], g["reason"]), (HEAD2, True, False, unread_text(HEAD2)))
 
@@ -465,7 +465,7 @@ class GateHead(GateBase):
         k = self.reviewed()
         self.poll(k, HEAD2)
         self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", session="cr-3", pr=self.pr(HEAD))
-        self.pl.handoff(k, {"done": "fixed", "head": HEAD3}, "agent:implementer")
+        handoff_as(self.pl, k, {"done": "fixed", "head": HEAD3}, "agent:implementer")
         self.review_at(k, HEAD3, session="cr-4")
         self.assertEqual(self.gate(k)["head"], HEAD3)
 
@@ -519,7 +519,7 @@ class GateHeadMerge(Merge):
     def test_c2a_a_pass_at_a_newer_head_does_not_release_the_row_unsigned_at_its_approved_head(self):
         k = self.ready_unsigned()
         self.sign(k, head=HEAD2)
-        self.pl.handoff(k, {"done": "pushed", "head": HEAD2}, "agent:implementer")
+        handoff_as(self.pl, k, {"done": "pushed", "head": HEAD2}, "agent:implementer")
         w = self.pl.work(k)
         self.assertEqual((w["securityGate"]["head"], w["securityGate"]["signed"]), (HEAD2, True))
         self.assertEqual(self.d._merge_hold(self.ts.get(k), w), owed_text(HEAD))
@@ -536,7 +536,7 @@ class GateHeadMerge(Merge):
     def test_c2b_a_pass_at_the_approved_head_holds_nothing_while_a_newer_head_is_unsigned(self):
         k = self.ready_unsigned()
         self.sign(k, head=HEAD)
-        self.pl.handoff(k, {"done": "pushed", "head": HEAD2}, "agent:implementer")
+        handoff_as(self.pl, k, {"done": "pushed", "head": HEAD2}, "agent:implementer")
         w = self.pl.work(k)
         self.assertEqual((w["securityGate"]["head"], w["securityGate"]["signed"]), (HEAD2, False))
         self.assertIsNone(self.d._merge_hold(self.ts.get(k), w))
@@ -545,7 +545,7 @@ class GateHeadMerge(Merge):
         k = self.ready_unsigned()
         self.sign(k, head=HEAD, result="fail")
         self.sign(k, head=HEAD2, result="pass")
-        self.pl.handoff(k, {"done": "pushed", "head": HEAD2}, "agent:implementer")
+        handoff_as(self.pl, k, {"done": "pushed", "head": HEAD2}, "agent:implementer")
         w = self.pl.work(k)
         self.assertEqual(self.d._merge_hold(self.ts.get(k), w),
                          f"the security sign-off at {h7(HEAD)} is a fail: the developer fixes it and the security "

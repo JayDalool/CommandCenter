@@ -19,7 +19,8 @@ live means the weekly window. A live deploy always waits for Jay's approval; not
 
     python -m ccd.pipeline_cli work SV-082
     python -m ccd.pipeline_cli deploy-request SV-082 --role verifier --env live --what "…" --verification "…"  # waits for Jay
-    python -m ccd.pipeline_cli verify SV-082 --role verifier --result pass --evidence "main@<sha>, preview: export works"
+    python -m ccd.pipeline_cli role SV-082 --role verifier --session <your session>   # CC-234: first; verify needs the same --session
+    python -m ccd.pipeline_cli verify SV-082 --role verifier --result pass --evidence "main@<sha>, preview: export works" --session <your session>
     python -m ccd.pipeline_cli evidence SV-082 --role verifier --kind screenshot --ref verify-offers.png
 
 One verifier run may check several merged tickets; record one `verify` per ticket, each with its own commit.

@@ -13,7 +13,7 @@ from ccd.config import task_projects, DEFAULTS
 from ccd.store import Store
 from ccd.tasks import TaskStore
 
-from .helpers import cfg, legacy_plan, legacy_start, new_db
+from .helpers import cfg, handoff_as, legacy_plan, legacy_start, new_db
 from .test_merge_policy import GREEN, HEAD, REF, f, run, view
 from .test_notify import ReplyBase, need
 
@@ -119,7 +119,7 @@ class Base(unittest.IsolatedAsyncioTestCase):
         with legacy_start():
             pl.start(k, f"{k}-tests", f"/srv/server/worktrees/x/{k}", "agent:coordinator")
         if pin in ("handoff", "lead-handoff"):    # CC-216: handoff --pr pins, after the handoff's own CC-194 checks
-            pl.handoff(k, {"done": "PR open", "pr": ref, "head": head},
+            handoff_as(pl, k, {"done": "PR open", "pr": ref, "head": head},
                        "agent:implementer" if pin == "handoff" else "agent:coordinator",
                        pr_seen={"state": "OPEN", "headRefOid": head, "headRefName": f"{k}-tests",
                                 "title": "t", "isCrossRepository": False})

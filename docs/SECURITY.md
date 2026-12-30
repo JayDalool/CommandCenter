@@ -214,6 +214,14 @@ from any actor but `jay` and `agent:coordinator`. It stops an agent that names i
 header (recorded as jay) or claims `agent:coordinator`. Only required actor tokens (Phase 2) close that. A refusal changes no
 ticket data, but the global request audit still records the refused request.
 
+CC-234 (CC-225, PR A) refuses more, still on the self-asserted header. On the agent-seat steps (`handoff`, `role`,
+`verify`, `plan`, `evidence`, `finding`, `review`, `plan-review`, `user-check`) a request with no `X-CCD-Actor` is not
+Jay: it is refused 403 unless it carries Developer Unlock, and nothing is recorded as him (no ticket row, no usage row).
+`handoff`, `role` and `verify` are accepted only under the writer's own seat session (the one its `role` step recorded),
+a lead's session never becomes another seat, and a code review or security pass bars every other seat's session,
+past seats included. Every other route keeps today's default (a missing header is jay) until Phase 2 actor tokens. An
+agent that claims another seat's actor name, and then that seat's session, is still not stopped: that needs the tokens.
+
 **Read-only by design.** The import preview reads files and cached GitHub data
 on its own read-only SQLite connection; there is no apply endpoint. herdr's
 allowlist gained only `workspace.focus` and `tab.focus`.
