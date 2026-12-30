@@ -68,7 +68,7 @@ query($owner: String!, $name: String!, $ref: String!) {
     pullRequests(states: OPEN, first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) {
       pageInfo { hasNextPage }
       nodes {
-        number title url isDraft reviewDecision mergeable mergeStateStatus baseRefName headRefName headRefOid updatedAt
+        number title url isDraft reviewDecision mergeable mergeStateStatus baseRefName headRefName headRefOid updatedAt isCrossRepository
         labels(first: 20) { nodes { name } }
         commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
         files(first: 100) { totalCount nodes { path changeType } }
@@ -142,6 +142,8 @@ def reshape(data):
                     "mergeStateStatus": n.get("mergeStateStatus"),
                     "headRefName": n["headRefName"], "baseRefName": n.get("baseRefName"),
                     "headRefOid": n["headRefOid"], "updatedAt": n["updatedAt"], "labels": _labels_of(n),
+                    # CC-220: .get so older payloads reshape; None means origin unknown (treated as a fork).
+                    "isCrossRepository": n.get("isCrossRepository"),
                     "statusCheckRollup": _rollup_list(state), **_files_of(n)})
     return {
         "issues": issues,

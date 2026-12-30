@@ -4032,8 +4032,11 @@ class Daemon(LeadChat, HqDaemon):
         and sync_pr is called exactly as before. Closed is only ever seen as absent, so every guard must hold: a fresh
         poll, a complete open list (a cut-short list could hide a still-open PR), the named PR in neither the open nor
         the merged list, this PR newer (numbers only grow, so a late node of an older PR never qualifies) and on the
-        branch the ticket already had. A pinned ticket never gets here (the pin loop skips it)."""
-        if not fresh or data.get("prsTruncated") is not False or not branch0 or pr.get("headRefName") != branch0:
+        branch the ticket already had. A pinned ticket never gets here (the pin loop skips it).
+        CC-220: and a same-repo PR. GitHub gives a fork PR's headRefName without its owner, so the branch check alone
+        would let an outside fork take over the ticket's review. Fail closed: isCrossRepository must be False."""
+        if (not fresh or data.get("prsTruncated") is not False or not branch0 or pr.get("headRefName") != branch0
+                or pr.get("isCrossRepository") is not False):
             return None
         a = self.pipeline.named_pr(k)
         pa, pb = pipeline_mod.Pipeline._pr_number(a), pipeline_mod.Pipeline._pr_number(ref)
