@@ -39,7 +39,7 @@ from .tasks import CLOSED, PR_REF_RE, TaskError, _printable
 
 
 # CC-208: a sign-off note may say it reviewed secret handling in plain words. Exact, case-sensitive phrases; to change
-# the list, edit this one tuple. security.py's redact() is untouched: each phrase is swapped for the word "reviewed"
+# the list, get Jay's approval first: the four phrases are his decision (CC-208, PR #265). security.py's redact() is untouched: each phrase is swapped for the word "reviewed"
 # before redact() runs, so every secret-shaped value is still refused, including one after a phrase.
 APPROVED_SIGNOFF_PHRASES = (
     "token handling was reviewed",

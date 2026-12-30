@@ -328,8 +328,8 @@ class ApprovedProse(Base):
         self.assertEqual(msg, "the note has text the secret filter would hide: reword it")
         self.assertEqual(self.rows(), before)
 
-    def test_n_long_and_short_notes_are_decided_in_time(self):
-        import time
+    def test_n_long_and_short_notes_get_the_right_decision(self):
+        # The time bound lives in test_o; this one checks only accept or refuse for long and short notes.
         v = "ab12" * 3
         cases = [
             ("ok", "token handling was reviewed; " * 66 + "ok"),            # about 2000 characters, all phrases
