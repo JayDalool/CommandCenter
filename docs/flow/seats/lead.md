@@ -39,14 +39,14 @@ At the end: the closing note.
     python -m ccd.pipeline_cli role SV-082 --role coordinator --session <your session>   # CC-234: first, once per ticket
     python -m ccd.pipeline_cli start SV-082 --role coordinator --branch SV-082-csv --worktree /srv/…/SV-082 --session <your session>
     python -m ccd.pipeline_cli handoff SV-082 --role coordinator --done "…" --next "…" --session <your session>
-
-Your `--session` on `start` is recorded as the coordinator's, never the developer's: the developer records its own seat
-with `role --role implementer --session <its session>`, and ccd refuses your session for any seat but yours.
     python -m ccd.pipeline_cli ask SV-082 --role coordinator --question "Export which columns?" \
         --option "Same as the table" --option "All fields" --recommend 1 --why "matches what they see"
     python -m ccd.pipeline_cli block SV-082 --role coordinator --reason "…" --what "…" --action "…" --next-owner developer
     python -m ccd.pipeline_cli stale SV-071 --role coordinator --reason "superseded by SV-082"   # Jay decides
     python -m ccd.pipeline_cli close SV-082 --role coordinator --note "What changed, why, how it was checked"  # (flow PR)
+
+Your `--session` on `start` is recorded as the coordinator's, never the developer's: the developer records its own seat
+with `role --role implementer --session <its session>`, and ccd refuses your session for any seat but yours.
 
 ## Each session: triage blocked tickets first
 

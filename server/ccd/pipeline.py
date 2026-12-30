@@ -939,6 +939,11 @@ class Pipeline:
             raise TaskError(400, f"{op} needs your own seat session (--session); {fix}")
         if session in (t["key"], t["key"].lower()):
             raise TaskError(409, f"the ticket key is no seat session; {fix}")
+        # CC-234 review: role refuses a coordinator's session only at write time, so a session that recorded implementer
+        # first and coordinator later still matched its old implementer event. Read at every write, whatever the order.
+        if seat != "coordinator" and session in {s for r, s in self._seat_sessions(tid) if r == "coordinator"}:
+            raise TaskError(409, f"{session} held the coordinator seat on {t['key']}; a lead's session never writes "
+                                 f"as {seat}: {fix}")
         last = next((s for r, s in reversed(self._role_events(tid)) if r == seat), None)
         if last != session:
             raise TaskError(409, f"{session} is not the session your {seat} role step recorded; {fix}")

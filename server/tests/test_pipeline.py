@@ -1070,6 +1070,19 @@ class SeatIdentity(Base):
         self.refused(409, self.pl.role, key, "reviewer", "agent:reviewer", session="lead-N")
         self.pl.role(key, "coordinator", "agent:coordinator", session="lead-M")        # its own seat again is fine
 
+    def test_c1_a_session_that_took_implementer_then_coordinator_cannot_hand_off_or_verify_as_implementer(self):
+        # Code review of 07d428b: role refuses a coordinator's session at write time, so this order slipped past it.
+        key = self.started()
+        self.pl.role(key, "implementer", "agent:implementer", session="dual-1")
+        self.pl.role(key, "verifier", "agent:verifier", session="dual-1")
+        self.pl.role(key, "coordinator", "agent:coordinator", session="dual-1")
+        self.refused(409, self.pl.handoff, key, {"done": "x"}, "agent:implementer", session="dual-1")
+        self.assertIsNone(self.pl.work(key)["handoff"])
+        self.ts.update(key, {"status": "VERIFYING"}, "system:automation", trigger="PR #1 merged")
+        self.refused(409, self.pl.verify, key, "pass", "ok", "agent:verifier", session="dual-1")
+        self.assertIsNone(self.pl.work(key)["verification"])
+        self.pl.handoff(key, {"done": "x"}, "agent:coordinator", session="dual-1")     # its own seat still writes
+
     def test_c1_handoff_and_verify_without_a_session_are_refused_400(self):
         key = self.started()
         self.pl.role(key, "implementer", "agent:implementer", session="dev-1")
