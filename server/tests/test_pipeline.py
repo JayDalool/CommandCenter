@@ -44,41 +44,93 @@ def _class_chars(body):
 
 def _is_hex(pattern):
     """True when a pattern has a hex digit class: whatever its spelling (a-f or A-F, order, re.I) the class covers
-    exactly 0-9 and a-f once case is folded. A pattern that ends in a lookahead is a prefix test, not a SHA shape."""
+    exactly 0-9 and a-f once case is folded. A lookahead is not special: `[0-9a-f]{40}(?=$)` is still a SHA shape
+    (CC-239)."""
     import re
-    if not isinstance(pattern, str) or re.search(r"\(\?=[^)]*\)$", pattern):
+    if not isinstance(pattern, str):
         return False
     return any({c.lower() for c in _class_chars(m)} == _HEX for m in re.findall(r"\[(?!\^)((?:\\.|[^\]\\])+)\]", pattern))
 
 
-def _compile_pattern(node):
-    """The pattern string of `re.compile("...")`, else None."""
+def _re_names(tree):
+    """(names bound to the re module, {local name: function} for `from re import fn [as x]`) in one module."""
     import ast
-    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "compile"
-            and isinstance(node.func.value, ast.Name) and node.func.value.id == "re" and node.args
-            and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
-        return node.args[0].value
+    mods, funcs = set(), {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            mods |= {a.asname or "re" for a in node.names if a.name == "re"}
+        elif isinstance(node, ast.ImportFrom) and node.module == "re" and not node.level:
+            funcs.update({a.asname or a.name: a.name for a in node.names})
+    return mods, funcs
+
+
+def _re_call(node, re_mods, re_funcs):
+    """The name of the re function a call reaches (`re.match`, `rx.match`, `match` from `from re import match`), else None."""
+    import ast
+    f = getattr(node, "func", None)
+    if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id in re_mods:
+        return f.attr
+    if isinstance(f, ast.Name) and f.id in re_funcs:
+        return re_funcs[f.id]
     return None
+
+
+def _pattern_arg(call):
+    """The pattern argument of a re call: the first positional argument, else the pattern= keyword."""
+    if call.args:
+        return call.args[0]
+    return next((k.value for k in call.keywords if k.arg == "pattern"), None)
+
+
+def _compile_pattern(node, re_mods, re_funcs):
+    """The pattern string of `re.compile("...")` (any alias of re, or `from re import compile`), else None."""
+    import ast
+    if isinstance(node, ast.Call) and _re_call(node, re_mods, re_funcs) == "compile":
+        a = _pattern_arg(node)
+        if isinstance(a, ast.Constant) and isinstance(a.value, str):
+            return a.value
+    return None
+
+
+def _assignments(tree):
+    """(target, value) for every `T = v` and every annotated `T: ann = v` (an annotation without a value binds nothing)."""
+    import ast
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                yield t, node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            yield node.target, node.value
 
 
 def scan_sha_matches(sources):
     """CC-232: every `.match` or `.search` on a hex regex in ccd, as (path, line, defining path, regex name).
-    sources: {dotted module: (path, source)}. Names are resolved per module: a hex regex is an assignment of
-    re.compile(<hex class>); `from . import mod`, `from .mod import NAME as X` and `X = NAME` / `X = mod.NAME` aliases
-    are followed to a fixpoint. An attribute whose module cannot be resolved counts when that name is hex in any module."""
+    sources: {dotted module: (path, source)}. Names are resolved per module: a hex regex is an assignment (plain or
+    annotated) of re.compile(<hex class>); `from . import mod`, `from .mod import NAME as X` and `X = NAME` / `X = mod.NAME`
+    aliases are followed to a fixpoint, and `__init__.py` reads relative imports from its own package. re may be
+    imported under another name (`import re as rx`, `from re import match`), and the pattern may be passed as pattern=.
+    An attribute whose module cannot be resolved (self.X, obj.X) counts when that name is hex in any module, and is
+    reported with defining path '?', so no exclusion for a same-named regex elsewhere can hide it. A hex literal is
+    reported under its own pattern text.
+
+    Accepted limits (CC-239, a lint cannot follow data across calls): a regex passed as a parameter
+    (`def f(p): p.match(h)` called as `f(SHA_RE, h)`), `getattr(R, "match")`, `functools.partial(R.match)`, a regex held
+    in a container, and a pattern that is not a string literal (tasks.py builds one by concatenation) are not seen. The
+    NewlineShaIsNotASha tests below cover the real SHA entry points."""
     import ast
     trees = {m: ast.parse(src) for m, (_, src) in sources.items()}
+    rnames = {m: _re_names(t) for m, t in trees.items()}
     defs = {}                                    # (module, name) -> True for every hex regex
     for m, tree in trees.items():
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Assign) and _is_hex(_compile_pattern(node.value)):
-                for t in node.targets:
-                    if isinstance(t, ast.Name):
-                        defs[(m, t.id)] = True
+        for t, v in _assignments(tree):
+            if isinstance(t, ast.Name) and _is_hex(_compile_pattern(v, *rnames[m])):
+                defs[(m, t.id)] = True
     hex_names_anywhere = {n for (_, n) in defs}
     hits = []
     for m, tree in trees.items():
-        package = m.rsplit(".", 1)[0] if "." in m else ""
+        re_mods, re_funcs = rnames[m]
+        # an __init__.py is its own package: `from .leaf import X` there is ccd.sub.leaf, not ccd.leaf
+        package = m if sources[m][0].endswith("__init__.py") else (m.rsplit(".", 1)[0] if "." in m else "")
         mods, names = {}, {}                     # local module aliases; local name -> (module, hex name)
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -99,21 +151,6 @@ def scan_sha_matches(sources):
         for (dm, dn) in defs:
             if dm == m:
                 names[dn] = (dm, dn)
-        changed = True
-        while changed:
-            changed = False
-            for node in ast.walk(tree):
-                if not (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)):
-                    continue
-                tgt, v, got = node.targets[0].id, node.value, None
-                if isinstance(v, ast.Name) and v.id in names:
-                    got = names[v.id]
-                elif isinstance(v, ast.Attribute) and isinstance(v.value, ast.Name) and (mods.get(v.value.id), v.attr) in defs:
-                    got = (mods[v.value.id], v.attr)
-                if got and names.get(tgt) != got and (m, tgt) not in defs:
-                    names[tgt] = got
-                    changed = True
-
         def resolve(e):
             """(defining module, name) when expression e is a hex regex, '?' marks an unresolved module, else None."""
             if isinstance(e, ast.Name):
@@ -121,33 +158,47 @@ def scan_sha_matches(sources):
             if isinstance(e, ast.Attribute) and isinstance(e.value, ast.Name) and e.value.id in mods:
                 return (mods[e.value.id], e.attr) if (mods[e.value.id], e.attr) in defs else None
             if isinstance(e, ast.Attribute) and e.attr in hex_names_anywhere:
-                return next(k for k in sorted(defs) if k[1] == e.attr)
+                return ("?", e.attr)
             return None
 
+        changed = True
+        while changed:
+            changed = False
+            for t, v in _assignments(tree):
+                got = resolve(v)
+                if isinstance(t, ast.Name) and got and names.get(t.id) != got and (m, t.id) not in defs:
+                    names[t.id] = got
+                    changed = True
+
         for node in ast.walk(tree):
-            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("match", "search")):
+            if not isinstance(node, ast.Call):
                 continue
-            target, hit = node.func.value, None
-            if isinstance(target, ast.Name) and target.id == "re" and node.args:
-                a0 = node.args[0]
-                hit = resolve(a0) or ((m, "<literal>") if isinstance(a0, ast.Constant) and _is_hex(a0.value) else None)
-            elif _is_hex(_compile_pattern(target)):
-                hit = (m, "<literal>")
-            else:
-                hit = resolve(target)
+            fn, hit = _re_call(node, re_mods, re_funcs), None
+            if fn in ("match", "search"):
+                a0 = _pattern_arg(node)
+                hit = resolve(a0) or ((m, a0.value) if isinstance(a0, ast.Constant) and _is_hex(a0.value) else None)
+            elif fn is None and isinstance(node.func, ast.Attribute) and node.func.attr in ("match", "search"):
+                lit = _compile_pattern(node.func.value, re_mods, re_funcs)
+                hit = (m, lit) if _is_hex(lit) else resolve(node.func.value)
             if hit:
-                hits.append((sources[m][0], node.lineno, sources[hit[0]][0] if hit[0] in sources else sources[m][0], hit[1]))
+                # '?' is kept as the defining path: an unresolved attribute never inherits a same-named regex's row
+                hits.append((sources[m][0], node.lineno, "?" if hit[0] == "?" else sources[hit[0]][0], hit[1]))
     return sorted(hits)
 
 
-# CC-232: hex IDs that are not commit SHAs, so c1 does not cover them. (defining path, regex name, why). The follow-up
-# ticket moves these 12 calls to fullmatch (one more reaches chat.ID_RE through leadchat's alias) and deletes the table.
+# CC-232, CC-239: hex IDs that are not commit SHAs, so c1 does not cover them. (caller path, defining path, regex name,
+# why). Keyed by caller too, so a new file that reads an excluded regex is stray, and leadchat.py:523 (chat_mod.ID_RE)
+# fails the scan if its row goes. The follow-up ticket moves these 13 calls plus notify.py:707 to fullmatch and deletes
+# the table.
 HEX_ID_EXCLUSIONS = (
-    ("attachments.py", "ID_RE", "attachment id (32 hex), not a commit"),
-    ("chat.py", "ID_RE", "chat file id (32 hex), not a commit"),
-    ("hq.py", "ID_RE", "message id (m_ + 12 hex), not a commit"),
-    ("onboarding.py", "DRAFT_RE", "draft id (d- + 12 hex), not a commit"),
-    ("leadreset.py", "SESSION_RE", "session UUID, not a commit"),
+    ("attachments.py", "attachments.py", "ID_RE", "attachment id (32 hex), not a commit"),
+    ("chat.py", "chat.py", "ID_RE", "chat file id (32 hex), not a commit"),
+    ("leadchat.py", "chat.py", "ID_RE", "chat file id (32 hex) read through chat_mod, not a commit"),
+    ("hq.py", "hq.py", "ID_RE", "message id (m_ + 12 hex), not a commit"),
+    ("onboarding.py", "onboarding.py", "DRAFT_RE", "draft id (d- + 12 hex), not a commit"),
+    ("leadreset.py", "leadreset.py", "SESSION_RE", "session UUID, not a commit"),
+    ("notify.py", "notify.py", "auto-merge failed at [0-9a-f]{7}(?=:|$)",
+     "log-line prefix parse of 7 hex, not a SHA check"),
 )
 
 
@@ -173,20 +224,44 @@ class ShaCheckGuard(unittest.TestCase):
     def test_cc232_no_hex_regex_in_ccd_is_read_with_match_or_search(self):
         # $ matches before a final newline, so SHA_RE.match accepted "<40 hex>\n" (CC-223, CC-232). Every SHA check in
         # ccd uses fullmatch; the hits left are the named hex IDs below.
-        excluded = {(p, n) for p, n, _ in HEX_ID_EXCLUSIONS}
-        found = scan_sha_matches(_ccd_sources())
-        stray = [f"{p}:{line} {name} (defined in {dp})" for p, line, dp, name in found if (dp, name) not in excluded]
-        self.assertEqual(stray, [])
+        self.assertEqual(self.stray(scan_sha_matches(_ccd_sources())), [])
 
-    def test_cc232_the_exclusion_table_is_the_five_hex_id_regexes_and_none_is_stale(self):
-        self.assertEqual({(p, n) for p, n, _ in HEX_ID_EXCLUSIONS},
-                         {("attachments.py", "ID_RE"), ("chat.py", "ID_RE"), ("hq.py", "ID_RE"),
-                          ("onboarding.py", "DRAFT_RE"), ("leadreset.py", "SESSION_RE")})
-        self.assertEqual(len(HEX_ID_EXCLUSIONS), 5)
-        called = {(dp, name) for _, _, dp, name in scan_sha_matches(_ccd_sources())}
-        for p, n, why in HEX_ID_EXCLUSIONS:
+    @staticmethod
+    def stray(found):
+        """The hits no table row covers; a row covers (caller, defining path, name) exactly (CC-239)."""
+        excluded = {(c, d, n) for c, d, n, _ in HEX_ID_EXCLUSIONS}
+        return [f"{p}:{line} {name} (defined in {dp})" for p, line, dp, name in found if (p, dp, name) not in excluded]
+
+    def test_cc232_the_exclusion_table_is_the_seven_caller_keyed_rows_and_none_is_stale(self):
+        self.assertEqual([r[:3] for r in HEX_ID_EXCLUSIONS],
+                         [("attachments.py", "attachments.py", "ID_RE"), ("chat.py", "chat.py", "ID_RE"),
+                          ("leadchat.py", "chat.py", "ID_RE"), ("hq.py", "hq.py", "ID_RE"),
+                          ("onboarding.py", "onboarding.py", "DRAFT_RE"), ("leadreset.py", "leadreset.py", "SESSION_RE"),
+                          ("notify.py", "notify.py", "auto-merge failed at [0-9a-f]{7}(?=:|$)")])
+        self.assertEqual(len(HEX_ID_EXCLUSIONS), 7)
+        found = scan_sha_matches(_ccd_sources())
+        called = {(p, dp, name) for p, _, dp, name in found}
+        for c, d, n, why in HEX_ID_EXCLUSIONS:
             self.assertTrue(why)
-            self.assertIn((p, n), called, f"{p} {n} is no longer a hex regex that is read with .match: drop it")
+            self.assertIn((c, d, n), called, f"{c} {d} {n} is no longer a hex regex that is read with .match: drop it")
+        # c1: dropping the leadchat row (or the notify row) must fail the ccd scan, naming the call
+        for gone in ("leadchat.py", "notify.py"):
+            rest = [r for r in HEX_ID_EXCLUSIONS if r[0] != gone]
+            excluded = {(c, d, n) for c, d, n, _ in rest}
+            left = [h for h in found if (h[0], h[2], h[3]) not in excluded]
+            self.assertTrue(left and all(h[0] == gone for h in left), (gone, left))
+        self.assertIn(("leadchat.py", 523, "chat.py", "ID_RE"), found)
+
+    def test_cc239_an_unresolved_attribute_call_is_filed_under_no_module_so_no_row_hides_it(self):
+        world = {"ccd.chat": ("chat.py", 'import re\nID_RE = re.compile(r"^[0-9a-f]{32}$")\n'),
+                 "ccd.other": ("other.py", "class C:\n    def f(self, h):\n        return self.ID_RE.match(h)\n")}
+        found = scan_sha_matches(world)
+        self.assertEqual(found, [("other.py", 3, "?", "ID_RE")])
+        self.assertEqual(len(self.stray(found)), 1)
+        # a caller that reads chat.ID_RE through the module is resolved to chat.py, and is covered only when it has a row
+        world["ccd.leadchat"] = ("leadchat.py", "from . import chat as chat_mod\nchat_mod.ID_RE.match(h)\n")
+        self.assertIn(("leadchat.py", 2, "chat.py", "ID_RE"), scan_sha_matches(world))
+        self.assertEqual(len(self.stray(scan_sha_matches(world))), 1)
 
     def test_cc232_the_guard_flags_every_way_to_read_a_hex_regex_with_match_or_search(self):
         for code in ("import re\nfrom . import pipeline\nre.match(pipeline.SHA_RE, h)\n",
@@ -199,15 +274,32 @@ class ShaCheckGuard(unittest.TestCase):
                      "import re\nre.search('^[A-Fa-f0-9]{7,40}$', h)\n",
                      "import re\nre.compile('^[0-9a-f]{40}$').match(h)\n",
                      "import re\nHASH_RE = re.compile(r'^[0-9a-f]{64}$')\nHASH_RE.match(h)\n",
-                     "pipeline.SHA_RE.match(x)\n"):
+                     "pipeline.SHA_RE.match(x)\n",
+                     # CC-239: shapes the first guard missed
+                     "import re\nclass C:\n    def f(self, h):\n        return self.SHA_RE.match(h)\n",
+                     "import re\nX: re.Pattern = re.compile(r'^[0-9a-f]{40}$')\nX.match(h)\n",
+                     "import re as rx\nrx.match(r'^[0-9a-f]{40}$', h)\n",
+                     "from re import match\nmatch(r'^[0-9a-f]{40}$', h)\n",
+                     "from re import compile as C\nC(r'^[0-9a-f]{40}$').match(h)\n",
+                     "import re\nre.match(pattern=r'^[0-9a-f]{40}$', string=h)\n",
+                     "import re\nre.compile(pattern=r'^[0-9a-f]{40}$').match(h)\n",
+                     "import re\nre.match(r'^[0-9a-f]{40}(?=$)', h)\n",
+                     "import re\nre.match(r'auto-merge failed at [0-9a-f]{7}(?=:|$)', line)\n",
+                     "class C:\n    def f(self, h):\n        R = self.SHA_RE\n        return R.match(h)\n",
+                     "from . import pipeline as p\np.SHA_RE.match(h)\n"):
             with self.subTest(code=code):
                 self.assertEqual(len(_snip(code)), 1, code)
+        # an __init__.py reads `from .leaf import X` in its own package
+        pkg = {"ccd.pkg": ("pkg/__init__.py", "from .leaf import LEAF_RE\nLEAF_RE.match(h)\n"),
+               "ccd.pkg.leaf": ("pkg/leaf.py", "import re\nLEAF_RE = re.compile(r'^[0-9a-f]{40}$')\n")}
+        self.assertEqual(scan_sha_matches(pkg), [("pkg/__init__.py", 2, "pkg/leaf.py", "LEAF_RE")])
 
     def test_cc232_the_guard_leaves_fullmatch_and_non_hex_patterns_alone(self):
         for code in ("from .pipeline import SHA_RE\nSHA_RE.fullmatch(h)\n",
                      "import re\nDATE_RE = re.compile(r'^\\d{4}-\\d\\d$')\nDATE_RE.match(h)\n",
                      "import re\nre.match(r'^[A-Za-z0-9_-]{1,64}$', h)\n",
-                     "import re\nre.match(r'auto-merge failed at [0-9a-f]{7}(?=:|$)', line)\n",
+                     "from re import fullmatch\nfullmatch(SHA_RE, h)\n",
+                     "import re as rx\nrx.fullmatch(pattern=r'^[0-9a-f]{40}$', string=h)\n",
                      "import re\nre.fullmatch(r'^[0-9a-f]{40}$', h)\n"):
             with self.subTest(code=code):
                 self.assertEqual(_snip(code), [], code)
