@@ -1,0 +1,278 @@
+#!/usr/bin/python3 -I
+"""cc-branch-send-guard: a Claude Code PreToolUse hook for Bash that can only REFUSE (CC-206).
+
+Why it exists: an agent may send its own CC ticket branch to GitHub, and nothing else. This guard is a second,
+independent check beside the current recovery guard. It never prints an allow decision, so it cannot loosen
+anything: exit 0 with no output means "no objection" and the other guards and the permission rules still decide;
+exit 2 plus one stderr line refuses. Any error, timeout or odd answer refuses (fail closed).
+
+Jay's owner answers (Dec 27): Q1 the .github folder of the sent branch must equal origin main's; Q2 every
+command naming both git and the send verb that is not the one exact form is refused; Q3 refuse-only; Q4 installed
+in CommandCenter checkouts and worktrees only, never user level.
+
+Install (Jay only, see docs/runbooks/branch-send-guard.md): copy this file where agents cannot edit it and add
+the hook entry '/usr/bin/python3 -I <copy> || exit 2'. Stdlib only; it imports nothing from ccd, and it takes no
+host, port, token path or repo slug from the environment or argv.
+"""
+import json
+import os
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+PROJECT = "commandcenter"           # pinned to registry.PROJECTS by a test
+PREFIX = "CC"
+SLUG = "JayDalool/CommandCenter"
+ORIGIN_URLS = (f"https://github.com/{SLUG}", f"https://github.com/{SLUG}.git",
+               f"git@github.com:{SLUG}.git", f"ssh://git@github.com/{SLUG}.git")
+BOARD_PORT = 7777
+BOARD_TOKEN = ".config/command-center/ccd.token"   # under the account's home, taken from the passwd entry
+GIT = "/usr/bin/git"
+TOTAL_BUDGET = 15.0     # the hook timeout is 30 s; the guard stops by itself well before it
+GIT_CALL_MAX = 5.0
+BOARD_TIMEOUT = 3.0
+BOARD_MAX_BYTES = 1 << 20
+STDIN_MAX = 64 * 1024
+EXACT = re.compile(r"git push origin (CC-[1-9][0-9]{0,5}-[a-z0-9][a-z0-9-]{0,60})", re.ASCII)
+
+
+class Refuse(Exception):
+    """One line saying why; main() prints it and exits 2."""
+
+
+def _words(cmd):
+    return bool(re.search(r"\bgit\b|GIT_", cmd, re.I | re.ASCII)) and bool(re.search(r"\bpush\b", cmd, re.I | re.ASCII))
+
+
+def _looks_like_send(cmd):
+    # Q2. The quote and backslash stripped copy catches g\it, "git" and pu""sh; shell variables and the like are
+    # a documented residual risk (docs/SECURITY.md), the permission rules cover them.
+    return _words(cmd) or _words(re.sub(r"['\"\\]", "", cmd))
+
+
+# ---- git config rules (c4) --------------------------------------------------------------------------------------
+
+LOCAL_OK = re.compile(
+    r"core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode)"
+    r"|remote\.origin\.(url|fetch|gh-resolved)|branch\..+\.(remote|merge)|extensions\.worktreeconfig"
+    r"|user\.(name|email)|push\.(default|autosetupremote)")    # the push.* values are checked below
+
+
+def _split(key):
+    parts = key.split(".")
+    return parts[0], (".".join(parts[1:-1]) if len(parts) > 2 else ""), parts[-1]
+
+
+def _config_entries(raw):
+    # `config --list --show-scope -z` prints "scope NUL key NL value NUL" for every entry.
+    parts = raw.split("\0")
+    if parts and parts[-1] == "":
+        parts.pop()
+    if len(parts) % 2:
+        raise Refuse("unreadable git config listing")
+    out = []
+    for scope, item in zip(parts[0::2], parts[1::2]):
+        key, _, value = item.partition("\n")
+        out.append((scope, key, value))
+    return out
+
+
+def check_config(entries):
+    urls = []
+    for scope, key, value in entries:
+        section, sub, var = _split(key)
+        if scope == "command":
+            # The guard's own -c core.fsmonitor= is the only command-scope entry that is fine; anything else
+            # (GIT_CONFIG_COUNT, GIT_CONFIG_PARAMETERS, a -c from the caller) would be redirecting config.
+            if key == "core.fsmonitor" and value == "":
+                continue
+            raise Refuse(f"command-scope git config {key}")
+        if scope in ("local", "worktree") and not LOCAL_OK.fullmatch(key):
+            raise Refuse(f"unexpected {scope} git config {key}")
+        if section == "url":
+            raise Refuse(f"git config {key} rewrites urls")
+        if section == "remote":
+            if not sub and var == "pushdefault":
+                raise Refuse("git config remote.pushdefault")
+            if sub == "origin" and var in ("pushurl", "push", "mirror", "receivepack", "uploadpack", "proxy", "vcs"):
+                raise Refuse(f"git config {key}")
+            if sub == "origin" and var == "url":
+                urls.append(value)
+        if section == "branch" and var == "pushremote":
+            raise Refuse(f"git config {key}")
+        if section == "push" and not ((var == "default" and value in ("simple", "current")) or var == "autosetupremote"):
+            raise Refuse(f"git config {key}")
+        if section == "core" and var in ("hookspath", "sshcommand", "gitproxy", "fsmonitor", "worktree"):
+            raise Refuse(f"git config {key}")
+        if section == "http" and re.search(r"proxy|extraheader", var):
+            raise Refuse(f"git config {key}")
+        if section in ("include", "includeif") and scope in ("local", "worktree"):
+            raise Refuse(f"{scope} git config {key}")
+    if len(urls) != 1 or urls[0] not in ORIGIN_URLS:
+        raise Refuse("origin is not the Command Center GitHub repo")
+
+
+# ---- the board (c1, c5) -----------------------------------------------------------------------------------------
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+def make_board(port=BOARD_PORT, token_path=None, timeout=BOARD_TIMEOUT):
+    """GET /api/tasks/KEY/work, read only, the way pipeline_cli does it (pipeline_cli.py:95-106)."""
+    def board(key):
+        path = token_path or os.path.join(pwd.getpwuid(os.getuid()).pw_dir, BOARD_TOKEN)
+        with open(path) as f:
+            token = f.read().strip()
+        if not token:
+            raise Refuse("no board token")
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/api/tasks/{key}/work", method="GET",
+                                     headers={"Host": f"127.0.0.1:{port}", "X-CCD-Token": token})
+        try:
+            with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as r:
+                if r.status != 200:
+                    raise Refuse(f"board answered {r.status}")
+                body = r.read(BOARD_MAX_BYTES + 1)
+        except urllib.error.HTTPError as e:
+            e.close()
+            raise Refuse(f"board answered {e.code}")
+        if len(body) > BOARD_MAX_BYTES:
+            raise Refuse("board answer too large")
+        data = json.loads(body)
+        if not isinstance(data, dict):
+            raise Refuse("board answer is not an object")
+        return data
+    return board
+
+
+# ---- git --------------------------------------------------------------------------------------------------------
+
+def make_run_git(home, nosystem=False):
+    env = {"PATH": "/usr/bin:/bin", "HOME": home, "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0"}
+    if nosystem:    # tests only: keep the host's /etc/gitconfig out of the throwaway repos
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+
+    def run_git(args, cwd, timeout):
+        p = subprocess.run([GIT, "-c", "core.fsmonitor="] + list(args), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=timeout)
+        return p.returncode, p.stdout.decode("utf-8", "replace")
+    return run_git
+
+
+# ---- the decision -----------------------------------------------------------------------------------------------
+
+def decide(hook, env, board, run_git, clock=time.monotonic):
+    """Return None for no objection; raise Refuse(reason) otherwise. Never returns an allow."""
+    if not isinstance(hook, dict) or not isinstance(hook.get("tool_name"), str):
+        raise Refuse("hook input is not a tool call")
+    if hook["tool_name"] != "Bash":
+        return None
+    tool_input = hook.get("tool_input")
+    cmd = tool_input.get("command") if isinstance(tool_input, dict) else None
+    if not isinstance(cmd, str):
+        raise Refuse("hook input has no command")
+    m = EXACT.fullmatch(cmd)
+    if not m:
+        if _looks_like_send(cmd):
+            raise Refuse("only git push origin CC-<n>-<slug> is allowed")
+        return None
+    branch = m.group(1)
+    key = "-".join(branch.split("-")[:2])
+    start = clock()
+
+    def git(args, cwd, ok=(0,)):
+        left = TOTAL_BUDGET - (clock() - start)
+        if left <= 0:
+            raise Refuse("time budget used up")
+        try:
+            rc, out = run_git(args, cwd, min(GIT_CALL_MAX, left))
+        except Exception as e:    # timeout, missing git, anything: refuse
+            raise Refuse(f"git {args[0]} did not finish ({type(e).__name__})")
+        if rc not in ok:
+            raise Refuse(f"git {args[0]} failed")
+        return rc, out
+
+    if any(k.startswith("GIT_") for k in env):
+        raise Refuse("GIT_* variables are set")
+    found = shutil.which("git", path=env.get("PATH", ""))
+    if not found or os.path.realpath(found) != os.path.realpath(GIT):
+        raise Refuse("git on PATH is not /usr/bin/git")
+    cwd = hook.get("cwd")
+    if not isinstance(cwd, str) or not os.path.isabs(cwd) or not os.path.isdir(cwd):
+        raise Refuse("cwd is not an existing absolute path")
+
+    _, out = git(["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"], cwd)
+    lines = out.split("\n")
+    if len(lines) != 3 or lines[2] != "":
+        raise Refuse("not a git work tree")
+    toplevel, common = lines[0], lines[1]
+    if not os.path.isabs(toplevel) or not os.path.isabs(common):
+        raise Refuse("not a git work tree")
+    _, out = git(["symbolic-ref", "-q", "HEAD"], cwd)
+    if out != f"refs/heads/{branch}\n":
+        raise Refuse("HEAD is not on the branch being sent")
+    git(["rev-parse", "--verify", "-q", "HEAD"], cwd)
+    if git(["show-ref", "--verify", "-q", f"refs/tags/{branch}"], cwd, ok=(0, 1))[0] == 0:
+        raise Refuse("a tag has the branch's name")
+    _, out = git(["config", "--list", "--show-scope", "--includes", "-z"], cwd)
+    check_config(_config_entries(out))
+    hooks = os.path.join(common, "hooks")
+    if os.path.isdir(hooks) and any(not n.endswith(".sample") for n in os.listdir(hooks)):
+        raise Refuse("the repo has git hooks")
+
+    # Q1 (Jay): GitHub runs the workflow files of the sent commit, so the sent .github tree must equal main's.
+    # Only after every config check, so ls-remote never runs through a redirecting config. Never fetches.
+    _, out = git(["ls-remote", "origin", "refs/heads/main"], cwd)
+    ref = re.fullmatch(r"([0-9a-f]{40})\trefs/heads/main\n", out)
+    if not ref:
+        raise Refuse("could not read origin main")
+    main_sha = ref.group(1)
+    if git(["cat-file", "-e", f"{main_sha}^{{commit}}"], cwd, ok=(0, 1))[0] != 0:
+        raise Refuse("fetch main first: its commit is not local")
+    _, tip_tree = git(["rev-parse", "--verify", "-q", "HEAD:.github"], cwd)
+    _, main_tree = git(["rev-parse", "--verify", "-q", f"{main_sha}:.github"], cwd)
+    if tip_tree != main_tree:
+        raise Refuse(".github differs from origin main")
+
+    try:
+        data = board(key)
+    except Refuse:
+        raise
+    except Exception as e:    # closed port, timeout, bad JSON, no token file: the board is the authority, so refuse
+        raise Refuse(f"board unavailable ({type(e).__name__})")
+    if not isinstance(data, dict):
+        raise Refuse("board answer is not an object")
+    for field, want in (("key", key), ("project", PROJECT), ("status", "IN_PROGRESS"), ("branch", branch)):
+        if data.get(field) != want:
+            raise Refuse(f"board {field} is not {want}")
+    wt = data.get("worktree")
+    if not isinstance(wt, str) or not wt or os.path.realpath(wt) != os.path.realpath(toplevel):
+        raise Refuse("this is not the ticket's recorded worktree")
+    return None
+
+
+def main():
+    try:
+        raw = sys.stdin.buffer.read(STDIN_MAX + 1)
+        if len(raw) > STDIN_MAX:
+            raise Refuse("hook input too large")
+        hook = json.loads(raw)
+        home = pwd.getpwuid(os.getuid()).pw_dir
+        decide(hook, dict(os.environ), make_board(), make_run_git(home))
+    except Refuse as e:
+        sys.stderr.write(f"cc-branch-send-guard: refused: {e}\n")
+        return 2
+    except BaseException as e:    # fail closed: a bug, a timeout or a bad answer never lets a send through
+        sys.stderr.write(f"cc-branch-send-guard: refused: guard error {type(e).__name__}\n")
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

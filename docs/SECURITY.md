@@ -1083,3 +1083,16 @@ that user that is set on forging**):
   writes at once (it is read inside each ticket's transaction). Nothing already
   recorded is rolled back; correct a wrong record by hand through the usual ticket steps. A record that is not valid
   stays off until Jay has looked at it (docs/runbooks/auto-deploy-policy.md).
+
+## CC branch send guard (CC-206; Jay installs it)
+
+`scripts/cc-branch-send-guard` is a PreToolUse hook that only refuses (never an allow decision; any error exits 2).
+It reads the board with one GET and writes nothing. Checks and install steps: docs/runbooks/branch-send-guard.md.
+Residual risks, not closable in a PreToolUse hook:
+
+- A second session sharing the worktree or the `.git` folder can change config, hooks, origin or HEAD between the
+  guard's checks and git's run. One worktree per ticket narrows it.
+- The command text is matched, not parsed: shell variables, functions and aliases that build a send, `gh api` and
+  `curl` are covered by the permission rules and the other guard, not by this one.
+- Codex sessions do not run Claude hooks and are not covered.
+- The guard is only as strong as who can edit its copy and the hook config; both are Jay's.
