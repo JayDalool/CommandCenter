@@ -209,20 +209,28 @@ class ApprovedProse(Base):
         # Why: if the end rule were \s, a phrase plus ". " style break across a newline, tab or CR LF would be swapped
         # for "reviewed" and the next text ("Next.") would carry past the filter. "Next." is not a secret; the note is
         # refused only because the phrase no longer counts, which is what the literal space guarantees.
+        # CC-237: the board filter no longer refuses that prose (a keyword and a plain word is not a value), so the
+        # input is accepted; the refused twin carries a digit value, which the board still refuses.
         for p in self.PHRASES:
             for end in (".", ";"):
                 for sep in ("\n", "\t", "\r\n"):
                     with self.subTest(p=p, end=end, sep=repr(sep)):
-                        self.no(f"{p}{end}{sep}Next.")
+                        self.ok(f"{p}{end}{sep}Next.")
+                        self.no(f"{p}{end}{sep}Next. token " + "ab12" * 3)
 
     def test_c3_a_phrase_with_its_own_whitespace_changed_is_refused(self):
+        # CC-237: pure prose now passes the board filter; the name keeps its point (a changed phrase is no phrase), and
+        # the refused twin ends in a digit value.
+        v = "ab12" * 3
         for p in self.PHRASES:
             for ws in ("  ", "\t", "\n"):
                 with self.subTest(p=p, ws=repr(ws)):
-                    self.no(p.replace(" ", ws))
-                    self.no("pass: " + p.replace(" ", ws) + ".")
+                    self.ok(p.replace(" ", ws))
+                    self.ok("pass: " + p.replace(" ", ws) + ".")
+                    self.no(p.replace(" ", ws) + " token " + v)
             with self.subTest(p=p, case="upper"):
-                self.no(p.upper())
+                self.ok(p.upper())
+                self.no(p.upper() + " TOKEN " + v)
 
     def test_d_mains_refusals_are_unchanged(self):
         for note in ("token: " + "ab12" * 3, "secret = " + "ab12" * 3, "password " + "ab12" * 3,
@@ -240,20 +248,26 @@ class ApprovedProse(Base):
             self.no(f"{p} ghp_" + "a1" * 12)
 
     def test_f_forms_that_are_not_whole_phrases_are_refused(self):
+        # CC-237: these are pure prose and the board filter now accepts them; each has a refused twin with a digit value.
         for note in ("token handling was reviewed, ok", "token handling was reviewed: ok",
                      "token handling was reviewed ok", "Token handling was reviewed",
                      "token handling was reviewed's",
                      "token handling was reviewed.ok", 'token handling was reviewed"',
                      "Authorization header checked", "token handling unchanged", "token budget is fine"):
-            self.no(note)
+            with self.subTest(note=note):
+                self.ok(note)
+                self.no(note + " token " + "ab12" * 3)
 
     def test_f2_a_phrase_glued_to_text_before_it_is_not_a_phrase(self):
         # Why: the start anchor (?<!\S) keeps "sk-token handling was reviewed" from being read as the phrase; without
         # it the swap would turn the note into "sk-reviewed" and the filter would let it through.
+        # CC-237: "sk-reviewed" is no credential value (too short for a key), so these are accepted as prose now; the
+        # refused twin ends in a digit value.
         for p in self.PHRASES:
             with self.subTest(p=p):
-                self.no("sk-" + p)
-                self.no("-" + p)
+                self.ok("sk-" + p)
+                self.ok("-" + p)
+                self.no("sk-" + p + " token " + "ab12" * 3)
 
     def test_g_the_session_keeps_mains_check(self):
         self.no_session("token handling was reviewed")
@@ -280,19 +294,28 @@ class ApprovedProse(Base):
     def test_i2_a_keyword_directly_before_a_phrase_is_refused(self):
         # Why: the phrase is swapped for the word "reviewed", which is itself a long word. If the swap were a deletion,
         # "token <phrase>" would shrink to "token " and pass. Each keyword, each separator, each phrase.
+        # CC-237: after a space or newline the keyword plus the word "reviewed" is prose and the board accepts it; after
+        # a colon it is still an assignment shape and stays refused. A digit value after the keyword is refused too.
         for kw in self.KEYWORDS:
             for sep in self.SEPS:
                 for p in self.PHRASES:
                     with self.subTest(kw=kw, sep=repr(sep), p=p):
-                        self.no(f"{kw}{sep}{p}")
-                        self.no(f"pass: {kw}{sep}{p}.")
+                        if ":" in sep:
+                            self.no(f"{kw}{sep}{p}")
+                            self.no(f"pass: {kw}{sep}{p}.")
+                        else:
+                            self.ok(f"{kw}{sep}{p}")
+                            self.ok(f"pass: {kw}{sep}{p}.")
+                            self.no(f"{kw}{sep}ab12ab12 {p}")
 
     def test_j_prose_not_on_the_list_is_refused(self):
+        # CC-237: pure prose, accepted by the board filter now; each has a refused twin with a digit value.
         for note in ("token handling was checked", "secret handling was checked", "password handling was approved",
                      "token handling was reviewed twice", "token handling was reviewed by me",
                      "token handling was not reviewed", "the token handling was reviewed in full"):
             with self.subTest(note=note):
-                self.no(note)
+                self.ok(note)
+                self.no(note + " password " + "ab12" * 3)
 
     def test_k_only_the_note_gets_the_exemption(self):
         before = self.rows()
@@ -305,9 +328,75 @@ class ApprovedProse(Base):
         for p in self.PHRASES:
             msg = self.refused(400, self.pl.deploy_plan, self.k, p, "agent:coordinator")
             self.assertIn("the deploy plan has text Slack's secret filter would hide", msg)
-            msg = self.refused(400, self.pl.plan_review, self.k, "APPROVE", "agent:tech-reviewer", p, session="tr-1")
+            # CC-237: the plan-review note now uses the board filter, which accepts the phrase as prose. The ticket here
+            # is started, so the call stops at the state check (409) and writes nothing; a digit value still gets the
+            # filter's 400 first.
+            self.refused(409, self.pl.plan_review, self.k, "APPROVE", "agent:tech-reviewer", p, session="tr-1")
+            msg = self.refused(400, self.pl.plan_review, self.k, "APPROVE", "agent:tech-reviewer",
+                               p + " token " + "ab12" * 3, session="tr-1")
             self.assertIn("the note has text the secret filter would hide", msg)
         self.assertEqual(self.rows(), before)
+
+    def test_k3_a_researching_ticket_records_a_plan_review_whose_note_is_a_phrase(self):
+        # CC-237: the board accepts ordinary prose about tokens in the plan-review text fields; the session stays strict.
+        for p in self.PHRASES:
+            k = self.planned()
+            self.pl.plan_review(k, "APPROVE", "agent:tech-reviewer", p, blast="token budget is fine",
+                                tests=["token handling was checked", "Authorization header checked"], session="tr-1")
+            stored = self.pl.work(k)["planReview"]
+            self.assertEqual((stored["note"], stored["blast"]), (p, "token budget is fine"))
+        k = self.planned()
+        for field in ("note", "blast", "test"):
+            kw = {"note": "ok", "blast": "ok", "tests": ["ok"]}
+            if field == "test":
+                kw["tests"] = ["token " + "ab12" * 3]
+            else:
+                kw[field] = "token " + "ab12" * 3
+            msg = self.refused(400, self.pl.plan_review, k, "APPROVE", "agent:tech-reviewer", kw.pop("note"),
+                               session="tr-1", **kw)
+            self.assertIn("has text the secret filter would hide", msg)
+        msg = self.refused(400, self.pl.plan_review, k, "APPROVE", "agent:tech-reviewer", "ok",
+                           session="token " + "ab12" * 3)
+        self.assertIn("the session has text", msg)
+
+    def test_k4_key_headers_and_value_shapes_stay_refused_at_both_board_sites(self):
+        # CC-237: the board accepts a keyword and a plain word, but every auth scheme header (with and without a colon)
+        # and a keyword followed by a value-shaped word is refused at the sign-off note and at every plan-review field.
+        v = "ab12" * 3
+        notes = []
+        for scheme in ("Bearer", "Digest", "Negotiate"):
+            notes += [f"Authorization {scheme} {v}", f"Authorization: {scheme} {v}", f"authorization {scheme.lower()} headers"]
+        notes += ["Authorization Basic QUJDREVGR0hJSktM", "Authorization: Basic QUJDREVGR0hJSktM"]
+        for kw in ("token", "secret", "password", "api_key"):
+            notes += [f"{kw} {v}", f"{kw}\t{v}", f"{kw}\n{v}", f"{kw} abCdefgh", f"{kw}: plainword", f"{kw}=plainword"]
+        for note in notes:
+            with self.subTest(note=note):
+                self.no(note)
+                k = self.planned()
+                before = self.pl.work(k)["planReview"]
+                fields = [{"note": note}, {"note": "ok", "blast": note}]
+                if "\n" not in note and "\t" not in note:      # a tests line and tierReason are single lines
+                    fields += [{"note": "ok", "tests": [note]}, {"note": "ok", "tier_reason": note}]
+                for kw in fields:
+                    n = kw.pop("note")
+                    msg = self.refused(400, self.pl.plan_review, k, "APPROVE", "agent:tech-reviewer", n,
+                                       session="tr-1", **kw)
+                    self.assertIn("has text the secret filter would hide", msg)
+                self.assertEqual(self.pl.work(k)["planReview"], before)
+
+    def test_k5_a_keyword_space_value_shape_split_is_pinned(self):
+        # CC-237 residual, pinned so the code and the plan's wording match: after a keyword and whitespace a word with
+        # no digit and no lowercase-then-capital pair passes; a digit, an inner capital, a ticket key or a date does not.
+        from ccd.security import board_hides, redact
+        for ws in (" ", "\t", "\n"):
+            for word in ("budget", "BUDGET", "Budget", "some_thing", "some-thing", "some.thing", "thing!", "(thing)"):
+                with self.subTest(ws=repr(ws), word=word):
+                    self.assertFalse(board_hides("token" + ws + word))
+            for word in ("ab12cdef", "abCdefgh", "CC-237", "2026-12-30"):
+                with self.subTest(ws=repr(ws), word=word):
+                    self.assertTrue(board_hides("token" + ws + word))
+        # redact() is unchanged for outbound text: the plain word is still hidden there.
+        self.assertEqual(redact("token budget is fine")[1], 1)
 
     def test_k2_one_note_joining_all_four_phrases_is_stored(self):
         for join in (". ", "; "):
@@ -333,10 +422,14 @@ class ApprovedProse(Base):
         v = "ab12" * 3
         cases = [
             ("ok", "token handling was reviewed; " * 66 + "ok"),            # about 2000 characters, all phrases
-            ("no", ("token handling was reviewed " * 70)[:1990] + " " + v),  # 2000 characters, ends refused
+            # CC-237, Jay's decision: no keyword sits right before the digit value, so the board accepts it; the twins
+            # with "token " right before the value (the next case and the one after case 5) stay refused.
+            ("ok", ("token handling was reviewed " * 70)[:1990] + " " + v),  # about 2000 characters
             ("no", "token " * 330 + v),                                      # keyword run, no phrase
             ("ok", "token handling was reviewed; ok"),
-            ("no", ("token handling was reviewed " * 3)[:79] + "x"),         # 80 characters
+            # CC-237: pure prose cut mid-word, accepted by the board filter now; the twin below ends in a digit value.
+            ("ok", ("token handling was reviewed " * 3)[:79] + "x"),         # 80 characters
+            ("no", ("token handling was reviewed " * 3)[:79] + " token " + v),
             ("no", "token handling was reviewed. ghp_" + "a1" * 12),         # near 80 characters
         ]
         for want, note in cases:
@@ -347,12 +440,13 @@ class ApprovedProse(Base):
     def filter_ms(text, sub=True):
         """The filter step alone (the phrase swap, then redact), best of three, so the DB write adds no noise."""
         from ccd import pipeline
-        from ccd.security import redact
+        from ccd.security import board_hides, redact
         best = None
         for _ in range(3):
             t = time.perf_counter()
             probe = pipeline._APPROVED_PROSE_RE.sub("reviewed", text) if sub else text
             redact(probe)
+            board_hides(probe)   # CC-237: the board check runs under the same bound
             took = (time.perf_counter() - t) * 1000
             best = took if best is None else min(best, took)
         return best

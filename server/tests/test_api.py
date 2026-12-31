@@ -909,9 +909,18 @@ class Tokens(unittest.TestCase):
             start = time.monotonic()
             security.redact(text)
             self.assertLess(time.monotonic() - start, 0.5, text[:30])
+            # CC-237: the board check (plan reviews, sign-off notes) must stay linear on the same inputs.
+            start = time.monotonic()
+            security.board_hides(text)
+            self.assertLess(time.monotonic() - start, 0.5, text[:30])
+        for text in ("token" + " " * 32000 + "x", "token " * 6000 + "x", "token" + " : " * 16000 + "x",
+                     "token " + "a" * 32000, "Authorization" + " Digest " * 8000 + "x"):
+            start = time.monotonic()
+            security.board_hides(text)
+            self.assertLess(time.monotonic() - start, 0.5, text[:30])
         # CTO: no pattern may put an optional separator between two whitespace quantifiers (the quadratic shape).
         nested = re.compile(r"\\s[*+]\[[^\]]*\][?*]\\s[*+]")
-        for pat in security._SECRET_PATTERNS:
+        for pat in security._SECRET_PATTERNS + security._BOARD_PATTERNS:
             self.assertIsNone(nested.search(pat.pattern), pat.pattern)
 
     def test_cc213_authorization_basic_with_a_value_is_redacted_with_and_without_a_colon(self):
