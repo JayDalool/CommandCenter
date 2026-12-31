@@ -1,4 +1,4 @@
-import { checkDompurifyFloor, dompurifyVersions, monacoDompurify, versionBelow } from "../vite-monaco-dompurify";
+import { bundleJs, checkDompurifyFloor, dompurifyFloorCheck, dompurifyVersions, monacoDompurify, versionBelow } from "../vite-monaco-dompurify";
 
 type ResolveId = (this: unknown, source: string, importer: string | undefined, options: object) => Promise<unknown>;
 
@@ -64,6 +64,45 @@ describe("DOMPurify floor check", () => {
       { name: "assets/editor.worker-x.js", code: assign("3.4.15") },
     ]);
     expect(errors).toEqual(["assets/editor.worker-x.js: DOMPurify 3.4.15 is below the 3.5.2 floor"]);
+  });
+
+  // CC-229 review: Vite emits ?worker builds as assets, not chunks. Drives the real plugin hook with a bundle shaped
+  // like Vite's, so a check that reads only chunks fails here.
+  describe("build plugin over a Vite-shaped bundle", () => {
+    type Handler = (this: { error: (m: string) => never }, options: object, bundle: object) => void;
+    const hook = dompurifyFloorCheck().generateBundle as { order: string; handler: Handler };
+    function build(bundle: object): string | null {
+      try {
+        hook.handler.call({ error: (m: string) => { throw new Error(m); } }, {}, bundle);
+        return null;
+      } catch (e) {
+        return (e as Error).message;
+      }
+    }
+    const main = { type: "chunk", code: assign("3.5.2") };
+
+    it("fails the build when a worker asset carries DOMPurify below 3.5.2", () => {
+      const err = build({ "assets/index-x.js": main, "assets/editor.worker-x.js": { type: "asset", source: assign("3.4.15") } });
+      expect(err).toContain("assets/editor.worker-x.js: DOMPurify 3.4.15 is below the 3.5.2 floor");
+    });
+
+    it("reads a worker asset given as bytes", () => {
+      const source = new TextEncoder().encode(banner("3.4.17"));
+      const err = build({ "assets/index-x.js": main, "assets/ts.worker-x.js": { type: "asset", source } });
+      expect(err).toContain("assets/ts.worker-x.js: DOMPurify 3.4.17 is below the 3.5.2 floor");
+    });
+
+    it("passes current workers and ignores non-JS assets", () => {
+      expect(build({ "assets/index-x.js": main, "assets/json.worker-x.js": { type: "asset", source: assign("3.5.2") },
+        "assets/notes.txt": { type: "asset", source: assign("3.4.15") } })).toBeNull();
+      expect(bundleJs({ "assets/a.css": { type: "asset", source: "x" }, "assets/w.mjs": { type: "asset", source: "y" } }))
+        .toEqual([{ name: "assets/w.mjs", code: "y" }]);
+    });
+
+    it("runs after Vite's own generateBundle, which emits the worker assets", () => {
+      expect(dompurifyFloorCheck().enforce).toBe("post");
+      expect(hook.order).toBe("post");
+    });
   });
 
   it("compares versions numerically", () => {

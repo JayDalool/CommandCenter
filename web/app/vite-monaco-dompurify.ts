@@ -74,17 +74,40 @@ export function checkDompurifyFloor(files: { name: string; code: string }[], flo
   return errors;
 }
 
+type BundleItem = { type: "chunk"; code: string } | { type: "asset"; source: string | Uint8Array };
+
+const JS_FILE = /\.[cm]?js$/;
+
+// CC-229 review: Vite builds each `?worker` import (src/workspace/monaco.ts) in its own
+// bundle and emits the result into this one as an *asset*, not a chunk. A check that
+// read only chunks never saw worker JavaScript, so a worker carrying monaco's vendored
+// DOMPurify would have shipped unchecked. Every emitted .js/.mjs/.cjs counts, chunk or
+// asset, and asset bytes are decoded as text.
+export function bundleJs(bundle: Record<string, BundleItem>): { name: string; code: string }[] {
+  const files: { name: string; code: string }[] = [];
+  for (const [name, item] of Object.entries(bundle)) {
+    if (item.type === "chunk") files.push({ name, code: item.code });
+    else if (JS_FILE.test(name)) {
+      const code = typeof item.source === "string" ? item.source : new TextDecoder().decode(item.source);
+      files.push({ name, code });
+    }
+  }
+  return files;
+}
+
 export function dompurifyFloorCheck(): Plugin {
   return {
     name: "cc-dompurify-floor",
     apply: "build",
-    generateBundle(_options, bundle) {
-      const files: { name: string; code: string }[] = [];
-      for (const [name, item] of Object.entries(bundle)) {
-        if (item.type === "chunk") files.push({ name, code: item.code });
-      }
-      const errors = checkDompurifyFloor(files);
-      if (errors.length) this.error(`CC-229 DOMPurify floor check failed:\n${errors.join("\n")}`);
+    // Post, and last among generateBundle hooks: the worker assets are emitted by Vite's own
+    // vite:worker generateBundle, so a check that ran before it would miss them again.
+    enforce: "post",
+    generateBundle: {
+      order: "post",
+      handler(_options, bundle) {
+        const errors = checkDompurifyFloor(bundleJs(bundle as unknown as Record<string, BundleItem>));
+        if (errors.length) this.error(`CC-229 DOMPurify floor check failed:\n${errors.join("\n")}`);
+      },
     },
   };
 }
