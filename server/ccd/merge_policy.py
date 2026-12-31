@@ -298,7 +298,8 @@ def classify(project, ticket, work, pr, pr_ref, open_prs, policy="low-risk"):
     head = pr.get("headRefOid")
     if rv.get("verdict") != "APPROVE":
         reasons.append("there is no recorded APPROVE review")
-    elif not pipeline.SHA_RE.match(str(rv.get("head") or "")):
+    # CC-232: fullmatch, not match: $ matches before a final newline, so "<sha>\n" would pass match.
+    elif not pipeline.SHA_RE.fullmatch(str(rv.get("head") or "")):
         reasons.append("the recorded review has no full commit SHA")
     elif rv.get("head") != head:
         reasons.append(f"the PR head {str(head or '?')[:7]} is not the reviewed head {rv['head'][:7]}")

@@ -110,7 +110,8 @@ def live_release(web_current):
     if name.endswith("-dirty"):
         name = name[: -len("-dirty")]
     stamp, _, sha = name.rpartition("-")
-    if not stamp or not SHA_RE.match(sha or ""):
+    # CC-232: fullmatch, not match: $ matches before a final newline.
+    if not stamp or not SHA_RE.fullmatch(sha or ""):
         return None, None
     return stamp, sha
 
@@ -126,7 +127,8 @@ def release_names(web_releases):
         if name.endswith("-dirty"):
             name = name[: -len("-dirty")]
         stamp, _, sha = name.rpartition("-")
-        if stamp and SHA_RE.match(sha or ""):
+        # CC-232: fullmatch (see reachable): $ matches before a final newline.
+        if stamp and SHA_RE.fullmatch(sha or ""):
             out.append((stamp, sha))
     return sorted(set(out))
 
@@ -134,7 +136,8 @@ def release_names(web_releases):
 def reachable(repo, sha):
     """Every commit that `sha` contains, as a frozenset of full hashes (one `git rev-list` per commit, cached: a commit's
     history never changes). None if the commit is not a hex commit or git cannot read it."""
-    if not SHA_RE.match(sha or ""):
+    # CC-232: fullmatch, not match: "<sha>\n" must not reach git rev-list.
+    if not SHA_RE.fullmatch(sha or ""):
         return None
     with _reach_lock:
         if sha in _reach:
