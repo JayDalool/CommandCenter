@@ -16,9 +16,13 @@
     "@xterm/addon-fit": "0.11.0",
     "@xterm/addon-search": "0.16.0",
     "@xterm/xterm": "6.0.0",
+    "dompurify": "3.5.2",
     "monaco-editor": "0.57.0",
     "react": "19.3.0",
     "react-dom": "19.3.0"
+  },
+  "overrides": {
+    "dompurify": "$dompurify"
   },
   "devDependencies": {
     "@playwright/test": "1.56.1",
@@ -31,7 +35,7 @@
     "@vitejs/plugin-react": "6.1.1",
     "jsdom": "30.1.1",
     "typescript": "7.0.2",
-    "vite": "8.3.2",
+    "vite": "8.3.8",
     "vitest": "5.0.3"
   }
 }
