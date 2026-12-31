@@ -422,7 +422,9 @@ class ApprovedProse(Base):
         v = "ab12" * 3
         cases = [
             ("ok", "token handling was reviewed; " * 66 + "ok"),            # about 2000 characters, all phrases
-            ("no", ("token handling was reviewed " * 70)[:1990] + " " + v),  # 2000 characters, ends refused
+            # CC-237, Jay's decision: no keyword sits right before the digit value, so the board accepts it; the twins
+            # with "token " right before the value (the next case and the one after case 5) stay refused.
+            ("ok", ("token handling was reviewed " * 70)[:1990] + " " + v),  # about 2000 characters
             ("no", "token " * 330 + v),                                      # keyword run, no phrase
             ("ok", "token handling was reviewed; ok"),
             # CC-237: pure prose cut mid-word, accepted by the board filter now; the twin below ends in a digit value.
