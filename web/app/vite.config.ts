@@ -1,6 +1,7 @@
 /// <reference types="vitest/config" />
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
+import { dompurifyFloorCheck, monacoDompurify } from "./vite-monaco-dompurify.ts";
 
 // Dev: `npm run dev` serves on 127.0.0.1:5173 and proxies /api to a ccd
 // (CCD_URL, default the dev instance on 127.0.0.1:7788). The proxy only rewrites
@@ -10,7 +11,7 @@ import react from "@vitejs/plugin-react";
 const ccd = process.env.CCD_URL ?? "http://127.0.0.1:7788";
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), monacoDompurify(), dompurifyFloorCheck()],
   server: {
     host: "127.0.0.1",
     port: 5173,
