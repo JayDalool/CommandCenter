@@ -83,6 +83,9 @@ def remote_origins(raw):
 # Patterns that look like credentials. Applied to pane tails before they leave
 # ccd. This catches the common shapes; it cannot recognise licensed data,
 # which is why tails are on demand, never stored, and token-gated.
+# CC-237: the board (plan reviews, security sign-off notes) uses board_hides() below, which swaps only the word rule.
+_KEYWORDS = r"password|passwd|secret|token|api[_-]?key|authorization"
+_WORD_RULE = re.compile(r"(?i)\b(" + _KEYWORDS + r")\b(\s*[:=]\s*|\s+)(bearer\s+)?[^\s'\"]{6,}")
 _SECRET_PATTERNS = [
     re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
@@ -93,7 +96,7 @@ _SECRET_PATTERNS = [
     re.compile(r"xapp-[A-Za-z0-9-]{10,}"),
     re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),  # JWT
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"),
-    re.compile(r"(?i)\b(password|passwd|secret|token|api[_-]?key|authorization)\b(\s*[:=]\s*|\s+)(bearer\s+)?[^\s'\"]{6,}"),
+    _WORD_RULE,
     # CC-213 (D-007): the line above misses "Authorization Basic <base64>" because the scheme word "Basic" is under its
     # six-character floor (Bearer and Digest clear it). A base64 value is needed to tell a credential from prose: 8 or
     # more characters with a digit, "+", "/" or an inner capital. A plain word ("header", "Authentication") has none.
@@ -112,6 +115,25 @@ def redact(text):
         text, n = pat.subn("[redacted]", text)
         count += n
     return text, count
+
+
+# CC-237: board refusals are permanent (ticket events are append-only), so a false match blocks a review for good, e.g.
+# prose such as "token budget is fine". The board therefore counts a keyword followed by a space only when a
+# value-shaped word follows (a digit or a lowercase-then-capital pair) or an auth scheme word and a value. A colon or
+# equals sign keeps today's strict rule. Built from the shared list so no other pattern can drift. Flags are scoped to
+# the keyword and scheme words: a global (?i) would make the inner-capital check match any two letters. Residual: after
+# a keyword and whitespace, a value with no digit and no inner capital passes the board.
+_BOARD_WORD_RULES = [
+    re.compile(r"(?i:\b(?:" + _KEYWORDS + r")\b)\s*[:=]\s*(?:(?i:bearer|digest|negotiate)\s+)?[^\s'\"]{6,}"),
+    re.compile(r"(?i:\b(?:" + _KEYWORDS + r")\b)\s+"
+               r"(?:(?i:bearer|digest|negotiate)\s+[^\s'\"]{6,}|(?=[^\s'\"]*(?:[0-9]|[a-z][A-Z]))[^\s'\"]{6,})"),
+]
+_BOARD_PATTERNS = [p for p in _SECRET_PATTERNS if p is not _WORD_RULE] + _BOARD_WORD_RULES
+
+
+def board_hides(text):
+    """True when text holds a credential shape the board must refuse (see _BOARD_PATTERNS)."""
+    return any(p.search(text) for p in _BOARD_PATTERNS)
 
 
 def control_free(text):

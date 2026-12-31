@@ -34,7 +34,7 @@ from . import evidence as evidence_mod
 from . import flow as flow_mod
 from . import github
 from . import registry
-from .security import redact
+from .security import board_hides, redact
 from .tasks import CLOSED, PR_REF_RE, TaskError, _printable
 
 
@@ -3355,7 +3355,8 @@ class Pipeline:
             for field, val in (("session", session), ("note", note)):
                 if field == "note" and val:
                     val = _APPROVED_PROSE_RE.sub("reviewed", str(val))
-                if val and redact(str(val))[1]:
+                # CC-237: the note uses the board check (prose about tokens passes); the session keeps the strict filter.
+                if val and (board_hides(str(val)) if field == "note" else redact(str(val))[1]):
                     raise TaskError(400, f"the {field} has text the secret filter would hide: reword it")
             # CC-193: a sign-off counts only for the head it names, and its pass or fail is the explicit result: the
             # seat template's note "pass|fail: ..." would read as a pass to any regex on the note.
@@ -3898,7 +3899,8 @@ class Pipeline:
         # removed again (ticket_flow.plan_review is overwritten by the next review). Refuse before anything is written.
         for field, val in (("session", session), ("note", note), ("blast", blast), ("tierReason", tier_reason),
                            *[("tests", x) for x in tests]):
-            if val and redact(val)[1]:
+            # CC-237: the session keeps the strict filter; the text fields use the board check.
+            if val and (redact(val)[1] if field == "session" else board_hides(val)):
                 raise TaskError(400, f"the {field} has text the secret filter would hide (a key, token, password or "
                                      "connection string): reword it, plan reviews are kept for good")
 
