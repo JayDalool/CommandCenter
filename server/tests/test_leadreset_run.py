@@ -732,12 +732,32 @@ class Locks(RunBase):                                                           
             r = self.client.portal.call(self.daemon.act_night_end, "samvision", "jay", True)
             self.assertEqual((r["ok"], r["told"]), (True, False))
             self.assertFalse(night.active("samvision"))
+            # Review finding: with no ticket that can move, work_tick stopped at decide() and never reached the
+            # reset skip, and WorkMode has no "nudges" key, so the old check passed whatever the skip did. An INBOX
+            # ticket and an idle lead with an empty box carry the tick past the input-line check to the skip.
+            self.tickets.create("samvision", "movable", number=9, status="INBOX")
+            self.fake.set_status(LEAD, "idle")
+            self.sync()
             work = self.daemon.work = workmode.WorkMode(root + "/work.json")
             work.set("samvision", True)
             work.state["samvision"]["idleSince"] = time.time() - 3600
+
+            def reminder_rows():
+                return [r for r in self.daemon.broker.recent(500) if r["verb"] == "pane.input"
+                        and "work-mode reminder" in r["target"]]
             self.client.portal.call(self.daemon.work_tick)
-            self.assertEqual(work.get("samvision").get("nudges", 0), 0)
+            self.assertEqual(work.public("samvision")["remindersToday"], 0)
             self.assertEqual(self.writes(), [])
+            # _pane_send would also skip the send; the skip before it is what keeps a broker row from saying a
+            # reminder went to a pane the reset holds.
+            self.assertEqual(reminder_rows(), [])
+            # The control: the same tick with the reset no longer holding the pane types the reminder and counts it,
+            # so the empty result above came from the skip and not from an earlier stop.
+            self.daemon._resetting.discard(LEAD)
+            self.client.portal.call(self.daemon.work_tick)
+            self.assertEqual([p["target"] for m, p in self.writes() if m == "agent.prompt"], [LEAD])
+            self.assertEqual(work.public("samvision")["remindersToday"], 1)
+            self.assertEqual(len(reminder_rows()), 1)
 
     def test_a_messages_nudge_waits_a_tick_while_a_reset_holds_the_pane(self):
         self.daemon._resetting.add(LEAD)
