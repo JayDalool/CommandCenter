@@ -20,14 +20,265 @@ def store():
     return TaskStore(":memory:", PROJECTS)
 
 
+_HEX = set("0123456789abcdef")
+
+
+def _class_chars(body):
+    """The characters a regex class body spells, ranges expanded, \\d read as digits."""
+    out, i = set(), 0
+    while i < len(body):
+        if body[i] == "\\" and i + 1 < len(body):
+            if body[i + 1] == "d":
+                out |= set("0123456789")
+            else:
+                out.add(body[i + 1])
+            i += 2
+        elif i + 2 < len(body) and body[i + 1] == "-":
+            out |= {chr(c) for c in range(ord(body[i]), ord(body[i + 2]) + 1)}
+            i += 3
+        else:
+            out.add(body[i])
+            i += 1
+    return out
+
+
+def _is_hex(pattern):
+    """True when a pattern has a hex digit class: whatever its spelling (a-f or A-F, order, re.I) the class covers
+    exactly 0-9 and a-f once case is folded. A pattern that ends in a lookahead is a prefix test, not a SHA shape."""
+    import re
+    if not isinstance(pattern, str) or re.search(r"\(\?=[^)]*\)$", pattern):
+        return False
+    return any({c.lower() for c in _class_chars(m)} == _HEX for m in re.findall(r"\[(?!\^)((?:\\.|[^\]\\])+)\]", pattern))
+
+
+def _compile_pattern(node):
+    """The pattern string of `re.compile("...")`, else None."""
+    import ast
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "compile"
+            and isinstance(node.func.value, ast.Name) and node.func.value.id == "re" and node.args
+            and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
+        return node.args[0].value
+    return None
+
+
+def scan_sha_matches(sources):
+    """CC-232: every `.match` or `.search` on a hex regex in ccd, as (path, line, defining path, regex name).
+    sources: {dotted module: (path, source)}. Names are resolved per module: a hex regex is an assignment of
+    re.compile(<hex class>); `from . import mod`, `from .mod import NAME as X` and `X = NAME` / `X = mod.NAME` aliases
+    are followed to a fixpoint. An attribute whose module cannot be resolved counts when that name is hex in any module."""
+    import ast
+    trees = {m: ast.parse(src) for m, (_, src) in sources.items()}
+    defs = {}                                    # (module, name) -> True for every hex regex
+    for m, tree in trees.items():
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and _is_hex(_compile_pattern(node.value)):
+                for t in node.targets:
+                    if isinstance(t, ast.Name):
+                        defs[(m, t.id)] = True
+    hex_names_anywhere = {n for (_, n) in defs}
+    hits = []
+    for m, tree in trees.items():
+        package = m.rsplit(".", 1)[0] if "." in m else ""
+        mods, names = {}, {}                     # local module aliases; local name -> (module, hex name)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    if a.name in trees and a.asname:
+                        mods[a.asname] = a.name
+            elif isinstance(node, ast.ImportFrom):
+                parts = package.split(".") if package else []
+                if node.level:
+                    parts = parts[:len(parts) - (node.level - 1)] if node.level > 1 else parts
+                base = ".".join(parts + ([node.module] if node.module else [])) if node.level else (node.module or "")
+                for a in node.names:
+                    local = a.asname or a.name
+                    if f"{base}.{a.name}" in trees:
+                        mods[local] = f"{base}.{a.name}"
+                    elif (base, a.name) in defs:
+                        names[local] = (base, a.name)
+        for (dm, dn) in defs:
+            if dm == m:
+                names[dn] = (dm, dn)
+        changed = True
+        while changed:
+            changed = False
+            for node in ast.walk(tree):
+                if not (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)):
+                    continue
+                tgt, v, got = node.targets[0].id, node.value, None
+                if isinstance(v, ast.Name) and v.id in names:
+                    got = names[v.id]
+                elif isinstance(v, ast.Attribute) and isinstance(v.value, ast.Name) and (mods.get(v.value.id), v.attr) in defs:
+                    got = (mods[v.value.id], v.attr)
+                if got and names.get(tgt) != got and (m, tgt) not in defs:
+                    names[tgt] = got
+                    changed = True
+
+        def resolve(e):
+            """(defining module, name) when expression e is a hex regex, '?' marks an unresolved module, else None."""
+            if isinstance(e, ast.Name):
+                return names.get(e.id)
+            if isinstance(e, ast.Attribute) and isinstance(e.value, ast.Name) and e.value.id in mods:
+                return (mods[e.value.id], e.attr) if (mods[e.value.id], e.attr) in defs else None
+            if isinstance(e, ast.Attribute) and e.attr in hex_names_anywhere:
+                return next(k for k in sorted(defs) if k[1] == e.attr)
+            return None
+
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("match", "search")):
+                continue
+            target, hit = node.func.value, None
+            if isinstance(target, ast.Name) and target.id == "re" and node.args:
+                a0 = node.args[0]
+                hit = resolve(a0) or ((m, "<literal>") if isinstance(a0, ast.Constant) and _is_hex(a0.value) else None)
+            elif _is_hex(_compile_pattern(target)):
+                hit = (m, "<literal>")
+            else:
+                hit = resolve(target)
+            if hit:
+                hits.append((sources[m][0], node.lineno, sources[hit[0]][0] if hit[0] in sources else sources[m][0], hit[1]))
+    return sorted(hits)
+
+
+# CC-232: hex IDs that are not commit SHAs, so c1 does not cover them. (defining path, regex name, why). The follow-up
+# ticket moves these 12 calls to fullmatch (one more reaches chat.ID_RE through leadchat's alias) and deletes the table.
+HEX_ID_EXCLUSIONS = (
+    ("attachments.py", "ID_RE", "attachment id (32 hex), not a commit"),
+    ("chat.py", "ID_RE", "chat file id (32 hex), not a commit"),
+    ("hq.py", "ID_RE", "message id (m_ + 12 hex), not a commit"),
+    ("onboarding.py", "DRAFT_RE", "draft id (d- + 12 hex), not a commit"),
+    ("leadreset.py", "SESSION_RE", "session UUID, not a commit"),
+)
+
+
+def _ccd_sources():
+    import pathlib
+    root = pathlib.Path(__file__).resolve().parent.parent / "ccd"
+    out = {}
+    for p in sorted(root.rglob("*.py")):
+        rel = p.relative_to(root).with_suffix("")
+        out[".".join(("ccd",) + rel.parts).removesuffix(".__init__")] = (p.relative_to(root).as_posix(), p.read_text())
+    return out
+
+
+def _snip(code, **other):
+    """A one-module world beside a stand-in pipeline that owns a hex SHA_RE, for the guard self-tests."""
+    world = {"ccd.pipeline": ("pipeline.py", 'import re\nSHA_RE = re.compile(r"^[0-9a-f]{40}$")\n'),
+             "ccd.snip": ("snip.py", code)}
+    world.update({f"ccd.{k}": (f"{k}.py", v) for k, v in other.items()})
+    return scan_sha_matches(world)
+
+
 class ShaCheckGuard(unittest.TestCase):
-    def test_cc223_no_head_check_uses_match_on_a_dollar_pattern(self):
-        # $ matches before a final newline, so SHA_RE.match accepted "<40 hex>\n"; every head input uses fullmatch.
-        # (merge_policy.py and autonomy.py are D-007 rails, safe by their own equality checks, and not scanned.)
-        import pathlib
-        root = pathlib.Path(__file__).resolve().parent.parent / "ccd"
-        for name in ("pipeline.py", "evidence.py", "daemon.py", "pipeline_cli.py"):
-            self.assertNotIn("SHA_RE.match(", (root / name).read_text(), name)
+    def test_cc232_no_hex_regex_in_ccd_is_read_with_match_or_search(self):
+        # $ matches before a final newline, so SHA_RE.match accepted "<40 hex>\n" (CC-223, CC-232). Every SHA check in
+        # ccd uses fullmatch; the hits left are the named hex IDs below.
+        excluded = {(p, n) for p, n, _ in HEX_ID_EXCLUSIONS}
+        found = scan_sha_matches(_ccd_sources())
+        stray = [f"{p}:{line} {name} (defined in {dp})" for p, line, dp, name in found if (dp, name) not in excluded]
+        self.assertEqual(stray, [])
+
+    def test_cc232_the_exclusion_table_is_the_five_hex_id_regexes_and_none_is_stale(self):
+        self.assertEqual({(p, n) for p, n, _ in HEX_ID_EXCLUSIONS},
+                         {("attachments.py", "ID_RE"), ("chat.py", "ID_RE"), ("hq.py", "ID_RE"),
+                          ("onboarding.py", "DRAFT_RE"), ("leadreset.py", "SESSION_RE")})
+        self.assertEqual(len(HEX_ID_EXCLUSIONS), 5)
+        called = {(dp, name) for _, _, dp, name in scan_sha_matches(_ccd_sources())}
+        for p, n, why in HEX_ID_EXCLUSIONS:
+            self.assertTrue(why)
+            self.assertIn((p, n), called, f"{p} {n} is no longer a hex regex that is read with .match: drop it")
+
+    def test_cc232_the_guard_flags_every_way_to_read_a_hex_regex_with_match_or_search(self):
+        for code in ("import re\nfrom . import pipeline\nre.match(pipeline.SHA_RE, h)\n",
+                     "import re\nfrom . import pipeline\nre.search(pipeline.SHA_RE, h)\n",
+                     "import re\nfrom .pipeline import SHA_RE\nre.match(SHA_RE, h)\n",
+                     "from .pipeline import SHA_RE\nSHA_RE.search(h)\n",
+                     "from .pipeline import SHA_RE as R\nR.match(h)\n",
+                     "from . import pipeline\nR = pipeline.SHA_RE\nS = R\nS .match( h )\n",
+                     "import re\nre.match(r'^[0-9a-f]{40}$', h)\n",
+                     "import re\nre.search('^[A-Fa-f0-9]{7,40}$', h)\n",
+                     "import re\nre.compile('^[0-9a-f]{40}$').match(h)\n",
+                     "import re\nHASH_RE = re.compile(r'^[0-9a-f]{64}$')\nHASH_RE.match(h)\n",
+                     "pipeline.SHA_RE.match(x)\n"):
+            with self.subTest(code=code):
+                self.assertEqual(len(_snip(code)), 1, code)
+
+    def test_cc232_the_guard_leaves_fullmatch_and_non_hex_patterns_alone(self):
+        for code in ("from .pipeline import SHA_RE\nSHA_RE.fullmatch(h)\n",
+                     "import re\nDATE_RE = re.compile(r'^\\d{4}-\\d\\d$')\nDATE_RE.match(h)\n",
+                     "import re\nre.match(r'^[A-Za-z0-9_-]{1,64}$', h)\n",
+                     "import re\nre.match(r'auto-merge failed at [0-9a-f]{7}(?=:|$)', line)\n",
+                     "import re\nre.fullmatch(r'^[0-9a-f]{40}$', h)\n"):
+            with self.subTest(code=code):
+                self.assertEqual(_snip(code), [], code)
+        # a non-hex SESSION_RE here is not a hit because another module's SESSION_RE is hex
+        self.assertEqual(_snip("import re\nSESSION_RE = re.compile(r'^[0-9A-Za-z:._-]{3,80}$')\nSESSION_RE.match(s)\n",
+                               other='import re\nSESSION_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}$")\n'), [])
+
+    def test_cc232_a_hex_class_is_hex_however_it_is_spelled_or_flagged(self):
+        for pat in ("^[0-9a-f]{40}$", "^[a-f0-9]{40}$", "^[0-9a-fA-F]{7,40}$", "^[A-Fa-f0-9]{7,40}$", "^[a-fA-F0-9]{7,40}$",
+                    "^[0-9A-F]{40}$", "^[\\da-f]{40}$"):
+            self.assertTrue(_is_hex(pat), pat)
+            self.assertEqual(len(_snip(f"import re\nR = re.compile({pat!r}, re.I)\nR.match(h)\n")), 1, pat)
+        for pat in ("^[0-9a-z]{40}$", "^[A-Za-z0-9_-]{1,64}$", "^[\\w:.-]{4,80}$", "^\\d{4}$", "^[0-9]{40}$", "^[a-f]{40}$"):
+            self.assertFalse(_is_hex(pat), pat)
+        self.assertEqual(_snip("import re\nR = re.compile('^[0-9a-f]{40}$', re.IGNORECASE)\nR.fullmatch(h)\n"), [])
+
+
+class NewlineShaIsNotASha(unittest.TestCase):
+    """CC-232: $ matches before a final newline, so a SHA check read with .match accepted "<sha>\\n"."""
+    SHA = "ab" * 20
+
+    def test_github_commit_url(self):
+        from ccd import github
+        self.assertTrue(github.commit_url("JayDalool/CommandCenter", self.SHA).endswith("/commit/" + self.SHA))
+        self.assertIsNone(github.commit_url("JayDalool/CommandCenter", self.SHA + "\n"))
+
+    def test_qc_names_and_reachable(self):
+        import os
+        from unittest import mock
+        from ccd import qc
+        with tempfile.TemporaryDirectory() as d:
+            os.mkdir(os.path.join(d, f"20261201T000000Z-{self.SHA[:7]}"))
+            os.mkdir(os.path.join(d, f"20261202T000000Z-{self.SHA[:7]}\n"))
+            self.assertEqual(qc.release_names(d), [("20261201T000000Z", self.SHA[:7])])
+            os.symlink(f"20261202T000000Z-{self.SHA[:7]}\n", os.path.join(d, "current"))
+            self.assertEqual(qc.live_release(os.path.join(d, "current")), (None, None))
+        with mock.patch("subprocess.run") as run:
+            self.assertIsNone(qc.reachable("/nonexistent", self.SHA + "\n"))
+            run.assert_not_called()
+
+    def test_receipts_shapes_never_reach_git(self):
+        from unittest import mock
+        from ccd import receipts
+
+        class FakeGit:
+            def has(self, sha):
+                return True
+
+            def ancestor(self, a, b):
+                return True
+
+        line = {"result": "healthy", "from": "cd" * 20, "to": self.SHA, "web": f"20261201T000000Z-{self.SHA[:7]}",
+                "at": "2026-12-01T00:00:00Z"}
+        self.assertIs(receipts.accept(line, FakeGit()), True)
+        for over in ({"from": "cd" * 20 + "\n"}, {"to": self.SHA + "\n"}, {"web": line["web"] + "\n"}):
+            with self.subTest(over=over):
+                self.assertIs(receipts.accept(dict(line, **over), FakeGit()), False)
+        with mock.patch("subprocess.run") as run:
+            self.assertIs(receipts.Git("/nonexistent").has(self.SHA + "\n"), False)
+            run.assert_not_called()
+        self.assertEqual(receipts.build_short("20261201T000000Z-abc1234"), "abc1234")
+        self.assertIsNone(receipts.build_short("20261201T000000Z-abc1234\n"))
+
+    def test_oracle_o_head(self):
+        from ccd import profiles
+        from ccd.validation import fixtures, oracle
+        prof = profiles.load().profile("commandcenter")
+        facts = fixtures.ready()
+        self.assertEqual(oracle.requirement("merge", prof, facts)["why"], [])
+        bad = dict(facts, review_head=self.SHA + "\n", pr_head=self.SHA + "\n", review_at_head=True)
+        self.assertIn("O-HEAD", [c for c, _ in oracle.requirement("merge", prof, bad)["why"]])
 
 
 class Base(unittest.TestCase):

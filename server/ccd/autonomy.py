@@ -611,7 +611,8 @@ def facts_of(ticket, work, extra=None):
     f = {"project": ticket.get("project"), "labels": lists["labels"], "flags": lists["flags"],
          "confirmed": list(work["confirmed"]) if isinstance(work.get("confirmed"), (list, tuple)) else None,
          "plan_accepted": work.get("planState") == "accepted",
-         "review_at_head": rv.get("verdict") == "APPROVE" and bool(pipeline.SHA_RE.match(head or "")),
+         # CC-232: fullmatch, not match: $ matches before a final newline ("<sha>\n" is not a head).
+         "review_at_head": rv.get("verdict") == "APPROVE" and bool(pipeline.SHA_RE.fullmatch(head or "")),
          "review_head": head,
          "merged": bool(work.get("merge")),
          "verified": ((work.get("verification") or {}).get("result") == "pass") if work.get("verification") else None,

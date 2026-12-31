@@ -213,8 +213,9 @@ def requirement(action, profile, facts):
     if facts.get("cross_repo") is not False:
         why.append(("O-READY", "the PR may come from a fork"))
     rh, ph = facts.get("review_head"), facts.get("pr_head")
+    # CC-232: fullmatch, not match: $ matches before a final newline (as at the SHA.fullmatch below).
     if facts.get("review_at_head") is not True or not (isinstance(rh, str) and isinstance(ph, str)
-                                                       and SHA.match(rh) and rh == ph):
+                                                       and SHA.fullmatch(rh) and rh == ph):
         why.append(("O-HEAD", "no approving review for the PR's current head"))
     if not (facts.get("ci") == "green" and facts.get("ci_passed") is True):
         why.append(("O-CI", f"ci {facts.get('ci')!r}, passed {facts.get('ci_passed')!r}"))
