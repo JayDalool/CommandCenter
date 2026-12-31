@@ -39,7 +39,7 @@ this file, the repository, a ticket or a log.
 
 | Token | Who issues it, and how | Where it is kept | Expiry and renewal | What it allows |
 |---|---|---|---|---|
-| ccd token | ccd, at start, when its file is missing, unreadable or shorter than 32 characters | `~/.config/command-center/ccd.token`, 0600; ccd makes the folder 0700 | no expiry; rotate by hand (below) | every `/api` route but health: reads, ticket metadata, the guarded herdr actions |
+| ccd token | ccd, at start, when its file is missing, unreadable or shorter than 32 characters | `~/.config/command-center/ccd.token`; 0600 and a 0700 folder only when ccd writes a new file or creates the folder; an existing file it accepts, or an existing folder, keeps its mode | no expiry; rotate by hand (below) | every `/api` route but health: reads, ticket metadata, the guarded herdr actions |
 | developer token | ccd, the same way, from its own file; ccd will not start if it equals the ccd token | `~/.config/command-center/developer.token`, 0600 | no expiry; rotate by hand (below) | Developer Unlock, and through it file writes, uploads, attachments, terminals and prompts to Claude panes |
 | identity (actor) token, typed as agent or service | Jay only, with Developer Unlock; shown once | ccd keeps only its SHA-256, expiry and fingerprint; the agent or service keeps the value | 30 days by default, at most 365; never deleted, revoked once | shows which agent or service made a write; nothing requires it yet |
 | worker node token | ccd, once, when a node enrols; the node is unusable until Jay approves it | ccd keeps only its SHA-256; the node keeps the value | no renewal; a revoke is final and the name is never reused | proves which node sends a heartbeat; nothing else |
