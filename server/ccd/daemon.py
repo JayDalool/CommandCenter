@@ -1441,6 +1441,10 @@ class Daemon(LeadChat, HqDaemon):
                                 screen["text"], named_border=self.cfg.get("named_lead_reminders") is True) is not True:
                     self.work.note(key, "input line not empty or not recognised")
                     continue
+                # CC-115: the awaits above leave a window in which Jay can switch Work Mode off; read the switch
+                # again right before typing. Off on purpose: nothing sent, nothing counted, no note.
+                if not self.work.active(key):
+                    continue
                 self._broker("pane.input", key, f"work-mode reminder -> pane {agent['pane_id']}")
                 await self.herdr.prompt(agent["pane_id"], workmode_mod.reminder_text(key, nxt, now, tri))
                 # Counted only once it was delivered; finding 3: only a delivered reminder marks its blocked
