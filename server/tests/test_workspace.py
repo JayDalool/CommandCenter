@@ -281,6 +281,20 @@ class WorkspaceApi(ApiBase):
         self.client.post("/api/developer/lock", content="{}", headers=dev)
         self.assertEqual(self.client.post("/api/files/save", content=body, headers=dev).status_code, 403)
 
+    def test_save_refuses_a_basesha_with_a_trailing_newline(self):
+        # CC-224: "$" matched before a final newline, so this was a 409, not a 400.
+        dev = self.unlock()
+        sha = self.get("/api/files/read?project=samvision&path=docs/n.md").json()["sha"]
+
+        def save(base):
+            body = json.dumps({"project": "samvision", "path": "docs/n.md", "text": "# new\n", "baseSha": base})
+            return self.client.post("/api/files/save", content=body, headers=dev)
+        r = save(sha + "\n")
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertIn("baseSha must be a sha256 or null", r.text)
+        self.assertEqual(open(os.path.join(self.root, "docs", "n.md")).read(), "# notes\n")
+        self.assertEqual(save(sha).status_code, 200)
+
     def test_upload_needs_octet_stream_and_unlock(self):
         dev = self.unlock()
         up = {k: v for k, v in dev.items() if k != "content-type"}

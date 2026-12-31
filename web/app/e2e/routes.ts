@@ -64,9 +64,7 @@ export const DIFFERS_IN_HQ: Record<string, string[]> = {
 export interface ParityException { route: string; width: number; ui: "classic" | "hq"; themes: readonly string[]; reason: string }
 
 export const PARITY_EXCEPTIONS: readonly ParityException[] = [
-  // CC-142: the Task Manager table fits at 1280, so its sideways scrollbar is gone on purpose.
-  { route: "tasks", width: 1280, ui: "classic", themes: ["light", "dark"],
-    reason: "CC-142 intended fix, Jay approved 2026-12-23; remove after merge" },
+  // CC-209: empty on purpose. The CC-142 entry (Classic #/tasks at 1280) went once the fix was in the base build.
 ];
 
 /** The exception covering this screen, or undefined. Exact match on all four, never a prefix. */

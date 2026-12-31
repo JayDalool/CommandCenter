@@ -171,7 +171,7 @@ class Hold(GateBase):
     def test_head_must_be_a_commit_sha_and_other_seats_cannot_sign_off(self):
         k = self.reviewed()
         self.pl.role(k, "security-engineer", SEC, session="sec-1")
-        for bad in ("abc", "x" * 40, HEAD[:39]):
+        for bad in ("abc", "x" * 40, HEAD[:39], HEAD + "\n"):
             self.refused(400, self.pl.evidence, k, "note", "security-signoff", "pass", SEC, session="sec-1",
                          head=bad, result="pass")
         for actor in ("agent:reviewer", "agent:coordinator", "agent:verifier"):

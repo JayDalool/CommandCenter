@@ -240,6 +240,18 @@ class Decide(unittest.TestCase):
         self.assertFalse(decide(w=rv(pr="JayDalool/CommandCenter#8")).ok)
         self.assertFalse(decide(w=rv(pr="Other/Repo#7")).ok)
 
+    def test_cc232_a_review_head_with_a_trailing_newline_is_not_a_full_commit_sha(self):
+        # $ matches before a final newline, so SHA_RE.match let "<sha>\n" through the shape check (CC-223 left it to
+        # the equality below); fullmatch refuses it at the shape check.
+        msg = "the recorded review has no full commit SHA"
+        d = decide(w=work(review=dict(work()["review"], head=HEAD + "\n")))
+        self.assertFalse(d.ok)
+        self.assertIn(msg, d.reasons)
+        # Even when the PR head carries the same newline, so the equality would hold, the shape check refuses it.
+        d = decide(w=work(review=dict(work()["review"], head=HEAD + "\n")), pr=view(headRefOid=HEAD + "\n"))
+        self.assertFalse(d.ok)
+        self.assertIn(msg, d.reasons)
+
     def test_exactly_one_open_linked_pr(self):
         self.assertFalse(decide(open_prs=()).ok)
         self.assertFalse(decide(open_prs=(REF, "JayDalool/CommandCenter#9")).ok)

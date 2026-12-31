@@ -156,7 +156,7 @@ def _proofs(p, a):
     found = registry.resolve_prefix(prefix)
     if not found:
         p.error(f"--proof: {a.key} has no registered project")
-    if not a.head or not evidence.SHA_RE.match(a.head):
+    if not a.head or not evidence.SHA_RE.fullmatch(a.head):
         p.error("--proof needs the full 40-character --head")
     if len(a.proof) > evidence.MAX_FILES:
         p.error(f"--proof: at most {evidence.MAX_FILES} files")
@@ -263,7 +263,7 @@ def build(argv):
     p.add_argument("--pr", help="link, handoff: the ticket's PR as owner/repo#N (handoff: your own repo, needs --head)")
     p.add_argument("--worktree")
     p.add_argument("--verdict", choices=("APPROVE", "REQUEST_CHANGES", "SEND_BACK"))
-    p.add_argument("--head")
+    p.add_argument("--head", help="handoff, review, user-check: the full PR head SHA; a handoff head that is not the linked PR head is refused (CC-178)")
     p.add_argument("--findings-file")
     p.add_argument("--result", choices=("pass", "fail"))
     p.add_argument("--evidence")

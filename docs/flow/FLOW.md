@@ -71,7 +71,7 @@ to In Review, or dropping the label; with no criteria, the lead's replan.
 
 ## Three sizes
 
-The lead sets the size at intake. The technical reviewer may raise it, and so may the lead until Ready to Merge (never a lowering). A raise to `risky` after the technical review opens Jay's plan gate and holds start, handoff and Ready to Merge until he answers; the plan review stays. A small ticket past intake is replanned, not raised. Only Jay lowers a `risky`.
+The lead sets the size at intake. The technical reviewer may raise it, and so may the lead until Ready to Merge (never a lowering). A raise to `risky` after the technical review opens Jay's plan gate and holds start, handoff and Ready to Merge until he answers; the plan review stays. A small ticket past intake is replanned, not raised. Only Jay lowers a `risky`. A ticket whose plan once needed Jay keeps needing him: its `owner:plan` mark is sticky, so a later technical-review approval opens the plan gate again even after the label is gone and the size is lowered (CC-207).
 
 | Size | For | Route |
 |---|---|---|
@@ -87,6 +87,10 @@ was typed. The route decides which stages run; a skipped stage is refused by ccd
 ticket whose current plan has no approved technical review; a small ticket starts without either. A ticket nobody sized
 shows Technical review as owed, never skipped. The way out is the lead's: `replan`, then `criteria --size standard|risky`,
 then a new plan that goes through technical review.
+
+A plan recorded on an unsized ticket (CC-191) is never accepted: it stays proposed and the lead is asked for a size
+(`waitingOn: lead`). Sizing makes the ticket standard or risky, the investigator records the plan again, and only the
+technical review (and Jay's plan gate on a risky ticket) accepts it.
 
 **Bundle exception (Jay to confirm).** Related small requests in one area may be one ticket with several criteria and
 stay small only when every item would be small alone, all are in one area, none touches a protected or sensitive path,

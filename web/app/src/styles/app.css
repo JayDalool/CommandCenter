@@ -281,7 +281,9 @@ tr:focus-visible, .row-btn:focus-visible { outline-offset: -2px; }
 .tbl td.is-title { white-space: normal; min-width: 220px; }
 .tbl td.is-title .t { display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; }
 .tbl .expand > td { height: auto; padding: 0; background: var(--surface-2); }
-.tbl-wrap { overflow: auto; min-width: 0; }
+/* CC-230: position: relative makes the box the containing block for the CI marks' absolute .sr labels. Without it they
+   sat outside the scrolling box, at the table's full width, and stretched the whole page sideways on a phone. */
+.tbl-wrap { overflow: auto; min-width: 0; position: relative; }
 .panel > .tbl-wrap .tbl th { background: var(--surface); }
 
 .detail-row { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 10px; align-items: baseline; padding: 4px 0; }

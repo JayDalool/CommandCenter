@@ -359,6 +359,18 @@ class Writer(Base):
         with self.assertRaises(TaskError):
             self.pl.writer(k, "codex", "agent:coordinator", checkpoint={"commit": "not-a-sha", "remaining": "x"})
 
+    def test_checkpoint_commit_refuses_a_trailing_newline(self):
+        # CC-224: "$" matched before a final newline, so "<sha>\n" was stored.
+        k = self.ticket()
+        self.pl.writer(k, "codex", "agent:coordinator")
+        with self.assertRaises(TaskError) as e:
+            self.pl.writer(k, "claude", "agent:coordinator", checkpoint={"commit": "a" * 40 + "\n", "remaining": "x"})
+        self.assertEqual((e.exception.status, str(e.exception)), (400, "checkpoint commit must be a SHA"))
+        w = self.pl.work(k)
+        self.assertEqual((w["writer"], w["checkpoint"]), ("codex", None))
+        self.pl.writer(k, "claude", "agent:coordinator", checkpoint={"commit": "a" * 40, "remaining": "x"})
+        self.assertEqual(self.pl.work(k)["checkpoint"]["commit"], "a" * 40)
+
     def test_evidence_is_append_only(self):
         k = self.ticket()
         self.pl.evidence(k, "screenshot", "mobile-375.png", "narrow screen", "agent:verifier")
@@ -1558,6 +1570,7 @@ class ControlRoomApi(PipelineApi):
         for bad in ({"project": "samvision"}, {"project": "samvision", "items": []},
                     {"project": "samvision", "items": [{"key": k}]},                          # no head
                     {"project": "samvision", "items": [{"key": k, "head": "d1"}]},            # not a full sha
+                    {"project": "samvision", "items": [{"key": k, "head": "a2" * 20 + "\n"}]},   # CC-223: trailing newline
                     {"project": "samvision", "keys": [k]}):                                    # the old shape
             r = self.client.post("/api/jay/merge", content=json.dumps(bad), headers=dev)
             self.assertEqual(r.status_code, 400, bad)
@@ -1748,6 +1761,27 @@ class ControlRoomApi(PipelineApi):
         out = self.client.portal.call(n.approve, k2, "merge", item2)
         self.assertEqual(out["did"], "approval_stale", out)
         self.assertEqual([p for m, p in self.fake.calls if m == "agent.prompt"], before)
+
+    def test_cc223_a_slack_merge_with_a_trailing_newline_head_is_refused_and_writes_nothing(self):
+        # Slack merge shares act_merge with the Merge button; this drives the Slack entry point itself, so a change that
+        # stops slack_merge reaching the fullmatch check fails here and not only in the button's test.
+        head = "e6" * 20
+        k = self.ready_pr(360, 81, head)
+        # Without a notifier set to "Everything", _reply_ticket answers 403 before the head is ever looked at.
+        n = notify_mod.Notifier(self.daemon, {"notify": {"slack": {"jay_member_id": "UJAY"}}}, slack=FakeSlack(),
+                                ntfy=lambda *a, **kw: None, env_path=os.path.join(tempfile.mkdtemp(), "none.env"))
+        n.update_settings({"replyScope": "all"})
+        self.daemon.notifier = n
+        before =[p for m, p in self.fake.calls if m == "agent.prompt"]
+        self.daemon._last_action.clear()
+        with self.assertRaises(ActionError) as e:
+            self.client.portal.call(self.daemon.slack_merge, k, head + "\n")
+        self.assertEqual(e.exception.status, 400)
+        self.assertEqual([p for m, p in self.fake.calls if m == "agent.prompt"], before)   # no command sent
+        work = self.get(f"/api/tasks/{k}/work").json()
+        self.assertEqual(work["gate"], "merge")                                             # nothing approved
+        self.assertNotIn(f"merge:{head}", work["confirmed"])
+        self.assertNotIn(f"merge:{head}\n", work["confirmed"])
 
     def test_c10_no_other_path_hands_the_lead_a_merge_command(self):
         # tech review "No relay": a dispatch note, a Messages line and an agent's or an unlocked-less POST send no command.

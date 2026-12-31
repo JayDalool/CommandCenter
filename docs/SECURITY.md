@@ -31,6 +31,68 @@ can be a query string) and never returned by the API. The legacy board reads
 the file directly; the Windows client will fetch it over the SSH connection
 that carries the tunnel.
 
+## Tokens
+
+One place for every Command Center token: who issues it, where it is kept, how to renew it, and what other
+processes of the same user can do with it. The detail stays in the sections linked here. No token value belongs in
+this file, the repository, a ticket or a log.
+
+| Token | Who issues it, and how | Where it is kept | Expiry and renewal | What it allows |
+|---|---|---|---|---|
+| ccd token | ccd, at start, when its file is missing, unreadable or shorter than 32 characters | `~/.config/command-center/ccd.token`; 0600 and a 0700 folder only when ccd writes a new file or creates the folder; an existing file it accepts, or an existing folder, keeps its mode | no expiry; rotate by hand (below) | every `/api` route but health: reads, ticket metadata, the guarded herdr actions |
+| developer token | ccd, the same way, from its own file; ccd will not start if it equals the ccd token | `~/.config/command-center/developer.token`; 0600 and a 0700 folder only when ccd writes a new file or creates the folder; an existing file it accepts, or an existing folder, keeps its mode | no expiry; rotate by hand (below) | Developer Unlock, and through it file writes, uploads, attachments, terminals and prompts to Claude panes |
+| identity (actor) token, typed as agent or service | Jay only, with Developer Unlock; shown once | ccd keeps only its SHA-256, expiry and fingerprint; the agent or service keeps the value | 30 days by default, at most 365; never deleted, revoked once | shows which agent or service made a write; nothing requires it yet |
+| worker node token | ccd, once, when a node enrols; the node is unusable until Jay approves it | ccd keeps only its SHA-256; the node keeps the value | no renewal; a revoke is final and the name is never reused | proves which node sends a heartbeat; nothing else |
+| fleet bearer token (CC-079) | Jay, by creating the file | the 0600 file `registry.py` names per app (`fleet.token_file`); ccd refuses a looser file | none in ccd; replace by hand (below) | ccd's read of one app's account counts |
+
+Details: [Workspace, files and Developer Unlock](#workspace-files-and-developer-unlock-go-live),
+[Audit trail, actor identity and metering](#audit-trail-actor-identity-and-metering-v2-phase-1-pr-7),
+[Worker node tokens](#worker-node-tokens-v2-phase-1), [Fleet report](#fleet-report-cc-079) and
+[docs/fleet-contract.md](fleet-contract.md).
+
+**Safe storage.**
+
+- Token files stay 0600 in a 0700 folder under `~/.config/command-center/`. Do not loosen them or copy them elsewhere.
+- Never paste a token into a ticket, chat, Slack, a commit, a log, a URL or a screenshot. Ticket text has no
+  redactor ([P4B additions](#p4b-additions)).
+- ccd never logs the ccd token and never returns it from the API (above). The audit trail never records the body of
+  the Developer Unlock routes, not even its hash.
+- The browser keeps the ccd token in memory and `sessionStorage`, or `localStorage` if "remember" is ticked, for
+  Command Center's own origin only, and never sends it in a URL ([P4B additions](#p4b-additions), Token in the browser).
+- The developer token is typed once at Developer Unlock. The page keeps a session id, never the token.
+
+**Renewal and rotation.**
+
+1. ccd token: stop ccd, delete `ccd.token`, start ccd; it makes a new one. Paste the new token in every browser that
+   remembered the old one, and give it to every enrolled worker node, which holds the ccd token as well as its own.
+2. Developer token: stop ccd, delete `developer.token`, start ccd; it makes a new one. The new token ends every
+   Developer session on every device, and the auto-deploy switch reads off (signature mismatch) until Jay switches it
+   on again with the new token ([Auto-deploy policy](#auto-deploy-policy-cc-128-jays-dec-6-and-dec-7-decisions-off-by-default)).
+3. Identity token: before it expires, Jay issues a new one with Developer Unlock and hands it to the agent or service
+   directly, never through chat, a ticket or Slack; then he revokes the old one.
+4. Worker node token: there is no renewal. Revoke the node and enrol it again under a new name; approve it only when
+   the fingerprints match.
+5. Fleet token: replace the file and the app's own copy together. Until both match, the app refuses ccd's call and is
+   listed as did-not-respond.
+6. Suspected leak: first **Lock all devices** in Settings (it needs a live Developer session, so do it before a new
+   developer token ends them; it also ends unredeemed sign-in codes), then rotate the leaked token as above and
+   revoke any identity or node token involved.
+
+**Other processes of the same user.**
+
+- Every process running as jay, agents and scripts included, can read `ccd.token` and `developer.token`. Mode 0600
+  and the token check keep other Unix users out, not jay's own processes.
+- `X-CCD-Actor` is self-asserted: a process holding the ccd token can claim any actor
+  ([P4B additions](#p4b-additions), Attribution limit).
+- Developer Unlock proves a click came from Jay at a screen. It does not stop code already running as jay, which can
+  read `developer.token` itself ([Workspace, files and Developer Unlock](#workspace-files-and-developer-unlock-go-live)).
+- Identity tokens live in the same Unix account, so they make a false claim visible, not impossible
+  ([Audit trail, actor identity and metering](#audit-trail-actor-identity-and-metering-v2-phase-1-pr-7)).
+- An enrolled worker node holds the ccd token, so enrol only machines that already hold it
+  ([Worker node tokens](#worker-node-tokens-v2-phase-1)).
+- The auto-deploy switch is a check against mistakes and stray rows, not against a process of that user
+  ([Auto-deploy policy](#auto-deploy-policy-cc-128-jays-dec-6-and-dec-7-decisions-off-by-default)).
+
 ## Remote access over Tailscale (Jay, 2026-11-12)
 
 D-006 kept ccd off the public internet and left remote access to a later, separately approved design. Jay chose
@@ -174,7 +236,8 @@ nothing, and the stop file is checked again once each write lock is held, and on
 commits (the row is undone if the file appeared), so a file created during a write still stops it. It records no deploy
 outcome (slice 2). It runs no command and no git, and it checks no commit: the release target and the check that the shipped
 range carries only manifest tickets come with slice 2, once the digest carries a sha (question 255). What it reads: the CC-078 digest ledger, CC-063's `~/command-center/deploys/<project>/releases.jsonl`
-and `rehearsals.jsonl` (opened non-blocking, regular files only; no healthy release recorded is a blocker, never
+and `rehearsals.jsonl` (opened non-blocking, regular files only; the last 256 KB, read back further for a newest row longer than that: a newest row that is not the only row is read up to 1,310,718 bytes (LOG_MAX + ROW_MAX - 2 bytes of row, rows past it yield none); a newest row that is the only row in the file is read up to 1,310,719 bytes (the whole file, LOG_MAX + ROW_MAX - 1); reads are at most LOG_MAX + ROW_MAX (1,310,720 bytes) in total,
+and split into rows on newline only (CC-146), so a U+2028 inside a row never cuts it; no healthy release recorded is a blocker, never
 healthy), the policy profile's `capabilities` and the tickets' deploy records. What it writes: the kv ledger
 `auto_release:<project>` in `ccd.db` and append-only ticket events `release.dry_run` (actor `system:auto-release`,
 at most one per ticket, window and phase, only on that project's tickets) in tasks.db, with no Slack post,
@@ -969,6 +1032,19 @@ It imports no subprocess, sqlite3 or database driver (a test asserts it), follow
 accepts only the exact reply schema; an app that breaks the contract is listed as did-not-respond with a fixed phrase,
 never its reply. The route answers only `jay` and `agent:cto`; `X-CCD-Actor` is self-asserted, so that is an honesty
 guard against another agent asking by accident, not authentication.
+
+## Disk cleanup report (CC-101, D-058)
+
+`scripts/cc-cleanup` (`ccd/cleanup.py`) is the CTO's disk report, run only in the CTO's shell. In this release it is
+read only: it has no delete path at all (a test rejects `os.remove`, `unlink`, `rmtree`, `shell=` and a `shutil`
+import), takes no argument but `--help`, no ccd module imports it, no route reaches it and nothing schedules it. Every
+command it runs must match a fixed read-only argv shape (`is_read_only`); docker runs with `DOCKER_HOST` pinned to the
+local socket and `DOCKER_CONTEXT` dropped. The report never lists MFE data as deletable (the MFE root, any container,
+image or volume named or labelled for MFE, MFE backups), nothing under `/srv/server/private`, a backup folder or any
+`*backup*` path (realpath checked). Inside SamVision's root it shows no name at all, only the root; for the other
+projects it shows the root and each leftover worktree's path (the lead needs it to find the worktree), never a file
+name. A failed docker or git read prints a `READING FAILED` list and exits 1, so a dead socket is never read as an
+empty disk. The saved reading is kept under `~/.cache/command-center/cleanup/` (0700, files 0600).
 
 ## Auto-deploy policy (CC-128, Jay's Dec 6 and Dec 7 decisions; off by default)
 

@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 from ccd import flow, pipeline, registry, security
-from tests.helpers import legacy_start, make_proof, pr as gh_pr, seen_marks, wait_sync
+from tests.helpers import legacy_plan, legacy_start, make_proof, pr as gh_pr, seen_marks, wait_sync
 from tests.test_api import AUTH, JSON, ApiBase
 from tests.test_flow import HEAD, HEAD2, Base
 
@@ -450,6 +450,13 @@ class MarkEveryCriterion(Gate):
         if text:
             self.assertIn(text, msg)
 
+    def test_cc223_a_head_with_a_trailing_newline_is_refused_and_spends_no_round(self):
+        k = self.at_check()
+        before = (self.pl.work(k)["userCheck"], self.pl.work(k)["flow"]["rounds"], len(self.ts.get(k)["timeline"]))
+        self.assertIn("head", self.refused(400, self.call, k, self.marks(k), head=HEAD + "\n"))
+        self.assertEqual(before, (self.pl.work(k)["userCheck"], self.pl.work(k)["flow"]["rounds"],
+                                  len(self.ts.get(k)["timeline"])))
+
     def test_m1_a_second_pass_with_no_marks_after_a_full_one(self):
         k = self.at_check()
         self.passed(k)
@@ -555,7 +562,8 @@ class ScopeEdits(Gate):
 
     def test_an_unsized_ticket_that_gets_sized_drops_its_approval(self):
         k = self.ticket()
-        self.pl.plan(k, {"summary": "x"}, "agent:planner")
+        with legacy_plan():     # CC-191: the old rule accepted an unsized plan; this ticket is the legacy case
+            self.pl.plan(k, {"summary": "x"}, "agent:planner")
         with legacy_start():
             self.pl.start(k, f"{k}-x", "/srv/w/x", "agent:coordinator")
         self.ts.update(k, {"status": "IN_REVIEW"}, "system:automation", trigger="PR #1 is open")

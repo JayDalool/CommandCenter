@@ -15,7 +15,7 @@ from ccd.daemon import Daemon
 from ccd.store import Store
 from ccd.tasks import TaskStore
 
-from .helpers import cfg, legacy_start, new_db
+from .helpers import cfg, legacy_plan, legacy_start, new_db
 from .test_auto_merge import PLAN, FakeGh
 from .test_auto_merge import size_ticket
 from .test_merge_policy import GREEN, HEAD, f, run, view
@@ -141,6 +141,15 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(autonomy.evaluate("merge", bad, facts(project="gyst", files=[f("a.py")]))["outcome"], "jay")
 
 
+class ReviewAtHead(unittest.TestCase):
+    def test_cc232_a_review_head_with_a_trailing_newline_is_not_at_head(self):
+        # $ matches before a final newline, so SHA_RE.match made review_at_head True for "<sha>\n".
+        def at_head(head):
+            return autonomy.facts_of({"project": "commandcenter"}, {"review": {"verdict": "APPROVE", "head": head}})["review_at_head"]
+        self.assertIs(at_head(HEAD), True)
+        self.assertIs(at_head(HEAD + "\n"), False)
+
+
 class Observed(unittest.TestCase):
     def test_what_ccd_did_is_read_from_its_events(self):
         o = autonomy.observed
@@ -211,6 +220,7 @@ class Versions(unittest.TestCase):
 
 class InTheDaemon(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.enterContext(legacy_plan())    # CC-191: the fixtures here plan unsized tickets and need them accepted
         self.tmp = tempfile.mkdtemp(prefix="shd-")
         self.store = Store(new_db())
         self.ts = TaskStore(os.path.join(self.tmp, "tasks.db"), task_projects(cfg()))
