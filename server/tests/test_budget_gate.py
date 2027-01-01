@@ -1,4 +1,5 @@
 """CC-086 weekly budget holds, using synthetic usage and local fixtures."""
+import datetime
 import os
 import shutil
 import tempfile
@@ -177,7 +178,9 @@ class BudgetGate(ApiBase):
         ticket, _ = self.tickets.create("samvision", "Existing")
         with mock.patch.object(self.daemon, "budget_lines", side_effect=AssertionError("unexpected read")):
             self.daemon.task_work_op(ticket["key"], "finding", {"finding": {"summary": "Recorded"}}, "agent:reviewer")
-            self.daemon.task_work_op(ticket["key"], "criteria", {"due": "2026-12-31"}, "agent:coordinator")
+            # CC-243: a fixed due date went past and the board refuses past dates; stay relative to today.
+            due = (datetime.date.today() + datetime.timedelta(days=30)).isoformat()
+            self.daemon.task_work_op(ticket["key"], "criteria", {"due": due}, "agent:coordinator")
 
     def test_merge_ready_and_go_live_reach_the_coordinator_at_100_percent(self):
         # c4: these two presses never read the budget (no budget_press call), so a full week must not stop them.
