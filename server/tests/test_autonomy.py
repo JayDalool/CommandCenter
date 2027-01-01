@@ -141,6 +141,15 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(autonomy.evaluate("merge", bad, facts(project="gyst", files=[f("a.py")]))["outcome"], "jay")
 
 
+class ReviewAtHead(unittest.TestCase):
+    def test_cc232_a_review_head_with_a_trailing_newline_is_not_at_head(self):
+        # $ matches before a final newline, so SHA_RE.match made review_at_head True for "<sha>\n".
+        def at_head(head):
+            return autonomy.facts_of({"project": "commandcenter"}, {"review": {"verdict": "APPROVE", "head": head}})["review_at_head"]
+        self.assertIs(at_head(HEAD), True)
+        self.assertIs(at_head(HEAD + "\n"), False)
+
+
 class Observed(unittest.TestCase):
     def test_what_ccd_did_is_read_from_its_events(self):
         o = autonomy.observed

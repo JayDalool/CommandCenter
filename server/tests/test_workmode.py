@@ -476,6 +476,38 @@ class WorkModeApi(ApiBase):
         st = self.get("/api/work-mode").json()["projects"]["samvision"]
         self.assertEqual((st["remindersToday"], st["lastReminderAt"]), (0, None))
 
+    def test_work_mode_switched_off_while_the_lead_is_checked_sends_nothing_and_counts_nothing(self):
+        # CC-115 c2: Jay can switch Work Mode off during the awaits before the send; the switch is read again then.
+        self.tickets.create("samvision", "feature", number=56, status="INBOX")
+        self.put("samvision", True, self.dev())
+        self.fake.tails["wE:p2"] = self.EMPTY_PROMPT
+        self.idle_long_ago()
+        read = self.daemon.herdr.read_tail
+
+        async def read_then_switch_off(*a, **kw):
+            out = await read(*a, **kw)
+            self.daemon.work.set("samvision", False)             # Jay switches off while the screen is read
+            return out
+        self.daemon.herdr.read_tail = read_then_switch_off
+        try:
+            self.tick()
+        finally:
+            self.daemon.herdr.read_tail = read
+        self.assertEqual(self.prompts(), [])
+        self.assertEqual(self.get("/api/work-mode").json()["projects"]["samvision"]["remindersToday"], 0)
+
+    def test_a_project_with_work_mode_off_gets_no_reminder_and_on_and_idle_gets_exactly_one(self):
+        # CC-115 c1: the reminder goes only to a lead whose project has Work Mode on.
+        self.tickets.create("samvision", "feature", number=56, status="INBOX")
+        self.fake.tails["wE:p2"] = self.EMPTY_PROMPT
+        self.idle_long_ago()
+        self.tick()
+        self.assertEqual(self.prompts(), [])
+        self.put("samvision", True, self.dev())
+        self.idle_long_ago()
+        self.tick()
+        self.assertEqual([p["target"] for p in self.prompts()], ["wE:p2"])
+
     def test_paused_night_shift_or_nothing_to_move_sends_nothing(self):
         dev = self.dev()
         self.put("samvision", True, dev)

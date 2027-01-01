@@ -27,6 +27,7 @@ import sys
 from datetime import datetime
 from dataclasses import dataclass, field
 
+# CC-232: every HEX40 and WEB check uses fullmatch: $ matches before a final newline, so match let "<sha>\n" through.
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 WEB = re.compile(r"^\d{8}T\d{6}Z-([0-9a-f]{7,40})$")
 UTC = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", re.ASCII)
@@ -77,7 +78,8 @@ class Git:
     def has(self, sha):
         """True/False, or None when git could not answer: a timeout is not "commit missing" (CC-140 CTO finding)."""
         if sha not in self._has:
-            if HEX40.match(sha or "") is None:
+            # CC-232: fullmatch, not match: "<sha>\n" must not reach a git command.
+            if HEX40.fullmatch(sha or "") is None:
                 self._has[sha] = False
             else:
                 p = self._run("cat-file", "-e", f"{sha}^{{commit}}")
@@ -127,7 +129,8 @@ class Git:
         if p is None:
             return None
         out = p.stdout.strip()
-        return out if p.returncode == 0 and HEX40.match(out) else None
+        # CC-232: fullmatch, not match (git output is stripped, so this is safe).
+        return out if p.returncode == 0 and HEX40.fullmatch(out) else None
 
 
 def read_lines(path):
@@ -172,9 +175,10 @@ def accept(line, git):
         return False
     frm, to, web, at = line.get("from"), line.get("to"), line.get("web"), line.get("at")
     # Shape first, before any git call: nothing but a 40-hex string reaches a command.
-    if not (isinstance(frm, str) and HEX40.match(frm) and isinstance(to, str) and HEX40.match(to)):
+    # CC-232: fullmatch for HEX40 and WEB: $ matches before a final newline, which must not reach a git command.
+    if not (isinstance(frm, str) and HEX40.fullmatch(frm) and isinstance(to, str) and HEX40.fullmatch(to)):
         return False
-    m = WEB.match(web) if isinstance(web, str) else None
+    m = WEB.fullmatch(web) if isinstance(web, str) else None
     if not m or not to.startswith(m.group(1)) or not (_utc(at)):
         return False
     if not (git.has(frm) is True and git.has(to) is True):
@@ -206,7 +210,7 @@ def _credit(res, git, lines, merges, have, judged):
     base = None
     for n, line in enumerate(lines, 1):
         frm = line.get("from") if line else None
-        if isinstance(frm, str) and HEX40.match(frm):
+        if isinstance(frm, str) and HEX40.fullmatch(frm):
             # The FIRST line's from is the origin. If git cannot read it yet, do not move on to a later baseline:
             # that would pick a different, later origin and drop merges the first one would have credited.
             if git.has(frm) is not True:
@@ -251,7 +255,7 @@ def merge_candidates(db):
         except ValueError:
             continue
         sha = sha.lower() if isinstance(sha, str) else None
-        if sha and HEX40.match(sha) and (key, sha) not in seen:
+        if sha and HEX40.fullmatch(sha) and (key, sha) not in seen:
             seen.add((key, sha))
             out.append((key, sha))
     return out
@@ -276,7 +280,8 @@ def build_short(name):
     if name.endswith("-dirty"):
         name = name[: -len("-dirty")]
     stamp, _, sha = name.rpartition("-")
-    return sha if stamp and re.match(r"^[0-9a-f]{7,40}$", sha or "") else None
+    # CC-232: fullmatch, not match: $ matches before a final newline.
+    return sha if stamp and re.fullmatch(r"^[0-9a-f]{7,40}$", sha or "") else None
 
 
 def live_state(build_name, build_prefix, repo, shas):
@@ -315,7 +320,7 @@ def _rows(items, keys):
     for it in items:
         if not (isinstance(it, dict) and set(it) == set(keys)):
             return None
-        if not (isinstance(it["key"], str) and it["key"] and isinstance(it["sha"], str) and HEX40.match(it["sha"])):
+        if not (isinstance(it["key"], str) and it["key"] and isinstance(it["sha"], str) and HEX40.fullmatch(it["sha"])):
             return None
         out.append(it)
     return out
@@ -337,7 +342,7 @@ def load_expected(path):
         d = None
     top = {"version", "project", "deploySha", "lines", "diagnostics", "receipts", "predicted"}
     if not (isinstance(d, dict) and set(d) == top and type(d["version"]) is int and d["version"] == 1 and d["project"] == "commandcenter"
-            and isinstance(d["deploySha"], str) and HEX40.match(d["deploySha"])
+            and isinstance(d["deploySha"], str) and HEX40.fullmatch(d["deploySha"])
             and type(d["lines"]) is int and d["lines"] >= 1
             and isinstance(d["diagnostics"], dict) and set(d["diagnostics"]) == set(DIAG_KEYS)
             and all(type(d["diagnostics"][k]) is int and d["diagnostics"][k] >= 0 for k in DIAG_KEYS)):
@@ -402,7 +407,7 @@ def _predicted_outside(exp, lines, git):
             return None
         if not under:
             bad += 1
-        elif isinstance(prev, str) and HEX40.match(prev):
+        elif isinstance(prev, str) and HEX40.fullmatch(prev):
             inside = git.ancestor(sha, prev)
             if inside is None:
                 return None

@@ -3,10 +3,12 @@ import contextlib
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from httpx import ASGITransport, AsyncClient
@@ -191,6 +193,14 @@ class NoLiveData:
 
 class ApiBase(unittest.TestCase):
     def setUp(self):
+        # CC-228: coordid.BINDINGS is one file in the suite-wide state dir. Tests that unlink or rewrite it (the
+        # unidentified-coordinator dispatch test, CoordinatorAdopt) left it changed for every later test, so they
+        # failed together. Each test now gets its own file, gone with its temp dir.
+        bindings_dir = tempfile.mkdtemp(prefix="bindings-")
+        self.addCleanup(shutil.rmtree, bindings_dir, ignore_errors=True)
+        patcher = mock.patch.object(coordid, "BINDINGS", Path(bindings_dir) / "coordinator-bindings.json")
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.fake = FakeHerdr().start_in_thread()
         self.gh = FakeGitHub()
         self.store = Store(new_db())
@@ -899,9 +909,18 @@ class Tokens(unittest.TestCase):
             start = time.monotonic()
             security.redact(text)
             self.assertLess(time.monotonic() - start, 0.5, text[:30])
+            # CC-237: the board check (plan reviews, sign-off notes) must stay linear on the same inputs.
+            start = time.monotonic()
+            security.board_hides(text)
+            self.assertLess(time.monotonic() - start, 0.5, text[:30])
+        for text in ("token" + " " * 32000 + "x", "token " * 6000 + "x", "token" + " : " * 16000 + "x",
+                     "token " + "a" * 32000, "Authorization" + " Digest " * 8000 + "x"):
+            start = time.monotonic()
+            security.board_hides(text)
+            self.assertLess(time.monotonic() - start, 0.5, text[:30])
         # CTO: no pattern may put an optional separator between two whitespace quantifiers (the quadratic shape).
         nested = re.compile(r"\\s[*+]\[[^\]]*\][?*]\\s[*+]")
-        for pat in security._SECRET_PATTERNS:
+        for pat in security._SECRET_PATTERNS + security._BOARD_PATTERNS:
             self.assertIsNone(nested.search(pat.pattern), pat.pattern)
 
     def test_cc213_authorization_basic_with_a_value_is_redacted_with_and_without_a_colon(self):

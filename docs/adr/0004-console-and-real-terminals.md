@@ -85,6 +85,11 @@ Claude input is herdr's `agent.prompt` (idle agents) and `pane.send_keys`
 limited to esc and Enter, also behind Developer Unlock. Terminals end when ccd
 stops (they are ccd's children); Claude panes, being herdr's, never do.
 
+*CC-070 addendum.* One further, optional keystroke path: with `lead_auto_reset` on (off by default) ccd types `/clear`
+WITHOUT Enter into an idle project lead's pane with `pane.send_text`, reads the input box back and presses Enter only
+when it holds exactly `/clear`, then sends one fixed opener the same way. It uses no new herdr method, route or
+Developer Unlock press; every ccd pane write takes a per-pane lock (docs/SECURITY.md, "Lead auto reset").
+
 ## Phase 3 design, for that review
 
 - `server/ccd/pty.py`: one process group per named session, `openpty`, `setsid`,

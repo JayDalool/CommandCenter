@@ -28,6 +28,16 @@ class FakeHerdr:
         self.subscriptions = []        # list of (subscription list, writer)
         self.tails = {}                # pane_id -> text
         self.fail_methods = {}         # method -> (code, message)
+        # CC-070: an input-box model for the lead auto reset. A pane id in `boxes` has a Claude input box:
+        # send_text types into it, Backspace removes the last character, Enter submits it and agent.read draws it with
+        # its slash menu (strip_ansi true or false). `cursor` is None (after the text) or an index into it. A pane
+        # that is not in `boxes` keeps the fixed tail, so every older test is unchanged.
+        self.boxes = {}                # pane_id -> {"text": str, "cursor": int | None}
+        self.submitted = []            # (pane_id, text) for every Enter on a modelled box
+        self.clear_to = None           # a session id: submitting /clear moves the pane's agent to it
+        self.menu_selected = None      # the slash-menu row to highlight instead of the first match
+        self.hang_methods = set()      # methods that never answer (a hung herdr)
+        self.reads = []                # (pane_id, strip_ansi) for every agent.read
         self.dir = tempfile.mkdtemp(prefix="fake-herdr-")
         self.path = os.path.join(self.dir, "herdr.sock")
         self.loop = None
@@ -143,6 +153,72 @@ class FakeHerdr:
         subs = self.subscriptions[-1][0]
         return {s["pane_id"] for s in subs if s.get("type") == "pane.agent_status_changed"}
 
+    # ---------- the modelled input box (CC-070) ----------
+
+    COMMANDS = (("/clear", "Clear conversation history and free up context"),
+                ("/compact", "Clear history but keep a summary in context"),
+                ("/config", "Open config panel"), ("/context", "Show current context usage"))
+
+    def render_box(self, pane_id, strip):
+        """What a real Claude pane shows: the assistant's last line, the framed box and, for a typed slash command,
+        the menu below it with the first match highlighted (dim rows for the others). Styled unless `strip`."""
+        box = self.boxes[pane_id]
+        text, cur = box["text"], box.get("cursor")
+        cur = len(text) if cur is None else cur
+        rev = (lambda s: s) if strip else (lambda s: f"\x1b[7m{s}\x1b[27m")
+        rows = text.split("\n")
+        width = 44
+        out = ["assistant text", "╭" + "─" * width + "╮"]
+        pos = 0
+        for i, row in enumerate(rows):
+            lead = "> " if i == 0 else "  "
+            end = pos + len(row)
+            if pos <= cur <= end and (i == len(rows) - 1 or cur < end + 1):
+                before, at, after = row[:cur - pos], row[cur - pos:cur - pos + 1] or " ", row[cur - pos + 1:]
+                body = before + rev(at) + after
+                shown = len(before) + 1 + len(after)
+            else:
+                body, shown = row, len(row)
+            out.append("│ " + lead + body + " " * max(0, width - 3 - len(lead) + 1 - shown) + "│")
+            pos = end + 1
+        out.append("╰" + "─" * width + "╯")
+        if text.startswith("/") and "\n" not in text:
+            # A forced selection shows the whole list, as a fuzzy menu would with the highlight on another row.
+            match = [c for c in self.COMMANDS if c[0].startswith(text) or self.menu_selected]
+            sel = self.menu_selected or (match[0][0] if match else None)
+            for cmd, desc in match:
+                row = f"  {cmd:<12}{desc}"
+                if strip:
+                    out.append(row)
+                elif cmd == sel:
+                    out.append(f"\x1b[38;5;105m{row}\x1b[39m")
+                else:
+                    out.append(f"\x1b[2m{row}\x1b[22m")
+        return "\n".join(out)
+
+    def type_into(self, pane_id, text):
+        box = self.boxes[pane_id]
+        cur = box.get("cursor")
+        if cur is None:
+            box["text"] += text
+        else:
+            box["text"] = box["text"][:cur] + text + box["text"][cur:]
+            box["cursor"] = cur + len(text)
+
+    def press(self, pane_id, key):
+        box = self.boxes[pane_id]
+        if key == "Backspace":
+            cur = len(box["text"]) if box.get("cursor") is None else box["cursor"]
+            if cur:
+                box["text"] = box["text"][:cur - 1] + box["text"][cur:]
+                box["cursor"] = None if box.get("cursor") is None else cur - 1
+        elif key == "Enter":
+            text, box["text"], box["cursor"] = box["text"], "", None
+            self.submitted.append((pane_id, text))
+            if text == "/clear" and self.clear_to:
+                self.agent(pane_id)["agent_session"]["value"] = self.clear_to
+                self.pane(pane_id)["agent_session"]["value"] = self.clear_to
+
     # ---------- protocol ----------
 
     async def _client(self, reader, writer):
@@ -155,6 +231,8 @@ class FakeHerdr:
                 req = json.loads(line)
                 method, params, rid = req.get("method"), req.get("params") or {}, req.get("id")
                 self.calls.append((method, params))
+                if method in self.hang_methods:
+                    await asyncio.sleep(2.5)       # past ccd's own call timeout, short enough that stop() is not held
                 if method in self.fail_methods:
                     code, msg = self.fail_methods[method]
                     reply = {"id": rid, "error": {"code": code, "message": msg}}
@@ -172,11 +250,20 @@ class FakeHerdr:
                     if a is None:
                         reply = {"id": rid, "error": {"code": "agent_not_found", "message": f"agent target {target} not found"}}
                     else:
+                        self.reads.append((a["pane_id"], params.get("strip_ansi")))
                         text = self.tails.get(a["pane_id"], "line one\nline two")
+                        if a["pane_id"] in self.boxes:
+                            text = self.render_box(a["pane_id"], bool(params.get("strip_ansi")))
                         reply = {"id": rid, "result": {"type": "agent_read", "read": {
                             "pane_id": a["pane_id"], "workspace_id": "wE", "tab_id": "wE:t1", "source": "recent",
                             "format": "text", "text": text, "revision": 1, "truncated": False}}}
                 elif method in ("agent.focus", "agent.prompt", "pane.send_text", "pane.send_keys", "workspace.focus", "tab.focus"):
+                    pid = params.get("pane_id")
+                    if pid in self.boxes and method == "pane.send_text":
+                        self.type_into(pid, params.get("text") or "")
+                    elif pid in self.boxes and method == "pane.send_keys":
+                        for k in params.get("keys") or []:
+                            self.press(pid, k)
                     reply = {"id": rid, "result": {"type": "ok"}}
                 else:
                     reply = {"id": rid, "error": {"code": "unknown_method", "message": method}}

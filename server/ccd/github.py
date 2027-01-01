@@ -58,7 +58,8 @@ def issue_url(slug, number):
 
 def commit_url(slug, sha):
     base = repo_url(slug)
-    return f"{base}/commit/{sha.lower()}" if base and isinstance(sha, str) and SHA_RE.match(sha) else None
+    # CC-232: fullmatch, not match: $ matches before a final newline, which must not reach a URL.
+    return f"{base}/commit/{sha.lower()}" if base and isinstance(sha, str) and SHA_RE.fullmatch(sha) else None
 
 
 def branch_url(slug, branch):
