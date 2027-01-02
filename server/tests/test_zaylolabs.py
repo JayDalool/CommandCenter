@@ -321,7 +321,8 @@ class Api(ZlBase):
 
     def test_the_limits_the_runbook_names_are_pinned_as_they_are_today(self):
         # Not covered by the pause (CC-105 review condition 4): an agent can still PATCH and comment on a ZL
-        # ticket, and a request without X-CCD-Actor is Jay. These pins say so; they are not a promise to fix it.
+        # ticket, and a request without X-CCD-Actor is Jay (except, CC-234, on an agent seat's step). These pins say so;
+        # they are not a promise to fix it.
         key = self.jay_ticket()
         r = self.client.patch(f"/api/tasks/{key}", content=json.dumps({"title": "renamed"}), headers=self.as_agent())
         self.assertEqual(r.status_code, 200, r.text)
@@ -329,11 +330,11 @@ class Api(ZlBase):
                              headers=self.as_agent())
         self.assertEqual(r.status_code, 200, r.text)
         r = self.client.post(f"/api/tasks/{key}/work/role", content=json.dumps({"role": "planner"}),
-                             headers=JSON)               # no X-CCD-Actor: recorded as jay, so the pause is not hit
-        self.assertEqual(r.status_code // 100, 2, r.text)
+                             headers=JSON)               # no X-CCD-Actor: CC-234 c3 refuses it on a seat's step, not as the pause
+        self.assertEqual(r.status_code, 403, r.text)
         self.assertNotIn(REASON, r.text)
         events = [e for e in self.get(f"/api/tasks/{key}").json()["timeline"] if e["kind"] == "pipeline.role"]
-        self.assertEqual([e["actor"] for e in events], ["jay"])
+        self.assertEqual(events, [])                     # nothing was recorded as jay
 
     EMPTY_PROMPT = "assistant text\n╭" + "─" * 20 + "╮\n│ > " + " " * 16 + "│\n╰" + "─" * 20 + "╯"
 

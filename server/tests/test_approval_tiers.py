@@ -11,7 +11,7 @@ from ccd import flow, pipeline, pipeline_cli, profiles, registry
 from ccd.pipeline import Pipeline, tier1_refusal_paths
 from ccd.tasks import TaskError, TaskStore
 
-from .helpers import make_proof
+from .helpers import make_proof, verify_as
 from .test_flow import PLAN, WT
 
 PROJECTS = [{"key": "samvision", "name": "SamVision", "prefix": "SV"}, {"key": "gyst", "name": "GYST", "prefix": "GYST"},
@@ -559,7 +559,7 @@ class NothingElseMoves(Base):
         self.assertEqual((w["gate"], w["policy"]["merge"]), ("merge", registry.pipeline_of(project)["merge"]))
         self.ts.update(k, {"status": "VERIFYING"}, "system:automation", trigger="PR merged")
         self.pl.merged(k, pr["ref"], "f" * 40)
-        self.pl.verify(k, "pass", "health ok", "agent:verifier")
+        verify_as(self.pl, k, "pass", "health ok", "agent:verifier")
         w = self.pl.work(k)
         self.assertEqual(w["flow"]["stage"], "release")
         self.assertIsNone(w["gate"])                                                        # no release or deploy gate

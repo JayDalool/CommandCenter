@@ -1,4 +1,6 @@
 """The ticket pipeline (ccd/pipeline.py): conditional gates, head-bound reviews, durable resumable state."""
+import contextlib
+import io
 import json
 import sqlite3
 import tempfile
@@ -383,6 +385,25 @@ class Base(unittest.TestCase):
         t, _ = self.ts.create("samvision", "Valuation comparison", **fields)
         return t["key"]
 
+    def seat_of(self, key, actor):
+        """CC-234 c1: record the actor's seat through the real role step and return its session, which a handoff or a
+        verify must carry. The fixtures that only need the write to go through use it; the refusals are tested below
+        with their own sessions."""
+        seat = actor[len("agent:"):]
+        session = f"{seat}-t1"
+        done = [s for r, s in self.pl._role_events(self.ts._id_of(key)) if r == seat]
+        if not done or done[-1] != session:      # once per seat: a refusal test compares event counts before and after
+            self.pl.role(key, seat, actor, session=session)
+        return session
+
+    def handoff(self, key, body, actor, **kw):
+        if actor == "jay":      # Jay's own handoff --pr (CC-217) is his with Developer Unlock, with no seat session
+            return self.pl.handoff(key, body, actor, developer=True, **kw)
+        return self.pl.handoff(key, body, actor, session=self.seat_of(key, actor), **kw)
+
+    def verify(self, key, result, evidence, actor, **kw):
+        return self.pl.verify(key, result, evidence, actor, session=self.seat_of(key, actor), **kw)
+
     def to_review(self, key, branch=None):
         self.pl.plan(key, PLAN, "agent:planner")
         with legacy_start():
@@ -423,12 +444,12 @@ class Triage(Base):
     def test_a_later_handoff_with_next_and_owner_clears_it_and_an_earlier_one_does_not(self):
         key = self.ticket()
         self.pl.plan(key, PLAN, "agent:planner")
-        self.pl.handoff(key, {"next": "Wait for CI", "owner": "developer"}, "agent:implementer")
+        self.handoff(key, {"next": "Wait for CI", "owner": "developer"}, "agent:implementer")
         self.pl.block(key, "CI is red", "agent:implementer")
         self.assertTrue(self.needs(key))                                  # that handoff is older than the block
-        self.pl.handoff(key, {"next": "Re-run the job"}, "agent:coordinator")
+        self.handoff(key, {"next": "Re-run the job"}, "agent:coordinator")
         self.assertTrue(self.needs(key))                                  # no owner
-        self.pl.handoff(key, {"next": "Re-run the job", "owner": "lead"}, "agent:coordinator")
+        self.handoff(key, {"next": "Re-run the job", "owner": "lead"}, "agent:coordinator")
         self.assertFalse(self.needs(key))
 
     def test_an_open_question_or_leaving_blocked_clears_it(self):
@@ -446,7 +467,7 @@ class Triage(Base):
             self.pl.block(key, "stuck", "agent:implementer", owner="somebody")
         self.assertEqual(e.exception.status, 400)
         with self.assertRaises(TaskError) as e:
-            self.pl.handoff(key, {"next": "x", "owner": "somebody"}, "agent:implementer")
+            self.handoff(key, {"next": "x", "owner": "somebody"}, "agent:implementer")
         self.assertEqual(e.exception.status, 400)
 
     def test_the_list_marks_agree_with_the_single_check(self):
@@ -467,6 +488,7 @@ class HandoffLinksPr(Base):
         self.pl.plan(key, PLAN, "agent:planner")
         with legacy_start():
             self.pl.start(key, f"{key}-valuation", f"/srv/server/worktrees/sv/{key}", "agent:coordinator")
+        self.seat_of(key, "agent:implementer")     # CC-234: the developer's own role step, before any refused write is measured
         return key
 
     @staticmethod
@@ -478,7 +500,7 @@ class HandoffLinksPr(Base):
         body = {"done": "PR open", "pr": pr or self.REF}
         if head is not None:
             body["head"] = head
-        return self.pl.handoff(key, body, actor, pr_seen=self.seen(key, **seen_over) if seen else None)
+        return self.handoff(key, body, actor, pr_seen=self.seen(key, **seen_over) if seen else None)
 
     def state(self, key):
         tid = self.ts._id_of(key)
@@ -487,6 +509,8 @@ class HandoffLinksPr(Base):
 
     def refused(self, key, status, **kw):
         """The refusal has this status and wrote nothing: no handoff, no pin, no link row, no event."""
+        if kw.get("actor", "agent:implementer") != "jay":
+            self.seat_of(key, kw.get("actor", "agent:implementer"))      # the seat is recorded before the refused write
         before = self.state(key)
         with self.assertRaises(TaskError) as e:
             self.hand(key, **kw)
@@ -505,7 +529,7 @@ class HandoffLinksPr(Base):
 
     def test_a_handoff_without_pr_pins_nothing_and_needs_no_read(self):
         key = self.started()
-        self.pl.handoff(key, {"done": "PR open"}, "agent:reviewer")
+        self.handoff(key, {"done": "PR open"}, "agent:reviewer")
         self.assertNotIn(key, self.pl.pins().values())
 
     def test_a_refused_pin_refuses_the_whole_handoff(self):
@@ -618,6 +642,7 @@ class HandoffLinksPr(Base):
         with legacy_start():
             self.pl.start(cc, f"{cc}-x", f"/srv/server/worktrees/cc/{cc}", "agent:coordinator")
         self.pl.link(cc, "JayDalool/jay-dev#9", "agent:coordinator")
+        self.seat_of(cc, "agent:implementer")
         before = self.state(cc)
         with self.assertRaises(TaskError) as e:
             self.hand(cc, pr="JayDalool/CommandCenter#274")
@@ -642,26 +667,26 @@ class HandoffLinksPr(Base):
         for linked in ([{"ref": self.REF, "head": "1" * 40}], [{"ref": self.REF, "head": ""}],
                        [{"ref": self.REF, "head": "1" * 40}, {"ref": "JayDalool/SamVisionAI#8", "head": "2" * 40}]):
             with self.assertRaises(TaskError) as e:
-                self.pl.handoff(key, {"done": "fix pushed", "head": HEAD}, "agent:implementer", linked=linked)
+                self.handoff(key, {"done": "fix pushed", "head": HEAD}, "agent:implementer", linked=linked)
             self.assertEqual(e.exception.status, 409)
             self.assertIn("nothing was written", e.exception.message)
             self.assertIsNone(self.pl.work(key)["handoff"])
             self.assertEqual(self.state(key), before)
-        self.pl.handoff(key, {"done": "fix pushed", "head": HEAD}, "agent:implementer",
+        self.handoff(key, {"done": "fix pushed", "head": HEAD}, "agent:implementer",
                         linked=[{"ref": self.REF, "head": "1" * 40}, {"ref": "JayDalool/SamVisionAI#8", "head": HEAD}])
         self.assertEqual(self.pl.work(key)["handoff"]["head"], HEAD)
 
     def test_handoff_with_pr_keeps_limit_b_and_skips_the_linked_check(self):
         key = self.started()
         self.assertIn("handoff names", self.refused(key, 409, headRefOid="1" * 40))   # CC-194 limit b, unchanged
-        self.pl.handoff(key, {"done": "PR open", "pr": self.REF, "head": HEAD}, "agent:implementer",
+        self.handoff(key, {"done": "PR open", "pr": self.REF, "head": HEAD}, "agent:implementer",
                         pr_seen=self.seen(key), linked=[{"ref": self.REF, "head": "1" * 40}])
         self.assertEqual(self.pl.pins()[self.REF.lower()], key)
 
     def test_a_handoff_without_head_or_linked_is_not_checked(self):
         key = self.started()
-        self.pl.handoff(key, {"done": "x"}, "agent:implementer", linked=[{"ref": self.REF, "head": "1" * 40}])
-        self.pl.handoff(key, {"done": "y", "head": HEAD}, "agent:implementer", linked=None)
+        self.handoff(key, {"done": "x"}, "agent:implementer", linked=[{"ref": self.REF, "head": "1" * 40}])
+        self.handoff(key, {"done": "y", "head": HEAD}, "agent:implementer", linked=None)
         self.assertEqual(self.pl.work(key)["handoff"]["head"], HEAD)
 
     def test_limit_c_the_branch_carries_the_key(self):
@@ -710,26 +735,28 @@ class CliBuild(unittest.TestCase):
                                                "Fix it", "--next-owner", "developer"])
         self.assertEqual((body["action"], body["owner"]), ("Fix it", "developer"))
         _m, _p, body, _a = pipeline_cli.build(["handoff", "CC-9", "--role", "coordinator", "--next", "Wait",
-                                               "--next-owner", "lead"])
-        self.assertEqual(body, {"next": "Wait", "owner": "lead"})
+                                               "--next-owner", "lead", "--session", "lead-1"])
+        self.assertEqual(body, {"next": "Wait", "owner": "lead", "session": "lead-1"})
         _m, _p, body, _a = pipeline_cli.build(["handoff", "CC-9", "--role", "implementer", "--done", "x", "--pr",
-                                               "JayDalool/CommandCenter#9", "--head", HEAD])
+                                               "JayDalool/CommandCenter#9", "--head", HEAD, "--session", "dev-1"])
         self.assertEqual((body["pr"], body["head"]), ("JayDalool/CommandCenter#9", HEAD))
         with self.assertRaises(SystemExit):
-            pipeline_cli.build(["handoff", "CC-9", "--role", "coordinator", "--next", "x", "--next-owner", "nobody"])
+            pipeline_cli.build(["handoff", "CC-9", "--role", "coordinator", "--next", "x", "--next-owner", "nobody",
+                                "--session", "lead-1"])
 
     def test_handoff_puts_head_in_the_body(self):
         head = "ab" * 20
         _m, _p, body, _a = pipeline_cli.build(["handoff", "CC-9", "--role", "implementer", "--done", "fix pushed",
-                                               "--head", head])
-        self.assertEqual(body, {"done": "fix pushed", "head": head})
-        _m, _p, body, _a = pipeline_cli.build(["handoff", "CC-9", "--role", "implementer", "--done", "x"])
+                                               "--head", head, "--session", "dev-1"])
+        self.assertEqual(body, {"done": "fix pushed", "head": head, "session": "dev-1"})
+        _m, _p, body, _a = pipeline_cli.build(["handoff", "CC-9", "--role", "implementer", "--done", "x",
+                                               "--session", "dev-1"])
         self.assertNotIn("head", body)
 
     def test_handoff_puts_pr_in_the_body(self):
         _m, _p, body, _a = pipeline_cli.build(["handoff", "CC-9", "--role", "implementer", "--done", "x",
-                                               "--pr", "JayDalool/CommandCenter#5"])
-        self.assertEqual(body, {"done": "x", "pr": "JayDalool/CommandCenter#5"})
+                                               "--pr", "JayDalool/CommandCenter#5", "--session", "dev-1"])
+        self.assertEqual(body, {"done": "x", "pr": "JayDalool/CommandCenter#5", "session": "dev-1"})
 
     def test_tasks_marks_a_blocked_ticket_that_needs_triage_whatever_work_mode_says(self):
         import contextlib
@@ -1162,7 +1189,7 @@ class Verify(Base):
     def test_pass_without_owner_checks_is_done(self):
         k = self.ticket()
         self.merged(k)
-        t, _, _ = self.pl.verify(k, "pass", "health ok; /valuation renders", "agent:verifier", model="sonnet")
+        t, _, _ = self.verify(k, "pass", "health ok; /valuation renders", "agent:verifier", model="sonnet")
         self.assertEqual(t["status"], "DONE")
         self.assertIsNotNone(t["completedAt"])
         w = self.pl.work(k)
@@ -1171,7 +1198,7 @@ class Verify(Base):
     def test_ui_review_waits_for_jay_before_done(self):
         k = self.ticket(needs_ui_review=True)
         self.merged(k)
-        t, _, _ = self.pl.verify(k, "pass", "deployed", "agent:verifier")
+        t, _, _ = self.verify(k, "pass", "deployed", "agent:verifier")
         self.assertEqual((t["status"], self.pl.work(k)["gate"]), ("VERIFYING", "ui"))
         self.assertEqual(self.pl.needs()[0]["gate"], "ui")
         t, _, _ = self.pl.confirm(k, "ui", "jay")
@@ -1180,18 +1207,18 @@ class Verify(Base):
     def test_failed_verification_blocks_visibly(self):
         k = self.ticket()
         self.merged(k)
-        t, _, _ = self.pl.verify(k, "fail", "500 on /valuation", "agent:verifier")
+        t, _, _ = self.verify(k, "fail", "500 on /valuation", "agent:verifier")
         self.assertEqual(t["status"], "BLOCKED")
         self.assertIn("500 on /valuation", self.pl.work(k)["blocked"]["reason"])
         with self.assertRaises(TaskError):
-            self.pl.verify(k, "pass", "", "agent:verifier")
+            self.verify(k, "pass", "", "agent:verifier")
 
 
 class Durable(Base):
     def test_everything_needed_to_resume_is_in_one_read(self):
         k = self.ticket()
         self.to_review(k)
-        self.pl.handoff(k, {"done": "built the view", "next": "review", "decisions": "reuse table", "blockers": ""},
+        self.handoff(k, {"done": "built the view", "next": "review", "decisions": "reuse table", "blockers": ""},
                         "agent:coordinator")
         w = self.pl.work(k)
         for f in ("plan", "stage", "branch", "worktree", "roles", "review", "gate", "handoff", "policy", "prs", "stages"):
@@ -1205,7 +1232,7 @@ class Durable(Base):
         k = self.ticket()
         before = self.pl.work(k)
         with self.assertRaises(TaskError):
-            self.pl.verify(k, "pass", "x", "agent:verifier")
+            self.verify(k, "pass", "x", "agent:verifier")
         self.assertEqual(self.pl.work(k)["stage"], before["stage"])
         self.assertEqual(self.ts.get(k)["status"], "INBOX")
 
@@ -1336,6 +1363,185 @@ class UiReviewLabel(Base):
             self.assertIn("lead", str(exc.exception))
         self.assertEqual(self.events(key), [])
         self.assertNotIn("needs_ui_review", self.ts.get(key)["flags"])
+
+
+class SeatIdentity(Base):
+    """CC-234 (CC-225 PR A): handoff, role and verify are written under the writer's own seat session, a lead's session
+    never becomes the implementer's, and a review reads every other seat's session, past seats included, as barred."""
+
+    LEAD_SESSION = "lead-L"
+
+    def started(self):
+        """GYST-321's start: the lead starts the ticket under its own --session."""
+        key = self.ticket()
+        self.pl.plan(key, PLAN, "agent:planner")
+        with legacy_start():
+            self.pl.start(key, f"{key}-valuation", f"/srv/server/worktrees/sv/{key}", "agent:coordinator",
+                          session=self.LEAD_SESSION)
+        return key
+
+    def refused(self, status, fn, *a, **kw):
+        with self.assertRaises(TaskError) as e:
+            fn(*a, **kw)
+        self.assertEqual(e.exception.status, status, e.exception.message)
+        return e.exception.message
+
+    def count(self, key, kind):
+        return self.ts.db.execute("SELECT COUNT(*) FROM ticket_events WHERE ticket_id=? AND kind=?",
+                                  (self.ts._id_of(key), kind)).fetchone()[0]
+
+    def test_c1_the_gyst_321_replay_a_leads_session_cannot_become_the_implementer(self):
+        key = self.started()
+        w = self.pl.work(key)
+        self.assertEqual(w["roles"]["coordinator"]["session"], self.LEAD_SESSION)      # the lead's, never the developer's
+        self.assertEqual(w["roles"]["implementer"]["session"], key.lower())
+        before = self.count(key, "pipeline.handoff")
+        self.refused(409, self.pl.handoff, key, {"done": "x"}, "agent:implementer", session=self.LEAD_SESSION)
+        self.refused(409, self.pl.role, key, "implementer", "agent:implementer", session=self.LEAD_SESSION)
+        self.refused(409, self.pl.handoff, key, {"done": "x"}, "agent:implementer", session=key.lower())
+        self.refused(409, self.pl.role, key, "implementer", "agent:implementer", session=key)
+        self.refused(403, self.pl.role, key, "implementer", "agent:coordinator", session="dev-9")
+        self.assertEqual(self.count(key, "pipeline.handoff"), before)
+        self.assertIsNone(self.pl.work(key)["handoff"])
+        self.assertEqual(self.pl.work(key)["roles"]["implementer"]["session"], key.lower())
+
+    def test_c1_a_session_that_held_coordinator_before_never_takes_another_seat(self):
+        key = self.started()
+        self.pl.role(key, "coordinator", "agent:coordinator", session="lead-M")
+        self.pl.role(key, "coordinator", "agent:coordinator", session="lead-N")       # lead-M left the roles row
+        self.refused(409, self.pl.role, key, "implementer", "agent:implementer", session="lead-M")
+        self.refused(409, self.pl.role, key, "reviewer", "agent:reviewer", session="lead-N")
+        self.pl.role(key, "coordinator", "agent:coordinator", session="lead-M")        # its own seat again is fine
+
+    def test_c1_a_session_that_took_implementer_then_coordinator_cannot_hand_off_or_verify_as_implementer(self):
+        # Code review of 07d428b: role refuses a coordinator's session at write time, so this order slipped past it.
+        key = self.started()
+        self.pl.role(key, "implementer", "agent:implementer", session="dual-1")
+        self.pl.role(key, "verifier", "agent:verifier", session="dual-1")
+        self.pl.role(key, "coordinator", "agent:coordinator", session="dual-1")
+        self.refused(409, self.pl.handoff, key, {"done": "x"}, "agent:implementer", session="dual-1")
+        self.assertIsNone(self.pl.work(key)["handoff"])
+        self.ts.update(key, {"status": "VERIFYING"}, "system:automation", trigger="PR #1 merged")
+        self.refused(409, self.pl.verify, key, "pass", "ok", "agent:verifier", session="dual-1")
+        self.assertIsNone(self.pl.work(key)["verification"])
+        self.pl.handoff(key, {"done": "x"}, "agent:coordinator", session="dual-1")     # its own seat still writes
+
+    def test_c1_handoff_and_verify_without_a_session_are_refused_400(self):
+        key = self.started()
+        self.pl.role(key, "implementer", "agent:implementer", session="dev-1")
+        for session in (None, "", "   "):
+            self.assertIn("--session", self.refused(400, self.pl.handoff, key, {"done": "x"}, "agent:implementer",
+                                                    session=session))
+        self.assertIsNone(self.pl.work(key)["handoff"])
+        self.ts.update(key, {"status": "VERIFYING"}, "system:automation", trigger="PR #1 merged")
+        for session in (None, ""):
+            self.refused(400, self.pl.verify, key, "pass", "ok", "agent:verifier", session=session)
+        self.assertIsNone(self.pl.work(key)["verification"])
+
+    def test_c1_a_session_that_is_not_the_seats_latest_role_event_is_refused_409(self):
+        key = self.started()
+        self.refused(409, self.pl.handoff, key, {"done": "x"}, "agent:implementer", session="dev-1")   # no role step yet
+        self.pl.role(key, "implementer", "agent:implementer", session="dev-1")
+        self.refused(409, self.pl.handoff, key, {"done": "x"}, "agent:implementer", session="dev-2")
+        self.pl.role(key, "reviewer", "agent:reviewer", session="rev-1")
+        self.refused(409, self.pl.handoff, key, {"done": "x"}, "agent:implementer", session="rev-1")  # another seat's
+        self.pl.role(key, "implementer", "agent:implementer", session="dev-2")
+        self.refused(409, self.pl.handoff, key, {"done": "x"}, "agent:implementer", session="dev-1")   # replaced
+        self.assertIsNone(self.pl.work(key)["handoff"])
+        self.ts.update(key, {"status": "VERIFYING"}, "system:automation", trigger="PR #1 merged")
+        self.pl.role(key, "verifier", "agent:verifier", session="ver-1")
+        self.refused(409, self.pl.verify, key, "pass", "ok", "agent:verifier", session="dev-2")
+        self.assertIsNone(self.pl.work(key)["verification"])
+
+    def test_c1_the_developers_own_role_step_then_handoff_is_accepted_and_stored_with_session_and_seat(self):
+        key = self.started()
+        self.pl.role(key, "implementer", "agent:implementer", model="sonnet", session="dev-1 ")
+        self.pl.handoff(key, {"done": "x", "head": HEAD}, "agent:implementer", session="dev-1")      # compared trimmed
+        h = self.pl.work(key)["handoff"]
+        self.assertEqual((h["seat"], h["session"], h["by"]), ("implementer", "dev-1", "agent:implementer"))
+        ev = [json.loads(d) for (d,) in self.ts.db.execute(
+            "SELECT data FROM ticket_events WHERE ticket_id=? AND kind='pipeline.handoff'", (self.ts._id_of(key),))]
+        self.assertEqual(ev, [{"head": HEAD, "seat": "implementer", "session": "dev-1"}])
+
+    def test_c1_a_handoff_or_verify_with_no_actor_header_or_by_jay_without_unlock_is_refused_403(self):
+        key = self.started()
+        self.refused(403, self.pl.handoff, key, {"done": "x"}, "jay", session="dev-1")
+        self.assertIsNone(self.pl.work(key)["handoff"])
+        self.pl.handoff(key, {"done": "x"}, "jay", developer=True)          # Jay's unlock is his proof: seat jay, no session
+        h = self.pl.work(key)["handoff"]
+        self.assertEqual((h["seat"], h["session"], h["by"]), ("jay", None, "jay"))
+
+    def test_c1_an_in_flight_ticket_seeded_with_a_lead_session_by_an_old_start_stays_closed(self):
+        key = self.ticket()
+        self.pl.plan(key, PLAN, "agent:planner")
+        with legacy_start():
+            self.pl.start(key, f"{key}-valuation", f"/srv/server/worktrees/sv/{key}", "agent:implementer")
+        # What an old start wrote: the caller's session as the implementer's, and no pipeline.role event for it.
+        self.pl._tx(key, "agent:coordinator", lambda tid, t, w, at: (
+            {}, {"roles": self.pl._role(w, "implementer", None, self.LEAD_SESSION, at)}, []))
+        self.assertEqual(self.pl.work(key)["roles"]["implementer"]["session"], self.LEAD_SESSION)
+        self.refused(409, self.pl.handoff, key, {"done": "x"}, "agent:implementer", session=self.LEAD_SESSION)
+        self.refused(403, self.pl.role, key, "implementer", "agent:coordinator", session="dev-1")
+        self.assertIsNone(self.pl.work(key)["handoff"])
+
+    def test_c1_cli_sends_the_session_and_refuses_handoff_role_and_verify_without_one_before_any_request(self):
+        _m, _p, body, _a = pipeline_cli.build(["handoff", "CC-9", "--role", "implementer", "--done", "x",
+                                               "--session", "dev-1"])
+        self.assertEqual(body["session"], "dev-1")
+        calls = []
+        real, pipeline_cli.call = pipeline_cli.call, lambda *a, **kw: calls.append(a) or (0, {})
+        try:
+            for argv in (["handoff", "CC-9", "--role", "implementer", "--done", "x"],
+                         ["role", "CC-9", "--role", "implementer"],
+                         ["verify", "CC-9", "--role", "verifier", "--result", "pass", "--evidence", "ok"],
+                         ["handoff", "CC-9", "--role", "implementer", "--done", "x", "--session", "  "]):
+                with self.subTest(argv=argv[0]), self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                    pipeline_cli.main(argv)
+        finally:
+            pipeline_cli.call = real
+        self.assertEqual(calls, [])
+
+    # ---------- c2: a review reads every other seat's session as barred ----------
+
+    def test_c2_a_review_is_refused_for_a_session_that_held_any_other_seat_now_or_before(self):
+        seats = (("planner", "agent:planner"), ("tech-reviewer", "agent:tech-reviewer"),
+                 ("user-reviewer", "agent:user-reviewer"), ("design-reviewer", "agent:design-reviewer"),
+                 ("security-engineer", "agent:security-engineer"), ("coordinator", "agent:coordinator"),
+                 ("verifier", "agent:verifier"), ("implementer", "agent:implementer"))
+        key = self.ticket()
+        self.to_review(key)
+        for seat, actor in seats:
+            now, before = f"{seat}-now", f"{seat}-old"
+            self.pl.role(key, seat, actor, session=before)
+            self.pl.role(key, seat, actor, session=now)         # `before` is no longer on the roles row
+            for session in (now, before):
+                with self.subTest(seat=seat, session=session):
+                    for verdict in ("REQUEST_CHANGES", "APPROVE"):
+                        self.refused(409, self.pl.review, key, verdict, HEAD, "agent:reviewer", session=session,
+                                     pr=self.pr())
+        self.assertEqual(self.pl.work(key)["review"]["cycles"], 0)
+        self.pl.role(key, "reviewer", "agent:reviewer", session="rev-1")                # its own seat is not barred
+        self.pl.review(key, "REQUEST_CHANGES", HEAD, "agent:reviewer", session="rev-1")
+        self.assertEqual(self.pl.work(key)["review"]["cycles"], 1)
+
+    def test_c2_the_plan_reviews_and_the_user_check_events_keep_their_sessions_barred(self):
+        key = self.ticket()
+        self.to_review(key)
+        self.pl._tx(key, "agent:tech-reviewer", lambda tid, t, w, at: (
+            {}, {}, [("pipeline.plan_reviewed", "plan approved", {"session": "tr-old", "verdict": "APPROVE"})]))
+        self.pl._tx(key, "agent:user-reviewer", lambda tid, t, w, at: (
+            {}, {}, [("pipeline.user_checked", "user check passed", {"result": "pass", "session": "ur-old"})]))
+        for session in ("tr-old", "ur-old"):
+            with self.subTest(session=session):
+                self.refused(409, self.pl.review, key, "REQUEST_CHANGES", HEAD, "agent:reviewer", session=session)
+        self.pl.review(key, "REQUEST_CHANGES", HEAD, "agent:reviewer", session="rev-fresh")
+
+    def test_c2_the_start_seed_is_barred_but_a_start_with_a_lead_session_is_recorded_as_the_coordinators(self):
+        key = self.started()
+        self.ts.update(key, {"status": "IN_REVIEW"}, "system:automation", trigger="PR #1 is open")
+        self.refused(409, self.pl.review, key, "REQUEST_CHANGES", HEAD, "agent:reviewer", session=self.LEAD_SESSION)
+        self.refused(409, self.pl.review, key, "REQUEST_CHANGES", HEAD, "agent:reviewer", session=key.lower())
+        self.assertEqual(self.count(key, "pipeline.role"), 1)
 
 
 if __name__ == "__main__":

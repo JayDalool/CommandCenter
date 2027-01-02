@@ -92,6 +92,10 @@ SECURITY_ENGINEER = "agent:security-engineer"
 SIGNOFF_OPS = ("role", "evidence", "finding")
 SIGNOFF_EVENTS = ("pipeline.role", "pipeline.evidence", "pipeline.finding")
 LEADS = ("jay", "agent:coordinator")          # who runs intake, edits criteria and writes the closing note
+# CC-234 c3 (CC-225): the steps an agent seat writes. api.py reads a missing X-CCD-Actor as "jay", so on these steps
+# only Developer Unlock proves Jay; a request with no actor header is refused, never recorded as him. Other routes keep
+# today's default until Phase 2 actor tokens (Jay's decision on CC-225).
+AGENT_SEAT_OPS = ("handoff", "role", "verify", "plan", "evidence", "finding", "review", "plan-review", "user-check")
 # CC-071: a branch that is not KEY-<slug> (a repo-native name such as SamVision's SV-118-*) may start a ticket only
 # when the lead pinned the ticket to a PR. The name still has to be safe to hand to git, a worktree and `git log`.
 NATIVE_BRANCH_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,99}){0,2}")
@@ -870,24 +874,89 @@ class Pipeline:
         f = self._flow(tid)
         return flow_mod.shown_size(f["size"], self._pol(t, f)) == "risky"
 
-    def _signoff_barred(self, tid, t):
-        """CC-118 c2: the sessions whose security pass never counts: the ticket's own key, and every session that ever
-        took the implementer or planner seat (the pipeline.role events keep the replaced ones; the roles row keeps
-        only the latest). Read when the gate is read, not only when the sign-off is written (the write-time 409 saw
-        the roles of that moment, so a seat taken later by the same session slipped past it)."""
-        barred = {t["key"], t["key"].lower()}
-        w = self._row(tid)
-        for role in ("implementer", "planner"):
-            barred.add(_trim(((w or {}).get("roles") or {}).get(role, {}).get("session")))
+    def _role_events(self, tid):
+        """The pipeline.role events, oldest first, as (role, session). Replaced seats live only here: the roles row keeps
+        the latest session of each seat."""
+        out = []
         for (data,) in self.db.execute("SELECT data FROM ticket_events WHERE ticket_id=? AND kind='pipeline.role' "
                                        "ORDER BY id", (tid,)):
             try:
                 d = json.loads(data or "{}")
             except ValueError:
                 continue
-            if isinstance(d, dict) and d.get("role") in ("implementer", "planner"):
-                barred.add(_trim(d.get("session")))
-        return barred - {None, ""}
+            if isinstance(d, dict) and d.get("role"):
+                out.append((d["role"], _trim(d.get("session"))))
+        return out
+
+    def _seat_sessions(self, tid, w=None):
+        """CC-234 c2: every (seat, session) the ticket has seen, now or before: the roles row, the pipeline.role events,
+        each technical plan review (events) and the user-check record and its events. The roles row and the user-check
+        record keep only the latest holder of a seat, so the past ones are read back from the events."""
+        w = w if w is not None else self._row(tid)
+        out = [(seat, _trim((r or {}).get("session"))) for seat, r in ((w or {}).get("roles") or {}).items()]
+        out += self._role_events(tid)
+        for kind, data in self.db.execute("SELECT kind, data FROM ticket_events WHERE ticket_id=? AND "
+                                          "kind IN ('pipeline.plan_reviewed','pipeline.user_checked') ORDER BY id", (tid,)):
+            try:
+                d = json.loads(data or "{}")
+            except ValueError:
+                continue
+            if isinstance(d, dict):
+                out.append(("tech-reviewer" if kind == "pipeline.plan_reviewed" else "user-reviewer",
+                            _trim(d.get("session"))))
+        uc = self._flow(tid)["userCheck"] or {}
+        out.append(("design-reviewer" if uc.get("by") == "agent:design-reviewer" else "user-reviewer",
+                    _trim(uc.get("session"))))
+        return [(seat, s) for seat, s in out if s]
+
+    def _barred_sessions(self, tid, t, allow, w=None):
+        """CC-234 c2: the ticket's own key and every session that held any seat but `allow`. A review is barred to every
+        other seat's session and a security pass likewise, whenever it is read (CC-118: the write-time check saw the
+        roles of that moment, so a seat taken later by the same session slipped past it)."""
+        return {t["key"], t["key"].lower()} | {s for seat, s in self._seat_sessions(tid, w) if seat != allow}
+
+    def _signoff_barred(self, tid, t):
+        """CC-118 c2, widened by CC-234 c2: the sessions whose security pass never counts. It was the ticket's key and the
+        implementer and planner seats; a pass whose session later took the reviewer or coordinator seat still counted."""
+        return self._barred_sessions(tid, t, "security-engineer") - {None, ""}
+
+    def _seat_write(self, tid, t, actor, session, developer, op):
+        """CC-234 c1 (GYST-321: a lead wrote start as coordinator and handoff as implementer with no session for an
+        ended developer seat). A handoff or a verify is written under the writer's own seat session: the one its own
+        role step recorded last. Returns (seat, session). Jay with Developer Unlock is seat jay with no session: the
+        header is self-asserted, so unlock is his only proof; without it the step is refused (c3)."""
+        if actor == "jay":
+            self.agent_seat_actor(op, actor, developer)
+            return "jay", None
+        if actor == SECURITY_ENGINEER:      # CC-167's backstop, before the session rules speak: it writes no handoff or verify
+            raise TaskError(403, "the security engineer records a sign-off (role, evidence, finding) only")
+        seat = actor[len("agent:"):] if actor.startswith("agent:") else ""
+        if seat not in ROLE_NAMES:
+            raise TaskError(403, f"{op} is written as agent:<seat> under that seat's own session")
+        fix = f"record your seat first: role {t['key']} --role {seat} --session S, then pass --session S"
+        session = _trim(session) if isinstance(session, str) else None
+        if not session:
+            raise TaskError(400, f"{op} needs your own seat session (--session); {fix}")
+        if session in (t["key"], t["key"].lower()):
+            raise TaskError(409, f"the ticket key is no seat session; {fix}")
+        # CC-234 review: role refuses a coordinator's session only at write time, so a session that recorded implementer
+        # first and coordinator later still matched its old implementer event. Read at every write, whatever the order.
+        if seat != "coordinator" and session in {s for r, s in self._seat_sessions(tid) if r == "coordinator"}:
+            raise TaskError(409, f"{session} held the coordinator seat on {t['key']}; a lead's session never writes "
+                                 f"as {seat}: {fix}")
+        last = next((s for r, s in reversed(self._role_events(tid)) if r == seat), None)
+        if last != session:
+            raise TaskError(409, f"{session} is not the session your {seat} role step recorded; {fix}")
+        return seat, session
+
+    @staticmethod
+    def agent_seat_actor(op, actor, developer):
+        """CC-234 c3: an agent-seat step written as Jay needs Developer Unlock. api.py reads a missing X-CCD-Actor as jay,
+        so the header alone proves nothing. Called by the daemon before the paused check, the budget gate and metering,
+        so a refused step costs and records nothing; again inside the step for a direct Pipeline call."""
+        if op in AGENT_SEAT_OPS and actor == "jay" and not developer:
+            raise TaskError(403, f"{op} is an agent seat's step: send X-CCD-Actor: agent:<role>, or Jay needs "
+                                 f"Developer Unlock")
 
     def _security_state(self, tid, t, head):
         none = {"required": False, "signed": False, "reason": None, "hit": [], "unknown": False}
@@ -1814,11 +1883,18 @@ class Pipeline:
                 refs = ", ".join(sorted({h["ref"] for h in held}))
                 raise TaskError(409, f"{t['key']} waits for Jay: open question(s) or decision(s) on {refs[:200]}. "
                                      f"Leave it for him and take another task.")
-            # The implementation runs in the ticket's task session (spec §8) unless another is named, so the
-            # implementer always has a recorded session a reviewer must differ from.
-            work = {"worktree": worktree, "roles": self._role(w, "implementer", model, session or t["key"].lower(), at)}
-            return ({"status": "IN_PROGRESS", "branch": branch}, work,
-                    [("pipeline.started", f"implementation started on {branch}", {"branch": branch})])
+            # The implementation runs in the ticket's task session (spec §8): the implementer is seeded with the ticket
+            # key, which keeps CC-072's bar (a reviewer must differ) and authorizes no write. CC-234 c1 (GYST-321): the
+            # caller's --session used to become the implementer's, so a lead's session was the developer's identity. A
+            # lead's session is the coordinator's, recorded by a role event; only the developer's own role step
+            # (agent:implementer) names the implementer session.
+            roles = self._role(w, "implementer", None if actor in LEADS else model, t["key"].lower(), at)
+            events = [("pipeline.started", f"implementation started on {branch}", {"branch": branch})]
+            lead_session = _meta(_trim(session), "session") if actor in LEADS and actor != "jay" else None
+            if lead_session:
+                roles = self._role({"roles": roles}, "coordinator", model, lead_session, at)
+                events.append(("pipeline.role", "coordinator reported", {"role": "coordinator", "session": lead_session}))
+            return {"status": "IN_PROGRESS", "branch": branch}, {"worktree": worktree, "roles": roles}, events
         return self._tx(key, actor, fn)
 
     def _one_pr(self, tid, t, pr, head):
@@ -1889,14 +1965,19 @@ class Pipeline:
             self._need(t, ("IN_REVIEW", "READY_TO_MERGE"), "a review")
             pin = self._one_pr(tid, t, pr, head)
             self._post_merge_guard(t, w, pr)
-            impl = (w["roles"].get("implementer") or {})
             # CC-072: the refusal covers REQUEST_CHANGES too, so an implementer cannot write a review verdict
             # (and a cycle count) on its own ticket; only a fresh reviewer session may.
             # Both sides trimmed the same way: an implementer session stored before the trim (with a trailing
             # space) must still match its own spelling. Stored records are compared, never rewritten.
-            own = {_trim(x) for x in (impl.get("session"), t["key"].lower(), t["key"]) if _trim(x)}
-            if actor == "agent:implementer" or session in own:
+            # CC-234 c2: no longer only the implementer's: a session that held any other seat, now or before (planner,
+            # tech reviewer, user reviewer, design reviewer, security engineer, coordinator, verifier), is no review.
+            held = self._barred_sessions(tid, t, "reviewer", w)
+            impl = {s for seat, s in self._seat_sessions(tid, w) if seat == "implementer"} | {t["key"], t["key"].lower()}
+            if actor == "agent:implementer" or session in impl:
                 raise TaskError(409, "the implementer cannot review its own work; a fresh reviewer must")
+            if session in held:
+                raise TaskError(409, "this session held another seat on the ticket (planner, technical or user reviewer, "
+                                     "security engineer, coordinator or verifier); a fresh reviewer session must review")
             if verdict == "APPROVE":
                 # CC-112: the files the caller read with this head decide whether the route owes a check; a read
                 # for another head is never stored here.
@@ -2587,7 +2668,7 @@ class Pipeline:
             return {"status": "VERIFYING"}, work, events
         return self._tx(key, "system:automation", fn)
 
-    def verify(self, key, result, evidence, actor, model=None, session=None):
+    def verify(self, key, result, evidence, actor, model=None, session=None, developer=False):
         if result not in ("pass", "fail"):
             raise TaskError(400, "result must be pass or fail")
         evidence = _text(evidence, 2000, "evidence")
@@ -2596,6 +2677,9 @@ class Pipeline:
 
         def fn(tid, t, w, at):
             self._need(t, ("VERIFYING",), "verification")
+            # CC-234 c1: a verification is written under the verifier's own seat session, so no other seat, and no
+            # request with no actor header, records "verified".
+            self._seat_write(tid, t, actor, session, developer, "verify")
             ev = evidence
             auto = (w.get("deploy") or {}).get("auto") or {}
             if result == "pass" and auto.get("policy"):
@@ -2984,7 +3068,7 @@ class Pipeline:
                                  f"a handoff pins only a PR there, the lead pins others with link")
         return f"{own}#{num}", num
 
-    def handoff(self, key, body, actor, pr_seen=None, linked=None):
+    def handoff(self, key, body, actor, pr_seen=None, linked=None, session=None, developer=False):
         if not isinstance(body, dict):
             raise TaskError(400, "handoff must be an object")
         h = {k: _text(body.get(k), 2000, k) for k in ("done", "decisions", "next", "blockers")}
@@ -3003,6 +3087,8 @@ class Pipeline:
         pr = body.get("pr")
 
         def fn(tid, t, w, at):
+            # CC-234 c1: the handoff names its writer's own seat session (GYST-321); the record keeps seat and session.
+            seat, who = self._seat_write(tid, t, actor, session, developer, "handoff")
             if w["gate"] == "plan":     # CC-179: nothing moves on until Jay approves the raised plan
                 raise TaskError(409, f"{t['key']} waits for Jay's plan approval; a handoff comes after he confirms it")
             pinned = []
@@ -3036,8 +3122,9 @@ class Pipeline:
                                          f"--pr, or the lead re-pins with link")
                 self._check_pr_is_this_ticket(tid, t, canon, head, pr_seen)
                 pinned = self._pin(tid, t, at, actor, canon)
-            return {}, {"handoff": dict(h, at=at, by=actor)}, pinned + [("pipeline.handoff", "handoff updated",
-                                                                         {"head": head} if head else {})]
+            return {}, {"handoff": dict(h, at=at, by=actor, seat=seat, session=who)}, \
+                pinned + [("pipeline.handoff", "handoff updated",
+                           dict({"head": head} if head else {}, seat=seat, session=who))]
         return self._tx(key, actor, fn)
 
     def _check_pr_is_this_ticket(self, tid, t, canon, head, seen):
@@ -3099,15 +3186,30 @@ class Pipeline:
                 [("pipeline.blocked", reason, {"stage": stage})]
         return self._tx(key, actor, fn)
 
-    def role(self, key, role, actor, model=None, session=None):
+    def role(self, key, role, actor, model=None, session=None, developer=False):
         if role not in ROLE_NAMES:
             raise TaskError(400, f"role must be one of {', '.join(ROLE_NAMES)}")
         # CC-167: the sign-off role is its own to write, and it may write no other seat's role (the self-review
         # checks read roles.implementer and roles.planner sessions).
         if (role == "security-engineer") != (actor == SECURITY_ENGINEER):
             raise TaskError(403, "only agent:security-engineer writes the security-engineer role, and only that role")
+        # CC-234 c1: a seat is recorded by its own agent:<role> (or Jay with Developer Unlock), never by another seat:
+        # agent:coordinator could write role implementer and so make a lead's session the developer's (GYST-321).
+        if actor == "jay":
+            self.agent_seat_actor("role", actor, developer)
+        elif actor != f"agent:{role}":
+            raise TaskError(403, f"a seat's role step is written as agent:{role}, by that seat")
+        seen = _trim(session) if isinstance(session, str) else None      # compared trimmed, stored as given (CC-072)
 
         def fn(tid, t, w, at):
+            if role != "coordinator" and seen:
+                # No seat but the coordinator's takes the ticket key (it is the start seed, not a session) or a session
+                # that ever held coordinator, now or in the role history: the lead's session cannot become the developer.
+                if seen in (t["key"], t["key"].lower()):
+                    raise TaskError(409, f"the ticket key is no seat session; pass your own --session for {role}")
+                if seen in {s for r, s in self._seat_sessions(tid, w) if r == "coordinator"}:
+                    raise TaskError(409, f"{seen} held the coordinator seat on {t['key']}; a lead's session never "
+                                         f"becomes the {role}: start a fresh session for that seat")
             return {}, {"roles": self._role(w, role, model, session, at)}, \
                 [("pipeline.role", f"{role} reported", {"role": role, "session": _meta(session, "session")})]
         return self._tx(key, actor, fn)
@@ -3338,7 +3440,7 @@ class Pipeline:
                                                       {"from": t["status"], "prs": prs})]
         return self._tx(key, actor, fn)
 
-    def evidence(self, key, kind, ref, note, actor, stage=None, session=None, head=None, result=None):
+    def evidence(self, key, kind, ref, note, actor, stage=None, session=None, head=None, result=None, developer=False):
         if kind not in self.EVIDENCE_KINDS:
             raise TaskError(400, f"kind must be one of {', '.join(self.EVIDENCE_KINDS)}")
         ref = _text(ref, 500, "ref", multiline=False)
@@ -3391,8 +3493,12 @@ class Pipeline:
                                          "a fresh session must")
             cur = self.db.execute("INSERT INTO ticket_evidence(ticket_id, at, actor, stage, kind, ref, note) VALUES (?,?,?,?,?,?,?)",
                                   (tid, at, actor, st, kind, ref, note))
+            # CC-234: every evidence event names its row (CC-235 labels read it); a row written as Jay says it had unlock.
+            data["evidence"] = cur.lastrowid
+            if actor == "jay":
+                data["unlock"] = bool(developer)
             if signoff:
-                data.update(seat="security-engineer", session=sess, evidence=cur.lastrowid)
+                data.update(seat="security-engineer", session=sess)
                 if head is not None:
                     data.update(head=head, result=result)
             return {}, {}, [("pipeline.evidence", f"{kind} evidence: {ref}"[:200], data)]
@@ -4223,7 +4329,7 @@ class Pipeline:
             if result == "pass":
                 self._flow_set(tid, at, criteria=crit, user_check=check)
                 return {}, work, [("pipeline.user_checked", f"user check passed at {head[:7]}",
-                                   {"result": "pass", "head": head, "from": t["status"]})]
+                                   {"result": "pass", "head": head, "from": t["status"], "session": session})]
             rounds = dict(f["rounds"])
             rounds["userCheck"] = int(rounds.get("userCheck") or 0) + 1
             self._flow_set(tid, at, criteria=crit, user_check=check, rounds=rounds)
@@ -4234,7 +4340,7 @@ class Pipeline:
                 work.update(gate=None, gate_reason=None)
             events = [("pipeline.user_checked", f"user check failed at {head[:7]} (round {rounds['userCheck']})",
                        {"result": "fail", "head": head, "rounds": rounds["userCheck"],
-                        "blocked": rounds["userCheck"] >= MAX_REVIEW_CYCLES})]
+                        "blocked": rounds["userCheck"] >= MAX_REVIEW_CYCLES, "session": session})]
             if rounds["userCheck"] >= MAX_REVIEW_CYCLES:
                 reason = f"{rounds['userCheck']} user checks failed"
                 work.update(gate="failure", gate_reason=reason,

@@ -21,6 +21,7 @@ from ccd.autodeploy import AutoDeploy, Switch, SwitchError
 from ccd.pipeline import Pipeline
 from ccd.store import Store
 from ccd.tasks import TaskError, TaskStore
+from tests.helpers import verify_as
 
 PROJECTS = [{"key": "gyst", "name": "GYST", "prefix": "GYST"}, {"key": "commandcenter", "name": "Command Center", "prefix": "CC"}]
 TO, FROM = "b" * 40, "a" * 40
@@ -476,14 +477,14 @@ class AutoDeployedTests(Base):
         self.assertEqual(self.pl.work(k)["gate"], "deploy")
         self.pl.auto_deployed(k, "pass", self.release(self.on), audit=self.audit_fn())
         self.assertIsNone(self.pl.work(k)["gate"])
-        self.pl.verify(k, "pass", "checked it", "agent:verifier")
+        verify_as(self.pl, k, "pass", "checked it", "agent:verifier")
         self.pl.close(k, "closing note", "agent:coordinator")
         w = self.pl.work(k)
         self.assertEqual((self.ts.get(k)["status"], w["gate"]), ("DONE", None))
 
     def test_switching_off_between_verify_and_the_pass_leaves_jays_own_gate_which_he_can_clear(self):
         k = self.ticket(sha=TO, size="risky")
-        self.pl.verify(k, "pass", "checked it", "agent:verifier")
+        verify_as(self.pl, k, "pass", "checked it", "agent:verifier")
         self.assertEqual(self.pl.work(k)["gate"], "deploy")
         self.switch.turn(False)
         with self.assertRaises(TaskError):
@@ -518,7 +519,7 @@ class AutoDeployedTests(Base):
 
     def test_cc187_an_automatic_pass_after_a_verify_pass_keeps_the_plan_gate(self):
         k = self._plan_gated()
-        self.pl.verify(k, "pass", "checked it", "agent:verifier")
+        verify_as(self.pl, k, "pass", "checked it", "agent:verifier")
         self.pl.auto_deployed(k, "pass", self.release(self.on), audit=self.audit_fn())
         self.assertEqual((self.ts.get(k)["status"], self.pl.work(k)["gate"]), ("VERIFYING", "plan"))
 
@@ -563,7 +564,7 @@ class AutoDeployedTests(Base):
             self.pl.auto_deployed(k, "pass", self.release(self.on), audit=self.audit_fn())
         self.pl._tx(k, "jay", lambda tid, tk, w, at: ({"status": "VERIFYING"}, {"gate": None, "gate_reason": None,
                                                                                  "blocked": None}, []))
-        self.pl.verify(k, "pass", "checked it", "agent:verifier")
+        verify_as(self.pl, k, "pass", "checked it", "agent:verifier")
         self.assertNotEqual(self.ts.get(k)["status"], "DONE")                  # the failed release still holds it
         self.pl.deploy_request(k, "live", "retry the release", "checked", "agent:coordinator")
         self.pl.confirm(k, "deploy", "jay", "gate")
@@ -580,7 +581,7 @@ class AutoDeployedTests(Base):
         self.pl.auto_deployed(k, "fail", self.release(self.on), audit=self.audit_fn())
         self.pl._tx(k, "jay", lambda tid, tk, w, at: ({"status": "VERIFYING"}, {"gate": None, "gate_reason": None,
                                                                                  "blocked": None}, []))
-        self.pl.verify(k, "pass", "checked it", "agent:verifier")
+        verify_as(self.pl, k, "pass", "checked it", "agent:verifier")
         for env in ("preview", "dev"):
             with self.assertRaises(TaskError):
                 self.pl.deploy_request(k, env, "try elsewhere", "checked", "agent:coordinator")
@@ -614,11 +615,11 @@ class AutoDeployedTests(Base):
         self.pl.auto_deployed(k, "fail", self.release(self.on), audit=self.audit_fn())
         self.pl._tx(k, "jay", lambda tid, tk, w, at: ({"status": "VERIFYING"}, {"gate": None, "gate_reason": None,
                                                                                  "blocked": None}, []))
-        self.pl.verify(k, "pass", "checked it", "agent:verifier")
+        verify_as(self.pl, k, "pass", "checked it", "agent:verifier")
         self.assertNotEqual(self.ts.get(k)["status"], "DONE")
         # and when the verification came before the failure
         k2 = self.ticket(sha="6" * 40)
-        self.pl.verify(k2, "pass", "checked it", "agent:verifier")
+        verify_as(self.pl, k2, "pass", "checked it", "agent:verifier")
         self.pl.auto_deployed(k2, "fail", self.release(self.on, shas=("6" * 40,)), audit=self.audit_fn())
         self.pl._tx(k2, "jay", lambda tid, tk, w, at: ({"status": "VERIFYING"}, {"gate": None, "gate_reason": None,
                                                                                   "blocked": None}, []))
@@ -627,20 +628,20 @@ class AutoDeployedTests(Base):
 
     def test_a_risky_ticket_verified_before_the_automatic_pass_loses_the_satisfied_deploy_gate(self):
         k = self.ticket(sha=TO, size="risky")
-        self.pl.verify(k, "pass", "checked it", "agent:verifier")
+        verify_as(self.pl, k, "pass", "checked it", "agent:verifier")
         self.assertEqual(self.pl.work(k)["gate"], "deploy")
         self.pl.auto_deployed(k, "pass", self.release(self.on), audit=self.audit_fn())
         self.assertIsNone(self.pl.work(k)["gate"])
         # the other ordering: the pass first, then verify, never opens it
         k2 = self.ticket(sha="5" * 40, size="risky")
         self.pl.auto_deployed(k2, "pass", self.release(self.on, shas=("5" * 40,)), audit=self.audit_fn())
-        self.pl.verify(k2, "pass", "checked it", "agent:verifier")
+        verify_as(self.pl, k2, "pass", "checked it", "agent:verifier")
         self.assertNotEqual(self.pl.work(k2)["gate"], "deploy")
 
     def test_the_verifier_then_closes_a_small_ticket_and_the_verification_carries_policy_and_release(self):
         k = self.ticket(sha=TO)
         self.pl.auto_deployed(k, "pass", self.release(self.on), audit=self.audit_fn())
-        self.pl.verify(k, "pass", "checked it", "agent:verifier")
+        verify_as(self.pl, k, "pass", "checked it", "agent:verifier")
         self.assertIn(f"policy {autodeploy.POLICY_ID}; release {TO[:12]}", self.pl.work(k)["verification"]["evidence"])
 
     def test_no_per_ticket_approval_for_a_risky_ticket_while_the_policy_is_on_under_the_same_enable(self):
@@ -648,10 +649,10 @@ class AutoDeployedTests(Base):
         self.assertEqual(self.pl._flow(self.ts.get(k)["id"])["size"], "risky")
         # Without the policy a risky ticket stops at Jay's deploy gate.
         k0 = self.ticket(sha="8" * 40, size="risky")
-        self.pl.verify(k0, "pass", "checked it", "agent:verifier")
+        verify_as(self.pl, k0, "pass", "checked it", "agent:verifier")
         self.assertEqual(self.pl.work(k0)["gate"], "deploy")
         self.pl.auto_deployed(k, "pass", self.release(self.on), audit=self.audit_fn())
-        self.pl.verify(k, "pass", "checked it", "agent:verifier")
+        verify_as(self.pl, k, "pass", "checked it", "agent:verifier")
         self.assertNotEqual(self.pl.work(k)["gate"], "deploy")
         # off, then on again: the old record no longer stands in for Jay's gate
         self.switch.turn(False)

@@ -39,6 +39,40 @@ def cfg(**over):
     return c
 
 
+def seated(op, body, actor, post_role):
+    """CC-234 c1: a handoff or verify is written under the writer's own seat session, the one its role step recorded.
+    The fixtures that only need the write to go through record the seat first (a real role step, through `post_role`)
+    and pass that session; the tests of the refusals call the op with their own sessions instead."""
+    if op in ("handoff", "verify") and isinstance(body, dict) and "session" not in body and actor.startswith("agent:"):
+        seat = actor[len("agent:"):]
+        session = f"{seat}-t1"
+        post_role({"role": seat, "session": session})
+        return dict(body, session=session)
+    return body
+
+
+def seat_session(pl, key, actor):
+    """CC-234 c1: record `actor`'s seat through the real role step (once: the same session again is a no-op) and return
+    the session a handoff or verify must carry."""
+    seat = actor[len("agent:"):]
+    session = f"{seat}-t1"
+    done = [s for r, s in pl._role_events(pl.ts._id_of(key)) if r == seat]
+    if not done or done[-1] != session:
+        pl.role(key, seat, actor, session=session)
+    return session
+
+
+def handoff_as(pl, key, body, actor, **kw):
+    """Pipeline.handoff under the actor's own seat session; Jay's own handoff is his with Developer Unlock."""
+    if actor == "jay":
+        return pl.handoff(key, body, actor, developer=True, **kw)
+    return pl.handoff(key, body, actor, session=seat_session(pl, key, actor), **kw)
+
+
+def verify_as(pl, key, result, evidence, actor, **kw):
+    return pl.verify(key, result, evidence, actor, session=seat_session(pl, key, actor), **kw)
+
+
 def pr(number, title="a pr", ci="SUCCESS", review=None):
     return {"number": number, "title": title, "url": f"https://x/{number}", "isDraft": False, "reviewDecision": review,
             "headRefName": f"b{number}", "headRefOid": f"{number:07d}abc", "updatedAt": "2026-10-02T00:00:00Z",

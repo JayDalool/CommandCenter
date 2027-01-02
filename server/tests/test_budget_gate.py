@@ -338,8 +338,8 @@ class BudgetGate(ApiBase):
                 self.assertEqual(r.status_code, 409, r.text)
                 self.assertIn("Estimate", r.json()["error"])
         self.assertEqual(self.client.patch(route, json={"status": "IN_PROGRESS"}, headers=self.dev()).status_code, 200)
-        r = self.post(f"{route}/work/role", {"role": "implementer"}, agent)
-        self.assertEqual(r.status_code, 200, r.text)
+        r = self.post(f"{route}/work/role", {"role": "implementer"}, dict(JSON, **{"x-ccd-actor": "agent:implementer"}))
+        self.assertEqual(r.status_code, 200, r.text)      # CC-234: a seat's role step is written by that seat
 
     def test_stop_dispatch_is_a_safety_step_for_jay_and_agents_at_100_percent(self):
         self.budget(100)
@@ -364,7 +364,8 @@ class BudgetGate(ApiBase):
         r = self.post("/api/tasks", {"project": "samvision", "title": "Low", "priority": "LOW"}, agent)
         self.assertEqual(r.status_code, 201, r.text)
         key = r.json()["key"]
-        r = self.post(f"/api/tasks/{key}/work/role", {"role": "implementer", "model": "fable-5"}, agent)
+        r = self.post(f"/api/tasks/{key}/work/role", {"role": "implementer", "model": "fable-5"},
+                      dict(JSON, **{"x-ccd-actor": "agent:implementer"}))
         self.assertEqual(r.status_code, 200, r.text)
         self.tickets.create("samvision", "Other low", number=56, priority="LOW")
         dev = self.dev()

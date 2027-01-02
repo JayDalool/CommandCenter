@@ -270,6 +270,8 @@ alerts Jay: record each ticket by hand with `deployed`. Other projects, GYST inc
 - Approve, review or user-check work you planned, built or assigned.
 - Change your own or another agent's permissions, or create an agent. A lead may propose staffing; Jay decides.
 - Mark a stage done that you did not do, or skip one.
+- Write as Jay (no `X-CCD-Actor`, or `jay`) or under another seat's session, record a check you did not run, or retry a
+  refused step another way (CC-234).
 - Edit the protected rails without Jay: see the repository's `AGENTS.md`.
 - Work on a paused project (GauzeMate and the Zaylo Labs website today).
 
@@ -291,6 +293,14 @@ First record yourself in your seat: `python -m ccd.pipeline_cli role KEY --role 
 --session <your session>`. All commands run from `server/` on jay-server. Every write is
 recorded as `agent:<role>`. A refused step prints one line saying why and exits 1: read it and do what it says,
 never retry the same command unchanged.
+
+**Your seat's session (CC-234).** `handoff`, `role` and `verify` need `--session`, and it must be the session your own
+seat's `role` step recorded last (`role KEY --role <your seat> --session S`, then `--session S` on every handoff and
+verify). The ticket key is not a session. A seat's `role` step is written as that seat's own `agent:<role>`: the lead
+cannot record the developer's seat, and a session that ever held the coordinator seat on the ticket never takes
+another seat. A code review and a security pass read every other seat's session on the ticket, past seats included, as
+barred. On `handoff`, `role`, `verify`, `plan`, `evidence`, `finding`, `review`, `plan-review` and `user-check`, a
+request that names no actor is refused 403 (it is not Jay); Jay writes them only with Developer Unlock.
 
 ## Small tickets and the user check by files (CC-112)
 

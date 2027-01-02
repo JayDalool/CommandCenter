@@ -323,6 +323,11 @@ def build(argv):
         p.error("ui-review needs on or off")
     if a.op not in ("work", "tasks", "pr-body") and not a.role and not from_message:
         p.error("--role is required: every write is recorded as agent:<role>")
+    # CC-234 c1: these three are written under the writer's own seat session; refuse here, before any request, with the
+    # fix, so an agent on an old skill sees it at once.
+    if a.op in ("handoff", "role", "verify") and not (a.session or "").strip():
+        p.error(f"{a.op} needs --session S, your own seat session: record your seat first "
+                f"(role {a.key} --role <your seat> --session S)")
     meta = {k: v for k, v in (("model", a.model), ("session", a.session)) if v}
     body = {
         "plan": lambda: {"plan": _json_file(a.plan_file) if a.plan_file else None, **meta},
@@ -335,7 +340,7 @@ def build(argv):
         "handoff": lambda: {**{k: getattr(a, k) for k in ("done", "decisions", "next", "blockers") if getattr(a, k)},
                             **({"owner": a.next_owner} if a.next_owner else {}),
                             **({"head": a.head} if a.head else {}),
-                            **({"pr": a.pr} if a.pr else {})},
+                            **({"pr": a.pr} if a.pr else {}), **meta},
         "block": lambda: {"reason": a.reason, **{k: getattr(a, k) for k in ("what", "why", "action", "impact", "technical")
                                                    if getattr(a, k)},
                           **({"owner": a.next_owner} if a.next_owner else {})},

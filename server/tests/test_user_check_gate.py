@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 from ccd import flow, pipeline, registry, security
-from tests.helpers import legacy_plan, legacy_start, make_proof, pr as gh_pr, seen_marks, wait_sync
+from tests.helpers import handoff_as, legacy_plan, legacy_start, make_proof, pr as gh_pr, seat_session, seated, seen_marks, verify_as, wait_sync
 from tests.test_api import AUTH, JSON, ApiBase
 from tests.test_flow import HEAD, HEAD2, Base
 
@@ -300,7 +300,7 @@ class SpentApproval(Gate):
         k = self.ready()
         self.hand(k, "VERIFYING")                              # the poll's own move
         self.pl.merged(k, self.pr()["ref"], "f" * 40)
-        self.pl.verify(k, "fail", "health failed", "agent:verifier")
+        verify_as(self.pl, k, "fail", "health failed", "agent:verifier")
         self.assertEqual(self.status(k), "BLOCKED")
         before = self.state(k)
         self.pl.confirm(k, "failure", "jay")
@@ -369,11 +369,12 @@ class StatusChangedGate(Gate):
     def test_an_old_ready_to_merge_row_is_not_demoted_by_anything_that_leaves_its_status(self):
         k = self.ready()
         self.row_at(k, "READY_TO_MERGE")
+        seat_session(self.pl, k, "agent:implementer")     # CC-234: the developer's role step is not one of the counted steps
         before = self.state(k)
         n = len(self.ts.get(k)["timeline"])
         for _ in range(5):
             self.poll(k)
-        self.pl.handoff(k, {"done": "x"}, "agent:implementer")
+        handoff_as(self.pl, k, {"done": "x"}, "agent:implementer")
         self.pl.role(k, "implementer", "agent:implementer", session="dev-1")
         self.pl.evidence(k, "screenshot", "a.png", "n", "agent:user-reviewer")
         self.assertEqual(self.state(k), before)
@@ -407,6 +408,24 @@ class StatusChangedGate(Gate):
         self.assertIsNotNone(self.pl.work(k)["userCheck"])
         self.pl.sync_pr(k, self.pr(HEAD2))
         self.assertIsNone(self.pl.work(k)["userCheck"])
+
+
+class SeatBar(Gate):
+    """CC-234 c2: a code review reads the user reviewer's session as barred, from the user-check record and its events."""
+
+    def test_the_session_that_ran_the_user_check_cannot_review_the_same_work(self):
+        k = self.approved()
+        self.in_review(k)
+        self.passed(k)                                           # session ur-1, on the record and on its event
+        self.assertEqual(self.pl.work(k)["userCheck"]["session"], "ur-1")
+        for verdict in ("APPROVE", "REQUEST_CHANGES"):
+            self.refused(409, self.pl.review, k, verdict, HEAD, "agent:reviewer", session="ur-1", pr=self.pr())
+        # The record is cleared by a new head (the spent check), but the event keeps the session barred.
+        self.pl._flow_set(self.ts._id_of(k), 0, user_check=None)
+        self.refused(409, self.pl.review, k, "REQUEST_CHANGES", HEAD, "agent:reviewer", session="ur-1", pr=self.pr())
+        self.assertEqual(self.pl.work(k)["review"]["cycles"], 0)
+        self.pl.review(k, "REQUEST_CHANGES", HEAD, "agent:reviewer", session="cr-1", pr=self.pr())   # a fresh one may
+        self.assertEqual(self.pl.work(k)["review"]["cycles"], 1)
 
 
 class Settled(Gate):
@@ -610,7 +629,7 @@ class ScopeEdits(Gate):
         before = self.state(k)
         self.pl.evidence(k, "screenshot", "a.png", "n", "agent:user-reviewer")
         self.pl.role(k, "reviewer", "agent:reviewer", session="cr-1")
-        self.pl.handoff(k, {"done": "x"}, "agent:implementer")
+        handoff_as(self.pl, k, {"done": "x"}, "agent:implementer")
         self.assertEqual(self.state(k), before)
         self.assertEqual(self.kinds(k, "pipeline.not_ready"), [])
 
@@ -723,7 +742,7 @@ class ScopeEdits(Gate):
     def test_a_database_without_the_flow_table_still_moves_and_hands_off(self):
         k = self.ticket()
         self.ts.db.execute("DROP TABLE ticket_flow")
-        self.pl.handoff(k, {"done": "x"}, "agent:implementer")
+        handoff_as(self.pl, k, {"done": "x"}, "agent:implementer")
         self.ts.update(k, {"status": "IN_REVIEW"}, "jay")
         self.assertEqual(self.status(k), "IN_REVIEW")
 
@@ -1009,7 +1028,7 @@ class LateMerge(Gate):
         self.pl.merged(k, self.pr()["ref"], "f" * 40)                  # replayed: ignored
         self.assertEqual(len(self.kinds(k, "pipeline.unreviewed_merge")), 1)
         self.assertEqual(self.pl.work(k)["merge"]["pr"], self.pr()["ref"])
-        t, _, _ = self.pl.verify(k, "pass", "health ok", "agent:verifier")
+        t, _, _ = verify_as(self.pl, k, "pass", "health ok", "agent:verifier")
         self.assertEqual(t["status"], "VERIFYING")                     # standard: waits for the closing note
         self.pl.close(k, "closed", "agent:coordinator")
         self.assertEqual(self.status(k), "DONE")
@@ -1027,7 +1046,7 @@ class LateMerge(Gate):
             self.hand(k, "VERIFYING")                                      # Jay's one move frees it
             self.pl.pin_merged(k, self.pr()["ref"], HEAD, "f" * 40)       # VERIFYING: never recorded here
             self.assertIsNone(self.pl.work(k)["merge"])
-            self.pl.verify(k, "pass", "health ok", "agent:verifier")       # verify and close do not read it
+            verify_as(self.pl, k, "pass", "health ok", "agent:verifier")       # verify and close do not read it
             self.pl.close(k, "closed", "agent:coordinator")
             self.assertEqual(self.status(k), "DONE")
 
@@ -1064,6 +1083,8 @@ class HttpGate(ApiBase):
         h = dict(JSON, **{"x-ccd-actor": actor})
         if actor == "jay":
             h.update(self.dev())
+        body = seated(op, body, actor, lambda b: self.client.post(
+            f"/api/tasks/{key or self.key}/work/role", content=json.dumps(b), headers=h))     # CC-234
         r = self.client.post(f"/api/tasks/{key or self.key}/work/{op}", content=json.dumps(body), headers=h)
         return r
 

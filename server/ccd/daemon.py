@@ -2131,6 +2131,9 @@ class Daemon(LeadChat, HqDaemon):
         if actor == pipeline_mod.SECURITY_ENGINEER and op not in pipeline_mod.SIGNOFF_OPS:
             raise ActionError(403, "the security engineer records a sign-off (role, evidence, finding); it cannot "
                                    "move a stage, review, link or merge")
+        # CC-234 c3: api.py reads a missing X-CCD-Actor as jay; on an agent seat's step only Developer Unlock proves him.
+        # Same place as the check above: before the paused skip, the budget gate and metering.
+        self._wrap(pipeline_mod.Pipeline.agent_seat_actor, op, actor, developer)
         ticket = self.tasks.get(key) if actor != "jay" and self.tasks.exists(key) else None
         if ticket is not None:
             self._not_paused(ticket["project"], "agent work")
@@ -2164,7 +2167,7 @@ class Daemon(LeadChat, HqDaemon):
             if "usage" in body:
                 self._meter_report(key, op, actor, body)   # never raises: a metering error leaves the review standing
         elif op == "verify":
-            r = self._wrap(pl.verify, key, body.get("result"), body.get("evidence"), actor, **meta)
+            r = self._wrap(pl.verify, key, body.get("result"), body.get("evidence"), actor, developer=developer, **meta)
         elif op == "confirm":
             if not developer:
                 raise ActionError(403, "Developer Unlock required")
@@ -2173,13 +2176,14 @@ class Daemon(LeadChat, HqDaemon):
             r = self._wrap(pl.confirm, key, body.get("gate"), actor,
                            "gate" if body.get("gate") == "deploy" else None, urgent=body.get("urgent") is True)
         elif op == "handoff":
-            r = self._wrap(pl.handoff, key, body, actor, pr_seen=pr_seen, linked=linked)
+            r = self._wrap(pl.handoff, key, body, actor, pr_seen=pr_seen, linked=linked,
+                           session=body.get("session"), developer=developer)
         elif op == "block":
             explain = body.get("explain") if isinstance(body.get("explain"), dict) else \
                 {k: body.get(k) for k in pl.EXPLAIN if body.get(k)}
             r = self._wrap(pl.block, key, body.get("reason"), actor, explain or None, body.get("owner"))
         elif op == "role":
-            r = self._wrap(pl.role, key, body.get("role"), actor, **meta)
+            r = self._wrap(pl.role, key, body.get("role"), actor, developer=developer, **meta)
         elif op == "finding":
             r = self._wrap(pl.finding, key, body.get("finding"), actor, body.get("source") or "review")
         elif op == "ask":
@@ -2191,7 +2195,7 @@ class Daemon(LeadChat, HqDaemon):
                            open_prs=self._open_prs(self._wrap(self.tasks.get, key)))
         elif op == "evidence":
             r = self._wrap(pl.evidence, key, body.get("kind"), body.get("ref"), body.get("note"), actor, body.get("stage"),
-                           body.get("session"), head=body.get("head"), result=body.get("result"))
+                           body.get("session"), head=body.get("head"), result=body.get("result"), developer=developer)
         elif op == "writer":
             r = self._wrap(pl.writer, key, body.get("owner"), actor, body.get("checkpoint"))
         elif op == "stale":
@@ -2275,6 +2279,8 @@ class Daemon(LeadChat, HqDaemon):
 
     async def task_work_op_async(self, key, op, body, actor="jay", developer=False):
         pr_seen = None
+        # CC-234 c3: before the GitHub reads below too, so a refused handoff costs nothing (task_work_op checks again).
+        self._wrap(pipeline_mod.Pipeline.agent_seat_actor, op, actor, developer)
         if op == "handoff" and isinstance(body, dict) and body.get("pr") is not None and self.tasks is not None \
                 and self.tasks.exists(key):
             # CC-194: the one GitHub read a handoff with `pr` makes, after the checks that need no GitHub data. A
